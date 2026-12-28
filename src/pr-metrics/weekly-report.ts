@@ -49,17 +49,47 @@ export interface DeliveryWeeklyReportPeriod {
 }
 
 const sendTimePattern = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const timezoneCheck = new Map<string, boolean>();
+const DEFAULT_MAX_TIMEZONE_CHECK_CACHE = 512;
+let maxTimezoneCheckCache = DEFAULT_MAX_TIMEZONE_CHECK_CACHE;
+const timezoneCheck = new Map<string, true>();
 
 export function isValidWeeklyReportTimezone(timezone: string): boolean {
   if (!timezone || timezone.length > 64) return false;
-  let valid = timezoneCheck.get(timezone);
-  if (valid === undefined) {
-    try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }); valid = true; }
-    catch { valid = false; }
-    timezoneCheck.set(timezone, valid);
+  if (timezoneCheck.has(timezone)) {
+    timezoneCheck.delete(timezone);
+    timezoneCheck.set(timezone, true);
+    return true;
   }
-  return valid;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+  } catch {
+    return false;
+  }
+  timezoneCheck.set(timezone, true);
+  while (timezoneCheck.size > maxTimezoneCheckCache) {
+    const oldest = timezoneCheck.keys().next().value;
+    if (oldest === undefined) break;
+    timezoneCheck.delete(oldest);
+  }
+  return true;
+}
+
+/** Diagnostic and test helpers for the bounded weekly-report timezone validation cache. */
+export function getWeeklyReportTimezoneCacheSizeForTest(): number {
+  return timezoneCheck.size;
+}
+
+export function setWeeklyReportTimezoneCacheLimitForTest(limit: number | null): void {
+  maxTimezoneCheckCache = limit === null ? DEFAULT_MAX_TIMEZONE_CHECK_CACHE : Math.max(1, Math.floor(limit));
+  while (timezoneCheck.size > maxTimezoneCheckCache) {
+    const oldest = timezoneCheck.keys().next().value;
+    if (oldest === undefined) break;
+    timezoneCheck.delete(oldest);
+  }
+}
+
+export function clearWeeklyReportTimezoneCacheForTest(): void {
+  timezoneCheck.clear();
 }
 
 /** Validates and normalizes the MVP schedule fields (ISO weekday 1=Monday..7=Sunday, HH:MM, IANA zone). */

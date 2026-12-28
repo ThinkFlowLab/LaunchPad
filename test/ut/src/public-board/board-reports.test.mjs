@@ -29,7 +29,10 @@ import { configurePublicBoard } from '../../../../dist/public-board/state.js';
 import {
   clearPublicBoardServeCaches,
   getPublicBoardServeCacheStats,
+  getPublicBoardStoreCacheUsageForTest,
   servePublishedBoard,
+  setPublicBoardServeCacheLimitsForTest,
+  sweepPublicBoardServeCachesForTest,
 } from '../../../../dist/public-board/serve.js';
 import { configuredRedactor } from '../../../../dist/core/redaction.js';
 import { createProjectSecretEnvironment } from '../../../../dist/projects/secrets.js';
@@ -592,4 +595,94 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
     }, 'u-admin'),
     err => err.status === 409 && err.code === 'board_report_committed_item_delete_forbidden',
   );
+});
+
+test('public-board serve caches enforce byte ceilings, proactive TTL sweeps, and immediate stale-snapshot eviction', async t => {
+  const store = await setupRepoFixture(t);
+  const work = mkdtempSync(join(tmpdir(), 'board-serve-cache-'));
+  t.after(() => {
+    setPublicBoardServeCacheLimitsForTest(null);
+    clearPublicBoardServeCaches(store);
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  const makeSnapshot = (name, note) => {
+    const dir = join(work, name);
+    mkdirSync(join(dir, 'board/data'), { recursive: true });
+    writeFileSync(join(dir, 'board/data/manifest.json'), JSON.stringify({ generated_at: '2026-12-28T00:00:00Z', note }));
+    writeFileSync(join(dir, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'acme/sci' }, note }));
+    return dir;
+  };
+  const snap1 = makeSnapshot('snapshot-a1', 'v1');
+  const snap2 = makeSnapshot('snapshot-b2', 'v2');
+
+  const fingerprint = (await import('../../../../dist/core/redaction.js')).configuredRedactorFingerprint(store);
+  await seed(
+    store,
+    `INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,redaction_fingerprint,attempts,next_attempt,last_collected_at)
+     VALUES('acc1','101',1,1,?,?,0,0,1700000000000)`,
+    snap1,
+    fingerprint,
+  );
+  await saveBoardReportPeriod(store, '101', '2026-W51', { period_label: 'W51', executive_summary: 'summary-w51 '.repeat(40) }, 'u-admin');
+  await saveBoardReportPeriod(store, '101', '2026-W52', { period_label: 'W52', executive_summary: 'summary-w52 '.repeat(40) }, 'u-admin');
+
+  clearPublicBoardServeCaches(store);
+  setPublicBoardServeCacheLimitsForTest({
+    maxReportEntries: 10,
+    maxReportBytes: 2200,
+    maxAssetMetaEntries: 10,
+    maxAssetMetaBytes: 8192,
+    reportTtlMs: 100,
+    assetMetaTtlMs: 100,
+    sweepIntervalMs: 60_000,
+  });
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const handled = await servePublishedBoard(store, req, res, url, { independentHost: true }, {
+        boardRedactorForRepo: (s, id) => configuredRedactor(s, id),
+        regularFileExists: async target => { try { return (await stat(target)).isFile(); } catch { return false; } },
+      });
+      if (!handled) {
+        res.writeHead(404);
+        res.end('not_found');
+      }
+    } catch (err) {
+      res.writeHead(err.status || 500);
+      res.end(String(err.code || err.message));
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  configurePublicBoard(store, { publicBoardOrigin: baseUrl });
+
+  // 1. Populate snap1 asset meta + two report periods; byte ceiling caps total report bytes strictly.
+  assert.equal((await fetch(`${baseUrl}/boards/acme/sci/data/manifest.json`)).status, 200);
+  assert.equal((await fetch(`${baseUrl}/boards/acme/sci/data/report.json?period=2026-W51`)).status, 200);
+  assert.equal((await fetch(`${baseUrl}/boards/acme/sci/data/report.json?period=2026-W52`)).status, 200);
+  let usage = getPublicBoardStoreCacheUsageForTest(store);
+  assert.ok(usage.reportBytes <= 2200, `report cache bytes exceeded ceiling: ${usage.reportBytes}`);
+  assert.equal(usage.metaEntries, 1);
+
+  // 2. Switching active_path immediately evicts stale snap1 entries from both assetMetaCache and boardReportCache.
+  await seed(store, `UPDATE public_board_jobs SET active_path=? WHERE repository_id='101'`, snap2);
+  const statsBeforeSwitch = getPublicBoardServeCacheStats();
+  assert.equal((await fetch(`${baseUrl}/boards/acme/sci/data/manifest.json`)).status, 200);
+  assert.equal((await fetch(`${baseUrl}/boards/acme/sci/data/report.json?period=2026-W52`)).status, 200);
+  const statsAfterSwitch = getPublicBoardServeCacheStats();
+  assert.ok(statsAfterSwitch.snapshotEvictions > statsBeforeSwitch.snapshotEvictions, 'stale snapshot entries must be evicted on active_path change');
+  usage = getPublicBoardStoreCacheUsageForTest(store);
+  assert.equal(usage.metaEntries, 1, 'only new snapshot meta entry remains');
+
+  // 3. Proactive TTL sweep drops expired entries and resets byte totals to 0.
+  sweepPublicBoardServeCachesForTest(Date.now() + 1000);
+  usage = getPublicBoardStoreCacheUsageForTest(store);
+  assert.equal(usage.reportEntries, 0);
+  assert.equal(usage.reportBytes, 0);
+  assert.equal(usage.metaEntries, 0);
+  assert.equal(usage.metaBytes, 0);
 });

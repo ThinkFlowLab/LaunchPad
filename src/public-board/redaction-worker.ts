@@ -575,78 +575,353 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
 }
 
 type WorkerResponse<T = FinalizeBoardStagingResult> =
-  | { ok: true; result: T }
-  | { ok: false; error: string; code?: string; security?: { code: SecurityViolationCode; file: string; reason: string } };
+  | { id?: number; ok: true; result: T }
+  | { id?: number; ok: false; error: string; code?: string; security?: { code: SecurityViolationCode; file: string; reason: string } };
 
-export function runFinalizeBoardStagingWorker(input: FinalizeBoardStagingInput): Promise<FinalizeBoardStagingResult> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const worker = new Worker(new URL('./redaction-worker.js', import.meta.url), { workerData: input });
+type PooledBoardWorkerPayload = FinalizeBoardStagingInput | ScanBoardDirectoryInput;
+
+interface PooledBoardWorkerRequest {
+  id: number;
+  payload: PooledBoardWorkerPayload;
+}
+
+const DEFAULT_MAX_BOARD_WORKERS = 2;
+const DEFAULT_MAX_BOARD_WORKER_QUEUE = 32;
+const DEFAULT_BOARD_WORKER_IDLE_TTL_MS = 30_000;
+const DEFAULT_BOARD_WORKER_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_MAX_BOARD_WORKER_REUSES = 32;
+
+let configuredBoardMaxWorkers = DEFAULT_MAX_BOARD_WORKERS;
+let configuredBoardMaxQueue = DEFAULT_MAX_BOARD_WORKER_QUEUE;
+let configuredBoardIdleTtlMs = DEFAULT_BOARD_WORKER_IDLE_TTL_MS;
+let configuredBoardTimeoutMs = DEFAULT_BOARD_WORKER_TIMEOUT_MS;
+let configuredBoardMaxReuses = DEFAULT_MAX_BOARD_WORKER_REUSES;
+
+interface BoardWorkerSlot {
+  worker: Worker;
+  busy: boolean;
+  uses: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  broken: boolean;
+  terminated: boolean;
+}
+
+interface BoardWorkerJob {
+  id: number;
+  payload: PooledBoardWorkerPayload;
+  timeoutMs: number;
+  resolve: (result: any) => void;
+  reject: (err: Error) => void;
+}
+
+/**
+ * Bounded pool of board redaction/security-scan workers with strict concurrency ceiling,
+ * bounded wait queue, per-job watchdog timeout, idle eviction, reuse recycling, and explicit
+ * `await worker.terminate()` so worker threads and transient buffers never linger in memory.
+ */
+class BoardRedactionWorkerPool {
+  private readonly maxWorkers: number;
+  private readonly maxQueueSize: number;
+  private readonly idleTtlMs: number;
+  private readonly maxReuses: number;
+  private readonly slots = new Set<BoardWorkerSlot>();
+  private readonly queue: BoardWorkerJob[] = [];
+  private nextId = 1;
+  private closed = false;
+  private spawnedTotal = 0;
+  private terminatedTotal = 0;
+  private rejectedOverflow = 0;
+
+  constructor(
+    maxWorkers = DEFAULT_MAX_BOARD_WORKERS,
+    maxQueueSize = DEFAULT_MAX_BOARD_WORKER_QUEUE,
+    idleTtlMs = DEFAULT_BOARD_WORKER_IDLE_TTL_MS,
+    maxReuses = DEFAULT_MAX_BOARD_WORKER_REUSES,
+  ) {
+    this.maxWorkers = Math.max(1, maxWorkers);
+    this.maxQueueSize = Math.max(1, maxQueueSize);
+    this.idleTtlMs = Math.max(10, idleTtlMs);
+    this.maxReuses = Math.max(1, maxReuses);
+  }
+
+  private clearIdleTimer(slot: BoardWorkerSlot): void {
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = null;
+    }
+  }
+
+  private createSlot(): BoardWorkerSlot {
+    const worker = new Worker(new URL('./redaction-worker.js', import.meta.url), {
+      workerData: { pooled: true },
+    });
+    const slot: BoardWorkerSlot = {
+      worker,
+      busy: false,
+      uses: 0,
+      idleTimer: null,
+      broken: false,
+      terminated: false,
+    };
+    this.spawnedTotal++;
+    this.slots.add(slot);
+
+    worker.on('error', () => {
+      slot.broken = true;
+      if (!slot.busy) void this.destroySlot(slot);
+    });
+    worker.on('exit', () => {
+      slot.broken = true;
+      slot.terminated = true;
+      this.clearIdleTimer(slot);
+      this.slots.delete(slot);
+      if (!slot.busy && !this.closed) this.drainQueue();
+    });
+
+    worker.unref();
+    return slot;
+  }
+
+  private armIdleTimer(slot: BoardWorkerSlot): void {
+    this.clearIdleTimer(slot);
+    if (slot.busy || slot.broken || slot.terminated || !this.slots.has(slot)) return;
+    slot.worker.unref();
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = null;
+      if (!slot.busy && this.slots.has(slot)) {
+        void this.destroySlot(slot);
+      }
+    }, this.idleTtlMs);
+    slot.idleTimer.unref?.();
+  }
+
+  private async destroySlot(slot: BoardWorkerSlot): Promise<void> {
+    this.clearIdleTimer(slot);
+    this.slots.delete(slot);
+    slot.busy = false;
+    slot.broken = true;
+    if (!slot.terminated) {
+      slot.terminated = true;
+      this.terminatedTotal++;
+      await slot.worker.terminate().catch(() => {});
+    }
+    if (!this.closed) this.drainQueue();
+  }
+
+  private runJobOnSlot(slot: BoardWorkerSlot, job: BoardWorkerJob): void {
+    this.clearIdleTimer(slot);
+    slot.busy = true;
+    slot.uses++;
+    slot.worker.ref();
+
+    const worker = slot.worker;
     let settled = false;
-    worker.once('message', (message: WorkerResponse<FinalizeBoardStagingResult>) => {
+    let healthy = false;
+
+    const finish = (cb: () => void) => {
+      if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('error', onError);
+      worker.off('exit', onExit);
+      const shouldDestroy = !healthy || slot.broken || slot.terminated || this.closed || slot.uses >= this.maxReuses;
+      if (shouldDestroy) {
+        void this.destroySlot(slot).finally(cb);
+      } else {
+        slot.busy = false;
+        cb();
+        if (this.queue.length > 0) {
+          this.drainQueue();
+        } else {
+          this.armIdleTimer(slot);
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      slot.broken = true;
+      const err = Object.assign(new Error(`board redaction worker timed out after ${job.timeoutMs} ms`), { code: 'board_worker_timeout' });
+      finish(() => job.reject(err));
+    }, job.timeoutMs);
+    timer.unref?.();
+
+    const onMessage = (message: WorkerResponse<any>) => {
+      if (message.id !== undefined && message.id !== job.id) return;
+      healthy = true;
       if (message.ok) {
-        resolvePromise(message.result);
+        finish(() => job.resolve(message.result));
       } else if (message.security) {
-        rejectPromise(new BoardStagingSecurityError(message.security.code, message.security.file, message.security.reason));
+        finish(() => job.reject(new BoardStagingSecurityError(message.security!.code, message.security!.file, message.security!.reason)));
       } else {
         const err = new Error(message.error || 'board_redaction_failed');
         if (message.code) (err as any).code = message.code;
-        rejectPromise(err);
+        finish(() => job.reject(err));
       }
+    };
+
+    const onError = (error: Error) => {
+      slot.broken = true;
+      finish(() => job.reject(error));
+    };
+
+    const onExit = (code: number) => {
+      slot.broken = true;
+      slot.terminated = true;
+      const label = 'mode' in job.payload && job.payload.mode === 'scan_directory' ? 'board scan worker' : 'board redaction worker';
+      finish(() => job.reject(new Error(`${label} exited with code ${code}`)));
+    };
+
+    worker.on('message', onMessage);
+    worker.on('error', onError);
+    worker.on('exit', onExit);
+    try {
+      worker.postMessage({ id: job.id, payload: job.payload } satisfies PooledBoardWorkerRequest);
+    } catch (error) {
+      slot.broken = true;
+      finish(() => job.reject(error instanceof Error ? error : new Error(String(error))));
+    }
+  }
+
+  private drainQueue(): void {
+    if (this.closed) return;
+    while (this.queue.length > 0) {
+      let free: BoardWorkerSlot | null = null;
+      for (const slot of this.slots) {
+        if (!slot.busy && !slot.broken && !slot.terminated) {
+          free = slot;
+          break;
+        }
+      }
+      if (!free && this.slots.size < this.maxWorkers) {
+        free = this.createSlot();
+      }
+      if (!free) return;
+      const job = this.queue.shift()!;
+      this.runJobOnSlot(free, job);
+    }
+  }
+
+  submit<T>(payload: PooledBoardWorkerPayload, timeoutMs = configuredBoardTimeoutMs): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new Error('Board redaction worker pool is closed'));
+    }
+    let hasFreeSlot = false;
+    for (const slot of this.slots) {
+      if (!slot.busy && !slot.broken && !slot.terminated) {
+        hasFreeSlot = true;
+        break;
+      }
+    }
+    const canSpawn = this.slots.size < this.maxWorkers;
+    if (!hasFreeSlot && !canSpawn && this.queue.length >= this.maxQueueSize) {
+      this.rejectedOverflow++;
+      return Promise.reject(Object.assign(new Error(`Board redaction worker queue limit exceeded (${this.maxQueueSize})`), { code: 'board_worker_queue_full' }));
+    }
+    return new Promise<T>((resolve, reject) => {
+      this.queue.push({ id: this.nextId++, payload, timeoutMs, resolve, reject });
+      this.drainQueue();
     });
-    worker.once('error', error => {
-      if (settled) return;
-      settled = true;
-      rejectPromise(error);
-    });
-    worker.once('exit', code => {
-      if (settled) return;
-      settled = true;
-      rejectPromise(new Error(`board redaction worker exited with code ${code}`));
-    });
-  });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    while (this.queue.length > 0) {
+      this.queue.shift()!.reject(new Error('Board redaction worker pool closed'));
+    }
+    const terminations: Array<Promise<void>> = [];
+    for (const slot of [...this.slots]) {
+      terminations.push(this.destroySlot(slot));
+    }
+    await Promise.allSettled(terminations);
+  }
+
+  stats() {
+    let busy = 0;
+    for (const slot of this.slots) if (slot.busy) busy++;
+    return {
+      workers: this.slots.size,
+      busy,
+      queued: this.queue.length,
+      maxWorkers: this.maxWorkers,
+      maxQueueSize: this.maxQueueSize,
+      spawnedTotal: this.spawnedTotal,
+      terminatedTotal: this.terminatedTotal,
+      rejectedOverflow: this.rejectedOverflow,
+    };
+  }
+}
+
+let sharedBoardWorkerPool: BoardRedactionWorkerPool | null = null;
+
+function getSharedBoardWorkerPool(): BoardRedactionWorkerPool {
+  if (!sharedBoardWorkerPool) {
+    sharedBoardWorkerPool = new BoardRedactionWorkerPool(
+      configuredBoardMaxWorkers,
+      configuredBoardMaxQueue,
+      configuredBoardIdleTtlMs,
+      configuredBoardMaxReuses,
+    );
+  }
+  return sharedBoardWorkerPool;
+}
+
+/** Terminates pooled public-board redaction/scan workers cleanly (graceful shutdown & test teardown). */
+export async function closeBoardRedactionWorkers(): Promise<void> {
+  if (!sharedBoardWorkerPool) return;
+  const pool = sharedBoardWorkerPool;
+  sharedBoardWorkerPool = null;
+  await pool.close();
+}
+
+/** Allows tests to configure public-board worker pool concurrency, queue, idle TTL, timeout, and reuse caps. */
+export async function configureBoardRedactionWorkerPoolForTest(
+  overrides: { maxWorkers?: number; maxQueueSize?: number; idleTtlMs?: number; timeoutMs?: number; maxReuses?: number } | null,
+): Promise<void> {
+  await closeBoardRedactionWorkers();
+  configuredBoardMaxWorkers = overrides?.maxWorkers !== undefined ? Math.max(1, Math.floor(overrides.maxWorkers)) : DEFAULT_MAX_BOARD_WORKERS;
+  configuredBoardMaxQueue = overrides?.maxQueueSize !== undefined ? Math.max(1, Math.floor(overrides.maxQueueSize)) : DEFAULT_MAX_BOARD_WORKER_QUEUE;
+  configuredBoardIdleTtlMs = overrides?.idleTtlMs !== undefined ? Math.max(10, Math.floor(overrides.idleTtlMs)) : DEFAULT_BOARD_WORKER_IDLE_TTL_MS;
+  configuredBoardTimeoutMs = overrides?.timeoutMs !== undefined ? Math.max(50, Math.floor(overrides.timeoutMs)) : DEFAULT_BOARD_WORKER_TIMEOUT_MS;
+  configuredBoardMaxReuses = overrides?.maxReuses !== undefined ? Math.max(1, Math.floor(overrides.maxReuses)) : DEFAULT_MAX_BOARD_WORKER_REUSES;
+}
+
+/** Diagnostic snapshot of the public-board worker pool, for tests. */
+export function getBoardRedactionWorkerPoolStatsForTest() {
+  return sharedBoardWorkerPool?.stats() ?? {
+    workers: 0,
+    busy: 0,
+    queued: 0,
+    maxWorkers: configuredBoardMaxWorkers,
+    maxQueueSize: configuredBoardMaxQueue,
+    spawnedTotal: 0,
+    terminatedTotal: 0,
+    rejectedOverflow: 0,
+  };
+}
+
+export function runFinalizeBoardStagingWorker(input: FinalizeBoardStagingInput): Promise<FinalizeBoardStagingResult> {
+  return getSharedBoardWorkerPool().submit<FinalizeBoardStagingResult>(input);
 }
 
 export function runScanBoardDirectoryWorker(input: Omit<ScanBoardDirectoryInput, 'mode'>): Promise<ScanBoardDirectoryResult> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const payload: ScanBoardDirectoryInput = { mode: 'scan_directory', ...input };
-    const worker = new Worker(new URL('./redaction-worker.js', import.meta.url), { workerData: payload });
-    let settled = false;
-    worker.once('message', (message: WorkerResponse<ScanBoardDirectoryResult>) => {
-      settled = true;
-      if (message.ok) {
-        resolvePromise(message.result);
-      } else if (message.security) {
-        rejectPromise(new BoardStagingSecurityError(message.security.code, message.security.file, message.security.reason));
-      } else {
-        const err = new Error(message.error || 'board_scan_failed');
-        if (message.code) (err as any).code = message.code;
-        rejectPromise(err);
-      }
-    });
-    worker.once('error', error => {
-      if (settled) return;
-      settled = true;
-      rejectPromise(error);
-    });
-    worker.once('exit', code => {
-      if (settled) return;
-      settled = true;
-      rejectPromise(new Error(`board scan worker exited with code ${code}`));
-    });
-  });
+  const payload: ScanBoardDirectoryInput = { mode: 'scan_directory', ...input };
+  return getSharedBoardWorkerPool().submit<ScanBoardDirectoryResult>(payload);
 }
 
 if (!isMainThread && parentPort && workerData && typeof workerData === 'object') {
-  const handleError = (error: unknown) => {
+  const sendError = (error: unknown, id?: number) => {
+    const prefix = id !== undefined ? { id } : {};
     if (error instanceof BoardStagingSecurityError) {
       parentPort!.postMessage({
+        ...prefix,
         ok: false,
         error: error.message,
         security: { code: error.code, file: error.file, reason: error.reason },
       });
     } else {
       parentPort!.postMessage({
+        ...prefix,
         ok: false,
         error: error instanceof Error ? error.message : 'board_redaction_failed',
         ...(typeof (error as any)?.code === 'string' ? { code: (error as any).code } : {}),
@@ -654,15 +929,25 @@ if (!isMainThread && parentPort && workerData && typeof workerData === 'object')
     }
   };
 
-  if ((workerData as any).mode === 'scan_directory') {
-    scanBoardDirectoryFailClosed(workerData as ScanBoardDirectoryInput).then(
-      result => parentPort!.postMessage({ ok: true, result }),
-      handleError,
-    );
+  const executePayload = async (payload: PooledBoardWorkerPayload, id?: number) => {
+    try {
+      const result = 'mode' in payload && payload.mode === 'scan_directory'
+        ? await scanBoardDirectoryFailClosed(payload)
+        : await finalizeBoardStaging(payload as FinalizeBoardStagingInput);
+      parentPort!.postMessage({ ...(id !== undefined ? { id } : {}), ok: true, result });
+    } catch (error) {
+      sendError(error, id);
+    }
+  };
+
+  if ((workerData as any).pooled === true) {
+    parentPort.on('message', (req: PooledBoardWorkerRequest) => {
+      if (!req || typeof req !== 'object' || !req.payload) return;
+      void executePayload(req.payload, req.id);
+    });
+  } else if ((workerData as any).mode === 'scan_directory') {
+    void executePayload(workerData as ScanBoardDirectoryInput);
   } else if ('stagingDir' in workerData) {
-    finalizeBoardStaging(workerData as FinalizeBoardStagingInput).then(
-      result => parentPort!.postMessage({ ok: true, result }),
-      handleError,
-    );
+    void executePayload(workerData as FinalizeBoardStagingInput);
   }
 }

@@ -2,8 +2,10 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   closeEventFilterSandbox,
+  configureEventFilterSandboxForTest,
   dryRunFilterScript,
   evaluateFilterScript,
+  getEventFilterSandboxStatsForTest,
   PLATFORM_EVENT_SCHEMA_REGISTRY,
   validateFilterScript,
 } from '../../../../dist/events/index.js';
@@ -269,4 +271,30 @@ test('dryRunFilterScript returns accurate four-state counts and stable error fin
     summary.results[4].fingerprint,
     'identical runtime error on different PR numbers must fold to the same fingerprint',
   );
+});
+
+test('EventFilterSandboxPool enforces bounded queue limit and rejects overflow cleanly', async t => {
+  await configureEventFilterSandboxForTest({ maxWorkers: 1, maxQueueSize: 1 });
+  t.after(async () => {
+    await configureEventFilterSandboxForTest(null);
+  });
+
+  // Occupy the single worker with a slow-spinning script so concurrent submissions pile into the queue.
+  const slowScript = 'function filter() { const end = Date.now() + 120; while (Date.now() < end) {} return { decision: "match", reason: "slow" }; }';
+  const fastScript = 'function filter() { return { decision: "match", reason: "fast" }; }';
+
+  const jobs = [
+    evaluateFilterScript(slowScript, prEnvelope, { timeoutMs: 250 }),
+    evaluateFilterScript(fastScript, prEnvelope, { timeoutMs: 250 }),
+    evaluateFilterScript(fastScript, prEnvelope, { timeoutMs: 250 }),
+    evaluateFilterScript(fastScript, prEnvelope, { timeoutMs: 250 }),
+  ];
+  const results = await Promise.all(jobs);
+  const overflowed = results.filter(r => r.decision === 'error' && r.error_code === 'sandbox_error' && /queue limit exceeded/i.test(r.reason));
+  assert.ok(overflowed.length >= 1, `expected at least one queue overflow rejection, got: ${JSON.stringify(results)}`);
+  assert.ok(getEventFilterSandboxStatsForTest().rejectedOverflow >= 1);
+
+  // Pool remains healthy after overflow rejections.
+  const recovered = await evaluateFilterScript(fastScript, prEnvelope);
+  assert.equal(recovered.decision, 'match');
 });

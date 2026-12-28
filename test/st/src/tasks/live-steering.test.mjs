@@ -6,7 +6,17 @@ import { openStore, seed } from '../../../fixtures/store.mjs';
 import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { submitSteering, takeSteering, acknowledgeSteeringFromReply, validateSteeringInstruction, STEERING_MAX_CHARS } from '../../../../dist/tasks/steering.js';
+import {
+  acknowledgeSteeringFromReply,
+  clearAwaitingSteeringAck,
+  getAwaitingSteeringAckCountForTest,
+  setAwaitingSteeringAckLimitsForTest,
+  STEERING_MAX_CHARS,
+  steeringReplyExpected,
+  submitSteering,
+  takeSteering,
+  validateSteeringInstruction,
+} from '../../../../dist/tasks/steering.js';
 
 async function login(h, username, password) {
   const client = h.client();
@@ -168,4 +178,34 @@ test('concurrent safe boundaries deliver one pending guidance to one role only',
   assert.deepEqual(winner.guidance_ids, [guidance.guidance_id]);
   assert.ok(results.every(result => result.messages.length === 0 || result.guidance_ids[0] === guidance.guidance_id));
   assert.equal(copyAll(s, "SELECT 1 FROM task_history WHERE task_id='t' AND type='steering_delivered'").length, 1);
+});
+
+test('awaitingAck tracking enforces explicit clear, capacity bound, and TTL fallback cleanup', async t => {
+  const s = await openStore(':memory:', randomBytes(32));
+  t.after(async () => {
+    setAwaitingSteeringAckLimitsForTest(null);
+    await s.closeAsync();
+  });
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(s, "INSERT INTO repositories VALUES('101','fixture/steer-ttl','o','a')");
+  for (const id of ['t1', 't2', 't3']) {
+    await seed(s, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,created_at,updated_at) VALUES('${id}','101','task.request','running','TTL test','{}',1,1,'2026-12-19T00:00:00Z','2026-12-19T00:00:00Z')`);
+  }
+
+  setAwaitingSteeringAckLimitsForTest({ ttlMs: 80, maxEntries: 2 });
+  for (const id of ['t1', 't2', 't3']) {
+    const task = copyGet(s, 'SELECT * FROM tasks WHERE id=?', id);
+    await submitSteering(s, task, { instruction: 'keep bounded', actor: 'user:u-1', source: 'console' });
+    await takeSteering(s, task, 'dev', 'tool_turn_boundary');
+  }
+
+  assert.equal(getAwaitingSteeringAckCountForTest(s), 2, 'awaitingAck stays capped at maxEntries=2');
+  assert.equal(steeringReplyExpected(s, 't3', 'dev'), true);
+  clearAwaitingSteeringAck(s, 't3', 'dev');
+  assert.equal(steeringReplyExpected(s, 't3', 'dev'), false);
+  assert.equal(getAwaitingSteeringAckCountForTest(s), 1);
+
+  await new Promise(resolve => setTimeout(resolve, 110));
+  assert.equal(steeringReplyExpected(s, 't2', 'dev'), false, 'stale awaitingAck expires automatically');
+  assert.equal(getAwaitingSteeringAckCountForTest(s), 0);
 });

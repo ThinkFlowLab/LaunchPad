@@ -88,26 +88,138 @@ export interface BotPatrolConfig {
 
 let recheckDelaysMs = [1500, 4000];
 let patrolTestOverrides: Partial<BotPatrolConfig> | null = null;
+const DEFAULT_PENDING_SUITE_FLUSH_TTL_MS = 60 * 60_000;
+const DEFAULT_MAX_PENDING_SUITE_FLUSHES = 512;
+const DEFAULT_MAX_CONCURRENT_RECHECKS = 8;
+const DEFAULT_MAX_RECHECK_QUEUE = 128;
+
+let pendingSuiteFlushTtlMs = DEFAULT_PENDING_SUITE_FLUSH_TTL_MS;
+let maxPendingSuiteFlushes = DEFAULT_MAX_PENDING_SUITE_FLUSHES;
+let maxConcurrentRechecks = DEFAULT_MAX_CONCURRENT_RECHECKS;
+let maxRecheckQueue = DEFAULT_MAX_RECHECK_QUEUE;
+
+interface PendingSuiteFlushEntry {
+  repositoryId: string;
+  headSha: string;
+  checkSuiteId: number | null;
+  workflowRunId: number | null;
+  attempt: number;
+  prNumbers: number[];
+  mergeGroup: boolean;
+  mergeGroupBranch: string | null;
+  mergeGroupBaseRef: string | null;
+  headRepositoryId: string | null;
+  createdAt: number;
+}
+
 const pendingRechecks = new Set<string>();
-const pendingSuiteFlushes = new Map<
-  string,
-  {
-    repositoryId: string;
-    headSha: string;
-    checkSuiteId: number | null;
-    workflowRunId: number | null;
-    attempt: number;
-    prNumbers: number[];
-    mergeGroup: boolean;
-    mergeGroupBranch: string | null;
-    mergeGroupBaseRef: string | null;
-    headRepositoryId: string | null;
+const pendingSuiteFlushes = new Map<string, PendingSuiteFlushEntry>();
+let activeRecheckSlots = 0;
+const recheckSlotWaiters: Array<() => void> = [];
+
+function prunePendingSuiteFlushes(nowMs = resolvePatrolConfig().now()): void {
+  for (const [key, entry] of pendingSuiteFlushes) {
+    if (nowMs - entry.createdAt >= pendingSuiteFlushTtlMs) {
+      pendingSuiteFlushes.delete(key);
+    }
   }
->();
+  while (pendingSuiteFlushes.size > maxPendingSuiteFlushes) {
+    const oldest = pendingSuiteFlushes.keys().next().value;
+    if (oldest === undefined) break;
+    pendingSuiteFlushes.delete(oldest);
+  }
+}
+
+function hasPendingSuiteFlush(key: string, nowMs = resolvePatrolConfig().now()): boolean {
+  const entry = pendingSuiteFlushes.get(key);
+  if (!entry) return false;
+  if (nowMs - entry.createdAt >= pendingSuiteFlushTtlMs) {
+    pendingSuiteFlushes.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function getPendingSuiteFlush(key: string, nowMs = resolvePatrolConfig().now()): PendingSuiteFlushEntry | undefined {
+  const entry = pendingSuiteFlushes.get(key);
+  if (!entry) return undefined;
+  if (nowMs - entry.createdAt >= pendingSuiteFlushTtlMs) {
+    pendingSuiteFlushes.delete(key);
+    return undefined;
+  }
+  return entry;
+}
+
+function setPendingSuiteFlush(key: string, entry: Omit<PendingSuiteFlushEntry, 'createdAt'>): void {
+  const nowMs = resolvePatrolConfig().now();
+  prunePendingSuiteFlushes(nowMs);
+  pendingSuiteFlushes.delete(key);
+  pendingSuiteFlushes.set(key, { ...entry, createdAt: nowMs });
+  while (pendingSuiteFlushes.size > maxPendingSuiteFlushes) {
+    const oldest = pendingSuiteFlushes.keys().next().value;
+    if (oldest === undefined) break;
+    pendingSuiteFlushes.delete(oldest);
+  }
+}
+
+async function withRecheckConcurrencySlot<T>(work: () => Promise<T>): Promise<T | undefined> {
+  if (activeRecheckSlots >= maxConcurrentRechecks) {
+    if (recheckSlotWaiters.length >= maxRecheckQueue) return undefined;
+    await new Promise<void>(resolve => {
+      recheckSlotWaiters.push(resolve);
+    });
+  } else {
+    activeRecheckSlots++;
+  }
+  try {
+    return await work();
+  } finally {
+    activeRecheckSlots = Math.max(0, activeRecheckSlots - 1);
+    while (activeRecheckSlots < maxConcurrentRechecks && recheckSlotWaiters.length > 0) {
+      const next = recheckSlotWaiters.shift();
+      if (next) {
+        activeRecheckSlots++;
+        next();
+      }
+    }
+  }
+}
 
 /** Allows integration tests to shorten background `mergeable === null` and suite-completion poll delays deterministically. */
 export function setBotWakeRecheckDelaysForTest(delays: number[] | null) {
   recheckDelaysMs = delays ? [...delays] : [1500, 4000];
+}
+
+/** Allows unit/integration tests to configure pending suite-flush TTL/bounds and global recheck concurrency limits. */
+export function setBotWakeLimitsForTest(
+  overrides: {
+    pendingSuiteFlushTtlMs?: number;
+    maxPendingSuiteFlushes?: number;
+    maxConcurrentRechecks?: number;
+    maxRecheckQueue?: number;
+  } | null,
+) {
+  pendingSuiteFlushTtlMs = overrides?.pendingSuiteFlushTtlMs ?? DEFAULT_PENDING_SUITE_FLUSH_TTL_MS;
+  maxPendingSuiteFlushes = overrides?.maxPendingSuiteFlushes ?? DEFAULT_MAX_PENDING_SUITE_FLUSHES;
+  maxConcurrentRechecks = overrides?.maxConcurrentRechecks ?? DEFAULT_MAX_CONCURRENT_RECHECKS;
+  maxRecheckQueue = overrides?.maxRecheckQueue ?? DEFAULT_MAX_RECHECK_QUEUE;
+}
+
+/** Diagnostic snapshot of in-memory pending suite flushes and recheck concurrency, for tests. */
+export function getBotWakePendingCountsForTest() {
+  prunePendingSuiteFlushes();
+  return {
+    pendingSuiteFlushes: pendingSuiteFlushes.size,
+    pendingRechecks: pendingRechecks.size,
+    activeRecheckSlots,
+    queuedRecheckWaiters: recheckSlotWaiters.length,
+  };
+}
+
+/** Clears process-local pending suite flushes (primarily for test isolation). */
+export function clearBotWakePendingStateForTest() {
+  pendingSuiteFlushes.clear();
+  pendingRechecks.clear();
 }
 
 /** Allows unit/integration tests to configure patrol intervals, cooldowns, capability version, and clock deterministically. */
@@ -912,7 +1024,7 @@ function parseFailedCheckDelivery(repositoryId: string, repoFullName: string, ev
     const isFailed = FAILED_CONCLUSIONS.has(conclusion);
     // If an earlier sibling job in the same suite/run failed while this last job was still running, allow this
     // completed sibling check_run to flush the now-completed suite even if this job itself succeeded.
-    if (!isFailed && !(suiteFlushKey && pendingSuiteFlushes.has(suiteFlushKey))) return null;
+    if (!isFailed && !(suiteFlushKey && hasPendingSuiteFlush(suiteFlushKey))) return null;
 
     const name = String(cr.name || 'check_run').trim() || 'check_run';
     const url = safeHttpUrl(cr.html_url || cr.details_url) ?? (repoFullName ? `https://github.com/${repoFullName}/runs/${id}` : null);
@@ -1516,7 +1628,7 @@ export async function collectBotWakePreflight(
             ? `${repoId}:run:${inspected.resolvedWorkflowRunId}:${plan.attempt ?? 1}`
             : '';
         if (flushKey) {
-          pendingSuiteFlushes.set(flushKey, {
+          setPendingSuiteFlush(flushKey, {
             repositoryId: repoId,
             headSha: plan.headSha,
             checkSuiteId: inspected.resolvedCheckSuiteId,
@@ -1574,32 +1686,48 @@ export async function collectBotWakePreflight(
   }
 }
 
+type PendingSuiteFlushOutcome = 'done' | 'still_pending' | 'aborted';
+
 async function flushPendingSuiteForNonBotPrs(
   store: Store,
   owner: Row,
   flushKey: string,
   githubUrl: string | undefined,
   deliveryId: string | null,
-): Promise<void> {
-  const pending = pendingSuiteFlushes.get(flushKey);
-  if (!pending || store.isClosed) return;
+  hasBotPrs = false,
+): Promise<PendingSuiteFlushOutcome> {
+  const pending = getPendingSuiteFlush(flushKey);
+  if (!pending) return 'done';
+  if (store.isClosed) {
+    pendingSuiteFlushes.delete(flushKey);
+    return 'aborted';
+  }
   const repoId = String(owner.id);
   const repoFullName = String(owner.full_name || '');
   const owned = await ownedBotPrNumbers(store, repoId, pending.prNumbers);
   const nonBotPrs = pending.prNumbers.filter(n => !owned.has(n));
-  if (!nonBotPrs.length) return;
   const policy = await readPolicy(store, repoId);
-  if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'comment')) return;
-  if (!eventFilters(store, repoId, policy)['pull_request.checks_failed']) return;
+  if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'comment')) {
+    pendingSuiteFlushes.delete(flushKey);
+    return 'done';
+  }
+  if (!nonBotPrs.length) {
+    if (!hasBotPrs) pendingSuiteFlushes.delete(flushKey);
+    return hasBotPrs ? 'still_pending' : 'done';
+  }
+  if (!eventFilters(store, repoId, policy)['pull_request.checks_failed']) {
+    if (!hasBotPrs) pendingSuiteFlushes.delete(flushKey);
+    return hasBotPrs ? 'still_pending' : 'done';
+  }
 
   const redactor = registeredRedactor(store);
   const github = new GitHub(store, owner, redactor, async () => {}, githubUrl);
   try {
     await github.connect(false, undefined, { pull_requests: 'read', checks: 'read', actions: 'read', ...(pending.mergeGroup ? { contents: 'read' } : {}) }, false);
     const inspected = await inspectWorkflowOrSuiteChecks(github, pending.headSha, pending.workflowRunId, pending.checkSuiteId);
-    if (inspected.suitePending) return;
+    if (inspected.suitePending) return 'still_pending';
     pendingSuiteFlushes.delete(flushKey);
-    if (!inspected.failedJobs?.length) return;
+    if (!inspected.failedJobs?.length) return 'done';
 
     const wfRunId = inspected.resolvedWorkflowRunId;
     const csId = inspected.resolvedCheckSuiteId;
@@ -1647,6 +1775,7 @@ async function flushPendingSuiteForNonBotPrs(
       const ev = await buildCheckFailedEventInput(store, repoId, parsed.source, 'completed', '', deliveryId, target, parsed, inspected.failedJobs);
       await recordEvent(store, ev);
     }
+    return 'done';
   } finally {
     if (github.token && await appAccount(store, owner.account_id)) {
       await revokeInstallationToken(githubUrl || 'https://api.github.com', github.token).catch(() => false);
@@ -1662,33 +1791,93 @@ function schedulePendingSuiteRecheck(
   githubUrl: string | undefined,
   deliveryId: string | null,
 ) {
-  if (pendingRechecks.has(`suite-poll:${flushKey}`)) return;
-  pendingRechecks.add(`suite-poll:${flushKey}`);
+  const recheckKey = `suite-poll:${flushKey}`;
+  if (pendingRechecks.has(recheckKey)) return;
+  if (pendingRechecks.size >= maxConcurrentRechecks + maxRecheckQueue) return;
+  pendingRechecks.add(recheckKey);
   void (async () => {
     try {
       for (const delay of recheckDelaysMs) {
-        if (!pendingSuiteFlushes.has(flushKey) || store.isClosed) break;
+        if (!hasPendingSuiteFlush(flushKey) || store.isClosed) {
+          if (store.isClosed) pendingSuiteFlushes.delete(flushKey);
+          break;
+        }
         if (delay > 0) {
           await new Promise<void>(resolve => {
             const t = setTimeout(resolve, delay);
             t.unref?.();
           });
         }
-        if (!pendingSuiteFlushes.has(flushKey) || store.isClosed) break;
-        const repoId = String(owner.id);
-        const owned = await ownedBotPrNumbers(store, repoId, prNumbers);
-        const botPrs = prNumbers.filter(n => owned.has(n));
-        if (botPrs.length) {
-          await reconcileOpenBotPullRequestsForRepo(store, owner, githubUrl, deliveryId, botPrs).catch(() => {});
+        if (!hasPendingSuiteFlush(flushKey) || store.isClosed) {
+          if (store.isClosed) pendingSuiteFlushes.delete(flushKey);
+          break;
         }
-        if (pendingSuiteFlushes.has(flushKey) && !store.isClosed) {
-          await flushPendingSuiteForNonBotPrs(store, owner, flushKey, githubUrl, deliveryId).catch(() => {});
+        const stepOutcome = await withRecheckConcurrencySlot(async (): Promise<PendingSuiteFlushOutcome> => {
+          if (store.isClosed) {
+            pendingSuiteFlushes.delete(flushKey);
+            return 'aborted';
+          }
+          if (!hasPendingSuiteFlush(flushKey)) return 'done';
+          const repoId = String(owner.id);
+          const policy = await readPolicy(store, repoId);
+          if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'comment')) {
+            pendingSuiteFlushes.delete(flushKey);
+            return 'done';
+          }
+          const owned = await ownedBotPrNumbers(store, repoId, prNumbers);
+          const botPrs = prNumbers.filter(n => owned.has(n));
+          const nonBotPrs = prNumbers.filter(n => !owned.has(n));
+          if (!botPrs.length && !nonBotPrs.length) {
+            pendingSuiteFlushes.delete(flushKey);
+            return 'done';
+          }
+          let botStillOpen = false;
+          if (botPrs.length) {
+            const openRows = await store.pg.sql`SELECT number FROM bot_pr_states WHERE repository_id=${repoId} AND number=ANY(${botPrs}::bigint[]) AND state<>'closed'`;
+            botStillOpen = openRows.length > 0;
+            if (botStillOpen) {
+              // Keep bot PR reconciliation errors isolated so a transient failure never aborts non-bot suite flushing.
+              await reconcileOpenBotPullRequestsForRepo(store, owner, githubUrl, deliveryId, botPrs).catch(() => {});
+            }
+          }
+          if (store.isClosed) {
+            pendingSuiteFlushes.delete(flushKey);
+            return 'aborted';
+          }
+          if (!hasPendingSuiteFlush(flushKey)) return 'done';
+          if (nonBotPrs.length) {
+            return await flushPendingSuiteForNonBotPrs(store, owner, flushKey, githubUrl, deliveryId, botStillOpen)
+              .catch(() => {
+                if (store.isClosed) {
+                  pendingSuiteFlushes.delete(flushKey);
+                  return 'aborted' as const;
+                }
+                return 'still_pending' as const;
+              });
+          }
+          if (!botStillOpen) {
+            pendingSuiteFlushes.delete(flushKey);
+            return 'done';
+          }
+          return 'still_pending';
+        });
+        if (stepOutcome === 'done' || stepOutcome === 'aborted') {
+          break;
         }
+        // On 'still_pending' or slot-queue backpressure (undefined), preserve the entry for the next retry
+        // or a subsequent sibling check_run webhook; pendingSuiteFlushTtlMs and maxPendingSuiteFlushes bound retention.
+      }
+      if (store.isClosed) {
+        pendingSuiteFlushes.delete(flushKey);
       }
     } catch {
-      // Never let a background suite-flush poll reject unhandled (e.g. closed DB or revoked installation).
+      // Never let a background suite-flush poll reject unhandled (e.g. closed DB or transient network error).
+      // Only evict immediately when the store is closed; transient failures stay retryable until resolved or TTL expires.
+      if (store.isClosed) {
+        pendingSuiteFlushes.delete(flushKey);
+      }
     } finally {
-      pendingRechecks.delete(`suite-poll:${flushKey}`);
+      pendingRechecks.delete(recheckKey);
     }
   })();
 }
@@ -1703,12 +1892,14 @@ function scheduleMergeableRecheck(
   deliveryId: string | null,
 ) {
   const repoId = String(owner.id);
-  const targets = prNumbers.filter(n => {
+  const targets: number[] = [];
+  for (const n of prNumbers) {
     const key = `${repoId}:${n}:${pushedBaseSha ?? 'pr'}`;
-    if (pendingRechecks.has(key)) return false;
+    if (pendingRechecks.has(key)) continue;
+    if (pendingRechecks.size >= maxConcurrentRechecks + maxRecheckQueue) break;
     pendingRechecks.add(key);
-    return true;
-  });
+    targets.push(n);
+  }
   if (!targets.length) return;
 
   void (async () => {
@@ -1723,61 +1914,72 @@ function scheduleMergeableRecheck(
           });
         }
         if (store.isClosed) break;
-        const policy = await readPolicy(store, repoId);
-        if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'comment')) break;
-        const redactor = registeredRedactor(store);
-        const github = new GitHub(store, owner, redactor, async () => {}, githubUrl);
-        try {
-          await github.connect(false, undefined, { pull_requests: 'read', issues: 'read' }, false);
-        } catch {
-          break;
-        }
-        const stillNull: number[] = [];
-        for (const prNumber of remaining) {
-          if (store.isClosed) break;
-          const pr = await github.request('GET', github.path(`/pulls/${prNumber}`), undefined, true).catch(() => null);
-          if (!pr || typeof pr !== 'object' || store.isClosed) continue;
-          const comments = isPullRequestConflicted(pr, pushedBranch ? 'push' : 'pull_request', '')
-            ? await github.pages(github.path(`/issues/${prNumber}/comments`)).catch(() => [])
-            : [];
-          // The PR's state is saved and checked in one PostgreSQL transaction; the event (whose facts read the task timeline
-          // in PostgreSQL) is built and written after it.
-          const conflicted = await store.pg.transaction(async () => {
-            if (!await syncBotPullRequestState(store, repoId, pr)) return null;
-            if (pr.state !== 'open' || pr.draft === true) return null;
-            if (pushedBranch && pr.base?.ref && pr.base.ref !== pushedBranch) return null;
-            if (isPullRequestConflicted(pr, pushedBranch ? 'push' : 'pull_request', '')) {
-              const verified = await verifiedOwnedOpenBotPr(store, repoId, prNumber, pr);
-              if (!verified) return null;
-              if (await isConflictWakeSuppressed(store, repoId, verified, comments)) return null;
-              const baseSha = pushedBaseSha ?? normSha(pr.base?.sha) ?? verified.baseSha;
-              if (!baseSha) return null;
-              return { verified, baseSha };
-            } else if (pr.mergeable === null) {
-              stillNull.push(prNumber);
+        const nextRemaining = await withRecheckConcurrencySlot(async () => {
+          if (store.isClosed) return [] as number[];
+          const policy = await readPolicy(store, repoId);
+          if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'comment')) return [] as number[];
+          const redactor = registeredRedactor(store);
+          const github = new GitHub(store, owner, redactor, async () => {}, githubUrl);
+          try {
+            try {
+              await github.connect(false, undefined, { pull_requests: 'read', issues: 'read' }, false);
+            } catch {
+              return [] as number[];
             }
-            return null;
-          });
-          if (conflicted) {
-            const { verified, baseSha } = conflicted;
-            const ev = await buildConflictEventInput(
-              store,
-              repoId,
-              pushedBranch ? 'push' : 'pull_request',
-              pushedBranch ? 'branch_advanced' : 'rechecked',
-              '',
-              deliveryId,
-              verified,
-              baseSha,
-              pushedBranch ?? verified.baseRef,
-              typeof pr.mergeable_state === 'string' ? pr.mergeable_state : 'dirty',
-              pushedBranch ? 'base_advanced' : 'pull_request',
-              comments,
-            );
-            await recordEvent(store, ev);
+            const stillNull: number[] = [];
+            for (const prNumber of remaining) {
+              if (store.isClosed) break;
+              const pr = await github.request('GET', github.path(`/pulls/${prNumber}`), undefined, true).catch(() => null);
+              if (!pr || typeof pr !== 'object' || store.isClosed) continue;
+              const comments = isPullRequestConflicted(pr, pushedBranch ? 'push' : 'pull_request', '')
+                ? await github.pages(github.path(`/issues/${prNumber}/comments`)).catch(() => [])
+                : [];
+              // The PR's state is saved and checked in one PostgreSQL transaction; the event (whose facts read the task timeline
+              // in PostgreSQL) is built and written after it.
+              const conflicted = await store.pg.transaction(async () => {
+                if (!await syncBotPullRequestState(store, repoId, pr)) return null;
+                if (pr.state !== 'open' || pr.draft === true) return null;
+                if (pushedBranch && pr.base?.ref && pr.base.ref !== pushedBranch) return null;
+                if (isPullRequestConflicted(pr, pushedBranch ? 'push' : 'pull_request', '')) {
+                  const verified = await verifiedOwnedOpenBotPr(store, repoId, prNumber, pr);
+                  if (!verified) return null;
+                  if (await isConflictWakeSuppressed(store, repoId, verified, comments)) return null;
+                  const baseSha = pushedBaseSha ?? normSha(pr.base?.sha) ?? verified.baseSha;
+                  if (!baseSha) return null;
+                  return { verified, baseSha };
+                } else if (pr.mergeable === null) {
+                  stillNull.push(prNumber);
+                }
+                return null;
+              });
+              if (conflicted) {
+                const { verified, baseSha } = conflicted;
+                const ev = await buildConflictEventInput(
+                  store,
+                  repoId,
+                  pushedBranch ? 'push' : 'pull_request',
+                  pushedBranch ? 'branch_advanced' : 'rechecked',
+                  '',
+                  deliveryId,
+                  verified,
+                  baseSha,
+                  pushedBranch ?? verified.baseRef,
+                  typeof pr.mergeable_state === 'string' ? pr.mergeable_state : 'dirty',
+                  pushedBranch ? 'base_advanced' : 'pull_request',
+                  comments,
+                );
+                await recordEvent(store, ev);
+              }
+            }
+            return stillNull;
+          } finally {
+            if (github.token && await appAccount(store, owner.account_id)) {
+              await revokeInstallationToken(githubUrl || 'https://api.github.com', github.token).catch(() => false);
+            }
           }
-        }
-        remaining = stillNull;
+        });
+        if (!nextRemaining) break;
+        remaining = nextRemaining;
       }
     } catch {
       // Never let a background mergeable poll reject unhandled if the store closes or throws mid-loop.

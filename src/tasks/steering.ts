@@ -28,14 +28,81 @@ interface Guidance {
 type Sql = Store['pg']['sql'];
 
 // Serialized per task; the marker avoids a history read on every ordinary assistant message.
-const awaitingAck = new WeakMap<Store, Map<string, boolean>>();
+// Bounded per-store map with TTL fallback and explicit exit cleanup via `clearAwaitingSteeringAck`.
+const DEFAULT_AWAITING_ACK_TTL_MS = 6 * 60 * 60_000;
+const DEFAULT_MAX_AWAITING_ACK = 2048;
+let awaitingAckTtlMs = DEFAULT_AWAITING_ACK_TTL_MS;
+let maxAwaitingAckEntries = DEFAULT_MAX_AWAITING_ACK;
+
+const awaitingAck = new WeakMap<Store, Map<string, number>>();
 const ackKey = (taskId: string, role: string) => taskId + '\0' + role;
-function markAwaitingAck(store: Store, taskId: string, role: string, value = true) {
-  let map = awaitingAck.get(store); if (!map) awaitingAck.set(store, map = new Map());
-  if (value) map.set(ackKey(taskId, role), true); else map.delete(ackKey(taskId, role));
+
+function pruneAwaitingAck(map: Map<string, number>, now = Date.now()): void {
+  for (const [key, expiresAt] of map) {
+    if (now >= expiresAt) map.delete(key);
+  }
+  while (map.size > maxAwaitingAckEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
 }
+
+function markAwaitingAck(store: Store, taskId: string, role: string, value = true) {
+  let map = awaitingAck.get(store);
+  if (!value) {
+    map?.delete(ackKey(taskId, role));
+    return;
+  }
+  if (!map) awaitingAck.set(store, map = new Map());
+  const now = Date.now();
+  pruneAwaitingAck(map, now);
+  const key = ackKey(taskId, role);
+  map.delete(key);
+  map.set(key, now + awaitingAckTtlMs);
+  pruneAwaitingAck(map, now);
+}
+
+/** Clears awaiting-steering-ack markers when a role run finishes, cancels, or fails. */
+export function clearAwaitingSteeringAck(store: Store, taskId: string, role?: string): void {
+  const map = awaitingAck.get(store);
+  if (!map) return;
+  if (role !== undefined) {
+    map.delete(ackKey(taskId, role));
+    return;
+  }
+  const prefix = `${taskId}\0`;
+  for (const key of map.keys()) {
+    if (key.startsWith(prefix)) map.delete(key);
+  }
+}
+
 export function steeringReplyExpected(store: Store, taskId: string, role: string): boolean {
-  return awaitingAck.get(store)?.get(ackKey(taskId, role)) === true;
+  const map = awaitingAck.get(store);
+  if (!map) return false;
+  const key = ackKey(taskId, role);
+  const expiresAt = map.get(key);
+  if (expiresAt === undefined) return false;
+  if (Date.now() >= expiresAt) {
+    map.delete(key);
+    return false;
+  }
+  return true;
+}
+
+/** Diagnostic and test helpers for bounded live-steering awaiting-ack tracking. */
+export function getAwaitingSteeringAckCountForTest(store: Store): number {
+  const map = awaitingAck.get(store);
+  if (!map) return 0;
+  pruneAwaitingAck(map);
+  return map.size;
+}
+
+export function setAwaitingSteeringAckLimitsForTest(
+  overrides: { ttlMs?: number; maxEntries?: number } | null,
+): void {
+  awaitingAckTtlMs = overrides?.ttlMs !== undefined ? Math.max(10, Math.floor(overrides.ttlMs)) : DEFAULT_AWAITING_ACK_TTL_MS;
+  maxAwaitingAckEntries = overrides?.maxEntries !== undefined ? Math.max(1, Math.floor(overrides.maxEntries)) : DEFAULT_MAX_AWAITING_ACK;
 }
 
 function parse(row: Row): any { try { return JSON.parse(String(row.data)); } catch { return {}; } }

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,9 +12,17 @@ import {
 } from '../../../../dist/public-board/security-scan.js';
 import {
   BoardStagingSecurityError,
+  closeBoardRedactionWorkers,
+  configureBoardRedactionWorkerPoolForTest,
   finalizeBoardStaging,
+  getBoardRedactionWorkerPoolStatsForTest,
+  runScanBoardDirectoryWorker,
   scanBoardDirectoryFailClosed,
 } from '../../../../dist/public-board/redaction-worker.js';
+
+after(async () => {
+  await closeBoardRedactionWorkers();
+});
 
 test('scanPublicBoardText / scanPublicBoardBuffer / ALLOWED_APP_OUTPUT_EXTENSIONS enforce modern allowlist and fail-closed redaction', () => {
   for (const ext of ['.html', '.htm', '.css', '.js', '.mjs', '.json', '.wasm', '.avif', '.webmanifest', '.xml', '.otf', '.svg', '.woff2']) {
@@ -167,4 +175,49 @@ test('finalizeBoardStaging and scanBoardDirectoryFailClosed enforce fail-closed 
     scanPublicBoardBuffer(Buffer.from(`x ${'%c3%a9'.repeat(10000)}%61 y`, 'utf8'), 'leak.txt', [hugeAscii, hugeLatin])?.code,
     'board_output_secret_blocked',
   );
+});
+
+test('redaction-worker pool reuses bounded workers, rejects queue overflow, and explicitly terminates on maxReuses/idle', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-worker-pool-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (let i = 0; i < 6; i++) {
+    writeFileSync(join(dir, `page-${i}.json`), JSON.stringify({ index: i, text: 'clean-content '.repeat(200) }));
+  }
+
+  await configureBoardRedactionWorkerPoolForTest({ maxWorkers: 1, maxQueueSize: 1, idleTtlMs: 120, maxReuses: 3 });
+  t.after(async () => {
+    await configureBoardRedactionWorkerPoolForTest(null);
+  });
+
+  // 1. Sequential calls reuse the single worker.
+  const first = await runScanBoardDirectoryWorker({ directory: dir, redactorValues: ['secret-val-12345'] });
+  const second = await runScanBoardDirectoryWorker({ directory: dir, redactorValues: ['secret-val-12345'] });
+  assert.equal(first.scannedFiles, 6);
+  assert.equal(second.scannedFiles, 6);
+  let stats = getBoardRedactionWorkerPoolStatsForTest();
+  assert.equal(stats.spawnedTotal, 1);
+  assert.equal(stats.workers, 1);
+
+  // 2. Third call reaches maxReuses=3 and terminates the worker explicitly.
+  await runScanBoardDirectoryWorker({ directory: dir, redactorValues: ['secret-val-12345'] });
+  stats = getBoardRedactionWorkerPoolStatsForTest();
+  assert.equal(stats.workers, 0);
+  assert.equal(stats.terminatedTotal, 1);
+
+  // 3. Bursting beyond maxWorkers + maxQueueSize rejects overflow with board_worker_queue_full.
+  const burst = await Promise.allSettled([
+    runScanBoardDirectoryWorker({ directory: dir, redactorValues: ['secret-val-12345'] }),
+    runScanBoardDirectoryWorker({ directory: dir, redactorValues: ['secret-val-12345'] }),
+    runScanBoardDirectoryWorker({ directory: dir, redactorValues: ['secret-val-12345'] }),
+    runScanBoardDirectoryWorker({ directory: dir, redactorValues: ['secret-val-12345'] }),
+  ]);
+  const overflowed = burst.filter(r => r.status === 'rejected' && r.reason?.code === 'board_worker_queue_full');
+  assert.ok(overflowed.length >= 1, `expected queue overflow rejection, got: ${JSON.stringify(burst)}`);
+  assert.ok(getBoardRedactionWorkerPoolStatsForTest().rejectedOverflow >= 1);
+
+  // 4. Idle TTL automatically terminates remaining idle worker.
+  await new Promise(resolve => setTimeout(resolve, 260));
+  stats = getBoardRedactionWorkerPoolStatsForTest();
+  assert.equal(stats.workers, 0, 'idle redaction worker must be terminated after idleTtlMs');
+  assert.ok(stats.terminatedTotal >= 2);
 });

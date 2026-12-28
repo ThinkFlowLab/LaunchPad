@@ -15,8 +15,10 @@ import {
   AGENT_TOKEN_LIMITS,
   authenticateAgentToken,
   createAgentToken,
+  getAgentTokenCacheStatsForTest,
   listAgentTokens,
   revokeAgentToken,
+  setAgentTokenCacheLimitsForTest,
   updateAgentToken,
 } from '../../../../dist/agent-api/tokens.js';
 import { publicText } from '../../../../runner/credential-redaction.mjs';
@@ -373,4 +375,45 @@ test('Agent tokens support updating name, scopes, project_ids, and extending exp
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.throws(() => assertCurrent(authBeforeMask.actor), { status: 409, code: 'authorization_changed' });
   assertCurrent(authFreshAfterMissed.actor);
+});
+
+test('Agent token in-memory revocation and tracking caches enforce capacity bounds fail-closed and prune expired entries', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-tokens-bounds-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = await fixtureStore(join(dir, 'control.sqlite'), randomBytes(32));
+  t.after(() => {
+    setAgentTokenCacheLimitsForTest(null);
+    return store.closeAsync();
+  });
+
+  setAgentTokenCacheLimitsForTest({ maxTrackedTokens: 3, maxRevokedTokens: 3, unknownRevokedRetentionMs: 50 });
+  await seedProject(store, '501', 'owner/bounded');
+  const { user } = await setupUser(store, { username: 'frank', role: 'super_admin' });
+
+  const created = [];
+  for (let i = 0; i < 5; i++) {
+    const res = await createAgentToken(store, user, { name: `Cap ${i}`, scopes: ['read'], expires_in_days: 1 });
+    const auth = await authenticateAgentToken(store, `Bearer ${res.token}`);
+    created.push({ ...res, auth });
+  }
+
+  let stats = getAgentTokenCacheStatsForTest(store);
+  assert.ok(stats.authenticated <= 3, `authenticated exceeded bound: ${stats.authenticated}`);
+  assert.ok(stats.fingerprints <= 3, `fingerprints exceeded bound: ${stats.fingerprints}`);
+  assert.ok(stats.versions <= 3, `versions exceeded bound: ${stats.versions}`);
+  // Evicted oldest in-flight actor fails closed with authorization_changed instead of silently bypassing checks.
+  assert.throws(() => assertCurrent(created[0].auth.actor), { status: 409, code: 'authorization_changed' });
+  assertCurrent(created[4].auth.actor);
+
+  for (const item of created) {
+    await revokeAgentToken(store, user, item.record.id);
+  }
+  stats = getAgentTokenCacheStatsForTest(store);
+  assert.ok(stats.revoked <= 3, `revoked cache exceeded bound: ${stats.revoked}`);
+  assert.equal(stats.authenticated, 0);
+  assert.equal(stats.fingerprints, 0);
+
+  // Advancing past token expiry clears all revoked entries automatically.
+  const futureStats = getAgentTokenCacheStatsForTest(store, Date.now() + 2 * 24 * 3600_000);
+  assert.equal(futureStats.revoked, 0);
 });

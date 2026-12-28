@@ -12,7 +12,8 @@ import { join } from 'node:path';
 import { openStore, pgStatements, seed as seedTable, seedRoleHead, seed } from '../../../fixtures/store.mjs';
 import { FileTree } from '../../../../manager/file-tree.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
-import { runRole, roleRuns } from '../../../../dist/roles/run.js';
+import { activeRoleRunHandleCountForTest, roleRuns, runRole, setRoleRunSettledHandleTtlForTest } from '../../../../dist/roles/run.js';
+import { getAwaitingSteeringAckCountForTest, submitSteering, takeSteering } from '../../../../dist/tasks/steering.js';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { registerRoleHarness } from '../../../../dist/roles/harness.js';
@@ -566,4 +567,29 @@ test('touchRunToken throttles sliding-expiry writes while enforcing revocation a
   await revokeRunTokens(f.s, a.run.id, 'cancelled', start + 31_000);
   assert.equal(await touchRunToken(f.s, issued.id, ttl, start + 31_050), false, 'revoked token fails immediately without waiting for throttle window');
   assert.equal(await touchRunToken(f.s, 'missing-token', ttl, start), false);
+});
+
+test('an uncollected settled role run handle and its awaiting steering ack are automatically cleaned up after done.finally', async t => {
+  setRoleRunSettledHandleTtlForTest(40);
+  t.after(() => setRoleRunSettledHandleTtlForTest(null));
+
+  const f = await fixture(t, () => call('finish', { summary: 'done without collect' }));
+  // Seed an awaiting steering ack for this task/role to verify exit cleanup.
+  await submitSteering(f.s, f.task, { instruction: 'clean me on exit', actor: 'user:u1', source: 'console' });
+  await takeSteering(f.s, f.task, 'dev', 'tool_turn_boundary');
+  assert.equal(getAwaitingSteeringAckCountForTest(f.s), 1);
+
+  const beforeHandles = activeRoleRunHandleCountForTest();
+  const prepared = await roleRuns.prepare(f.spec, 'dev', 'uncollected-assign');
+  const handle = await roleRuns.start(prepared);
+  assert.equal(activeRoleRunHandleCountForTest(), beforeHandles + 1);
+
+  // Wait for the run to settle without ever calling collectRoleRun(handle).
+  const deadline = Date.now() + 5000;
+  while ((!handle.settled || activeRoleRunHandleCountForTest() > beforeHandles) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(handle.settled, true);
+  assert.equal(activeRoleRunHandleCountForTest(), beforeHandles, 'uncollected settled handle must be reaped automatically');
+  assert.equal(getAwaitingSteeringAckCountForTest(f.s), 0, 'awaiting steering ack must be cleared when role run settles');
 });

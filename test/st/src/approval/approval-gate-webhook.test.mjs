@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { saveApprovalPolicy } from '../../../../dist/approval/index.js';
-import { approvalGateInflightCount, approvalGateWebhook } from '../../../../dist/approval/gate/trigger.js';
+import {
+  approvalGateInflightCount,
+  approvalGateQueueStats,
+  approvalGateWebhook,
+  configureApprovalGateConcurrencyForTest,
+  scheduleApprovalGateEvaluation,
+} from '../../../../dist/approval/gate/trigger.js';
 
 const HEAD = 'c'.repeat(40);
 const NEXT_HEAD = 'd'.repeat(40);
@@ -140,4 +146,71 @@ test('approval gate: a webhook trigger evaluates a pull request only for a repos
   await settle();
   assert.deepEqual(other.state.calls, []);
   assert.equal((await rows('202')).length, 0);
+});
+
+test('approval gate webhook enforces global concurrency cap, bounded waiting queue, and same-key coalescing', async t => {
+  configureApprovalGateConcurrencyForTest({ maxConcurrency: 2, maxQueue: 2, resetDropped: true });
+  t.after(async () => {
+    await settle();
+    configureApprovalGateConcurrencyForTest(null);
+  });
+
+  let active = 0;
+  let peakActive = 0;
+  const started = [];
+  const gates = [];
+  const dummyStore = {};
+
+  const evaluate = async opts => {
+    active++;
+    peakActive = Math.max(peakActive, active);
+    started.push(`${opts.repositoryId}:${opts.prNumber}:${opts.trigger}`);
+    const gate = Promise.withResolvers();
+    gates.push(gate);
+    try {
+      await gate.promise;
+    } finally {
+      active--;
+    }
+    return { status: 'evaluated' };
+  };
+
+  // Start 2 concurrent runs (fills global concurrency cap=2).
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r1', { prNumber: 1, headSha: HEAD, trigger: 'pr_opened' }, { evaluate }), true);
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r2', { prNumber: 2, headSha: HEAD, trigger: 'pr_opened' }, { evaluate }), true);
+  // Queue 2 more distinct PRs (fills queue cap=2).
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r3', { prNumber: 3, headSha: HEAD, trigger: 'pr_opened' }, { evaluate }), true);
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r4', { prNumber: 4, headSha: HEAD, trigger: 'pr_opened' }, { evaluate }), true);
+  // Coalesce onto an already-running key (does not consume queue or count as dropped).
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r1', { prNumber: 1, headSha: HEAD, trigger: 'checks_completed' }, { evaluate }), false);
+  // Coalesce onto a queued key (updates trigger in place without consuming queue space).
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r3', { prNumber: 3, headSha: HEAD, trigger: 'review_changed' }, { evaluate }), false);
+
+  // Additional distinct keys beyond maxQueue=2 are rejected cleanly.
+  const logs = [];
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r5', { prNumber: 5, headSha: HEAD, trigger: 'pr_opened' }, { evaluate, log: entry => logs.push(entry) }), false);
+  assert.equal(scheduleApprovalGateEvaluation(dummyStore, 'r6', { prNumber: 6, headSha: HEAD, trigger: 'pr_opened' }, { evaluate, log: entry => logs.push(entry) }), false);
+
+  const midStats = approvalGateQueueStats();
+  assert.equal(midStats.running, 2);
+  assert.equal(midStats.queued, 2);
+  assert.equal(midStats.dropped, 2);
+  assert.equal(approvalGateInflightCount(), 4);
+  assert.equal(logs.length, 2);
+  assert.equal(logs[0].event, 'approval_gate_queue_full');
+
+  // Drain all running & queued gates one batch at a time.
+  while (approvalGateInflightCount() > 0) {
+    while (gates.length > 0) gates.shift().resolve();
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+
+  assert.equal(peakActive, 2, 'global concurrency never exceeded maxConcurrency=2');
+  assert.ok(started.includes('r1:1:pr_opened'));
+  assert.ok(started.includes('r1:1:checks_completed'), 'coalesced rerun on running key executed once');
+  assert.ok(started.includes('r2:2:pr_opened'));
+  assert.ok(started.includes('r3:3:review_changed'), 'coalesced queued key used latest trigger');
+  assert.ok(started.includes('r4:4:pr_opened'));
+  assert.ok(!started.some(s => s.startsWith('r5:') || s.startsWith('r6:')), 'overflow keys were dropped');
+  assert.equal(approvalGateInflightCount(), 0);
 });

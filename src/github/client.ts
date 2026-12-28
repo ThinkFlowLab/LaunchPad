@@ -136,9 +136,65 @@ export function missingPermissions(granted: unknown, required: Record<string,str
 // What a task agent may read with its own token. Every value is read; installations that lack one simply omit it.
 export const agentReadPermissions: Record<string,string> = { metadata:'read', contents:'read', issues:'read', pull_requests:'read', actions:'read', checks:'read', statuses:'read' };
 // The account's actor (an App's bot user, or the bot account's user) rarely changes, so connect looks it up once an hour per
-// account and credential rather than on every task.
+// account and credential rather than on every task. Bounded LRU + TTL eviction prevents unbounded growth across token rotations.
+const DEFAULT_MAX_ACTOR_CACHE = 512;
+let maxActorCache = DEFAULT_MAX_ACTOR_CACHE;
 const actors = new Map<string, { at: number, id: string, login: string }>();
 const actorTtlMs = 3600_000;
+
+function pruneExpiredActors(now = Date.now()): void {
+  for (const [key, entry] of actors) {
+    if (now - entry.at >= actorTtlMs) actors.delete(key);
+  }
+}
+
+function getCachedActor(key: string, now = Date.now()): { at: number, id: string, login: string } | undefined {
+  const entry = actors.get(key);
+  if (!entry) return undefined;
+  if (now - entry.at >= actorTtlMs) {
+    actors.delete(key);
+    return undefined;
+  }
+  actors.delete(key);
+  actors.set(key, entry);
+  return entry;
+}
+
+function setCachedActor(accountId: string, key: string, entry: { at: number, id: string, login: string }): void {
+  const accountPrefix = `${accountId}:`;
+  for (const existingKey of [...actors.keys()]) {
+    if (existingKey !== key && existingKey.startsWith(accountPrefix)) {
+      actors.delete(existingKey);
+    }
+  }
+  pruneExpiredActors(entry.at);
+  actors.delete(key);
+  actors.set(key, entry);
+  while (actors.size > maxActorCache) {
+    const oldest = actors.keys().next().value;
+    if (oldest === undefined) break;
+    actors.delete(oldest);
+  }
+}
+
+/** Diagnostic and test helpers for the bounded GitHub actor lookup cache. */
+export function getGithubActorCacheSizeForTest(): number {
+  pruneExpiredActors();
+  return actors.size;
+}
+
+export function setGithubActorCacheLimitForTest(limit: number | null): void {
+  maxActorCache = limit === null ? DEFAULT_MAX_ACTOR_CACHE : Math.max(1, Math.floor(limit));
+  while (actors.size > maxActorCache) {
+    const oldest = actors.keys().next().value;
+    if (oldest === undefined) break;
+    actors.delete(oldest);
+  }
+}
+
+export function clearGithubActorCacheForTest(): void {
+  actors.clear();
+}
 // An App client mints a new installation token once its current one has less than this left. It is longer than the ten
 // minutes after which a Pi session asks for its read token again (runner/token-exchange.mjs), so that request gets a new one.
 export const renewBeforeMs = 15 * 60_000;
@@ -267,7 +323,7 @@ export class GitHub {
     if (redirectedDownload && response.status === 302) {
       // Only a fixed Actions job-log or artifact-zip endpoint can enter this branch. The URL is supplied by GitHub,
       // never by a model; signed storage requests deliberately carry no GitHub authorization header.
-      const location = response.headers.get('location'); await response.body?.cancel();
+      const location = response.headers.get('location'); await response.body?.cancel().catch(() => {});
       const redirectErr = jobLogs ? 'github_log_redirect_invalid' : 'github_artifact_redirect_invalid';
       const downloadErr = jobLogs ? 'github_log_download_failed' : 'github_artifact_download_failed';
       const label = jobLogs ? '日志' : '构建产物';
@@ -278,16 +334,19 @@ export class GitHub {
       await this.guard();
       try { response = await fetch(address, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(30000) }); }
       catch { return stop(downloadErr, 'retry_wait', `GitHub ${label}下载失败，未转发 GitHub 令牌或记录临时下载地址。`); }
-      if (!response.ok) { await response.body?.cancel(); return stop(downloadErr, 'retry_wait', `GitHub ${label}存储返回 HTTP ${response.status}，可稍后重试读取。`); }
+      if (!response.ok) { await response.body?.cancel().catch(() => {}); return stop(downloadErr, 'retry_wait', `GitHub ${label}存储返回 HTTP ${response.status}，可稍后重试读取。`); }
     }
     // A followed redirect that fails has already stopped above, so a 401 here is GitHub's answer to the token.
     if (response.status === 401 && renewable && !replaced) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       // Another request of this client may already have replaced the refused token.
       if (this.token === token) await this.renew('after_401'); else await this.renewing;
       return this.request(method, path, body, allow404, this.token, allowEmptyRepository, snapshotBlob, jobLogs, token, artifactMaxBytes, accept);
     }
-    if (response.status === 404 && allow404) return null;
+    if (response.status === 404 && allow404) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
     if (!response.ok) {
       const error=await errorBody(response),detail=errorDetail(error,this.redactor,token,response.status);
       // Ref reads report an empty repository as 409; writes and other conflicts must still fail.
@@ -405,7 +464,7 @@ export class GitHub {
     }
     this.status = response.status;
     if (response.status === 401 && renewable && !replaced) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       if (this.token === token) await this.renew('after_401'); else await this.renewing;
       return this.openRawContent(filePath, ref, token);
     }
@@ -487,9 +546,9 @@ export class GitHub {
       // request still says whose it is.
       this.tokenWindow = userBucket(account!.id, await rateLimitOwner(this.store, String(account!.id)));
       if (identifyActor) {
-        const key = account!.id + ':' + digest(this.token), known = actors.get(key);
-        if (known && Date.now() - known.at < actorTtlMs) Object.assign(this, { actorId: known.id, actorLogin: known.login });
-        else { const actor = await this.request('GET','/user'); this.actorId = String(actor.id); this.actorLogin = String(actor.login || ''); actors.set(key, { at: Date.now(), id: this.actorId, login: this.actorLogin }); }
+        const key = account!.id + ':' + digest(this.token), known = getCachedActor(key);
+        if (known) Object.assign(this, { actorId: known.id, actorLogin: known.login });
+        else { const actor = await this.request('GET','/user'); this.actorId = String(actor.id); this.actorLogin = String(actor.login || ''); setCachedActor(String(account!.id), key, { at: Date.now(), id: this.actorId, login: this.actorLogin }); }
         // The window is the token's user's; naming it lets the console show whose quota this is.
         this.tokenWindow = userBucket(account!.id, this.actorLogin || this.tokenWindow.owner);
       }
@@ -497,7 +556,7 @@ export class GitHub {
       if (!secrets.private_key) stop('github_credentials_missing', 'waiting_configuration', 'GitHub App 账号未保存私钥，请重新配置凭据。');
       this.redactor.add(secrets.private_key);
       const jwt = this.jwt = appJwt(String(account!.app_id), String(secrets.private_key)); this.jwtAt = Date.now(); this.redactor.add(jwt); this.appWindow = appBucket(account!.id);
-      const actorKey = account!.id + ':' + String(account!.app_id), known = actors.get(actorKey), fresh = !!known && Date.now() - known.at < actorTtlMs;
+      const actorKey = account!.id + ':' + String(account!.app_id), known = getCachedActor(actorKey), fresh = !!known;
       const app = identifyActor && !fresh ? await this.request('GET','/app', undefined, false, jwt) : null;
       const installation = await this.request('GET',this.path('/installation'), undefined, false, jwt);
       this.installationEvents = Array.isArray(installation.events) ? installation.events.map(String) : null;
@@ -523,7 +582,7 @@ export class GitHub {
       if (identifyActor && fresh) Object.assign(this, { actorId: known!.id, actorLogin: known!.login });
       else if (identifyActor) {
         const actor = await this.request('GET','/users/' + encodeURIComponent(app.slug + '[bot]'));
-        this.actorId = String(actor.id); this.actorLogin = String(actor.login || app.slug + '[bot]'); actors.set(actorKey, { at: Date.now(), id: this.actorId, login: this.actorLogin });
+        this.actorId = String(actor.id); this.actorLogin = String(actor.login || app.slug + '[bot]'); setCachedActor(String(account!.id), actorKey, { at: Date.now(), id: this.actorId, login: this.actorLogin });
       }
     }
     const repo = await this.request('GET','/repositories/' + this.repository.id);

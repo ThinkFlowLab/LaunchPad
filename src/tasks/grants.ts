@@ -187,18 +187,65 @@ export async function endReviewWait(store: Store, task: Row): Promise<boolean> {
   return (await store.pg.sql`DELETE FROM task_permission_waits WHERE task_id = ${String(task.id)} AND write = 'review'`).count > 0;
 }
 // Tasks whose wait could not be checked, logged once per process instead of on every tick.
-const faultedWaits = new Set<string>();
+// Bounded per-store map with TTL and automatic reconciliation against current waiting task ids.
+const DEFAULT_MAX_FAULTED_WAITS = 1024;
+const FAULTED_WAITS_TTL_MS = 24 * 60 * 60_000;
+let maxFaultedWaits = DEFAULT_MAX_FAULTED_WAITS;
+const faultedWaitsByStore = new WeakMap<Store, Map<string, number>>();
+
+function faultedWaitsOf(store: Store): Map<string, number> {
+  let map = faultedWaitsByStore.get(store);
+  if (!map) {
+    map = new Map();
+    faultedWaitsByStore.set(store, map);
+  }
+  return map;
+}
+
+function pruneFaultedWaits(map: Map<string, number>, now = Date.now(), activeIds?: ReadonlySet<string>): void {
+  for (const [id, at] of map) {
+    if (now - at >= FAULTED_WAITS_TTL_MS || (activeIds && !activeIds.has(id))) {
+      map.delete(id);
+    }
+  }
+  while (map.size > maxFaultedWaits) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+/** Diagnostic and test helpers for bounded faulted permission-wait logging cache. */
+export function getFaultedPermissionWaitsCountForTest(store: Store): number {
+  const map = faultedWaitsByStore.get(store);
+  if (!map) return 0;
+  pruneFaultedWaits(map);
+  return map.size;
+}
+
+export function setMaxFaultedPermissionWaitsForTest(limit: number | null): void {
+  maxFaultedWaits = limit === null ? DEFAULT_MAX_FAULTED_WAITS : Math.max(1, Math.floor(limit));
+}
+
 /**
  * Queues again the tasks waiting for a write they hold now (#1540): a raised ceiling or a source's tier. Each engine tick
  * checks them, so no person has to press retry; a task that still lacks the write keeps waiting.
  */
 export async function resumePermissionWaits(store: Store, active: (id: string) => boolean): Promise<void> {
-  for (const wait of await store.pg.sql`SELECT w.task_id AS id, w.write, t.repository_id FROM task_permission_waits w JOIN tasks t ON t.id = w.task_id
-    WHERE w.resumed_at IS NULL AND t.status = 'waiting_permission' AND t.error_code = ${permissionWaitCode}`) {
+  const waits = await store.pg.sql`SELECT w.task_id AS id, w.write, t.repository_id FROM task_permission_waits w JOIN tasks t ON t.id = w.task_id
+    WHERE w.resumed_at IS NULL AND t.status = 'waiting_permission' AND t.error_code = ${permissionWaitCode}`;
+  const faulted = faultedWaitsOf(store);
+  const waitingIds = new Set(waits.map(wait => String(wait.id)));
+  const nowMs = Date.now();
+  pruneFaultedWaits(faulted, nowMs, waitingIds);
+  for (const wait of waits) {
     const id = String(wait.id), task = { id, repository_id: wait.repository_id }, write = String(wait.write);
     if (active(id)) continue;
     try {
-      if (await heldWriteRefusal(store, task, write)) continue;
+      if (await heldWriteRefusal(store, task, write)) {
+        faulted.delete(id);
+        continue;
+      }
       await store.pg.transaction(async sql => {
         const now = new Date().toISOString();
         if (!await updateTask(store, id, { status: 'queued', error_code: null, next_run_at: 0, updated_at: now }, sql => sql`status = 'waiting_permission'`)) return;
@@ -208,9 +255,16 @@ export async function resumePermissionWaits(store: Store, active: (id: string) =
         await history(store, task, 'permission_resumed', { write, code: permissionWaitCode });
         await insertTaskLog(store, task, JSON.stringify({ type: 'queued', code: permissionWaitCode, detail: `「${write}」写入的权限已经补上，任务自动续上。` }), now);
       });
+      faulted.delete(id);
     } catch (error) {
       // One task whose sources cannot be read (a damaged origin chain) keeps waiting; it never stops the others' resumption.
-      if (!faultedWaits.has(id)) { faultedWaits.add(id); console.error(`[engine] permission wait of task ${id}: ${(error as Error)?.message}`); }
+      const prev = faulted.get(id);
+      if (prev === undefined || nowMs - prev >= FAULTED_WAITS_TTL_MS) {
+        faulted.delete(id);
+        faulted.set(id, nowMs);
+        pruneFaultedWaits(faulted, nowMs);
+        console.error(`[engine] permission wait of task ${id}: ${(error as Error)?.message}`);
+      }
     }
   }
 }

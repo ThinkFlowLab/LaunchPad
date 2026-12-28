@@ -38,11 +38,185 @@ export interface ServeBoardOptions {
   independentHost?: boolean;
 }
 
-const MAX_ASSET_META_CACHE = 1024;
-const DELIVERY_HEALTH_CACHE_TTL_MS = 30_000;
-const MAX_DELIVERY_HEALTH_CACHE = 512;
+const DEFAULT_MAX_ASSET_META_CACHE = 1024;
+const DEFAULT_MAX_ASSET_META_CACHE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_ASSET_META_CACHE_TTL_MS = 10 * 60_000;
+const DEFAULT_DELIVERY_HEALTH_CACHE_TTL_MS = 30_000;
+const DEFAULT_MAX_DELIVERY_HEALTH_CACHE = 512;
+const DEFAULT_MAX_DELIVERY_HEALTH_CACHE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_BOARD_REPORT_CACHE_TTL_MS = 30_000;
+const DEFAULT_MAX_BOARD_REPORT_CACHE = 512;
+const DEFAULT_MAX_BOARD_REPORT_CACHE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_CACHE_SWEEP_INTERVAL_MS = 60_000;
 
-interface ExportedAssetMeta {
+interface PublicBoardCacheLimits {
+  maxAssetMetaEntries: number;
+  maxAssetMetaBytes: number;
+  assetMetaTtlMs: number;
+  maxDeliveryEntries: number;
+  maxDeliveryBytes: number;
+  deliveryTtlMs: number;
+  maxReportEntries: number;
+  maxReportBytes: number;
+  reportTtlMs: number;
+  sweepIntervalMs: number;
+}
+
+const cacheLimits: PublicBoardCacheLimits = {
+  maxAssetMetaEntries: DEFAULT_MAX_ASSET_META_CACHE,
+  maxAssetMetaBytes: DEFAULT_MAX_ASSET_META_CACHE_BYTES,
+  assetMetaTtlMs: DEFAULT_ASSET_META_CACHE_TTL_MS,
+  maxDeliveryEntries: DEFAULT_MAX_DELIVERY_HEALTH_CACHE,
+  maxDeliveryBytes: DEFAULT_MAX_DELIVERY_HEALTH_CACHE_BYTES,
+  deliveryTtlMs: DEFAULT_DELIVERY_HEALTH_CACHE_TTL_MS,
+  maxReportEntries: DEFAULT_MAX_BOARD_REPORT_CACHE,
+  maxReportBytes: DEFAULT_MAX_BOARD_REPORT_CACHE_BYTES,
+  reportTtlMs: DEFAULT_BOARD_REPORT_CACHE_TTL_MS,
+  sweepIntervalMs: DEFAULT_CACHE_SWEEP_INTERVAL_MS,
+};
+
+interface BoundedCacheValue {
+  expiresAt: number;
+  estimatedBytes: number;
+}
+
+/**
+ * Bounded LRU cache enforcing both maximum entry count and maximum estimated byte budget,
+ * with proactive TTL expiration on reads, writes, and low-frequency unref'd periodic sweeps.
+ */
+class BoundedByteLruCache<V extends BoundedCacheValue> {
+  private readonly map = new Map<string, V>();
+  private totalBytes = 0;
+
+  constructor(
+    private readonly getMaxEntries: () => number,
+    private readonly getMaxBytes: () => number,
+    private readonly onEvict?: () => void,
+  ) {}
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
+  get(key: string, nowMs = Date.now()): V | undefined {
+    const entry = this.map.get(key);
+    if (!entry) return undefined;
+    if (nowMs >= entry.expiresAt) {
+      this.delete(key);
+      this.onEvict?.();
+      return undefined;
+    }
+    this.map.delete(key);
+    this.map.set(key, entry);
+    return entry;
+  }
+
+  set(key: string, entry: V, nowMs = Date.now()): void {
+    this.sweepExpired(nowMs);
+    this.delete(key);
+    const maxEntries = this.getMaxEntries();
+    const maxBytes = this.getMaxBytes();
+    if (maxEntries <= 0 || maxBytes <= 0 || entry.estimatedBytes > maxBytes) {
+      this.onEvict?.();
+      return;
+    }
+    this.map.set(key, entry);
+    this.totalBytes += entry.estimatedBytes;
+    while (this.map.size > maxEntries || this.totalBytes > maxBytes) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.delete(oldest);
+      this.onEvict?.();
+    }
+    registerCacheForSweep(this);
+  }
+
+  delete(key: string): boolean {
+    const existing = this.map.get(key);
+    if (!existing) return false;
+    this.map.delete(key);
+    this.totalBytes = Math.max(0, this.totalBytes - existing.estimatedBytes);
+    return true;
+  }
+
+  deleteMatching(predicate: (key: string, value: V) => boolean): number {
+    let removed = 0;
+    for (const [key, value] of this.map) {
+      if (predicate(key, value)) {
+        this.map.delete(key);
+        this.totalBytes = Math.max(0, this.totalBytes - value.estimatedBytes);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  sweepExpired(nowMs = Date.now()): number {
+    let removed = 0;
+    for (const [key, entry] of this.map) {
+      if (nowMs >= entry.expiresAt) {
+        this.map.delete(key);
+        this.totalBytes = Math.max(0, this.totalBytes - entry.estimatedBytes);
+        removed++;
+        this.onEvict?.();
+      }
+    }
+    return removed;
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+}
+
+const trackedCaches = new Set<WeakRef<BoundedByteLruCache<any>>>();
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopSweepTimerIfEmpty(): void {
+  if (trackedCaches.size === 0 && sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+}
+
+function runPublicBoardCacheSweep(nowMs = Date.now()): void {
+  for (const ref of [...trackedCaches]) {
+    const cache = ref.deref();
+    if (!cache) {
+      trackedCaches.delete(ref);
+      continue;
+    }
+    cache.sweepExpired(nowMs);
+    if (cache.size === 0) {
+      trackedCaches.delete(ref);
+    }
+  }
+  stopSweepTimerIfEmpty();
+}
+
+function registerCacheForSweep(cache: BoundedByteLruCache<any>): void {
+  let already = false;
+  for (const ref of trackedCaches) {
+    const target = ref.deref();
+    if (!target) {
+      trackedCaches.delete(ref);
+    } else if (target === cache) {
+      already = true;
+    }
+  }
+  if (!already) trackedCaches.add(new WeakRef(cache));
+  if (!sweepTimer) {
+    sweepTimer = setInterval(() => runPublicBoardCacheSweep(), cacheLimits.sweepIntervalMs);
+    sweepTimer.unref?.();
+  }
+}
+
+interface ExportedAssetMeta extends BoundedCacheValue {
   ino: number;
   size: number;
   mtimeMs: number;
@@ -56,72 +230,181 @@ interface ExportedAssetMeta {
   manifestBytes?: Buffer;
 }
 
-interface DeliveryHealthCacheEntry {
+interface DeliveryHealthCacheEntry extends BoundedCacheValue {
   body: Buffer;
   gzipBody: Buffer | null;
   rawEtag: string;
   gzipEtag: string | null;
-  expiresAt: number;
+  activePath?: string;
 }
-
-const assetMetaCache = new Map<string, ExportedAssetMeta>();
-const deliveryHealthCache = new WeakMap<Store, Map<string, DeliveryHealthCacheEntry>>();
-const deliveryHealthInFlight = new WeakMap<Store, Map<string, Promise<DeliveryHealthCacheEntry>>>();
-const boardReportCache = new WeakMap<Store, Map<string, DeliveryHealthCacheEntry>>();
-const boardReportInFlight = new WeakMap<Store, Map<string, Promise<DeliveryHealthCacheEntry>>>();
 
 const cacheStats = {
   metaHits: 0,
   metaMisses: 0,
+  metaEvictions: 0,
   deliveryHits: 0,
   deliveryMisses: 0,
+  deliveryEvictions: 0,
   reportHits: 0,
   reportMisses: 0,
+  reportEvictions: 0,
+  snapshotEvictions: 0,
 };
+
+const assetMetaCache = new BoundedByteLruCache<ExportedAssetMeta>(
+  () => cacheLimits.maxAssetMetaEntries,
+  () => cacheLimits.maxAssetMetaBytes,
+  () => { cacheStats.metaEvictions++; },
+);
+const deliveryHealthCache = new WeakMap<Store, BoundedByteLruCache<DeliveryHealthCacheEntry>>();
+const deliveryHealthInFlight = new WeakMap<Store, Map<string, Promise<DeliveryHealthCacheEntry>>>();
+const boardReportCache = new WeakMap<Store, BoundedByteLruCache<DeliveryHealthCacheEntry>>();
+const boardReportInFlight = new WeakMap<Store, Map<string, Promise<DeliveryHealthCacheEntry>>>();
+const repoActiveSnapshotPaths = new WeakMap<Store, Map<string, string>>();
+
+function estimateAssetMetaBytes(key: string, manifestBytes?: Buffer): number {
+  return key.length * 2 + (manifestBytes?.byteLength ?? 0) + 512;
+}
+
+function estimatePayloadEntryBytes(key: string, body: Buffer, gzipBody: Buffer | null): number {
+  return key.length * 2 + body.byteLength + (gzipBody?.byteLength ?? 0) + 256;
+}
+
+function evictStaleSnapshotAssetMeta(activePath: string): void {
+  if (!activePath) return;
+  const prefix = `${activePath}`;
+  const removed = assetMetaCache.deleteMatching(key => key.startsWith(prefix));
+  if (removed > 0) cacheStats.snapshotEvictions += removed;
+}
+
+function trackRepositoryActivePath(store: Store, repositoryId: string, activePath: string | null | undefined): void {
+  let activePaths = repoActiveSnapshotPaths.get(store);
+  if (!activePaths) {
+    activePaths = new Map();
+    repoActiveSnapshotPaths.set(store, activePaths);
+  }
+  const normalized = activePath || '';
+  const previous = activePaths.get(repositoryId);
+  if (previous && previous !== normalized) {
+    evictStaleSnapshotAssetMeta(previous);
+    const storeReports = boardReportCache.get(store);
+    if (storeReports) {
+      const repoPrefix = `${repositoryId}\0`;
+      const removed = storeReports.deleteMatching((key, entry) => key.startsWith(repoPrefix) && entry.activePath !== normalized);
+      if (removed > 0) cacheStats.snapshotEvictions += removed;
+    }
+  }
+  if (normalized) activePaths.set(repositoryId, normalized);
+  else activePaths.delete(repositoryId);
+}
 
 function clearStoreReportCache(store: Store, repositoryId?: string): void {
   const storeCache = boardReportCache.get(store);
   const storeInFlight = boardReportInFlight.get(store);
+  const activePaths = repoActiveSnapshotPaths.get(store);
   if (!repositoryId) {
     storeCache?.clear();
     storeInFlight?.clear();
+    if (activePaths) {
+      for (const prevPath of activePaths.values()) evictStaleSnapshotAssetMeta(prevPath);
+      activePaths.clear();
+    }
     return;
   }
   const prefix = `${repositoryId}\0`;
   if (storeCache) {
-    for (const key of storeCache.keys()) {
-      if (key.startsWith(prefix)) storeCache.delete(key);
-    }
+    const removed = storeCache.deleteMatching(key => key.startsWith(prefix));
+    if (removed > 0) cacheStats.snapshotEvictions += removed;
   }
   if (storeInFlight) {
     for (const key of storeInFlight.keys()) {
       if (key.startsWith(prefix)) storeInFlight.delete(key);
     }
   }
+  const prevPath = activePaths?.get(repositoryId);
+  if (prevPath) {
+    evictStaleSnapshotAssetMeta(prevPath);
+    activePaths!.delete(repositoryId);
+  }
 }
 
 registerBoardReportCacheInvalidator(clearStoreReportCache);
 
-/** Diagnostic counters for verifying zero-read 304, delivery-health and report cache hits in tests. */
+/** Diagnostic counters for verifying zero-read 304, delivery-health and report cache hits/evictions in tests. */
 export function getPublicBoardServeCacheStats() {
-  return { ...cacheStats };
+  return {
+    ...cacheStats,
+    metaEntries: assetMetaCache.size,
+    metaBytes: assetMetaCache.bytes,
+  };
+}
+
+/** Diagnostic snapshot of per-store delivery-health and report cache entries/bytes, for tests. */
+export function getPublicBoardStoreCacheUsageForTest(store: Store) {
+  return {
+    deliveryEntries: deliveryHealthCache.get(store)?.size ?? 0,
+    deliveryBytes: deliveryHealthCache.get(store)?.bytes ?? 0,
+    reportEntries: boardReportCache.get(store)?.size ?? 0,
+    reportBytes: boardReportCache.get(store)?.bytes ?? 0,
+    metaEntries: assetMetaCache.size,
+    metaBytes: assetMetaCache.bytes,
+  };
+}
+
+/** Allows tests to override public-board cache byte/entry/TTL bounds and trigger sweeps deterministically. */
+export function setPublicBoardServeCacheLimitsForTest(overrides: Partial<PublicBoardCacheLimits> | null): void {
+  if (overrides === null) {
+    cacheLimits.maxAssetMetaEntries = DEFAULT_MAX_ASSET_META_CACHE;
+    cacheLimits.maxAssetMetaBytes = DEFAULT_MAX_ASSET_META_CACHE_BYTES;
+    cacheLimits.assetMetaTtlMs = DEFAULT_ASSET_META_CACHE_TTL_MS;
+    cacheLimits.maxDeliveryEntries = DEFAULT_MAX_DELIVERY_HEALTH_CACHE;
+    cacheLimits.maxDeliveryBytes = DEFAULT_MAX_DELIVERY_HEALTH_CACHE_BYTES;
+    cacheLimits.deliveryTtlMs = DEFAULT_DELIVERY_HEALTH_CACHE_TTL_MS;
+    cacheLimits.maxReportEntries = DEFAULT_MAX_BOARD_REPORT_CACHE;
+    cacheLimits.maxReportBytes = DEFAULT_MAX_BOARD_REPORT_CACHE_BYTES;
+    cacheLimits.reportTtlMs = DEFAULT_BOARD_REPORT_CACHE_TTL_MS;
+    cacheLimits.sweepIntervalMs = DEFAULT_CACHE_SWEEP_INTERVAL_MS;
+  } else {
+    Object.assign(cacheLimits, overrides);
+  }
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+    if (trackedCaches.size > 0) {
+      sweepTimer = setInterval(() => runPublicBoardCacheSweep(), cacheLimits.sweepIntervalMs);
+      sweepTimer.unref?.();
+    }
+  }
+}
+
+/** Runs an immediate TTL sweep across all active public-board caches (useful for tests). */
+export function sweepPublicBoardServeCachesForTest(nowMs = Date.now()): void {
+  runPublicBoardCacheSweep(nowMs);
 }
 
 /** Resets process-local public-board asset metadata cache (primarily for tests). */
 export function clearPublicBoardServeCaches(store?: Store): void {
   assetMetaCache.clear();
   if (store) {
+    deliveryHealthCache.get(store)?.clear();
     deliveryHealthCache.delete(store);
     deliveryHealthInFlight.delete(store);
+    boardReportCache.get(store)?.clear();
     boardReportCache.delete(store);
     boardReportInFlight.delete(store);
+    repoActiveSnapshotPaths.delete(store);
   }
   cacheStats.metaHits = 0;
   cacheStats.metaMisses = 0;
+  cacheStats.metaEvictions = 0;
   cacheStats.deliveryHits = 0;
   cacheStats.deliveryMisses = 0;
+  cacheStats.deliveryEvictions = 0;
   cacheStats.reportHits = 0;
   cacheStats.reportMisses = 0;
+  cacheStats.reportEvictions = 0;
+  cacheStats.snapshotEvictions = 0;
+  runPublicBoardCacheSweep();
 }
 
 function computeContentDigest(body: Buffer): string {
@@ -186,13 +469,8 @@ function cacheControlForAsset(
   return 'public, max-age=300';
 }
 
-function setMetaCacheEntry(key: string, entry: ExportedAssetMeta): void {
-  assetMetaCache.delete(key);
-  assetMetaCache.set(key, entry);
-  if (assetMetaCache.size > MAX_ASSET_META_CACHE) {
-    const oldest = assetMetaCache.keys().next().value;
-    if (oldest !== undefined) assetMetaCache.delete(oldest);
-  }
+function setMetaCacheEntry(key: string, entry: ExportedAssetMeta, nowMs = Date.now()): void {
+  assetMetaCache.set(key, entry, nowMs);
 }
 
 async function resolveExportedAssetMeta(
@@ -208,7 +486,8 @@ async function resolveExportedAssetMeta(
     ? `${file}\0${fingerprint}\0manifest:${options.liveIndependentOrigin ? '1' : '0'}`
     : `${file}\0${fingerprint}`;
 
-  const cached = assetMetaCache.get(cacheKey);
+  const nowMs = Date.now();
+  const cached = assetMetaCache.get(cacheKey, nowMs);
   if (
     cached
     && cached.ino === fileStat.ino
@@ -226,7 +505,6 @@ async function resolveExportedAssetMeta(
       );
     }
     if (gzStillValid) {
-      setMetaCacheEntry(cacheKey, cached);
       cacheStats.metaHits++;
       return cached;
     }
@@ -253,6 +531,8 @@ async function resolveExportedAssetMeta(
       gzipMtimeMs: null,
       gzipEtag: null,
       manifestBytes,
+      expiresAt: Date.now() + cacheLimits.assetMetaTtlMs,
+      estimatedBytes: estimateAssetMetaBytes(cacheKey, manifestBytes),
     };
     setMetaCacheEntry(cacheKey, entry);
     return entry;
@@ -288,6 +568,8 @@ async function resolveExportedAssetMeta(
     gzipSize,
     gzipMtimeMs,
     gzipEtag,
+    expiresAt: Date.now() + cacheLimits.assetMetaTtlMs,
+    estimatedBytes: estimateAssetMetaBytes(cacheKey),
   };
   setMetaCacheEntry(cacheKey, entry);
   return entry;
@@ -348,14 +630,16 @@ async function loadCachedDeliveryHealth(
   const key = `${repositoryId}\0${window}\0${configuredRedactorFingerprint(store)}\0${configuredRedactorFingerprint(store, repositoryId)}`;
   let storeCache = deliveryHealthCache.get(store);
   if (!storeCache) {
-    storeCache = new Map();
+    storeCache = new BoundedByteLruCache<DeliveryHealthCacheEntry>(
+      () => cacheLimits.maxDeliveryEntries,
+      () => cacheLimits.maxDeliveryBytes,
+      () => { cacheStats.deliveryEvictions++; },
+    );
     deliveryHealthCache.set(store, storeCache);
   }
   const nowMs = Date.now();
-  const cached = storeCache.get(key);
-  if (cached && nowMs < cached.expiresAt) {
-    storeCache.delete(key);
-    storeCache.set(key, cached);
+  const cached = storeCache.get(key, nowMs);
+  if (cached) {
     cacheStats.deliveryHits++;
     return cached;
   }
@@ -380,19 +664,16 @@ async function loadCachedDeliveryHealth(
     const body = Buffer.from(JSON.stringify(publicContent(sanitized, redactor)), 'utf8');
     const digest = computeContentDigest(body);
     const gzipBody = body.length >= PRECOMPRESS_MIN_BYTES ? await gzipAsync(body) : null;
+    const now = Date.now();
     const entry: DeliveryHealthCacheEntry = {
       body,
       gzipBody,
       rawEtag: `"${digest}"`,
       gzipEtag: gzipBody ? `"${digest}-gz"` : null,
-      expiresAt: Date.now() + DELIVERY_HEALTH_CACHE_TTL_MS,
+      expiresAt: now + cacheLimits.deliveryTtlMs,
+      estimatedBytes: estimatePayloadEntryBytes(key, body, gzipBody),
     };
-    storeCache!.delete(key);
-    storeCache!.set(key, entry);
-    if (storeCache!.size > MAX_DELIVERY_HEALTH_CACHE) {
-      const oldest = storeCache!.keys().next().value;
-      if (oldest !== undefined) storeCache!.delete(oldest);
-    }
+    storeCache!.set(key, entry, now);
     return entry;
   })().finally(() => {
     if (storeInFlight!.get(key) === work) storeInFlight!.delete(key);
@@ -410,18 +691,22 @@ async function loadCachedBoardReport(
   boardRedactorForRepo: (store: Store, repositoryId: string) => Redactor,
   periodKey: string | null,
 ): Promise<DeliveryHealthCacheEntry> {
+  const normalizedActivePath = activePath || '';
+  trackRepositoryActivePath(store, repositoryId, normalizedActivePath);
   const periodToken = periodKey || '__latest__';
-  const key = `${repositoryId}\0${periodToken}\0${activePath || ''}\0${configuredRedactorFingerprint(store)}\0${configuredRedactorFingerprint(store, repositoryId)}`;
+  const key = `${repositoryId}\0${periodToken}\0${normalizedActivePath}\0${configuredRedactorFingerprint(store)}\0${configuredRedactorFingerprint(store, repositoryId)}`;
   let storeCache = boardReportCache.get(store);
   if (!storeCache) {
-    storeCache = new Map();
+    storeCache = new BoundedByteLruCache<DeliveryHealthCacheEntry>(
+      () => cacheLimits.maxReportEntries,
+      () => cacheLimits.maxReportBytes,
+      () => { cacheStats.reportEvictions++; },
+    );
     boardReportCache.set(store, storeCache);
   }
   const nowMs = Date.now();
-  const cached = storeCache.get(key);
-  if (cached && nowMs < cached.expiresAt) {
-    storeCache.delete(key);
-    storeCache.set(key, cached);
+  const cached = storeCache.get(key, nowMs);
+  if (cached) {
     cacheStats.reportHits++;
     return cached;
   }
@@ -445,21 +730,24 @@ async function loadCachedBoardReport(
     const body = Buffer.from(JSON.stringify(publicContent(payload, redactor)), 'utf8');
     const digest = computeContentDigest(body);
     const gzipBody = body.length >= PRECOMPRESS_MIN_BYTES ? await gzipAsync(body) : null;
+    const now = Date.now();
     const entry: DeliveryHealthCacheEntry = {
       body,
       gzipBody,
       rawEtag: `"${digest}"`,
       gzipEtag: gzipBody ? `"${digest}-gz"` : null,
-      expiresAt: Date.now() + DELIVERY_HEALTH_CACHE_TTL_MS,
+      expiresAt: now + cacheLimits.reportTtlMs,
+      estimatedBytes: estimatePayloadEntryBytes(key, body, gzipBody),
+      activePath: normalizedActivePath,
     };
     // Only populate the cache if this in-flight promise was not invalidated while executing.
     if (storeInFlight!.get(key) === work) {
-      storeCache!.delete(key);
-      storeCache!.set(key, entry);
-      if (storeCache!.size > MAX_DELIVERY_HEALTH_CACHE) {
-        const oldest = storeCache!.keys().next().value;
-        if (oldest !== undefined) storeCache!.delete(oldest);
-      }
+      const repoPrefix = `${repositoryId}\0`;
+      const staleRemoved = storeCache!.deleteMatching((existingKey, existingEntry) =>
+        existingKey.startsWith(repoPrefix) && existingEntry.activePath !== normalizedActivePath,
+      );
+      if (staleRemoved > 0) cacheStats.snapshotEvictions += staleRemoved;
+      storeCache!.set(key, entry, now);
     }
     return entry;
   })().finally(() => {
@@ -606,6 +894,7 @@ export async function servePublishedBoard(
     const key = (community?.[1] || board?.[1] || '').toLowerCase(), repo = repos.find(row => String(row.full_name).toLowerCase() === key);
     if (!repo) return fail(404, 'not_found');
     matchedRepo = repo;
+    trackRepositoryActivePath(store, String(repo.repository_id), typeof repo.active_path === 'string' ? repo.active_path : null);
     if (community) {
       if (!repo.active_path) return fail(503, 'board_collecting');
       file = join(repo.active_path, 'public/data', repo.full_name, community[2] + '.json');

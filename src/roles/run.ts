@@ -4,7 +4,7 @@ import { configuredCommandTimeout, resolveCommandTimeout, retimeCommandTool } fr
 import { resultSpec, taskResultOwner } from '../agent/tool-results.js';
 import {TaskRecords} from '../tasks/service.js';
 import { taskRecordContext } from '../tasks/record-tools.js';
-import { acknowledgeSteeringFromReply, steeringReplyExpected, takeSteering } from '../tasks/steering.js';
+import { acknowledgeSteeringFromReply, clearAwaitingSteeringAck, steeringReplyExpected, takeSteering } from '../tasks/steering.js';
 import {observeLongExecution,decideLongExecution} from './long-execution.js';
 import { artifactCandidate, deliveryType, latestRoleCandidate, candidateKey } from './schedule.js';
 import {executionBaseline} from '../agent/common.js';
@@ -208,8 +208,29 @@ export interface PreparedRun<T> {
  live:Live; env:{release?:()=>Promise<void>;snapshot?:RoleRunOptions['snapshot']}; inputRef:string; released:boolean;
 }
 export interface RoleRunHandle<T> { readonly operation_id:string; readonly run_id:string|null; readonly lease_epoch:number|null; readonly context:RunContext|null; readonly settled:boolean }
-interface Handle<T> extends RoleRunHandle<T> { prepared:PreparedRun<T>; controller:AbortController; done:Promise<T>; settled:boolean; cancelled:string|null }
+interface Handle<T> extends RoleRunHandle<T> { prepared:PreparedRun<T>; controller:AbortController; done:Promise<T>; settled:boolean; cancelled:string|null; cleanupTimer?:ReturnType<typeof setTimeout> }
 const handles=new Map<string,Handle<any>>(),gateway=(s:Store,notes?:NotesBridge)=>new TaskToolGateway(s,notes);
+const DEFAULT_SETTLED_HANDLE_TTL_MS = 5 * 60_000;
+let settledHandleTtlMs = DEFAULT_SETTLED_HANDLE_TTL_MS;
+
+function removeRoleRunHandle(operationId: string, expected?: Handle<any>): void {
+  const existing = handles.get(operationId);
+  if (!existing || (expected && existing !== expected)) return;
+  if (existing.cleanupTimer) {
+    clearTimeout(existing.cleanupTimer);
+    existing.cleanupTimer = undefined;
+  }
+  handles.delete(operationId);
+}
+
+/** Diagnostic and test helpers for the fallback cleanup of settled uncollected role-run handles. */
+export function setRoleRunSettledHandleTtlForTest(ttlMs: number | null): void {
+  settledHandleTtlMs = ttlMs === null ? DEFAULT_SETTLED_HANDLE_TTL_MS : Math.max(0, Math.floor(ttlMs));
+}
+
+export function activeRoleRunHandleCountForTest(): number {
+  return handles.size;
+}
 const tokenTtl=15*60_000;
 // Explicit turn/output limits replace entry defaults; metered also counts cumulative usage of the role instance.
 const perRunBudget=(snapshot:Resolved['snapshot'])=>snapshot.budget.id==='bounded'||snapshot.budget.id==='metered';
@@ -680,10 +701,11 @@ export async function startRoleRun<T>(prepared:PreparedRun<T>,operationId=prepar
   prepared.live.longPending!.add(work);void work.finally(()=>prepared.live.longPending!.delete(work));
  },1000);
  prepared.live.longTimer?.unref();
- handle.done=withTaskPermissions(s,prepared.spec.task,prepared.role,[prepared.resolved.snapshot.capability.permissions??prepared.resolved.definition.permissions],()=>runAgent(prepared.wrapped)).finally(async()=>{handle.settled=true;if(prepared.live.longTimer)clearInterval(prepared.live.longTimer);if(prepared.live.timer)clearTimeout(prepared.live.timer);if(prepared.live.heartbeat)clearInterval(prepared.live.heartbeat);prepared.live.releaseGuard?.();prepared.live.usage?.release();started();await Promise.allSettled(prepared.live.longPending??[]);await prepared.live.writes.settle();if(prepared.live.bound)await s.pg.sql`UPDATE long_execution_reports SET state='ended',lease=NULL,lease_until=0
-  WHERE run_id=${prepared.live.bound.run_id} AND state IN ('pending','running')`;});
+ handle.done=withTaskPermissions(s,prepared.spec.task,prepared.role,[prepared.resolved.snapshot.capability.permissions??prepared.resolved.definition.permissions],()=>runAgent(prepared.wrapped)).finally(async()=>{handle.settled=true;clearAwaitingSteeringAck(s,String(prepared.spec.task.id),prepared.role);if(prepared.live.longTimer)clearInterval(prepared.live.longTimer);if(prepared.live.timer)clearTimeout(prepared.live.timer);if(prepared.live.heartbeat)clearInterval(prepared.live.heartbeat);prepared.live.releaseGuard?.();prepared.live.usage?.release();started();await Promise.allSettled(prepared.live.longPending??[]);await prepared.live.writes.settle();if(prepared.live.bound&&!s.isClosed){await s.pg.sql`UPDATE long_execution_reports SET state='ended',lease=NULL,lease_until=0
+  WHERE run_id=${prepared.live.bound.run_id} AND state IN ('pending','running')`.catch(()=>{});}if(handles.get(operationId)===handle&&!handle.cleanupTimer){if(settledHandleTtlMs===0){removeRoleRunHandle(operationId,handle);}else{handle.cleanupTimer=setTimeout(()=>{removeRoleRunHandle(operationId,handle);},settledHandleTtlMs);handle.cleanupTimer.unref?.();}}});
  handle.done.catch(()=>{});
- await bound;return handle;
+ try{await bound;}catch(error){removeRoleRunHandle(operationId,handle);throw error;}
+ return handle;
 }
 const internal=<T>(handle:RoleRunHandle<T>)=>{const h=handles.get(handle.operation_id);if(!h)stop('role_run_handle_unknown','failed');return h as Handle<T>;};
 /** checkpoint(handle) → the session reference that may be kept, confirmed tool receipts and the workspace snapshot. */
@@ -780,7 +802,7 @@ export async function collectRoleRun<T>(handle:RoleRunHandle<T>){
   }
   return {result,reference,instance_id:String(p.instance.id),candidate_ref:candidate,context:b?.ctx??null};
   });
- }finally{live.releaseGuard?.();live.usage?.release();if(live.bound){live.tokenError??='run_token_revoked';await revokeRunTokens(s,live.bound.run_id,'collect_ended');}await p.env.release?.().catch(()=>{});handles.delete(h.operation_id);}
+ }finally{clearAwaitingSteeringAck(s,String(task.id),p.role);live.releaseGuard?.();live.usage?.release();if(live.bound){live.tokenError??='run_token_revoked';await revokeRunTokens(s,live.bound.run_id,'collect_ended');}await p.env.release?.().catch(()=>{});removeRoleRunHandle(h.operation_id,h);}
 }
 /** events(handle, after_cursor) → a bounded page of the run's normalized events. */
 export async function roleRunEvents<T>(store:Store,handle:RoleRunHandle<T>|string,after=0,limit=100){const id=typeof handle==='string'?handle:handle.run_id;if(!id)return stop('role_run_not_started','failed');return runEvents(store,id,after,limit);}

@@ -15,6 +15,9 @@ import { Onboarding } from './onboarding/service.js';
 import { IntegrationChecker } from './projects/integrations.js';
 import { GitCache } from './agent/git-cache.js';
 import { PublicBoards } from './public-board/service.js';
+import { closeBoardRedactionWorkers } from './public-board/redaction-worker.js';
+import { closeActionScriptSandbox } from './events/action-script-sandbox.js';
+import { closeEventFilterSandbox } from './events/sandbox.js';
 import { resolveBoardCooldownMs, resolveBoardReconcileMs } from './public-board/state.js';
 import { ReleaseService } from './releases/service.js';
 import { ActionsFailures } from './actions/service.js';
@@ -320,7 +323,7 @@ function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   forceConnections.unref?.();
   server.close(async () => {
     clearTimeout(forceConnections);
-    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), ruleSuggestions.stop(), pauseSaved, retention.stop(), dispatchBacklog.stop(), store.trajectories.stopSweep()]);
+    const settled = await Promise.allSettled([modelGatewayServer?.close(), closeEventFilterSandbox(), closeActionScriptSandbox(), closeBoardRedactionWorkers(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), ruleSuggestions.stop(), pauseSaved, retention.stop(), dispatchBacklog.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
     try { await store.closeAsync(); } catch (error) { console.error('[bot] store close failed:', error); }
     try { await database.close(); } catch (error) { console.error("[bot] database close failed:", error); }

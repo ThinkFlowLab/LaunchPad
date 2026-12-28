@@ -24,8 +24,12 @@ import {
 } from './types.js';
 
 const DEFAULT_POOL_SIZE = 2;
+const DEFAULT_MAX_QUEUE_SIZE = 128;
 const WORKER_WATCHDOG_SLACK_MS = 1_500;
 const WORKER_IDLE_TTL_MS = 120_000;
+
+let configuredPoolSize = DEFAULT_POOL_SIZE;
+let configuredMaxQueueSize = DEFAULT_MAX_QUEUE_SIZE;
 
 export function computeScriptDigest(script: string): string {
   return digest(script);
@@ -83,13 +87,16 @@ interface WorkerSlot {
  */
 class EventFilterSandboxPool {
   private readonly maxWorkers: number;
+  private readonly maxQueueSize: number;
   private readonly slots = new Set<WorkerSlot>();
   private readonly queue: PendingJob[] = [];
   private nextId = 1;
   private closed = false;
+  private rejectedOverflow = 0;
 
-  constructor(maxWorkers = DEFAULT_POOL_SIZE) {
+  constructor(maxWorkers = DEFAULT_POOL_SIZE, maxQueueSize = DEFAULT_MAX_QUEUE_SIZE) {
     this.maxWorkers = Math.max(1, maxWorkers);
+    this.maxQueueSize = Math.max(1, maxQueueSize);
   }
 
   private createSlot(): WorkerSlot {
@@ -210,6 +217,18 @@ class EventFilterSandboxPool {
     if (this.closed) {
       return Promise.reject(new Error('Event filter sandbox pool is closed'));
     }
+    let hasFreeSlot = false;
+    for (const slot of this.slots) {
+      if (!slot.busy) {
+        hasFreeSlot = true;
+        break;
+      }
+    }
+    const canSpawn = this.slots.size < this.maxWorkers;
+    if (!hasFreeSlot && !canSpawn && this.queue.length >= this.maxQueueSize) {
+      this.rejectedOverflow++;
+      return Promise.reject(new Error(`Event filter sandbox queue limit exceeded (${this.maxQueueSize})`));
+    }
     return new Promise<T>((resolve, reject) => {
       const id = this.nextId++;
       const job: PendingJob = {
@@ -222,6 +241,19 @@ class EventFilterSandboxPool {
       this.queue.push(job);
       this.drainQueue();
     });
+  }
+
+  stats() {
+    let busy = 0;
+    for (const slot of this.slots) if (slot.busy) busy++;
+    return {
+      workers: this.slots.size,
+      busy,
+      queued: this.queue.length,
+      maxWorkers: this.maxWorkers,
+      maxQueueSize: this.maxQueueSize,
+      rejectedOverflow: this.rejectedOverflow,
+    };
   }
 
   async close(): Promise<void> {
@@ -247,7 +279,7 @@ let sharedPool: EventFilterSandboxPool | null = null;
 
 function getSharedPool(): EventFilterSandboxPool {
   if (!sharedPool) {
-    sharedPool = new EventFilterSandboxPool(DEFAULT_POOL_SIZE);
+    sharedPool = new EventFilterSandboxPool(configuredPoolSize, configuredMaxQueueSize);
   }
   return sharedPool;
 }
@@ -258,6 +290,27 @@ export async function closeEventFilterSandbox(): Promise<void> {
   const pool = sharedPool;
   sharedPool = null;
   await pool.close();
+}
+
+/** Allows tests to configure EventFilterSandboxPool worker/queue bounds cleanly. */
+export async function configureEventFilterSandboxForTest(
+  overrides: { maxWorkers?: number; maxQueueSize?: number } | null,
+): Promise<void> {
+  await closeEventFilterSandbox();
+  configuredPoolSize = overrides?.maxWorkers !== undefined ? Math.max(1, Math.floor(overrides.maxWorkers)) : DEFAULT_POOL_SIZE;
+  configuredMaxQueueSize = overrides?.maxQueueSize !== undefined ? Math.max(1, Math.floor(overrides.maxQueueSize)) : DEFAULT_MAX_QUEUE_SIZE;
+}
+
+/** Diagnostic snapshot of the event-filter sandbox pool, for tests. */
+export function getEventFilterSandboxStatsForTest() {
+  return sharedPool?.stats() ?? {
+    workers: 0,
+    busy: 0,
+    queued: 0,
+    maxWorkers: configuredPoolSize,
+    maxQueueSize: configuredMaxQueueSize,
+    rejectedOverflow: 0,
+  };
 }
 
 function clampTimeout(ms?: number): number {

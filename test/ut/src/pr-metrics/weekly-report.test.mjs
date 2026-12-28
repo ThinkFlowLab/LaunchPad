@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  clearWeeklyReportTimezoneCacheForTest,
   DELIVERY_WEEKLY_REPORT_DEFAULTS,
+  getWeeklyReportTimezoneCacheSizeForTest,
+  isValidWeeklyReportTimezone,
   normalizeWeeklyReportSchedule,
   renderWeeklyReport,
+  setWeeklyReportTimezoneCacheLimitForTest,
   truncateWeeklyReport,
   weeklyReportAuditResource,
   weeklyReportOutboxKey,
@@ -181,4 +185,25 @@ test('weekly report outbox key, audit resource and protection carry only the pro
     period_key: '2026-12-21',
     config_revision: 3,
   });
+});
+
+test('weekly report timezone validation cache ignores invalid timezones and enforces bounded LRU capacity', t => {
+  clearWeeklyReportTimezoneCacheForTest();
+  setWeeklyReportTimezoneCacheLimitForTest(3);
+  t.after(() => {
+    setWeeklyReportTimezoneCacheLimitForTest(null);
+    clearWeeklyReportTimezoneCacheForTest();
+  });
+
+  // Invalid timezones never pollute or grow the cache.
+  for (let i = 0; i < 50; i++) {
+    assert.equal(isValidWeeklyReportTimezone(`Invalid/Zone_${i}`), false);
+  }
+  assert.equal(getWeeklyReportTimezoneCacheSizeForTest(), 0);
+
+  // Valid timezones are bounded by the configured LRU ceiling.
+  for (const tz of ['UTC', 'Asia/Shanghai', 'America/New_York', 'Europe/London', 'Asia/Tokyo']) {
+    assert.equal(isValidWeeklyReportTimezone(tz), true);
+  }
+  assert.equal(getWeeklyReportTimezoneCacheSizeForTest(), 3);
 });

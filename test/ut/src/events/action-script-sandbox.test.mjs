@@ -1,14 +1,21 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUTOMATION_SCRIPT_LIMITS,
+  closeActionScriptSandbox,
+  configureActionScriptSandboxForTest,
   describeAutomationScriptSdk,
   detectForbiddenScriptApis,
   dryRunAutomationScript,
+  getActionScriptSandboxStatsForTest,
   PLATFORM_EVENT_SCHEMA_REGISTRY,
   runAutomationScript,
   validateAutomationScript,
 } from '../../../../dist/events/index.js';
+
+after(async () => {
+  await closeActionScriptSandbox();
+});
 import {
   capGrantTierByCeiling,
   DISPATCH_TASK_TYPE_POLICIES,
@@ -393,4 +400,135 @@ test('describeAutomationScriptSdk single-source contract is complete and built-i
   assert.equal(mergedWrites[0].method, 'PUT');
   assert.equal(mergedWrites[0].path, '/pulls/18/merge');
   assert.equal(mergedWrites[0].body.sha, sha);
+});
+
+test('ActionScriptSandboxPool reuses bounded workers, enforces queue cap, recycles on idle/maxReuses, and terminates on timeout', async t => {
+  await configureActionScriptSandboxForTest({ maxWorkers: 1, maxQueueSize: 1, idleTtlMs: 120, maxReuses: 3 });
+  t.after(async () => {
+    await configureActionScriptSandboxForTest(null);
+  });
+
+  const noopHandlers = () => ({
+    githubRead: async () => ({ ok: true, status: 200, data: {} }),
+    githubWrite: async () => ({ ok: true, status: 200, data: {} }),
+    workflowDispatch: async () => ({ ok: true, status: 200, data: {} }),
+    boardWrite: async () => ({ ok: true, status: 200, data: {} }),
+  });
+
+  // 1. Sequential calls reuse the same worker up to maxReuses.
+  const r1 = await runAutomationScript({
+    script: 'async function run() { return { outcome: "skip", reason: "run-1" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: noopHandlers(),
+  });
+  const r2 = await runAutomationScript({
+    script: 'async function run() { return { outcome: "skip", reason: "run-2" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: noopHandlers(),
+  });
+  assert.equal(r1.ok, true, `${r1.error_code}: ${r1.reason}`);
+  assert.equal(r2.ok, true, `${r2.error_code}: ${r2.reason}`);
+  let stats = getActionScriptSandboxStatsForTest();
+  assert.equal(stats.spawnedTotal, 1, 'sequential executions reuse a pooled QuickJS worker');
+  assert.equal(stats.workers, 1);
+
+  // 2. Third execution hits maxReuses=3 and explicitly terminates the worker upon release.
+  const r3 = await runAutomationScript({
+    script: 'async function run() { return { outcome: "skip", reason: "run-3" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: noopHandlers(),
+  });
+  assert.equal(r3.ok, true, `${r3.error_code}: ${r3.reason}`);
+  stats = getActionScriptSandboxStatsForTest();
+  assert.equal(stats.workers, 0, 'worker terminated after hitting maxReuses');
+  assert.equal(stats.terminatedTotal, 1);
+
+  // 3. Concurrency + queue cap: 1 running + 1 queued + 2 overflow rejected cleanly.
+  let releaseFirst;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  const slowRun = runAutomationScript({
+    script: 'async function run(e, ctx) { await ctx.github.read("GET", "/slow"); return { outcome: "skip", reason: "slow" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: {
+      ...noopHandlers(),
+      githubRead: async () => {
+        await gate;
+        return { ok: true, status: 200, data: {} };
+      },
+    },
+  });
+  // Allow slowRun to acquire the single worker slot.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const queuedRun = runAutomationScript({
+    script: 'async function run() { return { outcome: "skip", reason: "queued" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: noopHandlers(),
+  });
+  const overflowRun = await runAutomationScript({
+    script: 'async function run() { return { outcome: "skip", reason: "overflow" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: noopHandlers(),
+  });
+  assert.equal(overflowRun.ok, false);
+  assert.equal(overflowRun.error_code, 'sandbox_error');
+  assert.match(overflowRun.reason, /queue limit exceeded/i);
+  releaseFirst();
+  assert.equal((await slowRun).ok, true);
+  assert.equal((await queuedRun).ok, true);
+
+  // 4. Idle TTL automatically terminates the idle worker.
+  await new Promise(resolve => setTimeout(resolve, 260));
+  stats = getActionScriptSandboxStatsForTest();
+  assert.equal(stats.workers, 0, 'idle worker must be terminated after idleTtlMs');
+  assert.ok(stats.terminatedTotal >= 2);
+
+  // 5. CPU timeout and wall timeout explicitly terminate the unhealthy worker and allow subsequent runs to recover cleanly.
+  const beforeCpuTimeout = getActionScriptSandboxStatsForTest().terminatedTotal;
+  const cpuTimedOut = await runAutomationScript({
+    script: 'async function run() { while (true) {} }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: noopHandlers(),
+    limits: { max_cpu_ms: 40, max_wall_ms: 250 },
+  });
+  assert.equal(cpuTimedOut.ok, false);
+  assert.equal(cpuTimedOut.error_code, 'timeout', `expected CPU timeout, got ${cpuTimedOut.error_code}: ${cpuTimedOut.reason}`);
+  stats = getActionScriptSandboxStatsForTest();
+  assert.equal(stats.workers, 0, 'CPU-timed-out worker must be terminated instead of returned to pool');
+  assert.equal(stats.terminatedTotal, beforeCpuTimeout + 1);
+
+  const beforeWallTimeout = stats.terminatedTotal;
+  const wallTimedOut = await runAutomationScript({
+    script: 'async function run(e, ctx) { await ctx.github.read("GET", "/hang"); return { outcome: "skip", reason: "never" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: {
+      ...noopHandlers(),
+      githubRead: async () => {
+        await new Promise(resolve => setTimeout(resolve, 400));
+        return { ok: true, status: 200, data: {} };
+      },
+    },
+    limits: { max_cpu_ms: 100, max_wall_ms: 100 },
+  });
+  assert.equal(wallTimedOut.ok, false);
+  assert.equal(wallTimedOut.error_code, 'wall_timeout', `expected wall_timeout, got ${wallTimedOut.error_code}: ${wallTimedOut.reason}`);
+  stats = getActionScriptSandboxStatsForTest();
+  assert.equal(stats.workers, 0, 'wall-timed-out worker must be terminated instead of returned to pool');
+  assert.equal(stats.terminatedTotal, beforeWallTimeout + 1);
+
+  const recovered = await runAutomationScript({
+    script: 'async function run() { return { outcome: "skip", reason: "recovered" }; }',
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: noopHandlers(),
+  });
+  assert.equal(recovered.ok, true, `${recovered.error_code}: ${recovered.reason}`);
+  assert.equal(recovered.reason, 'recovered');
 });

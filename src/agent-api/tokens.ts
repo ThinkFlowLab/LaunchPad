@@ -106,16 +106,30 @@ export interface AuthenticatedAgentToken {
 // (authenticateAgentToken listens before it reads a token).
 const revokedChannel = 'agent_token_revoked';
 export const AGENT_TOKEN_UPDATED_CHANNEL = 'agent_token_updated';
-const revokedTokens = new WeakMap<Store, Set<string>>();
+const DEFAULT_MAX_TRACKED_TOKENS = 4096;
+const DEFAULT_MAX_REVOKED_TOKENS = 4096;
+const DEFAULT_UNKNOWN_REVOKED_RETENTION_MS = 10 * 60_000;
+
+let maxTrackedTokens = DEFAULT_MAX_TRACKED_TOKENS;
+let maxRevokedTokens = DEFAULT_MAX_REVOKED_TOKENS;
+let unknownRevokedRetentionMs = DEFAULT_UNKNOWN_REVOKED_RETENTION_MS;
+
+const revokedTokens = new WeakMap<Store, Map<string, number>>();
 const authenticatedTokens = new WeakMap<Store, Set<string>>();
 const tokenVersions = new WeakMap<Store, Map<string, number>>();
 const tokenFingerprints = new WeakMap<Store, Map<string, string>>();
+const tokenExpiries = new WeakMap<Store, Map<string, number>>();
 const listening = new WeakMap<Store, Promise<void>>();
 
 function idsOf(sets: WeakMap<Store, Set<string>>, store: Store): Set<string> {
   let ids = sets.get(store);
   if (!ids) sets.set(store, ids = new Set());
   return ids;
+}
+function revokedMapOf(store: Store): Map<string, number> {
+  let map = revokedTokens.get(store);
+  if (!map) revokedTokens.set(store, map = new Map());
+  return map;
 }
 function versionsOf(store: Store): Map<string, number> {
   let versions = tokenVersions.get(store);
@@ -127,15 +141,117 @@ function fingerprintsOf(store: Store): Map<string, string> {
   if (!map) tokenFingerprints.set(store, map = new Map());
   return map;
 }
+function expiriesOf(store: Store): Map<string, number> {
+  let map = tokenExpiries.get(store);
+  if (!map) tokenExpiries.set(store, map = new Map());
+  return map;
+}
 function tokenFingerprint(scopes: readonly AgentApiScope[], projectIds: readonly string[] | null, expiresAtMs: number): string {
   return `${scopes.join(',')}|${projectIds ? projectIds.join(',') : '*'}|${expiresAtMs}`;
 }
-function bumpTokenVersion(store: Store, id: string): void {
+function pruneAgentTokenCaches(store: Store, now = Date.now()): void {
+  const revoked = revokedMapOf(store);
+  for (const [id, retainUntil] of revoked) {
+    if (now >= retainUntil) revoked.delete(id);
+  }
+  const expiries = expiriesOf(store);
+  const authenticated = idsOf(authenticatedTokens, store);
+  const fingerprints = fingerprintsOf(store);
   const versions = versionsOf(store);
-  versions.set(id, (versions.get(id) ?? 0) + 1);
+  for (const [id, expiresAt] of expiries) {
+    if (now >= expiresAt) {
+      expiries.delete(id);
+      authenticated.delete(id);
+      fingerprints.delete(id);
+      versions.delete(id);
+    }
+  }
+  while (revoked.size > maxRevokedTokens) {
+    const oldest = revoked.keys().next().value;
+    if (oldest === undefined) break;
+    revoked.delete(oldest);
+    // Fail-closed: if any in-flight actor somehow survived past revocation eviction, clearing its fingerprint forces 409.
+    fingerprints.delete(oldest);
+    authenticated.delete(oldest);
+    versions.delete(oldest);
+    expiries.delete(oldest);
+  }
+  while (fingerprints.size > maxTrackedTokens) {
+    const oldest = fingerprints.keys().next().value;
+    if (oldest === undefined) break;
+    fingerprints.delete(oldest);
+    authenticated.delete(oldest);
+    versions.delete(oldest);
+    expiries.delete(oldest);
+  }
+  while (versions.size > maxTrackedTokens) {
+    const oldest = versions.keys().next().value;
+    if (oldest === undefined) break;
+    versions.delete(oldest);
+    fingerprints.delete(oldest);
+    authenticated.delete(oldest);
+    expiries.delete(oldest);
+  }
+  while (authenticated.size > maxTrackedTokens) {
+    const oldest = authenticated.values().next().value;
+    if (oldest === undefined) break;
+    authenticated.delete(oldest);
+    fingerprints.delete(oldest);
+    versions.delete(oldest);
+    expiries.delete(oldest);
+  }
 }
-/** Ids of the tokens revoked since this process began listening; a token id is never reused. */
-const revokedIds = (store: Store) => idsOf(revokedTokens, store);
+function recordRevokedToken(store: Store, id: string, explicitExpiresAtMs?: number, now = Date.now()): void {
+  const expiries = expiriesOf(store);
+  const knownExpiry = explicitExpiresAtMs ?? expiries.get(id);
+  const retainUntil = knownExpiry !== undefined ? Math.max(now + 1000, knownExpiry) : now + unknownRevokedRetentionMs;
+  const revoked = revokedMapOf(store);
+  revoked.delete(id);
+  revoked.set(id, retainUntil);
+  idsOf(authenticatedTokens, store).delete(id);
+  fingerprintsOf(store).delete(id);
+  versionsOf(store).delete(id);
+  expiries.delete(id);
+  pruneAgentTokenCaches(store, now);
+}
+function isTokenRevoked(store: Store, id: string, now = Date.now()): boolean {
+  const revoked = revokedMapOf(store);
+  const retainUntil = revoked.get(id);
+  if (retainUntil === undefined) return false;
+  if (now >= retainUntil) {
+    revoked.delete(id);
+    return false;
+  }
+  return true;
+}
+function bumpTokenVersion(store: Store, id: string, now = Date.now()): void {
+  const versions = versionsOf(store);
+  const next = (versions.get(id) ?? 0) + 1;
+  versions.delete(id);
+  versions.set(id, next);
+  pruneAgentTokenCaches(store, now);
+}
+
+/** Allows tests to configure bounded in-memory agent token cache limits and revocation retention windows. */
+export function setAgentTokenCacheLimitsForTest(
+  overrides: { maxTrackedTokens?: number; maxRevokedTokens?: number; unknownRevokedRetentionMs?: number } | null,
+): void {
+  maxTrackedTokens = overrides?.maxTrackedTokens !== undefined ? Math.max(1, Math.floor(overrides.maxTrackedTokens)) : DEFAULT_MAX_TRACKED_TOKENS;
+  maxRevokedTokens = overrides?.maxRevokedTokens !== undefined ? Math.max(1, Math.floor(overrides.maxRevokedTokens)) : DEFAULT_MAX_REVOKED_TOKENS;
+  unknownRevokedRetentionMs = overrides?.unknownRevokedRetentionMs !== undefined ? Math.max(10, Math.floor(overrides.unknownRevokedRetentionMs)) : DEFAULT_UNKNOWN_REVOKED_RETENTION_MS;
+}
+
+/** Diagnostic snapshot of per-store in-memory agent token tracking maps, for tests. */
+export function getAgentTokenCacheStatsForTest(store: Store, now = Date.now()) {
+  pruneAgentTokenCaches(store, now);
+  return {
+    revoked: revokedMapOf(store).size,
+    authenticated: idsOf(authenticatedTokens, store).size,
+    versions: versionsOf(store).size,
+    fingerprints: fingerprintsOf(store).size,
+    expiries: expiriesOf(store).size,
+  };
+}
 
 /**
  * Listens for revocations and live scope/project/expiry updates once per store; a failed attempt is retried by the
@@ -146,7 +262,7 @@ async function followRevocations(store: Store): Promise<void> {
   let ready = listening.get(store);
   if (!ready) {
     ready = Promise.all([
-      store.notifications.listen(revokedChannel, id => { revokedIds(store).add(id); }, () => {
+      store.notifications.listen(revokedChannel, id => { recordRevokedToken(store, id); }, () => {
         recheckAuthenticated(store).catch(error => console.error('[agent-api] rechecking authenticated tokens failed:', error));
       }),
       store.notifications.listen(AGENT_TOKEN_UPDATED_CHANNEL, id => { bumpTokenVersion(store, id); }),
@@ -157,9 +273,12 @@ async function followRevocations(store: Store): Promise<void> {
 }
 
 async function recheckAuthenticated(store: Store): Promise<void> {
-  const authenticated = idsOf(authenticatedTokens, store), revoked = revokedIds(store);
+  const now = Date.now();
+  pruneAgentTokenCaches(store, now);
+  const authenticated = idsOf(authenticatedTokens, store);
   const fingerprints = fingerprintsOf(store);
-  const ids = [...authenticated].filter(id => !revoked.has(id));
+  const expiries = expiriesOf(store);
+  const ids = [...authenticated].filter(id => !isTokenRevoked(store, id, now));
   if (!ids.length) return;
   const rows = await store.pg.sql`
     SELECT id, principal_id, user_id, name, token_prefix, scopes, project_ids, expires_at, last_used_at, revoked_at, created_at
@@ -169,18 +288,20 @@ async function recheckAuthenticated(store: Store): Promise<void> {
   for (const id of ids) {
     const rec = present.get(id);
     if (!rec) {
-      revoked.add(id);
-      authenticated.delete(id);
-      fingerprints.delete(id);
+      recordRevokedToken(store, id, undefined, now);
       continue;
     }
-    const nextFp = tokenFingerprint(rec.scopes, rec.project_ids, Date.parse(rec.expires_at));
+    const expiresAtMs = Date.parse(rec.expires_at);
+    const nextFp = tokenFingerprint(rec.scopes, rec.project_ids, expiresAtMs);
     const prevFp = fingerprints.get(id);
     if (prevFp !== undefined && prevFp !== nextFp) {
-      bumpTokenVersion(store, id);
+      bumpTokenVersion(store, id, now);
     }
+    fingerprints.delete(id);
     fingerprints.set(id, nextFp);
+    expiries.set(id, expiresAtMs);
   }
+  pruneAgentTokenCaches(store, now);
 }
 
 function parseScopes(raw: unknown): AgentApiScope[] {
@@ -475,7 +596,8 @@ export async function revokeAgentToken(
     if (!deleted) return fail(404, 'agent_token_not_found');
     store.audit(user.id, 'agent_token.revoked', tokenId);
     // This process stops the token's requests as soon as the deletion commits; others hear it on revokedChannel.
-    await store.pg.afterCommit(() => revokedIds(store).add(tokenId));
+    const deletedExpiresAt = Number(deleted.expires_at);
+    await store.pg.afterCommit(() => recordRevokedToken(store, tokenId, Number.isFinite(deletedExpiresAt) ? deletedExpiresAt : undefined));
     return deleted;
   });
   const record: AgentTokenRecord = {
@@ -519,19 +641,27 @@ export function buildLiveAgentTokenActor(
   const baseActor = resolvePrincipalActor(store, record.principal_id, null, undefined, 'api');
   const narrowed = narrowActor(baseActor, [...allowedCapabilities]);
   const expiresAt = Date.parse(record.expires_at);
-  const revoked = revokedIds(store);
+  const now = clock();
+  pruneAgentTokenCaches(store, now);
   const versions = versionsOf(store);
   const fingerprints = fingerprintsOf(store);
+  const expiries = expiriesOf(store);
   const actorFp = tokenFingerprint(record.scopes, record.project_ids, expiresAt);
   const prevFp = fingerprints.get(record.id);
   if (prevFp !== undefined && prevFp !== actorFp) {
-    bumpTokenVersion(store, record.id);
+    bumpTokenVersion(store, record.id, now);
   }
+  fingerprints.delete(record.id);
   fingerprints.set(record.id, actorFp);
+  expiries.set(record.id, expiresAt);
   const version = versions.get(record.id) ?? 0;
-  idsOf(authenticatedTokens, store).add(record.id);
+  const authenticated = idsOf(authenticatedTokens, store);
+  authenticated.delete(record.id);
+  authenticated.add(record.id);
+  pruneAgentTokenCaches(store, now);
   return restrictActor(narrowed, () => {
-    if (revoked.has(record.id) || clock() >= expiresAt) fail(401, 'invalid_agent_token');
+    const currentNow = clock();
+    if (isTokenRevoked(store, record.id, currentNow) || currentNow >= expiresAt) fail(401, 'invalid_agent_token');
     if ((versions.get(record.id) ?? 0) !== version || fingerprints.get(record.id) !== actorFp) {
       fail(409, 'authorization_changed');
     }

@@ -34,11 +34,19 @@ import { credentialTables, credentialView } from '../core/credential-view.js';
 /** A row as a query returns it. */
 export type Row = Record<string, any>;
 interface AuditRow { id: string; user_id: string; repository_id: string | null; action: string; resource_id: string; created_at: Date }
+const DEFAULT_MAX_CONCURRENT_AUDIT_WRITES = 4;
+const DEFAULT_MAX_PENDING_AUDIT_ROWS = 4096;
+const DEFAULT_AUDIT_WRITE_BATCH_SIZE = 100;
+
 export interface StoreOptions {
   /** The PostgreSQL database of the control plane; the store does not own the pool and leaves closing it to whoever opened it. */
   database: Database;
   now?: () => number;
   wallClock?: () => number;
+  /** Optional bounds for out-of-transaction background audit batching/backpressure (mainly for tests). */
+  auditMaxConcurrentWrites?: number;
+  auditMaxPendingRows?: number;
+  auditWriteBatchSize?: number;
 }
 export class Store {
   readonly pg: Database;
@@ -80,6 +88,12 @@ export class Store {
   private stopConfigurationListener?: () => Promise<void>;
   private drained: Promise<void> | undefined;
   private readonly auditWrites = new Set<Promise<void>>();
+  private readonly pendingAuditRows: AuditRow[] = [];
+  private readonly auditMaxConcurrentWrites: number;
+  private readonly auditMaxPendingRows: number;
+  private readonly auditWriteBatchSize: number;
+  private droppedAuditRows = 0;
+  private lastAuditOverflowLogAt = 0;
   /** Audit rows recorded outside a transaction before `ready` finished; null once it did. */
   private earlyAudit: AuditRow[] | null = [];
   /** Opens the store and waits until what it reads from PostgreSQL is loaded. */
@@ -92,6 +106,9 @@ export class Store {
   constructor(path: string, key: Buffer, private readonly options: StoreOptions) {
     this.path = path;
     this.pg = options.database;
+    this.auditMaxConcurrentWrites = Math.max(1, Math.floor(options.auditMaxConcurrentWrites ?? DEFAULT_MAX_CONCURRENT_AUDIT_WRITES));
+    this.auditMaxPendingRows = Math.max(1, Math.floor(options.auditMaxPendingRows ?? DEFAULT_MAX_PENDING_AUDIT_ROWS));
+    this.auditWriteBatchSize = Math.max(1, Math.floor(options.auditWriteBatchSize ?? DEFAULT_AUDIT_WRITE_BATCH_SIZE));
     this.notifications = new Notifications(this.pg);
     this.settings = new PlatformSettings(this.pg, this.notifications);
     this.directory = new IdentityDirectory(this.pg, this.notifications);
@@ -243,17 +260,53 @@ export class Store {
   }
   /** Resolves once the audit rows this process wrote outside a transaction are written (or failed and were logged). */
   async auditWritten(): Promise<void> {
-    while (this.auditWrites.size) await Promise.all([...this.auditWrites]);
+    while (this.pendingAuditRows.length || this.auditWrites.size) {
+      this.pumpAuditWrites();
+      if (this.auditWrites.size) await Promise.all([...this.auditWrites]);
+    }
+  }
+  /** Diagnostic snapshot of out-of-transaction background audit queue and backpressure counters. */
+  getAuditQueueStats(): { activeWrites: number; pendingRows: number; droppedRows: number; maxConcurrentWrites: number; maxPendingRows: number } {
+    return {
+      activeWrites: this.auditWrites.size,
+      pendingRows: this.pendingAuditRows.length,
+      droppedRows: this.droppedAuditRows,
+      maxConcurrentWrites: this.auditMaxConcurrentWrites,
+      maxPendingRows: this.auditMaxPendingRows,
+    };
   }
   private readonly writeAudit = async (rows: AuditRow[]): Promise<void> => {
     const sql = this.pg.sql;
     await sql`INSERT INTO audit ${sql(rows)}`;
   };
   private auditInBackground(rows: AuditRow[]): void {
-    const write: Promise<void> = this.pg.outside(() => this.writeAudit(rows))
-      .catch(error => console.error('[audit] rows not written:', rows.map(row => `${row.action} ${row.resource_id}`).join(', '), error))
-      .finally(() => this.auditWrites.delete(write));
-    this.auditWrites.add(write);
+    if (!rows.length) return;
+    for (const row of rows) {
+      this.pendingAuditRows.push(row);
+    }
+    const overflow = this.pendingAuditRows.length - this.auditMaxPendingRows;
+    if (overflow > 0) {
+      this.pendingAuditRows.splice(0, overflow);
+      this.droppedAuditRows += overflow;
+      const now = Date.now();
+      if (now - this.lastAuditOverflowLogAt >= 10_000) {
+        this.lastAuditOverflowLogAt = now;
+        console.error(`[audit] background audit queue exceeded ${this.auditMaxPendingRows} rows; dropped ${overflow} oldest row(s) (total dropped: ${this.droppedAuditRows})`);
+      }
+    }
+    this.pumpAuditWrites();
+  }
+  private pumpAuditWrites(): void {
+    while (this.auditWrites.size < this.auditMaxConcurrentWrites && this.pendingAuditRows.length > 0) {
+      const batch = this.pendingAuditRows.splice(0, this.auditWriteBatchSize);
+      const write: Promise<void> = this.pg.outside(() => this.writeAudit(batch))
+        .catch(error => console.error('[audit] rows not written:', batch.map(row => `${row.action} ${row.resource_id}`).join(', '), error))
+        .finally(() => {
+          this.auditWrites.delete(write);
+          if (this.pendingAuditRows.length > 0) this.pumpAuditWrites();
+        });
+      this.auditWrites.add(write);
+    }
   }
   close(): void {
     void (this.drained ??= this.shutdown()).catch(error => console.error('[store] shutdown failed:', error));
