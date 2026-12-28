@@ -1,4 +1,5 @@
 import type { Row, Store } from '../storage/database.js';
+import { developmentTaskEndpoint } from './endpoints.js';
 
 export interface ReviewTaskClassificationInput {
   kind?: unknown;
@@ -31,6 +32,19 @@ function parseInputObject(raw: unknown): Record<string, any> | null {
   }
 }
 
+/** Development signals rule out both reserved review slots and flat routing for a task.request. */
+export function hasDevelopmentSignal({ writes, contractEndpoint, intent, taskType }: {
+  writes: readonly string[];
+  contractEndpoint: string;
+  intent: string;
+  taskType: string;
+}): boolean {
+  return writes.includes('pull_request')
+    || contractEndpoint === developmentTaskEndpoint
+    || intent === 'development'
+    || taskType === 'develop';
+}
+
 /**
  * Single authoritative classification of whether a task belongs to the review bucket:
  * - Legacy `review.*` tasks (`review.pr`, `review.issue`) always classify as review.
@@ -60,15 +74,7 @@ export function isReviewTaskRow(meta: ReviewTaskClassificationInput): boolean {
       : '';
   const suggestedRole = typeof parsedInput?.suggested_role === 'string' ? parsedInput.suggested_role : '';
 
-  // Development / PR-writing tasks must never consume reserved review slots.
-  if (
-    writes.includes('pull_request')
-    || contractEndpoint === 'reviewable_pull_request'
-    || intent === 'development'
-    || taskType === 'develop'
-  ) {
-    return false;
-  }
+  if (hasDevelopmentSignal({ writes, contractEndpoint, intent, taskType })) return false;
 
   return (
     writes.includes('review')

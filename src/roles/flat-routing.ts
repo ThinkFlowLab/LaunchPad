@@ -1,3 +1,4 @@
+import { hasDevelopmentSignal } from '../tasks/classification.js';
 import type { RoleConfiguration } from './definition.js';
 
 export type FlatRoutingCategory =
@@ -77,17 +78,11 @@ export function resolveFlatSingleRoleRoute(params: {
     return { flat: false, reason: 'integration_task' };
   }
 
-  const hasPullRequestWrite = effectiveWrites.includes('pull_request');
   const contractEndpoint = typeof contract?.endpoint === 'string' ? contract.endpoint : '';
   const intent = typeof input?.intent === 'string' ? input.intent : '';
   const taskType = typeof input?.task_type === 'string' ? input.task_type : '';
 
-  if (
-    hasPullRequestWrite
-    || contractEndpoint === 'reviewable_pull_request'
-    || intent === 'development'
-    || taskType === 'develop'
-  ) {
+  if (hasDevelopmentSignal({ writes: effectiveWrites, contractEndpoint, intent, taskType })) {
     return { flat: false, reason: 'development_requires_team_coordination' };
   }
 

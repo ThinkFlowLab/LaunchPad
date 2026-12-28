@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveFlatSingleRoleRoute } from '../../../../dist/roles/flat-routing.js';
+import { isReviewTaskRow } from '../../../../dist/tasks/classification.js';
 
 const baseConfig = {
   revision: 1,
@@ -118,6 +119,31 @@ test('resolveFlatSingleRoleRoute routes single-step attribution/diagnostics/test
   });
   assert.equal(triageTask.flat, true);
   assert.equal(triageTask.role, 'dev');
+});
+
+test('development signals override review eligibility for both reservation and routing', () => {
+  const task = { kind: 'task.request' };
+  for (const { writes = ['review'], endpoint = 'review', fields } of [
+    { writes: ['review', 'pull_request'] },
+    { endpoint: 'reviewable_pull_request' },
+    { fields: { intent: 'development' } },
+    { fields: { task_type: 'develop' } },
+  ]) {
+    const input = { delivery: 'review', ...fields };
+    const row = { ...task, input: JSON.stringify(input), writes: JSON.stringify(writes), contractEndpoint: endpoint };
+    assert.equal(isReviewTaskRow(row), false);
+    assert.deepEqual(resolveFlatSingleRoleRoute({
+      task, input, contract: { endpoint }, config: baseConfig, effectiveWrites: writes,
+    }), { flat: false, reason: 'development_requires_team_coordination' });
+  }
+});
+
+test('a reviewer suggestion alone qualifies for a review slot without enabling flat routing', () => {
+  const task = { kind: 'task.request' };
+  const input = { suggested_role: 'reviewer' };
+  assert.equal(isReviewTaskRow({ ...task, input }), true);
+  assert.deepEqual(resolveFlatSingleRoleRoute({ task, input, config: baseConfig, effectiveWrites: [] }),
+    { flat: false, reason: 'default_team_coordination' });
 });
 
 test('resolveFlatSingleRoleRoute NEVER flat-routes complex code development, child tasks, integration, or explicit team mode', () => {
