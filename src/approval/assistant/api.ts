@@ -78,11 +78,20 @@ export async function approvalProposalApi(
   if (proposalId && action === '/apply' && method === 'POST') {
     requireProjectConfigWrite(user, id);
     fields(input, []);
-    const proposal = await applyProposal(store, { repositoryId: id, id: proposalId, actorId });
-    audit('repository.approval_policy.proposal.applied', `${id}#${proposal.proposal_number}->${proposal.applied_revision}`);
-    // The revision an application appends is a saved revision like any other.
-    audit('repository.approval_policy.updated', `${id}#${proposal.applied_revision}`);
-    return presentation(proposal);
+    try {
+      const proposal = await applyProposal(store, { repositoryId: id, id: proposalId, actorId });
+      audit('repository.approval_policy.proposal.applied', `${id}#${proposal.proposal_number}->${proposal.applied_revision}`);
+      // The revision an application appends is a saved revision like any other.
+      audit('repository.approval_policy.updated', `${id}#${proposal.applied_revision}`);
+      return presentation(proposal);
+    } catch (error) {
+      // A proposal this attempt failed, or found out of time, is recorded against the administrator who tried.
+      const detail = error instanceof HttpError ? (error.detail ?? undefined) as { proposal_number?: number; refusal?: string } | undefined : undefined;
+      if (detail?.proposal_number !== undefined) {
+        audit(`repository.approval_policy.proposal.${detail.refusal === 'expired' ? 'expired' : 'failed'}`, `${id}#${detail.proposal_number}`);
+      }
+      throw error;
+    }
   }
 
   if (proposalId && action === '/reject' && method === 'POST') {

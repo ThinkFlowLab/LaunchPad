@@ -261,18 +261,18 @@ export async function generateProposal(input: ProposalGeneration): Promise<Polic
   const now = input.now ?? (() => Date.now());
   const instruction = instructionText(input.instruction);
   let draft: GateClassifierCall;
-  let classifier: GateClassifierCall;
+  let classify: ReplayClassify;
   try {
     draft = input.draft ?? await createPolicyDrafter(input.store, input.repositoryId);
-    classifier = await createProjectClassifier(input.store, input.repositoryId);
+    // The gate's own messages for one classification, under the policy being replayed.
+    const classifier = input.classify ? undefined : await createProjectClassifier(input.store, input.repositoryId);
+    classify = input.classify ?? ((policy, change) => classifier!(buildClassifierMessages(policy, change)));
   } catch (error) {
     if (error instanceof GateClassifierUnavailable) {
       return fail(422, 'approval_policy_proposal_failed', undefined, { failure_category: 'draft_unavailable', errors: ['the project has no model configured'] });
     }
     throw error;
   }
-  // The gate's own messages for one classification, under the policy being replayed.
-  const classify: ReplayClassify = input.classify ?? ((policy, change) => classifier(buildClassifierMessages(policy, change)));
   const base = await readApprovalPolicy(input.store, input.repositoryId);
   const opened = await openDraft(input.store, {
     repositoryId: input.repositoryId,
@@ -311,7 +311,7 @@ export async function generateProposal(input: ProposalGeneration): Promise<Polic
   });
 }
 
-type ApplyOutcome = { proposal: PolicyChangeProposal } | { refusal: string; state?: string };
+type ApplyOutcome = { proposal: PolicyChangeProposal } | { refusal: string; state?: string; proposal_number?: number };
 
 /**
  * Applies a pending proposal for `actorId`: the candidate risk types in place of the base revision's, saved through the
@@ -332,13 +332,13 @@ export async function applyProposal(store: Store, input: {
       await sql`UPDATE approval_policy_change_proposals
         SET state='failed', failure_category=${category}, decided_at=now(), updated_at=now()
         WHERE repository_id=${input.repositoryId} AND id=${input.id}`;
-      return { refusal: category };
+      return { refusal: category, proposal_number: proposal.proposal_number };
     };
     if (proposal.state === 'pending' && proposal.expires_at <= new Date(now()).toISOString()) {
       await sql`UPDATE approval_policy_change_proposals
         SET state='expired', decided_at=now(), updated_at=now()
         WHERE repository_id=${input.repositoryId} AND id=${input.id}`;
-      return { refusal: 'expired' };
+      return { refusal: 'expired', proposal_number: proposal.proposal_number };
     }
     if (proposal.state !== 'pending') return { refusal: 'not_pending', state: proposal.state };
     const [head] = (await sql`SELECT active_revision FROM approval_policy_heads WHERE repository_id=${input.repositoryId}`) as ProposalRow[];
@@ -363,7 +363,11 @@ export async function applyProposal(store: Store, input: {
     }
   });
   if ('proposal' in outcome) return outcome.proposal;
-  const detail = { refusal: outcome.refusal, proposal_id: input.id, ...(outcome.state ? { state: outcome.state } : {}) } as unknown as Json;
+  const detail = {
+    refusal: outcome.refusal, proposal_id: input.id,
+    ...(outcome.state ? { state: outcome.state } : {}),
+    ...(outcome.proposal_number !== undefined ? { proposal_number: outcome.proposal_number } : {}),
+  } as unknown as Json;
   if (outcome.refusal === 'not_pending') return fail(409, 'approval_policy_proposal_not_pending', undefined, detail);
   if (outcome.refusal === 'expired') return fail(409, 'approval_policy_proposal_expired', undefined, detail);
   return fail(409, `approval_policy_proposal_${outcome.refusal}`, undefined, detail);
