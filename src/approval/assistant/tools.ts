@@ -22,7 +22,7 @@ export interface ProposalToolDeps {
 }
 
 /** The message that applies proposal number N: the phrase, and nothing else around it but spaces or a final mark. */
-const APPLY_MESSAGE = /^\s*(?:应用提案|apply\s+proposal)\s*#?\s*(\d+)\s*[.!。！]?$/i;
+const APPLY_MESSAGE = /^\s*(?:应用提案|apply\s+proposal)\s*#?\s*(\d+)\s*[.!。！]?\s*$/i;
 /** What the administrator is told to reply to apply a proposal. */
 export const applyMessage = (proposalNumber: number): string => `应用提案 #${proposalNumber}`;
 
@@ -67,9 +67,9 @@ function toolArguments(raw: unknown): ProposalToolArguments {
   if (operation === 'draft') {
     if (typeof instruction !== 'string' || !instruction.trim() || instruction.length > 2000 || proposalId !== undefined) return invalid();
   } else if (instruction !== undefined) return invalid();
-  if (operation === 'list') {
-    if (proposalId !== undefined) return invalid();
-  } else if (typeof proposalId !== 'string' || !/^[a-f0-9]{48}$/.test(proposalId)) return invalid();
+  if (operation === 'apply' || operation === 'reject') {
+    if (typeof proposalId !== 'string' || !/^[a-f0-9]{48}$/.test(proposalId)) return invalid();
+  } else if (proposalId !== undefined) return invalid();
   return { operation: operation as ProposalOperation, project_id: projectId.trim(), instruction, proposal_id: proposalId };
 }
 
