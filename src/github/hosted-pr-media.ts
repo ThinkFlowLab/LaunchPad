@@ -22,10 +22,23 @@ export function hostedMediaOrigin(store: Store): string | undefined {
 }
 
 /** Store a hash of the bearer token and reuse the immutable byte snapshot. No HTTP input can select its path. */
-export async function registerHostedMedia(store: Store, repositoryId: string, blobHash: string, format: string, bytes: number): Promise<string> {
+export async function registerHostedMedia(
+  store: Store,
+  repositoryId: string,
+  blobHash: string,
+  format: string,
+  bytes: number,
+  uploader?: { userId: string; tokenId: string; uploadedAt?: Date },
+): Promise<string> {
   const token = randomBytes(32).toString('hex');
-  await store.pg.sql`INSERT INTO hosted_pr_media (token_hash, repository_id, blob_hash, format, bytes)
-    VALUES (${digest(token)}, ${repositoryId}, ${blobHash}, ${format}, ${bytes})`;
+  if (uploader) {
+    await store.pg.sql`INSERT INTO hosted_pr_media
+      (token_hash, repository_id, blob_hash, format, bytes, uploader_user_id, uploader_token_id, uploaded_at)
+      VALUES (${digest(token)}, ${repositoryId}, ${blobHash}, ${format}, ${bytes}, ${uploader.userId}, ${uploader.tokenId}, ${uploader.uploadedAt ?? new Date()})`;
+  } else {
+    await store.pg.sql`INSERT INTO hosted_pr_media (token_hash, repository_id, blob_hash, format, bytes)
+      VALUES (${digest(token)}, ${repositoryId}, ${blobHash}, ${format}, ${bytes})`;
+  }
   return token;
 }
 

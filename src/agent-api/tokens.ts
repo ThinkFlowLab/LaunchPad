@@ -45,7 +45,7 @@ export const AGENT_API_SCOPE_CATALOG: readonly AgentApiScopeInfo[] = [
   {
     id: 'tasks',
     capabilities: ['tasks.write', 'tasks.manage_own'],
-    summary: 'Create and control tasks (pause, cancel, retry, priority, instructions, contract) and manage overview goals, findings, and caretaking evaluations.',
+    summary: 'Create and control tasks (pause, cancel, retry, priority, instructions, contract), manage overview goals, findings, and caretaking evaluations, and upload personal hosted images (media_upload) as the project user.',
   },
   {
     id: 'knowledge',

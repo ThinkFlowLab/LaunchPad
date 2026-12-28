@@ -12,7 +12,7 @@ All tools below are available through:
 | Scope | Granted Capabilities | Intended Use |
 | --- | --- | --- |
 | `read` | `tasks.read`, `knowledge.read`, `audit.read` | Read projects, config, tasks/logs, knowledge, skills, overview/goals, computer status, schedules, usage, audit. **Personal events self-service exception**: also permits managing your own personal Agent event subscriptions (`events_subscription_save`/`delete`, marked `read_only: false`), 48h inbox consumption/ACK (`events_ack`, marked `read_only: false`), and WebSocket/SSE push strictly within your readable projects (never mutates project config or GitHub). |
-| `tasks` | `tasks.write`, `tasks.manage_own` | Create/control governed tasks and manage overview goals, findings, and caretaking evaluations. |
+| `tasks` | `tasks.write`, `tasks.manage_own` | Create/control governed tasks, manage overview goals/findings/caretaking evaluations, and upload personal hosted images (`media_upload`) as the project user. |
 | `knowledge` | `knowledge.write` | Create/update/delete/restore versioned project knowledge files. |
 | `board` | `config.write` (human admin only) | Read/update public board settings, manage board scripts & data (`$BOARD_SCRIPTS_DIR` / `$BOARD_DATA_DIR`), configure GitHub Actions OIDC upload rules and AI task board-data write rules, and configure/dry-run/publish/delete custom static-site tabs. |
 | `config` | `config.write`, `roles.edit`, `schedules.manage` | Update project policy/Manager/skills/computer overlay, create/update/control schedules and project event-triggered AI task rules, list/add-only project secret placeholders. |
@@ -42,6 +42,7 @@ Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 | `task_get` | `read` | Read | `GET /api/agent/v1/projects/:project/tasks/:taskId` | Read task `detail`, `logs`, `runs`, `events`, or `roles` (`section` param). |
 | `task_create` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks` | Create a governed task with `request` + `contract` (`goal`, `scope`, `criteria`, `endpoint`), optional `writes` (including narrow `workflow_dispatch` / `board_data`), `workflow_dispatch_policy`, and `board_data_rule_ids`. |
 | `task_control` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks/:taskId/control` | Control a task: `action` in `pause`, `cancel`, `retry`, `adopt-config`, `priority`, `instructions`, `contract`, `relate`. |
+| `media_upload` | `tasks` | Write | `POST /api/agent/v1/projects/:project/media` (raw image bytes; preferred) | Upload a PNG/JPEG/GIF/WebP image (≤5 MiB, detected by file header, ignores `Content-Type`) and return `{url, markdown, format, bytes}`. Unified tool/MCP uses `project` + `content_base64` (prefer raw REST or `launchpad.py media-upload` for normal images). Links are public to anyone holding them (even for private repos) and returned only once; upload to the repository where the image will be used for `fetch_github_media`. Per-person rolling quota: 180 images/hour and 1 GiB/24h across tokens and projects. |
 
 ### 3. Public Board & Custom Static-Site Tabs
 
@@ -149,10 +150,15 @@ All tools below require only the `read` scope. Mutating operations (`events_subs
 | `400` | `invalid_management_arguments` / `unexpected_management_field` | Input failed closed JSON Schema validation; fetch `GET /api/agent/v1/tools/<name>` to verify required fields. |
 | `400` | `query_token_forbidden` | A token was passed in URL query parameters on `/events/ws` or `/events/stream`; always send `Authorization: Bearer <token>`. |
 | `400` | `agent_event_ack_out_of_range` | Submitted `seq` exceeds the highest visible sequence (`detail.max_ackable_seq`) for this principal and token. |
+| `400` | `media_upload_invalid_format` / `media_upload_invalid_base64` / `media_upload_credential_detected` | Uploaded image is not PNG/JPEG/GIF/WebP, `content_base64` is invalid, or the image contains a registered credential. |
+| `403` | `media_upload_installation_unavailable` | Target project's GitHub installation is disabled or unavailable for execution. |
+| `409` | `media_upload_origin_missing` | This deployment has no public HTTPS origin configured; hosted image links cannot be issued. |
 | `401` | `agent_token_required` / `invalid_agent_token` | Missing, malformed, expired, or revoked `bpat_...` Bearer token, or owner account disabled. |
 | `403` | `token_scope_forbidden` | Token lacks the tool's required scope (`detail.required_scope`). Create a token with that scope. |
 | `403` | `token_project_forbidden` | Token is pinned to specific `project_ids` that exclude the requested project. |
 | `403` | `capability_forbidden` | Token owner currently lacks the underlying GitHub/delegated permission on that project. |
 | `404` | `agent_tool_not_found` / `repository_not_found` / `task_not_found` / `agent_event_subscription_not_found` | Unknown tool name, inaccessible project, or missing resource. |
 | `409` | `management_revision_conflict` / `agent_event_subscription_revision_conflict` | Stale `expected_revision`; inspect `detail.current_revision`, re-read current state, and retry. |
+| `413` | `payload_too_large` | Request body exceeds the limit (1 MiB default; 16 MiB for large-body tools/MCP; 5 MiB for image uploads). |
 | `429` | `agent_event_connection_limit_reached` | Exceeded per-user concurrent WS + SSE stream limit (5 connections). |
+| `429` | `media_upload_hourly_limit` / `media_upload_daily_limit` | Per-person rolling hosted image quota exceeded (180 images/hour or 1 GiB/24h across all tokens and projects). |

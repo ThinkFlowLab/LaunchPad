@@ -2,7 +2,7 @@
 
 Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravity 或自研脚本）的**受控 Agent API**：
 
-- **不是全量裸露内部控制台 API**：只开放整理后的语义化工具集，围绕项目日常协作（查询项目/任务/知识/概览、创建与控制任务、定制并发布公开看板、维护知识与 Skill、登记密钥占位、管理定时计划），并显式排除账号/会话/自签 Token、读取或覆写密钥明文、删除仓库及平台级敏感运维接口。
+- **不是全量裸露内部控制台 API**：只开放整理后的语义化工具集，围绕项目日常协作（查询项目/任务/知识/概览、创建与控制任务、上传可贴入 Issue/PR 的个人图床图片、定制并发布公开看板、维护知识与 Skill、登记密钥占位、管理定时计划），并显式排除账号/会话/自签 Token、读取或覆写密钥明文、删除仓库及平台级敏感运维接口。
 - **双协议同源**：同一套工具目录、JSON Schema 与权限边界，同时支持 **MCP Streamable HTTP（`/api/agent/v1/mcp`）** 和 **标准 Web API（`/api/agent/v1/*`）**。
 - **用户自助令牌（Personal Agent API Token）**：任意已登录用户点击桌面左侧导航栏底部常驻入口「**Agent API 与 Skill**」（全部项目与单项目视图均始终可见；移动端位于右上角 `⋯` 账号菜单内，或经「个人设置 → Agent API 与令牌」进入，`#/identity/agent-tokens`）即可创建并管理个人令牌：创建时默认勾选全部受控 Agent API 权限并覆盖全部已授权仓库，也可按需收窄权限与仓库范围；列表随时展示每个令牌的权限与仓库范围，并支持在线修改权限/仓库、延期、反复查看/复制、填入接入提示词或一键撤销。
 - **一段话直连任意 Agent（免本地安装）**：页面中部提供「**一键复制给 Agent（粘贴即可工作）**」（支持中文 / English），新建令牌或点选上方任意已有有效令牌即可自动填入对应 `bpat_...` 令牌；粘贴给任意具备网页/HTTP 能力的 Agent 后，Agent 会直接通过免鉴权 URL `/docs/agent-bootstrap.md`（以及 `/docs/agent-api.md`、`/docs/agent-skill/references/tools.md`、`/api/agent/v1`）自行获取文档并开始工作。
@@ -26,7 +26,7 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 | 作用域 | 说明 | 映射底层能力 |
 | --- | --- | --- |
 | `read` | 只读查询 + **个人事件自助例外**：项目列表与生效配置、任务/运行/日志、知识搜索与读取、Skill 列表、仓库概览/目标、项目电脑状态、定时列表、用量与审计；另含本人个人 Agent 事件订阅自助管理、48 小时通知中心拉取/游标确认（ACK）与 WebSocket/SSE 实时推送（写操作在工具目录中显式标注 `read_only: false`，仅限本人可读项目范围，绝不改动项目配置或 GitHub） | `tasks.read`、`knowledge.read`、`audit.read` |
-| `tasks` | 创建与控制任务（暂停/取消/重试/改优先级/补充指令/改合同/关联），管理仓库概览目标、不足项状态与触发只读看护评估 | `tasks.write`、`tasks.manage_own` |
+| `tasks` | 创建与控制任务（暂停/取消/重试/改优先级/补充指令/改合同/关联），管理仓库概览目标、不足项状态与触发只读看护评估，上传个人图床图片（`media_upload`） | `tasks.write`、`tasks.manage_own` |
 | `knowledge` | 按精确版本创建、更新、删除或恢复项目知识文件（自动脱敏已登记凭据） | `knowledge.write` |
 | `board` | 查看与修改公开看板配置、读写/删除 `$BOARD_SCRIPTS_DIR` 脚本与 `$BOARD_DATA_DIR` 数据、管理 GitHub Actions OIDC 上传规则与 AI 任务看板数据写入规则、配置与试跑（`dry_run`）/发布（`publish`）/删除自定义静态站标签页 | `config.write`（仅限人类管理员本人） |
 | `config` | 更新项目策略、Manager 规则、项目 Skill 库、项目电脑叠加环境、创建/更新/控制定时计划、项目事件触发 AI 任务规则与通知订阅，查看或仅新增项目凭据占位（永不读出或覆写已有密钥） | `config.write`、`roles.edit`、`schedules.manage` |
@@ -133,6 +133,7 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `POST /api/agent/v1/projects/:project/tasks` | `task_create` | `tasks` |
 | `GET /api/agent/v1/projects/:project/tasks/:taskId` | `task_get` | `read` |
 | `POST /api/agent/v1/projects/:project/tasks/:taskId/control` | `task_control` | `tasks` |
+| `POST /api/agent/v1/projects/:project/media` | `media_upload`（请求体为图片原始字节，忽略 `Content-Type`） | `tasks` |
 | `GET /api/agent/v1/projects/:project/board` | `board_get_config` | `board` |
 | `PATCH /api/agent/v1/projects/:project/board` | `board_update_settings` | `board` |
 | `GET /api/agent/v1/projects/:project/board/scripts` | `board_scripts_list` / `board_script_read`（带 `?path=`） | `board` |
@@ -335,6 +336,46 @@ curl -fsSN "$LAUNCHPAD_URL/api/agent/v1/events/stream?consumer_id=laptop-reviewe
   -H "Authorization: Bearer $LAUNCHPAD_TOKEN"
 ```
 
+### 5.6 上传图片到个人图床（`media_upload`）
+
+个人 Agent API 令牌可把截图上传到 LaunchPad 托管图床，得到随机 `https://<host>/pr-media/<64 位随机十六进制>` 链接，直接贴进 Issue、PR 或评论即可显示。需要 `tasks` 作用域、令牌仓库范围包含目标项目，且持有者对该项目具备 `tasks.write` 权限（在仓库里只有 GitHub `read` / `triage` 权限的人不能上传）。
+
+- **REST（推荐，原始字节）**：
+
+```sh
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/media" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: image/png" \
+  --data-binary @screenshot.png
+```
+
+成功返回 `201`：
+
+```json
+{
+  "ok": true,
+  "tool": "media_upload",
+  "result": {
+    "url": "https://<host>/pr-media/<64 位随机十六进制>",
+    "markdown": "![image](https://<host>/pr-media/<64 位随机十六进制>)",
+    "format": "png",
+    "bytes": 183204
+  }
+}
+```
+
+- **MCP 与统一工具接口**：`media_upload` 接收 `project` 与 `content_base64`。base64 需要由模型逐字输出，接近上限的图片体积很大，因此普通图片请优先使用上面的 `curl` 原始字节上传或下面的命令行脚本，`content_base64` 只用于很小的图片。`POST /api/agent/v1/tools/media_upload` 属于大请求体名单（16 MiB）。
+- **命令行脚本**：`python3 scripts/launchpad.py media-upload owner/repo ./screenshot.png` 直接输出可粘贴的 Markdown 图片链接。
+- **格式与校验**：只接受 PNG、JPEG、GIF、WebP，单张不超过 5 MiB（超过返回 `413 payload_too_large`）。格式只看文件头魔数，不看 `Content-Type` 和扩展名，返回识别出的格式（JPEG 返回 `jpg`）；SVG、HTML、视频及其他文件一律以 `400 media_upload_invalid_format` 拒绝。上传内容会复用平台凭据扫描，命中已登记凭据时返回 `400 media_upload_credential_detected` 且不产生可读链接。
+- **前置检查与安装/来源**：服务端先完成令牌、项目范围、`tasks.write`、安装状态、公网地址和额度检查，再读取请求体。项目安装已停用/不可用时返回 `403 media_upload_installation_unavailable`；当前实例未配置公网 HTTPS 地址时返回 `409 media_upload_origin_missing`。
+- **额度（按上传人滚动窗口）**：同一用户的所有令牌、所有项目合并计算：最近 1 小时最多 180 张（超出 `429 media_upload_hourly_limit`），最近 24 小时最多 1 GiB 上传字节（超出 `429 media_upload_daily_limit`）。窗口过后自动恢复；bot 自己的 `github_write` 贴图不占额度。
+- **公开性、项目归属与留存**：
+  - **拿到链接的人都能看图，私有仓库也一样**。上传前务必检查截图里有没有密钥、令牌或隐私内容。
+  - 链接只在当前上传响应里返回一次，之后没有列表或查询接口，丢失只能重新上传；相同内容复用同一份存储文件，但每次上传仍生成新的随机链接并计入额度。
+  - `project` 填准备贴图的仓库：bot 的 `fetch_github_media` 只按当前仓库解析托管图片，上传到 A 仓库却贴到 B 仓库时，GitHub 上能显示，但 B 仓库的 bot 读不到。
+  - 上传后撤销令牌或停用账号，已经贴出去的图片仍可读取；项目删除后链接失效（404）。审计只记录上传人和项目，不记录链接或随机令牌。
+  - 自建反向代理请把请求体上限放宽到至少 8 MiB（例如 nginx 默认仅 1 MiB）。
+
 ## 6. 并发控制、幂等与错误码
 
 - **统一响应包络**：
@@ -349,7 +390,11 @@ curl -fsSN "$LAUNCHPAD_URL/api/agent/v1/events/stream?consumer_id=laptop-reviewe
   - `400 agent_event_ack_out_of_range`：`events_ack` 提交的 `seq` 超出当前令牌可见收件箱高水位（`detail.max_ackable_seq`）。
   - `409 management_revision_conflict` / `agent_event_subscription_revision_conflict`：提交的 `expected_revision` 已过期（`detail.current_revision` 给出最新修订号），需重读后重试。
   - `429 agent_event_connection_limit_reached`：当前用户并发 WebSocket/SSE 长连接数达到上限（5 条）。
-  - `413 payload_too_large`：超出请求体上限（普通调用 1 MiB，`board_script_save` / `board_data_save` / `skill_save` / `knowledge_revise` / `mcp` 为 16 MiB）。
+  - `400 media_upload_invalid_format` / `media_upload_invalid_base64` / `media_upload_credential_detected`：图床图片格式不支持（仅 PNG/JPEG/GIF/WebP）、`content_base64` 非法，或图片中包含已登记凭据。
+  - `403 media_upload_installation_unavailable`：项目 GitHub 安装已停用或不可执行。
+  - `409 media_upload_origin_missing`：当前实例没有配置公网 HTTPS 地址，无法生成可公开访问的图片链接。
+  - `413 payload_too_large`：超出请求体上限（普通调用 1 MiB，`board_script_save` / `board_data_save` / `skill_save` / `knowledge_revise` / `mcp` / `media_upload` 统一工具为 16 MiB；REST 图床上传原始字节与单张图片上限为 5 MiB）。
+  - `429 media_upload_hourly_limit` / `media_upload_daily_limit`：个人图床超出每人最近 1 小时 180 张，或最近 24 小时 1 GiB 滚动上限（`detail` 区分窗口与额度）。
 
 ---
 

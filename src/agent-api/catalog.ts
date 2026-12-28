@@ -239,6 +239,26 @@ export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
     rest: { method: 'POST', path: '/api/agent/v1/projects/:project/tasks/:taskId/control' },
   },
 
+  {
+    name: 'media_upload',
+    title: 'Upload Image to Hosted Media',
+    category: 'tasks',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Upload a PNG, JPEG, GIF or WebP image (max 5 MiB, detected by file header) and return a random hosted /pr-media/ URL plus paste-ready Markdown. Anyone with the link can view it, including for private repositories, and the link is returned only once (there is no list or lookup API); inspect the image for credentials or private content before uploading. Prefer the raw-byte REST endpoint POST /api/agent/v1/projects/{project}/media or the launchpad.py media-upload command for normal images; content_base64 is only for tiny images because model output of base64 is large. Upload to the same repository where the image will be used: fetch_github_media only resolves hosted images for their own repository.',
+    input_schema: schema({
+      project: projectParam,
+      content_base64: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 16 * 1024 * 1024,
+        description: 'Base64-encoded PNG, JPEG, GIF or WebP image bytes (decoded size must be <= 5 MiB). Prefer the REST raw upload or launchpad.py media-upload for images near the limit.',
+      },
+    }, ['project', 'content_base64']),
+    rest: { method: 'POST', path: '/api/agent/v1/projects/:project/media' },
+  },
   // ---- Public Board & Custom Static-Site Tabs ----
   {
     name: 'board_get_config',

@@ -29,9 +29,17 @@
    - `GET /docs/agent-bootstrap.md`（按当前实例地址动态生成的单入口 Agent 引导文档，免鉴权）
    - `GET /api/agent/v1`（免鉴权发现文档）、`GET /api/agent/v1/whoami`、`GET /api/agent/v1/tools`、`GET /api/agent/v1/tools/:name`
    - `POST /api/agent/v1/tools/:name`（统一工具调用，支持 `Idempotency-Key`）
-   - 常用资源的标准 REST 别名（`/api/agent/v1/projects/:project/config|tasks|board|knowledge|overview|secrets|skills|schedules|usage|audit`）
+   - 常用资源的标准 REST 别名（`/api/agent/v1/projects/:project/config|tasks|media|board|knowledge|overview|secrets|skills|schedules|usage|audit`）
    - 个人 Agent 事件订阅、48 小时通知中心与实时推送（`/api/agent/v1/events/subscriptions`、`/:id`、`/dry-run`、`/inbox`、`/ack`、WebSocket `/api/agent/v1/events/ws` 与 SSE `/api/agent/v1/events/stream`）
-3. **可安装 Agent Skill 包**：部署实例在 `/docs/agent-skill/` 提供 `manifest.json`、`SKILL.md`、`references/tools.md`、`references/workflows.md` 与零依赖 Python CLI `scripts/launchpad.py`。
+3. **可安装 Agent Skill 包**：部署实例在 `/docs/agent-skill/` 提供 `manifest.json`、`SKILL.md`、`references/tools.md`、`references/workflows.md` 与零依赖 Python CLI `scripts/launchpad.py`（含 `media-upload` 子命令，输出可粘贴 Markdown）。
+
+### 个人图床上传（`media_upload`）
+
+- 归入现有 **`tasks` 作用域**：令牌需勾选 `tasks`、仓库范围包含目标项目，且持有人对该项目具备 `tasks.write` 权限；在仓库里只有 GitHub `read` / `triage` 权限的人不能上传。只有个人 Agent API 能上传，不提供控制台上传页、匿名上传或外部执行端接口，也不改变 bot 的 `github_write` 贴图流程。
+- **接口形态**：REST `POST /api/agent/v1/projects/:project/media` 直接接收图片原始字节并返回 `201`（`url` / `markdown` / `format` / `bytes`）；MCP 与 `POST /api/agent/v1/tools/media_upload` 使用 `project` + `content_base64`（建议仅用于很小图片，正常上传优先 REST 或 `launchpad.py media-upload`）。
+- **格式与限额**：只接受 PNG、JPEG、GIF、WebP（按文件头识别、忽略 `Content-Type` 与扩展名，拒绝 SVG/HTML/视频），单张 ≤ 5 MiB（超限 `413`）。按人滚动窗口限流：最近 1 小时 180 张（`429 media_upload_hourly_limit`）、最近 24 小时 1 GiB（`429 media_upload_daily_limit`），跨本人所有令牌与项目合并计算，窗口过后自动恢复。
+- **复用现有托管链路**：复用 `trajectory_blobs`、`hosted_pr_media` 与 `/pr-media/<64 位随机十六进制>` 匿名读取，不新增存储或读取路径；迁移只新增个人上传人、令牌编号（普通文本无级联外键）与上传时间字段，bot 贴图不写这些字段也不占额度；审计只记录上传人和项目，不记录链接或随机令牌。
+- **安全与使用边界**：拿到链接的人都能看图（私有仓库也一样），上传前必须检查截图是否含密钥或隐私内容；链接只在响应中返回一次且无法列出或找回；撤销令牌或停用账号不影响已贴图片读取，项目删除后链接失效；bot 的 `fetch_github_media` 只按当前仓库解析托管图片，图片应上传到实际使用的项目；自建反向代理需允许至少 8 MiB 请求体。
 
 ## 3. 个人 Agent 事件订阅与 48 小时通知中心
 

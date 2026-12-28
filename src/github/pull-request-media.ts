@@ -434,7 +434,7 @@ export async function collectAssistantMedia(context: AssistantMediaContext, sour
   return stored;
 }
 
-function assertMediaRedacted(bytes: Buffer, source: string, redactor: ReturnType<typeof registeredRedactor>) {
+export function assertMediaRedacted(bytes: Buffer, source: string, redactor: ReturnType<typeof registeredRedactor>) {
   const text = bytes.toString('utf8');
   if (redactor.contains(bytes) || publicText(text, redactor) !== text)
     throw new MediaInputError(`A credential was found in ${JSON.stringify(source)}. Remove it before publishing.`);

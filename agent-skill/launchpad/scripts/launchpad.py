@@ -10,10 +10,12 @@ Examples:
   python3 launchpad.py call projects_list '{"limit": 20}'
   python3 launchpad.py events-stream --consumer-id laptop-reviewer
   python3 launchpad.py board-upload owner/repo ./local-bundle --prefix ''
+  python3 launchpad.py media-upload owner/repo ./screenshot.png
 """
 import argparse
 import base64
 import json
+import mimetypes
 import os
 import sys
 import urllib.error
@@ -37,7 +39,8 @@ def _env_config():
     return base, token
 
 
-def _request(method: str, path: str, body=None, idempotency_key: str | None = None, timeout: int = 120):
+def _request(method: str, path: str, body=None, idempotency_key: str | None = None, timeout: int = 120,
+             raw_body: bytes | None = None, content_type: str | None = None):
     base, token = _env_config()
     url = f"{base}{path}"
     headers = {
@@ -46,7 +49,10 @@ def _request(method: str, path: str, body=None, idempotency_key: str | None = No
         "User-Agent": "launchpad-agent-skill/1.0",
     }
     data = None
-    if body is not None:
+    if raw_body is not None:
+        data = raw_body
+        headers["Content-Type"] = content_type or "application/octet-stream"
+    elif body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     if idempotency_key:
@@ -218,6 +224,26 @@ def cmd_board_upload(args):
     print(f"done: uploaded {uploaded} file(s) to {args.project}")
 
 
+def cmd_media_upload(args):
+    source = Path(args.file)
+    if not source.is_file():
+        raise SystemExit(f"Error: not a file: {source}")
+    raw = source.read_bytes()
+    project = urllib.parse.quote(args.project, safe="")
+    content_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+    _, data = _request(
+        "POST",
+        f"/api/agent/v1/projects/{project}/media",
+        raw_body=raw,
+        content_type=content_type,
+    )
+    result = data.get("result") if isinstance(data, dict) else None
+    markdown = result.get("markdown") if isinstance(result, dict) else None
+    if not isinstance(markdown, str) or not markdown:
+        raise SystemExit("Error: upload response did not include markdown")
+    print(markdown)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Launchpad Agent API CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -254,6 +280,11 @@ def main():
     p_up.add_argument("local_dir", help="Local directory to upload")
     p_up.add_argument("--prefix", default="", help="Optional remote subdirectory prefix")
     p_up.set_defaults(func=cmd_board_upload)
+
+    p_media = sub.add_parser("media-upload", help="Upload an image and print paste-ready Markdown")
+    p_media.add_argument("project", help="Project ID or owner/repo where the image will be used")
+    p_media.add_argument("file", help="Local PNG, JPEG, GIF or WebP file (max 5 MiB)")
+    p_media.set_defaults(func=cmd_media_upload)
 
     args = parser.parse_args()
     args.func(args)

@@ -76,6 +76,31 @@ python3 scripts/launchpad.py call task_get '{"project":"owner/repo","task_id":"<
 python3 scripts/launchpad.py call task_get '{"project":"owner/repo","task_id":"<task_id>","section":"logs","limit":50}'
 ```
 
+## 2b. Upload an Image for Issue/PR Markdown (`tasks` scope)
+
+Upload a PNG, JPEG, GIF or WebP screenshot (≤5 MiB) and paste the returned Markdown into any Issue, PR, or comment:
+
+```sh
+# Preferred: CLI prints paste-ready Markdown
+python3 scripts/launchpad.py media-upload owner/repo ./screenshot.png
+
+# Or raw HTTP upload (server detects format from file bytes; Content-Type is ignored)
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/media" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: image/png" \
+  --data-binary @screenshot.png
+```
+
+Response (`201`): `{"ok":true,"tool":"media_upload","result":{"url":"https://<host>/pr-media/<token>","markdown":"![image](https://<host>/pr-media/<token>)","format":"png","bytes":183204}}`.
+
+MCP and `POST /api/agent/v1/tools/media_upload` accept `project` + `content_base64`; prefer the raw upload or CLI for normal images because base64 must be emitted by the model.
+
+- **Public link**: anyone with the link can view the image, even if the repository is private. Check the screenshot for credentials or private content before uploading.
+- **One-time link**: the random URL is returned only once; there is no list/lookup API. Upload again if you lose it.
+- **Same project**: upload to the repository where the image will be used; `fetch_github_media` only resolves hosted images for their own repository.
+- **Limits**: PNG/JPEG/GIF/WebP only (SVG/HTML/video refused), ≤5 MiB per image; per-person rolling quota of 180 images/hour (`media_upload_hourly_limit`) and 1 GiB/24h (`media_upload_daily_limit`) across all your tokens and projects.
+- **Retention**: revoking the token or disabling the account keeps already-posted images readable; deleting the project makes its links return 404. Self-hosted reverse proxies should allow request bodies of at least 8 MiB (nginx defaults to 1 MiB).
+
 ## 3. Customize & Publish a Public Board Static-Site Tab (`board` scope)
 
 1. Upload scripts and static assets into `$BOARD_SCRIPTS_DIR`:

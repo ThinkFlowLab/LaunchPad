@@ -1,6 +1,6 @@
 ---
 name: launchpad
-description: Operate a Launchpad (agent-CI-Infra/bot) instance using a Personal Agent API Token via MCP Streamable HTTP, standard Web API, WebSocket/SSE real-time personal event streams, or the bundled zero-dependency CLI helper. Use when inspecting projects/tasks/knowledge/overview goals, subscribing to and consuming personal GitHub/platform events (48h inbox + live push), creating governed tasks, configuring project settings/skills/schedules, adding project secret placeholders, or customizing and publishing public-board static-site tabs.
+description: Operate a Launchpad (agent-CI-Infra/bot) instance using a Personal Agent API Token via MCP Streamable HTTP, standard Web API, WebSocket/SSE real-time personal event streams, or the bundled zero-dependency CLI helper. Use when inspecting projects/tasks/knowledge/overview goals, uploading hosted images for Issue/PR Markdown, subscribing to and consuming personal GitHub/platform events (48h inbox + live push), creating governed tasks, configuring project settings/skills/schedules, adding project secret placeholders, or customizing and publishing public-board static-site tabs.
 ---
 
 # Launchpad Agent API Skill
@@ -17,6 +17,7 @@ Required environment variables (ask the user to configure them if missing — ne
 Strict safety rules:
 - **Never print, log, commit, or embed `LAUNCHPAD_TOKEN`** in command output, repository files, knowledge notes, or board scripts.
 - **Respect token scope boundaries**: every token carries explicit scopes (`read`, `tasks`, `knowledge`, `board`, `config`) and optional `project_ids`. Call `whoami` first to verify what this token is allowed to do.
+- **Hosted images are public by link**: anyone with a `/pr-media/` link can view the uploaded image, including for private repositories. Inspect screenshots for credentials or private content before uploading; links are returned only once and cannot be listed later.
 - **Dry-run before publish** for public board custom tabs: always run `board_extension_run` with `mode: "dry_run"` and inspect `log_excerpt` before `mode: "publish"`.
 - **Never attempt to mint tokens, read secret plaintext, or call internal console `/api/*` routes**: Personal Agent API Tokens are intentionally restricted to `/api/agent/v1/*`.
 
@@ -45,6 +46,7 @@ All three transports expose the **exact same curated tools, schemas, and permiss
    python3 scripts/launchpad.py call projects_list '{"limit": 20}'
    python3 scripts/launchpad.py events-stream --consumer-id laptop-reviewer
    python3 scripts/launchpad.py board-upload owner/repo ./local-board-bundle
+   python3 scripts/launchpad.py media-upload owner/repo ./screenshot.png
    ```
 
 ## 3. Core Workflow Rules
@@ -63,7 +65,11 @@ All three transports expose the **exact same curated tools, schemas, and permiss
 5. **Project secrets (`secrets_list` / `secrets_add`)**:
    - `secrets_list` returns metadata only (names, `filled` / `pending` status, descriptions) — never secret values.
    - `secrets_add` only adds new environments or new variables (pass `"value": null, "is_secret": true` to create placeholders for a human to fill in the console). It never overwrites existing filled values.
-6. **Personal Agent Event Subscriptions & 48h Inbox (`read` scope)**:
+6. **Hosted image upload (`media_upload`, `tasks` scope)**:
+   - Prefer raw bytes: `python3 scripts/launchpad.py media-upload owner/repo ./screenshot.png` or `curl -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/media" -H "Authorization: Bearer $LAUNCHPAD_TOKEN" -H "Content-Type: image/png" --data-binary @screenshot.png`. Both return `url` / `markdown` / `format` / `bytes` (CLI prints Markdown).
+   - The unified tool/MCP variant uses `project` + `content_base64`; prefer raw REST or the CLI for normal images because model base64 output is large. Only PNG/JPEG/GIF/WebP up to 5 MiB are accepted (detected by file header, ignoring `Content-Type`/extension). Per-person rolling limits: 180 images/hour and 1 GiB/24h across all tokens and projects.
+   - Upload to the same repository where the image will be used (`fetch_github_media` only resolves hosted images for their own repository). Uploaded images stay readable after token revocation or account disable, and become 404 after project deletion. If a reverse proxy fronts Launchpad, allow at least 8 MiB request bodies.
+7. **Personal Agent Event Subscriptions & 48h Inbox (`read` scope)**:
    - Self-service subscription CRUD (`events_subscription_save`, `events_subscription_delete`) and cursor acknowledgement (`events_ack`) are marked `read_only: false` and allowed under the `read` scope as a personal self-service exception (they never write project config or GitHub).
    - LaunchPad only matches and relays sanitized events; any GitHub review/comment/decision writeback is performed locally by your own Agent.
    - Always test rules with `events_subscription_dry_run` before saving, send Bearer tokens exclusively in the `Authorization` header (never in query parameters), and advance your cursor with `events_ack` (or WS `{"type":"ack","seq":...}`) after processing events. Check `expired_gap: true` to detect events aged beyond the 48-hour inbox retention window.

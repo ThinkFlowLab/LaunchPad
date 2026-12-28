@@ -15,6 +15,12 @@ import {
 } from './catalog.js';
 import type { AuthenticatedAgentToken } from './tokens.js';
 import { PersonalAgentEventsService } from './events-service.js';
+import {
+  decodeMediaBase64,
+  prepareMediaUpload,
+  storeMediaUpload,
+  type MediaUploadPreflight,
+} from './media.js';
 
 export interface ToolCallOptions {
   idempotencyKey?: string;
@@ -127,6 +133,19 @@ export class AgentApiService {
       const id = getRepoId(item);
       return id ? allowed.has(id) : false;
     });
+  }
+
+  async prepareMediaUpload(auth: AuthenticatedAgentToken, rawProject: unknown): Promise<MediaUploadPreflight> {
+    const projectId = this.resolveProjectId(auth, rawProject);
+    return prepareMediaUpload(this.store, auth, projectId);
+  }
+
+  async storeMediaUpload(
+    auth: AuthenticatedAgentToken,
+    preflight: MediaUploadPreflight,
+    bytes: Buffer,
+  ): Promise<Json> {
+    return storeMediaUpload(this.store, auth, preflight, bytes);
   }
 
   async callTool(
@@ -298,6 +317,13 @@ export class AgentApiService {
           cmdArgs,
           { expectedRevision, idempotencyKey },
         );
+      }
+
+      case 'media_upload': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const preflight = await prepareMediaUpload(this.store, auth, projectId);
+        const bytes = decodeMediaBase64(args.content_base64);
+        return this.storeMediaUpload(auth, preflight, bytes);
       }
 
       case 'board_get_config': {

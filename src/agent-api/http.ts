@@ -16,6 +16,7 @@ import {
 } from './catalog.js';
 import type { AgentApiService } from './service.js';
 import { assertNoQueryToken, type PersonalEventBroker } from './events-broker.js';
+import { AGENT_MEDIA_UPLOAD_LIMITS } from './media.js';
 
 const DEFAULT_MAX_BODY = 1024 * 1024;
 const LARGE_MAX_BODY = 16 * 1024 * 1024;
@@ -37,6 +38,26 @@ function sendJson(res: ServerResponse, status: number, payload: unknown, extraHe
     ...extraHeaders,
   });
   res.end(JSON.stringify(payload));
+}
+
+async function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  const declared = req.headers['content-length'];
+  if (typeof declared === 'string' && /^\d+$/.test(declared) && Number(declared) > limit) {
+    req.resume();
+    fail(413, 'payload_too_large', undefined, { max_bytes: limit });
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.from(chunk);
+    size += buf.length;
+    if (size > limit) {
+      req.resume();
+      fail(413, 'payload_too_large', undefined, { max_bytes: limit });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, size);
 }
 
 async function readJsonBody(req: IncomingMessage, limit: number, allowEmpty = false): Promise<Json> {
@@ -104,6 +125,7 @@ function needsLargeBody(pathname: string): boolean {
     || pathname === '/api/agent/v1/tools/board_data_save'
     || pathname === '/api/agent/v1/tools/skill_save'
     || pathname === '/api/agent/v1/tools/knowledge_revise'
+    || pathname === '/api/agent/v1/tools/media_upload'
     || /\/board\/scripts$/.test(pathname)
     || /\/board\/data$/.test(pathname)
     || /\/knowledge$/.test(pathname)
@@ -949,6 +971,7 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
           whoami: `${origin}/api/agent/v1/whoami`,
           tools: `${origin}/api/agent/v1/tools`,
           tool_call: `${origin}/api/agent/v1/tools/{name}`,
+          project_media_upload: `${origin}/api/agent/v1/projects/{project}/media`,
           mcp: `${origin}/api/agent/v1/mcp`,
           events_subscriptions: `${origin}/api/agent/v1/events/subscriptions`,
           events_subscriptions_dry_run: `${origin}/api/agent/v1/events/subscriptions/dry-run`,
@@ -1002,6 +1025,24 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
     }
 
     try {
+      const mediaUploadMatch = /^\/api\/agent\/v1\/projects\/([^/]+)\/media$/.exec(path);
+      if (mediaUploadMatch) {
+        if (method !== 'POST') fail(405, 'method_not_allowed');
+        const project = decodeSegment(mediaUploadMatch[1]!, 'project');
+        // Authorize scope, project pinning, tasks.write, installation, public origin and current quota before reading bytes.
+        let preflight;
+        try {
+          preflight = await service.prepareMediaUpload(auth, project);
+        } catch (error) {
+          req.resume();
+          throw error;
+        }
+        const bytes = await readRawBody(req, AGENT_MEDIA_UPLOAD_LIMITS.max_bytes);
+        const result = await service.storeMediaUpload(auth, preflight, bytes);
+        sendJson(res, 201, { ok: true, tool: 'media_upload', result });
+        return true;
+      }
+
       if (path === '/api/agent/v1/events/stream') {
         if (!broker) return fail(503, 'agent_event_stream_unavailable');
         await broker.handleSse(req, res, url, auth);
@@ -1172,6 +1213,7 @@ export function renderAgentBootstrapMarkdown(origin: string): string {
     '- **Public board custom static-site tabs**: always run `board_extension_run` with `mode: "dry_run"` and inspect `log_excerpt` before `mode: "publish"`.',
     '- **Governed tasks (`task_create`)**: provide `request` and `contract` (`goal`, `scope` array, non-empty `criteria` array, and `endpoint`: `"report"`, `"review"`, or `"reviewable_pull_request"`).',
     '- **Project secrets (`secrets_list` / `secrets_add`)**: metadata-only and add-only; never reads or overwrites existing secret plaintext.',
+    '- **Hosted images (`media_upload`)**: upload PNG/JPEG/GIF/WebP up to 5 MiB as raw bytes to `POST ' + prefix + '/api/agent/v1/projects/<project>/media` (or run `launchpad.py media-upload <project> <file>`) and paste the returned Markdown. Prefer this over sending `content_base64` through a model. Anyone with the link can view the image even for private repositories, the link is returned only once and cannot be listed later, and `fetch_github_media` only resolves hosted images for the same repository, so upload to the project where it will be used. Check every screenshot for secrets or private content before uploading. If a reverse proxy fronts this instance, allow request bodies of at least 8 MiB.',
     '',
   ].join('\n');
 }
