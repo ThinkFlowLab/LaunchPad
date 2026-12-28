@@ -11,8 +11,41 @@ const marker = '[REDACTED]';
 
 function mapStrings(value, clean, keys = false) {
   if (typeof value === 'string') return clean(value);
-  if (Array.isArray(value)) return value.map(item => mapStrings(item, clean, keys));
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [keys ? clean(key) : key, mapStrings(item, clean, keys)]));
+  if (Array.isArray(value)) {
+    let next;
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      const mapped = mapStrings(item, clean, keys);
+      if (mapped !== item) {
+        if (!next) next = value.slice();
+        next[i] = mapped;
+      }
+    }
+    return next ?? value;
+  }
+  if (value && typeof value === 'object') {
+    const objKeys = Object.keys(value);
+    let next;
+    for (let i = 0; i < objKeys.length; i++) {
+      const key = objKeys[i];
+      const nextKey = keys ? clean(key) : key;
+      const item = value[key];
+      const mapped = mapStrings(item, clean, keys);
+      if (nextKey !== key || mapped !== item) {
+        if (!next) {
+          next = {};
+          for (let j = 0; j < i; j++) {
+            const prevKey = objKeys[j];
+            next[prevKey] = value[prevKey];
+          }
+        }
+        next[nextKey] = mapped;
+      } else if (next) {
+        next[nextKey] = mapped;
+      }
+    }
+    return next ?? value;
+  }
   return value;
 }
 
@@ -240,8 +273,12 @@ export function decodePercentWithMap(value) {
 
 export class Redactor {
   values = new Set();
+  #revision = 0;
   #raw;
   #public;
+  get revision() {
+    return this.#revision;
+  }
   add(value) {
     if (typeof value === 'string' && value.length >= 8) this.addExact(value);
   }
@@ -249,6 +286,7 @@ export class Redactor {
   addExact(value) {
     if (typeof value !== 'string' || !value.length || this.values.has(value)) return;
     this.values.add(value);
+    this.#revision++;
     this.#raw = this.#public = undefined;
   }
   #getRawMatcher() {
@@ -374,7 +412,10 @@ export class Redactor {
     }
     return replaceSpans(value, spans);
   }
-  clean(value) { return mapStrings(value, text => this.text(text)); }
+  clean(value) {
+    if (!this.values.size) return value;
+    return mapStrings(value, text => this.text(text));
+  }
   contains(bytes) { return [...this.values].some(value => bytes.includes(Buffer.from(value))); }
   hasPublicMatch(text) {
     const matcher = this.#getPublicMatcher();

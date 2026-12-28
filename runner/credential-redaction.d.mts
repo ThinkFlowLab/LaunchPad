@@ -1,6 +1,7 @@
 export const githubTokenSource: string;
 export class Redactor {
   readonly values: Set<string>;
+  readonly revision: number;
   readonly publicationPattern: RegExp | undefined;
   add(value: unknown): void;
   addExact(value: unknown): void;

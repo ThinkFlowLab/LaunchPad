@@ -950,3 +950,176 @@ test('a response already delivered whole is not frozen', async t => {
   assert.equal((await response.json()).choices[0].message.content, 'done');
   assert.equal(session.freeze(), false);
 });
+
+test('model gateway eliminates redundant full-body redactor clones while preserving secret scrubbing across initial key load, beforeRequest, and downgrade retry', async t => {
+  const upstreamReqs = [];
+  let shouldDowngrade = false;
+  const modelKey = 'sk-gateway-cow-secret-' + hex48();
+  const hookSecret = 'sk-before-hook-secret-' + hex48();
+  const upstream = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : null;
+    upstreamReqs.push(body);
+    if (shouldDowngrade && body.max_completion_tokens > 2048) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'max_completion_tokens is too large: maximum allowed is 2048' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'c-cow',
+      object: 'chat.completion',
+      model: 'chat-cow',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+
+  const rig = await createGatewayRig(t, { uds: false });
+  rig.redactor.add(hookSecret);
+  const model = await addProjectModel(rig.store, rig.repoId, {
+    url: `http://127.0.0.1:${upstream.address().port}/v1`,
+    key: modelKey,
+    name: 'chat-cow',
+    interface_type: 'openai-chat-completions',
+  });
+
+  // Spy on rig.redactor.clean specifically for large request objects (messages array present).
+  let requestCleanCalls = 0;
+  const origClean = rig.redactor.clean.bind(rig.redactor);
+  rig.redactor.clean = value => {
+    if (value && typeof value === 'object' && Array.isArray(value.messages)) {
+      requestCleanCalls++;
+    }
+    return origClean(value);
+  };
+
+  await rig.startGateway({
+    primaryModel: model,
+    beforeRequest: undefined,
+  });
+
+  const bigHistory = Array.from({ length: 40 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `turn-${i}-` + 'x'.repeat(2048),
+  }));
+
+  // 1. First request loads modelKey into redactor mid-request: secret in payload is still fully redacted,
+  // and full-body redactor.clean runs at most 2 times (initial + revision-bumped re-scan), never 3-6 times.
+  requestCleanCalls = 0;
+  const r1 = await fetch(`${rig.bridge.url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}` },
+    body: JSON.stringify({
+      model: 'chat-cow',
+      stream: false,
+      messages: [...bigHistory, { role: 'user', content: `leaked ${modelKey} here` }],
+    }),
+  });
+  assert.equal(r1.status, 200);
+  await r1.json();
+  assert.equal(requestCleanCalls, 2, 'initial request scans once before resolveTargetModel and once after newly loaded key');
+  assert.ok(!JSON.stringify(upstreamReqs[0]).includes(modelKey), 'newly loaded modelKey must be scrubbed from upstream body');
+
+  // 2. Steady-state second request (same model already in redactor, no beforeRequest): single clean call only!
+  requestCleanCalls = 0;
+  const r2 = await fetch(`${rig.bridge.url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}` },
+    body: JSON.stringify({
+      model: 'chat-cow',
+      stream: false,
+      messages: [...bigHistory, { role: 'user', content: 'steady state follow-up' }],
+    }),
+  });
+  assert.equal(r2.status, 200);
+  await r2.json();
+  assert.equal(requestCleanCalls, 1, 'steady-state request performs only a single copy-on-write clean pass');
+
+  // 3. Output-limit downgrade retry reuses the already-cleaned payload without triggering extra full-body clean passes.
+  shouldDowngrade = true;
+  requestCleanCalls = 0;
+  const r3 = await fetch(`${rig.bridge.url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}` },
+    body: JSON.stringify({
+      model: 'chat-cow',
+      stream: false,
+      max_completion_tokens: 8192,
+      messages: [...bigHistory, { role: 'user', content: `downgrade with ${hookSecret}` }],
+    }),
+  });
+  assert.equal(r3.status, 200);
+  await r3.json();
+  assert.equal(requestCleanCalls, 1, 'downgrade retry must not re-run full-body redactor.clean');
+  assert.equal(upstreamReqs.length, 4);
+  assert.equal(upstreamReqs[3].max_completion_tokens, 2048);
+  assert.ok(!JSON.stringify(upstreamReqs[3]).includes(hookSecret));
+
+  // Verify persisted trajectory records contain zero leaked secrets.
+  for (const deadline = Date.now() + 5000; copyAll(rig.store, 'SELECT state FROM model_requests WHERE task_id=?', rig.taskId).some(row => row.state === 'pending') && Date.now() < deadline;) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const ledger = copyAll(rig.store, 'SELECT request_ref FROM model_requests WHERE task_id=? ORDER BY requested_at, rowid', rig.taskId);
+  assert.equal(ledger.length, 3);
+  for (const row of ledger) {
+    const saved = JSON.stringify(await rig.store.trajectories.readModelRequest(row.request_ref));
+    assert.ok(!saved.includes(modelKey), 'modelKey must never appear in request trajectory');
+    assert.ok(!saved.includes(hookSecret), 'hookSecret must never appear in request trajectory');
+  }
+
+  // 4. A session with beforeRequest injecting a registered secret triggers the post-hook re-scan even in steady state
+  //    (when redactor.revision did not change), scrubbing the injected secret before upstream dispatch and trajectory save.
+  shouldDowngrade = false;
+  const hookRig = await createGatewayRig(t, { uds: false });
+  hookRig.redactor.add(modelKey);
+  hookRig.redactor.add(hookSecret);
+  const hookModel = await addProjectModel(hookRig.store, hookRig.repoId, {
+    url: `http://127.0.0.1:${upstream.address().port}/v1`,
+    key: modelKey,
+    name: 'chat-cow',
+    interface_type: 'openai-chat-completions',
+  });
+  let hookCleanCalls = 0;
+  const origHookClean = hookRig.redactor.clean.bind(hookRig.redactor);
+  hookRig.redactor.clean = value => {
+    if (value && typeof value === 'object' && Array.isArray(value.messages)) {
+      hookCleanCalls++;
+    }
+    return origHookClean(value);
+  };
+  await hookRig.startGateway({
+    primaryModel: hookModel,
+    beforeRequest: ({ body }) => {
+      body.messages = [...body.messages, { role: 'user', content: `hook-injected ${hookSecret}` }];
+    },
+  });
+  const reqIdxBeforeHook = upstreamReqs.length;
+  const r4 = await fetch(`${hookRig.bridge.url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${hookRig.token}` },
+    body: JSON.stringify({
+      model: 'chat-cow',
+      stream: false,
+      messages: [{ role: 'user', content: 'trigger beforeRequest hook' }],
+    }),
+  });
+  assert.equal(r4.status, 200);
+  await r4.json();
+  assert.equal(hookCleanCalls, 2, 'beforeRequest triggers post-hook re-scan even when redactor.revision is unchanged');
+  const hookUpstreamJson = JSON.stringify(upstreamReqs[reqIdxBeforeHook]);
+  assert.ok(hookUpstreamJson.includes('hook-injected'), 'beforeRequest mutation reached upstream');
+  assert.ok(!hookUpstreamJson.includes(hookSecret), 'secret injected by beforeRequest must be scrubbed before upstream dispatch');
+
+  for (const deadline = Date.now() + 5000; copyAll(hookRig.store, 'SELECT state FROM model_requests WHERE task_id=?', hookRig.taskId).some(row => row.state === 'pending') && Date.now() < deadline;) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const hookLedger = copyAll(hookRig.store, 'SELECT request_ref FROM model_requests WHERE task_id=?', hookRig.taskId);
+  assert.equal(hookLedger.length, 1);
+  const hookSaved = JSON.stringify(await hookRig.store.trajectories.readModelRequest(hookLedger[0].request_ref));
+  assert.ok(!hookSaved.includes(hookSecret), 'secret injected by beforeRequest must never appear in request trajectory');
+});

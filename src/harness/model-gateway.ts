@@ -721,8 +721,11 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
 
         let parsedBody: any;
         try {
-          parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const rawJson = Buffer.concat(chunks).toString('utf8');
+          chunks.length = 0;
+          parsedBody = JSON.parse(rawJson);
         } catch {
+          chunks.length = 0;
           sendJson(res, 400, formatErrorPayload(endpoint, 'invalid_request_error', 'Invalid JSON request body'));
           return;
         }
@@ -731,7 +734,10 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           return;
         }
 
-        const rawBody: Record<string, any> = redactor.clean(parsedBody);
+        // Single copy-on-write redaction pass over the parsed payload; untouched subtrees keep shared references.
+        let cleanedRevision = redactor.revision;
+        let rawBody: Record<string, any> = redactor.clean(parsedBody);
+        parsedBody = null;
         const downstreamFormat = endpointToFormat(endpoint);
 
         try {
@@ -837,14 +843,28 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           model: target.model,
           configuredMaxOutputTokens: target.maxOutputTokens,
         });
+        // Re-scan rawBody via copy-on-write only if resolveTargetModel registered a newly loaded secret
+        // or if a beforeRequest hook may have injected new text/fields into rawBody.
+        if (redactor.revision !== cleanedRevision || beforeRequest) {
+          rawBody = redactor.clean(rawBody);
+          cleanedRevision = redactor.revision;
+        }
+        const buildUpstreamBody = (maxOut: number): Record<string, any> => {
+          const patched = patchPassthroughRequest(
+            target!.interfaceType,
+            rawBody!,
+            target!.model,
+            maxOut,
+            allowedTools ? { allowedTools } : undefined,
+          );
+          if (typeof patched.model === 'string') {
+            const cleanModel = redactor.text(patched.model);
+            if (cleanModel !== patched.model) patched.model = cleanModel;
+          }
+          return patched;
+        };
         let effectiveMaxOutputTokens = effectiveOutputTokenCap(capKey, target.maxOutputTokens);
-        let upstreamBody = redactor.clean(patchPassthroughRequest(
-          target.interfaceType,
-          rawBody,
-          target.model,
-          effectiveMaxOutputTokens,
-          allowedTools ? { allowedTools } : undefined,
-        ));
+        let upstreamBody: Record<string, any> = buildUpstreamBody(effectiveMaxOutputTokens);
 
         const clientRequestId = randomUUID();
         // checkLiveAuthorization read whether the task row exists for this request.
@@ -859,19 +879,20 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         const recordedRunId = task.trace_run_id ?? runId;
         await deleteCodexEventRequests(store, recordedRunId);
         const recordRequestTrajectory = async (capturedRequest: Record<string, any>) => {
-          const scrubbed = scrubProfileData(capturedRequest);
           if (scope) {
+            const scrubbed = scrubProfileData(capturedRequest);
             const ref = store.trajectories.appendModelRequest(scope, requestLogId!, scrubbed);
             await store.trajectories.indexed(ref);
             await updateModelRequest(store, requestLogId!, { run_id: recordedRunId, request_ref: ref });
           } else {
+            // traceSnapshot already applies scrubProfileData internally; avoid duplicating that walk.
             const snap = task.conversation_id
-              ? store.secrets.seal({ snapshot: traceSnapshot(scrubbed) }, 'conversation-model-request:' + requestLogId)
-              : traceSnapshot(scrubbed);
+              ? store.secrets.seal({ snapshot: traceSnapshot(capturedRequest) }, 'conversation-model-request:' + requestLogId)
+              : traceSnapshot(capturedRequest);
             await updateModelRequest(store, requestLogId!, { run_id: recordedRunId, request_ref: null, request_snapshot: snap });
           }
         };
-        await recordRequestTrajectory(redactor.clean(rawBody));
+        await recordRequestTrajectory(rawBody);
 
         let wireUrl = resolveModelWireUrl(target.url, target.interfaceType);
         if (query && !wireUrl.includes('?')) {
@@ -943,18 +964,12 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           try { parsedErr = JSON.parse(rawErr); } catch {}
           const errDetail = extractUpstreamErrorMessage(parsedErr) || rawErr.slice(0, 1000);
           if ((upstream.status === 400 || upstream.status === 422) && downgrade < MAX_OUTPUT_LIMIT_DOWNGRADES && !combinedSignal.aborted) {
-            const sentLimit = extractRequestOutputTokens(target.interfaceType, upstreamBody);
+            const sentLimit = extractRequestOutputTokens(target.interfaceType, upstreamBody!);
             const next = sentLimit !== null ? parseOutputTokenLimitError(upstream.status, errDetail, sentLimit) : null;
             if (next && next.nextMaxOutputTokens < sentLimit!) {
               discoveredCap = { cap: next.nextMaxOutputTokens, explicit: next.providerCap !== null };
               effectiveMaxOutputTokens = next.nextMaxOutputTokens;
-              upstreamBody = redactor.clean(patchPassthroughRequest(
-                target.interfaceType,
-                rawBody,
-                target.model,
-                effectiveMaxOutputTokens,
-                allowedTools ? { allowedTools } : undefined,
-              ));
+              upstreamBody = buildUpstreamBody(effectiveMaxOutputTokens);
               await recordRequestTrajectory(upstreamBody);
               continue;
             }
@@ -975,6 +990,11 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           onUpstreamHttpError?.(upstream.status, extractUpstreamErrorMessage(parsedErr) || rawErr.slice(0, 300), isSubagent, isCompaction);
           return;
         }
+
+        // Release references to the parsed request payload before entering long-lived SSE streaming
+        // so large multi-megabyte request bodies can be reclaimed immediately instead of staying pinned in Old Space.
+        rawBody = undefined as unknown as Record<string, any>;
+        upstreamBody = undefined as unknown as Record<string, any>;
 
         const upstreamContentType = upstream.headers.get('content-type') || 'application/json';
         const upstreamIsSse = upstreamContentType.includes('text/event-stream');

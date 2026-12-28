@@ -31,9 +31,35 @@ export function currentRunTrace(task:Row):{runId:string|null;role:string|null}{
   return {runId:typeof task.trace_run_id==='string'?task.trace_run_id:null,role:typeof task.active_role==='string'?task.active_role:null};
 }
 export function traceClean(value:any,literal=false):any {
-  if(typeof value==='string'){if(!literal&&/^[\[{]/.test(value)){try{const parsed=JSON.parse(value),clean=traceClean(parsed);return JSON.stringify(clean)===JSON.stringify(parsed)?value:JSON.stringify(clean);}catch{}}return value;}
-  if(Array.isArray(value))return value.map(v=>traceClean(v,literal));
-  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).filter(([k])=>!/^(claim_token|reasoning.*|thinking.*|base64)$/i.test(k)&&!(k.toLowerCase()==='analysis'&&value.role==='assistant')).map(([k,v])=>[k,traceClean(v,literal||(k==='content'&&value.encoding==='utf8'))]));
+  if(typeof value==='string'){if(!literal&&/^[\[{]/.test(value)){try{const parsed=JSON.parse(value),clean=traceClean(parsed);if(clean===parsed)return value;return JSON.stringify(clean)===JSON.stringify(parsed)?value:JSON.stringify(clean);}catch{}}return value;}
+  if(Array.isArray(value)){
+    let next:any[]|undefined;
+    for(let i=0;i<value.length;i++){
+      const item=value[i],mapped=traceClean(item,literal);
+      if(mapped!==item){if(!next)next=value.slice();next[i]=mapped;}
+    }
+    return next??value;
+  }
+  if(value&&typeof value==='object'){
+    const keys=Object.keys(value);
+    let out:Record<string,any>|undefined;
+    for(let i=0;i<keys.length;i++){
+      const k=keys[i]!;
+      const drop=/^(claim_token|reasoning.*|thinking.*|base64)$/i.test(k)||(k.toLowerCase()==='analysis'&&value.role==='assistant');
+      if(drop){
+        if(!out){out={};for(let j=0;j<i;j++){const pk=keys[j]!;out[pk]=value[pk];}}
+        continue;
+      }
+      const v=value[k],mapped=traceClean(v,literal||(k==='content'&&value.encoding==='utf8'));
+      if(mapped!==v){
+        if(!out){out={};for(let j=0;j<i;j++){const pk=keys[j]!;out[pk]=value[pk];}}
+        out[k]=mapped;
+      }else if(out){
+        out[k]=mapped;
+      }
+    }
+    return out??value;
+  }
   return value;
 }
 export function retainedTextArtifact(path:string,version:string,data:Buffer,expectedBytes:number,redact:(text:string)=>string){

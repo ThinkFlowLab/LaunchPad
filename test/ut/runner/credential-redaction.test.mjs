@@ -145,3 +145,39 @@ test('near-64 KiB ASCII/non-ASCII credentials and large secret sets never throw 
   assert.equal(publicText(`pre ${'%e4%b8%ad'.repeat(20000)}z post`, r), 'pre [REDACTED] post');
   assert.equal(publicText(`pre secret_batch_0249_${'k'.repeat(80)}%2fend post`, r), 'pre [REDACTED] post');
 });
+
+test('Redactor.clean and publicContent use copy-on-write structural sharing and track revision', () => {
+  const r = new Redactor();
+  assert.equal(r.revision, 0);
+
+  const untouchedSubtree = { role: 'user', content: [{ type: 'text', text: 'clean payload '.repeat(200) }] };
+  const payload = {
+    model: 'test-model',
+    messages: [untouchedSubtree, { role: 'assistant', content: 'ordinary reply' }],
+  };
+
+  // Empty redactor short-circuits without cloning.
+  assert.equal(r.clean(payload), payload);
+
+  r.add('super-secret-token-12345');
+  assert.equal(r.revision, 1);
+  // Adding the same secret again does not bump revision.
+  r.add('super-secret-token-12345');
+  assert.equal(r.revision, 1);
+
+  // Clean payload with no secret match keeps identical references (0 deep copies).
+  assert.equal(r.clean(payload), payload);
+  assert.equal(publicContent(payload, r), payload);
+
+  // When only one branch contains a secret, untouched sibling subtrees stay shared by reference.
+  const mixed = {
+    model: 'test-model',
+    messages: [untouchedSubtree, { role: 'user', content: 'leaked super-secret-token-12345 here' }],
+  };
+  const cleaned = r.clean(mixed);
+  assert.notEqual(cleaned, mixed);
+  assert.equal(cleaned.messages[0], untouchedSubtree, 'untouched message subtree must be shared by reference');
+  assert.equal(cleaned.messages[1].content, 'leaked [REDACTED] here');
+  // Original object is not mutated.
+  assert.equal(mixed.messages[1].content, 'leaked super-secret-token-12345 here');
+});

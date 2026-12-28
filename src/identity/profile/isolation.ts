@@ -104,17 +104,48 @@ export function scrubProfileData<T>(value: T, context: ProfileIsolationContext |
         try {
           const parsed = JSON.parse(item);
           const scrubbed = visit(parsed);
-          const next = JSON.stringify(scrubbed);
-          if (next !== JSON.stringify(parsed)) return next;
+          if (scrubbed !== parsed) {
+            const next = JSON.stringify(scrubbed);
+            if (next !== JSON.stringify(parsed)) return next;
+          }
         } catch { /* Not JSON: fall through to raw substring replacement. */ }
       }
       return scrubText(item, needles);
     }
-    if (Array.isArray(item)) return item.map(visit);
+    if (Array.isArray(item)) {
+      let next: unknown[] | undefined;
+      for (let i = 0; i < item.length; i++) {
+        const child = item[i];
+        const mapped = visit(child);
+        if (mapped !== child) {
+          if (!next) next = item.slice();
+          next[i] = mapped;
+        }
+      }
+      return next ?? item;
+    }
     if (item && typeof item === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const [key, child] of Object.entries(item as Record<string, unknown>)) out[key] = visit(child);
-      return out;
+      const record = item as Record<string, unknown>;
+      const keys = Object.keys(record);
+      let out: Record<string, unknown> | undefined;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        const child = record[key];
+        const mapped = visit(child);
+        if (mapped !== child) {
+          if (!out) {
+            out = {};
+            for (let j = 0; j < i; j++) {
+              const prevKey = keys[j]!;
+              out[prevKey] = record[prevKey];
+            }
+          }
+          out[key] = mapped;
+        } else if (out) {
+          out[key] = mapped;
+        }
+      }
+      return out ?? item;
     }
     return item;
   };
@@ -138,11 +169,40 @@ export function sanitizeToolArguments<T>(value: T, currentMessage: string, conte
   if (!needles.length) return value;
   const visit = (item: unknown): unknown => {
     if (typeof item === 'string') return scrubText(item, needles);
-    if (Array.isArray(item)) return item.map(visit);
+    if (Array.isArray(item)) {
+      let next: unknown[] | undefined;
+      for (let i = 0; i < item.length; i++) {
+        const child = item[i];
+        const mapped = visit(child);
+        if (mapped !== child) {
+          if (!next) next = item.slice();
+          next[i] = mapped;
+        }
+      }
+      return next ?? item;
+    }
     if (item && typeof item === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const [key, child] of Object.entries(item as Record<string, unknown>)) out[key] = visit(child);
-      return out;
+      const record = item as Record<string, unknown>;
+      const keys = Object.keys(record);
+      let out: Record<string, unknown> | undefined;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        const child = record[key];
+        const mapped = visit(child);
+        if (mapped !== child) {
+          if (!out) {
+            out = {};
+            for (let j = 0; j < i; j++) {
+              const prevKey = keys[j]!;
+              out[prevKey] = record[prevKey];
+            }
+          }
+          out[key] = mapped;
+        } else if (out) {
+          out[key] = mapped;
+        }
+      }
+      return out ?? item;
     }
     return item;
   };
