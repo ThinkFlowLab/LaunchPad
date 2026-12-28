@@ -7,6 +7,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { builtinRules, ruleDecision } from '../../../../dist/dispatch/rules.js';
+import { continuationContext, continueFinishedReview, resumeFinishedReviews } from '../../../../dist/review/continuation.js';
 import { dispatchContext, readDispatchThread } from '../../../../dist/dispatch/store.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
@@ -485,5 +486,307 @@ test('pull-request-push matches required writes on continuations: never merges n
   const review303 = copyGet(f.h.store, "SELECT id,head_sha FROM tasks WHERE object_number=303 AND id<>'dev-303'");
   assert.ok(review303);
   assert.equal(review303.head_sha, sha4);
+  assert.equal(f.requests.length, 0);
+});
+
+test('pull_request ready_for_review continues existing review tasks with Pi session and changed_since, deduplicates same-head, and creates round=1 only when unreviewed (#490)', async t => {
+  const f = await fixture(t);
+  const now = '2026-12-28T06:00:00.000Z';
+  const sha1 = '1'.repeat(40), sha2 = '2'.repeat(40), sha3 = '3'.repeat(40), sha4 = '4'.repeat(40);
+
+  // 1) Initial draft PR #401 marked ready_for_review with no prior review task -> creates round=1 review with 0 LLM calls.
+  const pr401 = { ...pull, number: 401, title: 'Fresh draft PR #401', head: { sha: sha1, ref: 'feat/401' } };
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...pr401, draft: true }, sender: alice }, 'deliv-490-401-draft');
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=401').length, 0);
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: pr401, sender: alice }, 'deliv-490-401-ready1');
+  await f.run();
+  let ev = f.last();
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['create', null, 'pull-request-opened']);
+  assert.equal(f.requests.length, 0);
+  const tasks401 = copyAll(f.h.store, 'SELECT * FROM tasks WHERE object_number=401');
+  assert.equal(tasks401.length, 1);
+  const task401 = tasks401[0];
+  assert.equal(task401.head_sha, sha1);
+  assert.equal(JSON.parse(task401.input).round ?? 1, 1);
+
+  // 2) Finished multi-round review on PR #401 (round=7, head=sha1, Pi session saved):
+  //    Draft -> push sha2 (ignored while draft) -> ready_for_review (sha2) MUST continue the same task as round=8
+  //    preserving Pi session, previous_result, and changed_since diff, without creating any round=1 task.
+  const piState = { harness: 'pi', sessionId: 'sess-401', transcript: '/workspace/tasks/' + 'a'.repeat(48) + '/cli-state/pi/dev-401/sessions/s.jsonl' };
+  await seed(
+    f.h.store,
+    `UPDATE tasks SET status='succeeded', phase='done', attempt=7,
+       input=json_set(input, '$.round', 7, '$.heads', json_array(?)),
+       result=? WHERE id=?`,
+    sha1,
+    JSON.stringify({
+      summary: 'Round 7 summary.',
+      reviewed_sha: sha1,
+      findings: [{ id: 'f1', title: 'Missing guard', severity: 'high', body: 'Add null check.', format: 'inline', path: 'src/a.ts', line: 10, actionable: true }],
+      outputs: [{ html_url: 'https://github.invalid/pull/401#issuecomment-1' }],
+    }),
+    task401.id,
+  );
+  await seed(
+    f.h.store,
+    'INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,harness_state,session) VALUES(?,?,?,?,?,?,?,?)',
+    'dev-401', task401.id, 'dev', '{}', 'pi', now, JSON.stringify(piState), '[{"role":"user","content":"old"}]',
+  );
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'converted_to_draft', pull_request: { ...pr401, draft: true }, sender: alice }, 'deliv-490-401-todraft');
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', before: sha1, pull_request: { ...pr401, draft: true, head: { sha: sha2, ref: 'feat/401' } }, sender: alice }, 'deliv-490-401-draftpush');
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: { ...pr401, head: { sha: sha2, ref: 'feat/401' } }, sender: alice }, 'deliv-490-401-ready2');
+
+  const evReady2Before = copyGet(f.h.store, "SELECT * FROM dispatch_events WHERE delivery_id='deliv-490-401-ready2'");
+  const ctxReady2 = await dispatchContext(f.h.store, evReady2Before);
+  assert.ok(!ctxReady2.options.some(o => o.id === 'review'), 'unless_continued hides duplicate review create option when review continuation exists');
+
+  await f.run();
+  ev = f.last();
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['continue', null, 'pull-request-opened']);
+  assert.deepEqual(JSON.parse(ev.result).continued, [task401.id]);
+  assert.equal(f.requests.length, 0);
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=401').length, 1, 'must NOT create a duplicate round=1 review task');
+
+  const continued401 = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task401.id);
+  const continuedInput = JSON.parse(continued401.input);
+  assert.deepEqual([continued401.status, continued401.phase, continued401.head_sha, continuedInput.round], ['queued', 'prepare', sha2, 8]);
+  assert.equal(continuedInput.trigger, undefined, 'ready_for_review head sync does not forge a human question trigger');
+  assert.deepEqual(continuedInput.merged_updates.map(u => [u.reason, u.after]), [['ready_for_review', sha2]]);
+  assert.equal(continuedInput.previous_result.round, 7);
+  assert.equal(continuedInput.previous_result.reviewed_sha, sha1);
+  const contCtx = continuationContext(continuedInput, sha2, true, false);
+  assert.deepEqual(contCtx.changed_since, { from: sha1, to: sha2, log: `git log --oneline ${sha1}..${sha2}`, diff: `git diff ${sha1} ${sha2}` });
+  const roleInst = copyGet(f.h.store, "SELECT harness_state FROM role_instances WHERE id='dev-401'");
+  assert.deepEqual(JSON.parse(roleInst.harness_state), piState, 'Pi session binding must be preserved across ready_for_review continuation');
+
+  // 3) While round 8 is active (queued), another ready_for_review with a newer head sha3 merges in place without duplicating the task.
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: { ...pr401, head: { sha: sha3, ref: 'feat/401' } }, sender: alice }, 'deliv-490-401-ready3');
+  await f.run();
+  ev = f.last();
+  assert.deepEqual([ev.decision, JSON.parse(ev.rule).id], ['continue', 'pull-request-opened']);
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=401').length, 1);
+  const activeUpdated = JSON.parse(copyGet(f.h.store, 'SELECT input FROM tasks WHERE id=?', task401.id).input);
+  assert.equal(activeUpdated.move_to_sha, sha3);
+  assert.equal(activeUpdated.target.ref, sha3);
+
+  // 3b) Real in-progress Draft -> Ready sequence on multi-round task:
+  //     Round 8 is currently running on sha3 (round 7 published on sha1) -> converted_to_draft cancels it to
+  //     `cancelled`/`object_closed_or_draft` -> default continueFinishedReview / resumeFinishedReviews MUST NOT revive
+  //     it while still draft -> ready_for_review on sha3 (unpublished head) AND on sha4 (new head) resumes the SAME task
+  //     at round 8 preserving previous_result (round 7, sha1), changed_since (sha1 -> head), and Pi session!
+  await seed(f.h.store, "UPDATE tasks SET status='running', phase='model', head_sha=? WHERE id=?", sha3, task401.id);
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'converted_to_draft', pull_request: { ...pr401, draft: true, head: { sha: sha3, ref: 'feat/401' } }, sender: alice }, 'deliv-490-401-inprog-draft');
+  let cancelled401 = copyGet(f.h.store, 'SELECT status,error_code FROM tasks WHERE id=?', task401.id);
+  assert.deepEqual([cancelled401.status, cancelled401.error_code], ['cancelled', 'object_closed_or_draft']);
+  assert.equal(await continueFinishedReview(f.h.store, task401.id), false, 'default continueFinishedReview must not revive a draft-cancelled task');
+  await resumeFinishedReviews(f.h.store);
+  assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', task401.id).status, 'cancelled');
+
+  // Re-open Ready on the SAME unpublished head sha3 (whose review_updates key already existed before draft):
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: { ...pr401, head: { sha: sha3, ref: 'feat/401' } }, sender: alice }, 'deliv-490-401-resume-sha3');
+  await f.run();
+  ev = f.last();
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['continue', null, 'pull-request-opened']);
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=401').length, 1, 'must resume same task rather than creating round=1');
+  const resumedSha3 = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task401.id);
+  const resumedSha3Input = JSON.parse(resumedSha3.input);
+  assert.deepEqual([resumedSha3.status, resumedSha3.error_code, resumedSha3.head_sha, resumedSha3Input.round], ['queued', null, sha3, 8]);
+  assert.equal(resumedSha3Input.previous_result.round, 7);
+  assert.equal(resumedSha3Input.previous_result.reviewed_sha, sha1);
+  assert.deepEqual(continuationContext(resumedSha3Input, sha3, true, false).changed_since, {
+    from: sha1, to: sha3, log: `git log --oneline ${sha1}..${sha3}`, diff: `git diff ${sha1} ${sha3}`,
+  });
+  assert.deepEqual(JSON.parse(copyGet(f.h.store, "SELECT harness_state FROM role_instances WHERE id='dev-401'").harness_state), piState);
+
+  // Convert to draft again mid-round 8, push sha4 while draft, then Ready -> resumes same task at round 8 on sha4 (changed_since sha1..sha4):
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'converted_to_draft', pull_request: { ...pr401, draft: true, head: { sha: sha3, ref: 'feat/401' } }, sender: alice }, 'deliv-490-401-inprog-draft2');
+  assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', task401.id).status, 'cancelled');
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: { ...pr401, head: { sha: sha4, ref: 'feat/401' } }, sender: alice }, 'deliv-490-401-resume-sha4');
+  await f.run();
+  ev = f.last();
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['continue', null, 'pull-request-opened']);
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=401').length, 1);
+  const resumedSha4 = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task401.id);
+  const resumedSha4Input = JSON.parse(resumedSha4.input);
+  assert.deepEqual([resumedSha4.status, resumedSha4.error_code, resumedSha4.head_sha, resumedSha4Input.round], ['queued', null, sha4, 8]);
+  assert.equal(resumedSha4Input.previous_result.reviewed_sha, sha1);
+  assert.deepEqual(continuationContext(resumedSha4Input, sha4, true, false).changed_since, {
+    from: sha1, to: sha4, log: `git log --oneline ${sha1}..${sha4}`, diff: `git diff ${sha1} ${sha4}`,
+  });
+
+  // 3c) Real in-progress Draft -> Ready sequence on an unpublished round=1 review task (PR #404):
+  //     PR opened on sha1 -> task running -> converted_to_draft cancels it -> ready_for_review on sha1 (same unpublished
+  //     head!) and on sha2 resumes the SAME task at round=1 (attempt incremented, no fake previous_result) instead of
+  //     creating a duplicate task or dropping same-head ready_for_review.
+  const pr404 = { ...pull, number: 404, title: 'In-progress round 1 draft PR #404', head: { sha: sha1, ref: 'feat/404' } };
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: pr404, sender: alice }, 'deliv-490-404-open');
+  await f.run();
+  const task404 = copyGet(f.h.store, 'SELECT * FROM tasks WHERE object_number=404');
+  assert.ok(task404);
+  const pi404 = { harness: 'pi', sessionId: 'sess-404', transcript: '/workspace/tasks/' + 'b'.repeat(48) + '/cli-state/pi/dev-404/sessions/s.jsonl' };
+  await seed(
+    f.h.store,
+    'INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,harness_state,session) VALUES(?,?,?,?,?,?,?,?)',
+    'dev-404', task404.id, 'dev', '{}', 'pi', now, JSON.stringify(pi404), '[]',
+  );
+  await seed(f.h.store, "UPDATE tasks SET status='running', phase='model' WHERE id=?", task404.id);
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'converted_to_draft', pull_request: { ...pr404, draft: true }, sender: alice }, 'deliv-490-404-draft1');
+  assert.deepEqual(
+    Object.values(copyGet(f.h.store, 'SELECT status,error_code FROM tasks WHERE id=?', task404.id)),
+    ['cancelled', 'object_closed_or_draft'],
+  );
+  // Flip back to Ready on the SAME unpublished sha1:
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: pr404, sender: alice }, 'deliv-490-404-ready-same');
+  await f.run();
+  ev = f.last();
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['continue', null, 'pull-request-opened']);
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=404').length, 1);
+  let resumed404 = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task404.id);
+  assert.deepEqual([resumed404.status, resumed404.error_code, resumed404.head_sha, resumed404.attempt], ['queued', null, sha1, 2]);
+  assert.equal(JSON.parse(resumed404.input).round, 1);
+  assert.equal(JSON.parse(resumed404.input).previous_result, undefined, 'never fabricates a published previous_result for unpublished round 1');
+  assert.deepEqual(JSON.parse(copyGet(f.h.store, "SELECT harness_state FROM role_instances WHERE id='dev-404'").harness_state), pi404);
+  // Draft again, push sha2, Ready -> resumes same task on sha2 at round=1 (attempt=3):
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'converted_to_draft', pull_request: { ...pr404, draft: true }, sender: alice }, 'deliv-490-404-draft2');
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: { ...pr404, head: { sha: sha2, ref: 'feat/404' } }, sender: alice }, 'deliv-490-404-ready-sha2');
+  await f.run();
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=404').length, 1);
+  resumed404 = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task404.id);
+  assert.deepEqual([resumed404.status, resumed404.error_code, resumed404.head_sha, resumed404.attempt], ['queued', null, sha2, 3]);
+  assert.equal(JSON.parse(resumed404.input).round, 1);
+  assert.equal(JSON.parse(resumed404.input).previous_result, undefined);
+
+  // 3d) Draft-cancelled in-progress review triggered by (and receiving) human comments MUST preserve the unpublished
+  //     round's trigger, comment, and merged_updates across converted_to_draft -> ready_for_review (including both
+  //     same published head sha1 and new head sha2, and across repeated draft cycles without duplicating comments).
+  const commentTrigger = {
+    event: 'issue_comment', action: 'created', reason: 'comment', actor: 'maria',
+    url: 'https://github.invalid/pull/405#issuecomment-501', source: { type: 'comment', id: 501 }, actor_id: '9',
+  };
+  const commentBody = { id: 501, body: 'Please check the edge case in parser.ts.', html_url: commentTrigger.url };
+  const earlierEdit = {
+    event: 'pull_request', action: 'edited', reason: 'pull_request_edited', actor: 'alice', changed: ['body'], previous: { body: 'old' },
+  };
+  const initialCursor405 = Number(copyGet(f.h.store, 'SELECT coalesce(max(id), 0) AS m FROM review_updates').m);
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,review_update_cursor,created_at,updated_at)
+     VALUES('rev-405','101','task.request','running','model','PR #405 comment-triggered round 4',?,405,?,4,?,?,?)`,
+    JSON.stringify({
+      generic: true,
+      intent: 'review',
+      target: { type: 'pr', number: 405, ref: sha1 },
+      round: 4,
+      round_update_cursor: initialCursor405,
+      heads: [sha1],
+      previous_result: { round: 3, reviewed_sha: sha1, summary: 'Round 3 done.', findings: [], published: ['https://github.invalid/pull/405#c3'] },
+      trigger: commentTrigger,
+      comment: commentBody,
+      merged_updates: [earlierEdit],
+    }),
+    sha1,
+    initialCursor405,
+    now,
+    now,
+  );
+  await setGrant(f.h.store, { id: 'rev-405', repository_id: '101' }, ['review'], 'role:manager', null);
+  await captureTaskConfiguration(f.h.store, 'rev-405');
+  const pr405 = { ...pull, number: 405, title: 'Comment-triggered in-progress PR #405', head: { sha: sha1, ref: 'feat/405' } };
+
+  // A second human comment joins while round 4 is running and is consumed by the turn boundary (advancing cursor past it).
+  await queueWebhook(f.h.store, '101', 'issue_comment', {
+    action: 'created',
+    sender: { type: 'User', login: 'bob', id: 12 },
+    issue: { number: 405, state: 'open', title: pr405.title, pull_request: {}, user: alice },
+    comment: { id: 502, body: 'Also verify null input handling.', author_association: 'MEMBER', html_url: 'https://github.invalid/pull/405#issuecomment-502', user: { id: 12, login: 'bob' } },
+  }, 'deliv-490-405-comment502', pr405);
+  await f.run();
+  const maxCursor405 = copyGet(f.h.store, "SELECT max(id) AS m FROM review_updates WHERE task_id='rev-405'").m;
+  await seed(f.h.store, "UPDATE tasks SET review_update_cursor=? WHERE id='rev-405'", maxCursor405);
+
+  // Convert to draft before round 4 publishes -> cancels rev-405; then Ready on the SAME published sha1 MUST STILL
+  // resume rev-405 so the unanswered comments (501 & 502) and PR edit are NOT dropped!
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'converted_to_draft', pull_request: { ...pr405, draft: true }, sender: alice }, 'deliv-490-405-draft1');
+  assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='rev-405'").status, 'cancelled');
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: pr405, sender: alice }, 'deliv-490-405-ready-same');
+  await f.run();
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=405').length, 1);
+  let resumed405 = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='rev-405'");
+  let input405 = JSON.parse(resumed405.input);
+  assert.deepEqual([resumed405.status, resumed405.head_sha, input405.round], ['queued', sha1, 4]);
+  assert.equal(input405.trigger.source.id, 502, 'latest unanswered human comment becomes trigger');
+  assert.equal(input405.comment.id, 502);
+  assert.equal(input405.comment.body, 'Also verify null input handling.');
+  assert.deepEqual(
+    input405.merged_updates.map(u => u.source?.id ?? u.reason),
+    ['pull_request_edited', 501],
+    'earlier edit and prior trigger comment are preserved without duplication',
+  );
+
+  // Draft a second time and resume on a new head sha2 -> trigger/comment (502), earlier updates (edit, 501), AND new head sha2 are all preserved!
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'converted_to_draft', pull_request: { ...pr405, draft: true }, sender: alice }, 'deliv-490-405-draft2');
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: { ...pr405, head: { sha: sha2, ref: 'feat/405' } }, sender: alice }, 'deliv-490-405-ready-sha2');
+  await f.run();
+  resumed405 = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='rev-405'");
+  input405 = JSON.parse(resumed405.input);
+  assert.deepEqual([resumed405.status, resumed405.head_sha, input405.round], ['queued', sha2, 4]);
+  assert.equal(input405.trigger.source.id, 502);
+  assert.equal(input405.comment.id, 502);
+  assert.deepEqual(
+    input405.merged_updates.map(u => u.source?.id ?? u.reason),
+    ['pull_request_edited', 501, 'ready_for_review'],
+  );
+  assert.deepEqual(continuationContext(input405, sha2, true, false).changed_since, {
+    from: sha1, to: sha2, log: `git log --oneline ${sha1}..${sha2}`, diff: `git diff ${sha1} ${sha2}`,
+  });
+
+  // 4) Already-reviewed PR receiving ready_for_review on the EXACT SAME reviewed head (even with no prior dispatch_events
+  //    or review_updates row for that head) must NOT spawn round=1 and must stay succeeded without starting a new round.
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,result,object_number,head_sha,attempt,review_update_cursor,created_at,updated_at)
+     VALUES('rev-402','101','task.request','succeeded','done','PR #402 reviewed',?,?,402,?,3,0,?,?)`,
+    JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 402, ref: sha2 }, round: 3, heads: [sha1, sha2] }),
+    JSON.stringify({ summary: 'Reviewed sha2.', reviewed_sha: sha2, findings: [] }),
+    sha2,
+    now,
+    now,
+  );
+  await setGrant(f.h.store, { id: 'rev-402', repository_id: '101' }, ['review'], 'role:manager', null);
+  await captureTaskConfiguration(f.h.store, 'rev-402');
+
+  const pr402 = { ...pull, number: 402, title: 'Same-head ready PR #402', head: { sha: sha2, ref: 'feat/402' } };
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: pr402, sender: alice }, 'deliv-490-402-samehead');
+  await f.run();
+  ev = f.last();
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['continue', null, 'pull-request-opened']);
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=402').length, 1, 'same-head ready_for_review must not spawn a new round=1 task');
+  const rev402 = copyGet(f.h.store, "SELECT status,attempt,input,review_update_cursor FROM tasks WHERE id='rev-402'");
+  assert.equal(rev402.status, 'succeeded', 'known-head ready_for_review converges silently without restarting review');
+  assert.equal(rev402.attempt, 3);
+  assert.equal(JSON.parse(rev402.input).round, 3);
+  assert.ok(rev402.review_update_cursor > 0, 'review_update_cursor advances past the filtered known-head update');
+  assert.equal(f.requests.length, 0);
+
+  // 5) PR #403 has only a non-review report task (`writes: ['github']`): ready_for_review skips it and creates a fresh review task.
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
+     VALUES('report-403','101','task.request','running','model','PR #403 CI failure analysis',?,403,?,1,?,?)`,
+    JSON.stringify({ generic: true, intent: 'report', target: { type: 'pr', number: 403, ref: sha4 }, round: 1 }),
+    sha4,
+    now,
+    now,
+  );
+  await setGrant(f.h.store, { id: 'report-403', repository_id: '101' }, ['github'], 'role:manager', null);
+  await captureTaskConfiguration(f.h.store, 'report-403');
+
+  const pr403 = { ...pull, number: 403, title: 'PR #403 with report only', head: { sha: sha4, ref: 'feat/403' } };
+  await queueWebhook(f.h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: pr403, sender: alice }, 'deliv-490-403-ready');
+  await f.run();
+  ev = f.last();
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['create', null, 'pull-request-opened']);
+  assert.equal(copyAll(f.h.store, 'SELECT id FROM tasks WHERE object_number=403').length, 2);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM review_updates WHERE task_id='report-403'").n, 0);
   assert.equal(f.requests.length, 0);
 });

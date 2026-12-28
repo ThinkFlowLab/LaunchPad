@@ -91,7 +91,7 @@ import { milestoneTool, milestoneToolName, reportMilestone, settleProgress, star
 import { repositoryLabels } from '../review/labels.js';
 import { continuationContext, continuationUpdates, developmentContinuationContext } from '../review/continuation.js';
 import { claimWorktree, heldBy, releaseWorktrees, taskWorktree, worktreeMoved } from '../projects/worktrees.js';
-import { pendingReviewUpdates, resultCoverage, reviewObjectState, reviewUpdateCursor, reviewUpdateLog } from '../review/sessions.js';
+import { isHeadSyncReason, pendingReviewUpdates, resultCoverage, reviewObjectState, reviewUpdateCursor, reviewUpdateLog } from '../review/sessions.js';
 import { carryRevisionRequests, developmentGoal } from '../review/development.js';
 import { carryUnconsumedTaskUpdates, syncBotPullRequestState } from '../review/bot-pr-wake.js';
 import { hasRepositoryActiveWork, queryRepositoryActiveWork } from '../review/pr-overlap.js';
@@ -123,8 +123,8 @@ export function prReviewRoundNote(round: number): string {
 }
 
 export function updateMessages(updates: any[], object: any, head: string): string[] {
-  const pushed = [...new Set(updates.filter(update => update.reason === 'pushed' && update.actor).map(update => String(update.actor)))];
-  return updates.filter(update => update.reason !== 'pushed').map(update => JSON.stringify(update.reason === 'pull_request_head_changed'
+  const pushed = [...new Set(updates.filter(update => isHeadSyncReason(update.reason) && update.actor).map(update => String(update.actor)))];
+  return updates.filter(update => !isHeadSyncReason(update.reason)).map(update => JSON.stringify(update.reason === 'pull_request_head_changed'
     ? {
         instruction: `The task you are working on has an update: the pull request has new commits. Your checkout has moved from ${update.previous_head} to ${update.current_head}`
           + `${update.saved_changes ? `, and the changes you had made in it are saved as ${update.saved_changes.path}` : ''}. ../context/files.json and the discussion files are refreshed. `

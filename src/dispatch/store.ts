@@ -639,13 +639,14 @@ export async function continuations(
 
   const hasPrOrActiveContinuation = objectType === 'pr' ? joinable.length > 0 : active.length > 0;
   if (!hasPrOrActiveContinuation && allowReviews) {
-    const [finished] = oldRows(await sql`SELECT ${continuationColumns(sql)} FROM tasks t
-      WHERE t.repository_id=${repo} AND t.object_number=${objectNumber} AND t.status='succeeded'
+    const [resumable] = oldRows(await sql`SELECT ${continuationColumns(sql)} FROM tasks t
+      WHERE t.repository_id=${repo} AND t.object_number=${objectNumber}
+        AND (t.status='succeeded' OR (t.status='cancelled' AND t.error_code='object_closed_or_draft'))
         AND t.kind='task.request' AND (t.target_type IS NULL OR t.target_type=${objectType})
         AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND jsonb_typeof(g.writes)='array' AND g.writes ? 'review')
-      ORDER BY t.updated_at DESC,t.created_at DESC,t.id DESC LIMIT 1`) as Row[];
-    if (finished && !joinable.some(t => String(t.id) === String(finished.id))) {
-      joinable.push(finished);
+      ORDER BY CASE WHEN t.status='succeeded' THEN 0 ELSE 1 END, t.updated_at DESC,t.created_at DESC,t.id DESC LIMIT 1`) as Row[];
+    if (resumable && !joinable.some(t => String(t.id) === String(resumable.id))) {
+      joinable.push(resumable);
     }
   }
   const optionsOut: ContinueOption[] = [];
@@ -1376,9 +1377,14 @@ async function join(store: Store, event: Row, taskId: string, decision: Decision
   // Locked: its input is read, merged with the event and written back.
   const task = (await readTask(store, taskId, true))!;
   const merge = payloads.merge();
+  const perms = task.kind === 'task.request' ? await taskPermissions(store, task) : null;
   const isDormantDev = task.kind === 'task.request'
     && ['pr_opened', 'completed'].includes(String(task.status))
-    && (await taskPermissions(store, task)).writes.includes('pull_request');
+    && Boolean(perms?.writes.includes('pull_request'));
+  const isDraftCancelledReview = task.kind === 'task.request'
+    && task.status === 'cancelled'
+    && task.error_code === 'object_closed_or_draft'
+    && Boolean(perms?.writes.includes('review'));
   let recordedRequests: any[] = [];
   let insertedUpdate = false;
   if (merge) {
@@ -1390,11 +1396,11 @@ async function join(store: Store, event: Row, taskId: string, decision: Decision
     insertedUpdate = inserted.changes > 0;
     if (inserted.changes) {
       const input = taskInput(store, task.input);
-      const isDevWithPr = task.kind === 'development.pr' || task.kind === 'development.issue' || (task.kind === 'task.request' && (input.target?.type === 'pr' || input.target?.type === 'issue' || Boolean(input.bot_pr) || Boolean(input.pr_number)) && (await taskPermissions(store, task)).writes.includes('pull_request'));
+      const isDevWithPr = task.kind === 'development.pr' || task.kind === 'development.issue' || (task.kind === 'task.request' && (input.target?.type === 'pr' || input.target?.type === 'issue' || Boolean(input.bot_pr) || Boolean(input.pr_number)) && Boolean(perms?.writes.includes('pull_request')));
       const singleReq = isDevWithPr ? merge.data?.revision_request : null;
       const multiReqs = isDevWithPr && Array.isArray(merge.data?.revision_requests) ? merge.data.revision_requests : [];
       recordedRequests = [...(singleReq ? [singleReq] : []), ...multiReqs];
-      if (!isDormantDev) {
+      if (!isDormantDev && !isDraftCancelledReview) {
         const known = (input.revision?.requests || []) as any[];
         const updatedKnown = known.map(k => {
           const editedMatch = recordedRequests.find(r => r && r.edited && k.type === r.type && String(k.id) === String(r.id));
@@ -1485,7 +1491,12 @@ async function join(store: Store, event: Row, taskId: string, decision: Decision
     reason: decision.reason,
     detail: `Manager 把事件「${event.summary}」续接到这个任务：${decision.reason}`,
   });
-  if (task.status === 'succeeded') await continueFinishedReview(store, taskId);
+  if (task.status === 'succeeded' || isDraftCancelledReview) {
+    await continueFinishedReview(store, taskId, {
+      includeDraftCancelled: isDraftCancelledReview,
+      ...(isDraftCancelledReview && merge?.data ? { fallbackUpdate: merge.data } : {}),
+    });
+  }
   if (isDormantDev) {
     if (!merge) {
       const fallbackKey = `${task.repository_id}:dispatch.continue:${event.id}:${taskId}`;

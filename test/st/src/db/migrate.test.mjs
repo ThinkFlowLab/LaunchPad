@@ -274,3 +274,89 @@ test('file names must be NNNN_<name>.sql with distinct versions', t => {
 test('migrationsDir points at db/migrations/<target> of the repository', () => {
   assert.equal(migrationsDir('control'), fileURLToPath(new URL('../../../../db/migrations/control/', import.meta.url)));
 });
+
+test('control migration 0106 upgrades legacy built-in pull-request-opened rules to continue_or_create idempotently', async t => {
+  const control = loadMigrations(migrationsDir('control'));
+  const target = control.find(m => m.name === 'pull_request_opened_continue_or_create');
+  assert.ok(target, 'migration pull_request_opened_continue_or_create must exist');
+  const before = control.filter(m => m.version < target.version);
+  const upTo = control.filter(m => m.version <= target.version);
+  const { sql } = await connect(t);
+  await migrate(sql, before, () => {});
+
+  await sql`INSERT INTO accounts (id, name, type, app_id, credentials, created_at) VALUES ('acc-1', 'App', 'github_app', '100', 'sealed', now())`;
+  await sql`INSERT INTO repositories (id, full_name, owner_id, account_id) VALUES
+    ('repo-default', 'org/default', '1', 'acc-1'),
+    ('repo-paused', 'org/paused', '1', 'acc-1'),
+    ('repo-ignore', 'org/ignore', '1', 'acc-1'),
+    ('repo-custom-action', 'org/custom', '1', 'acc-1')`;
+
+  const nowMs = Date.now();
+  const insertRule = async ({ id, repo, key, event, mode, action, reason, state }) => {
+    const spec = {
+      name: key === 'issue-opened' ? '内置：新 Issue 自动检视' : '内置：新 PR 自动检视',
+      enabled: state === 'active',
+      event,
+      action_mode: mode,
+      dispatch_action: action,
+      writes: mode === 'task' ? ['review'] : [],
+      permissions: { github_write_tier: 'none', capabilities: mode === 'task' ? ['review'] : [] },
+      reason,
+      actor_id: 'system',
+      owner_id: 'system',
+      maintainer_id: 'system',
+      filters: {},
+      guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 500, concurrency: 10, overlap_policy: 'queue' },
+    };
+    await sql`
+      INSERT INTO project_event_triggers (
+        id, tenant_id, project_id, name, event_type, action_mode, github_write_tier,
+        script_revision, script_self_heal_mode, priority, rule_origin, builtin_key,
+        standing_rule_id, stop_on_match,
+        creator_id, owner_id, maintainer_id, actor_id, approver_id, authorization_revision,
+        grant_snapshot, spec, revision, state, reason, last_triggered_at, created_at, updated_at
+      ) VALUES (
+        ${id}, 'default', ${repo}, ${spec.name}, ${event}, ${mode}, 'none',
+        0, 'auto_apply', 510, 'builtin', ${key}, ${key}, true,
+        'system', 'system', 'system', 'system', NULL, 0, '{}',
+        ${JSON.stringify(spec)}, 1, ${state}, ${state === 'paused' ? 'policy_disabled' : null}, NULL, ${nowMs}, ${nowMs}
+      )`;
+  };
+
+  await insertRule({ id: 'r-pr-default', repo: 'repo-default', key: 'pull-request-opened', event: 'pull_request.opened', mode: 'task', action: 'create', reason: '常设规则：新 PR 交由 Manager 团队检视。', state: 'active' });
+  await insertRule({ id: 'r-issue-default', repo: 'repo-default', key: 'issue-opened', event: 'issue.opened', mode: 'task', action: 'create', reason: '常设规则：新 Issue 交由 Manager 团队检视。', state: 'active' });
+  await insertRule({ id: 'r-pr-paused', repo: 'repo-paused', key: 'pull-request-opened', event: 'pull_request.opened', mode: 'task', action: 'create', reason: '自定义原因说明', state: 'paused' });
+  await insertRule({ id: 'r-pr-ignore', repo: 'repo-ignore', key: 'pull-request-opened', event: 'pull_request.opened', mode: 'ignore', action: 'ignore', reason: '人工改为忽略', state: 'active' });
+  await insertRule({ id: 'r-pr-continue', repo: 'repo-custom-action', key: 'pull-request-opened', event: 'pull_request.opened', mode: 'task', action: 'continue', reason: '仅续接', state: 'active' });
+
+  assert.deepEqual((await migrate(sql, upTo, () => {})).applied, [target.file]);
+
+  const readAll = async () => Object.fromEntries(
+    (await sql`SELECT id, action_mode, state, revision, spec FROM project_event_triggers ORDER BY id`)
+      .map(r => [r.id, { action_mode: r.action_mode, state: r.state, revision: Number(r.revision), spec: JSON.parse(r.spec) }]),
+  );
+  const afterFirst = await readAll();
+  assert.equal(afterFirst['r-pr-default'].spec.dispatch_action, 'continue_or_create');
+  assert.match(afterFirst['r-pr-default'].spec.reason, /转为 Ready 时续接已有检视/);
+  assert.equal(afterFirst['r-pr-default'].revision, 2);
+
+  assert.equal(afterFirst['r-pr-paused'].spec.dispatch_action, 'continue_or_create');
+  assert.equal(afterFirst['r-pr-paused'].spec.reason, '自定义原因说明', 'custom reason is preserved');
+  assert.equal(afterFirst['r-pr-paused'].state, 'paused');
+  assert.equal(afterFirst['r-pr-paused'].revision, 2);
+
+  assert.equal(afterFirst['r-issue-default'].spec.dispatch_action, 'create');
+  assert.equal(afterFirst['r-issue-default'].revision, 1);
+
+  assert.equal(afterFirst['r-pr-ignore'].action_mode, 'ignore');
+  assert.equal(afterFirst['r-pr-ignore'].spec.dispatch_action, 'ignore');
+  assert.equal(afterFirst['r-pr-ignore'].revision, 1);
+
+  assert.equal(afterFirst['r-pr-continue'].spec.dispatch_action, 'continue');
+  assert.equal(afterFirst['r-pr-continue'].revision, 1);
+
+  // Idempotency: executing the SQL again updates 0 rows and leaves revisions intact.
+  await sql.unsafe(target.sql).simple();
+  const afterSecond = await readAll();
+  assert.deepEqual(afterSecond, afterFirst);
+});

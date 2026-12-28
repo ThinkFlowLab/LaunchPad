@@ -409,20 +409,22 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
       const own = await botPullRequest(store, repositoryId, pr, opened);
       if (own && (opened || String(p.sender?.id ?? '') === own.author_id))
         return stopped('bot_own_pull_request', opened ? 'bot 自己开的 PR：开发时已经过独立检视、测试和 QA，不再单独检视。' : 'bot 自己推送的提交：修订时已经过独立检视、测试和 QA，不再单独检视。');
-      // A push joins the review already working on the pull request, which moves to the new head (#770). A new review of
-      // the head is offered only when no review can take it, so two reviews never cover the same push.
-      const trigger = { event, action, reason: 'pushed', actor, before: sha(p.before), after: head };
+      // A push or ready_for_review joins the review already working on or published for the pull request, moving it to
+      // the current head (#770, #490). A new review of the head is offered only when no review can take it, so two
+      // reviews never cover the same PR head and Draft -> Ready never resets a reviewed PR back to round 1.
+      const trigger = { event, action, reason: pushed ? 'pushed' : action, actor, before: sha(p.before), after: head };
       const activeWork = opened ? await queryRepositoryActiveWork(store, repositoryId, number) : null;
-      return { ...base(type, `${type}:${number}:${head}`, 'pr', number, `${opened ? 'PR 打开' : 'PR 推送新提交'}：${clip(pr.title, 120)} #${number}`, {
+      const eventKey = action === 'ready_for_review' ? `${type}:${number}:ready:${delivery}` : `${type}:${number}:${head}`;
+      return { ...base(type, eventKey, 'pr', number, `${opened ? 'PR 打开' : 'PR 推送新提交'}：${clip(pr.title, 120)} #${number}`, {
         object: objectFacts(pr),
         bot_pull_request: Boolean(own),
         ...(pushed ? { push: trigger } : {}),
         ...(activeWork && hasRepositoryActiveWork(activeWork) ? { repository_active_work: activeWork } : {}),
       }),
-        options: [{ id: 'review', work: 'review.pr', title: `检视 PR #${number}（${head.slice(0, 7)}）`, default: true, ...(pushed ? { unless_continued: true } : {}),
+        options: [{ id: 'review', work: 'review.pr', title: `检视 PR #${number}（${head.slice(0, 7)}）`, default: true, unless_continued: true,
           spec: { type: 'generic', number, head, input: payload, delivery } },
           replyOption('pr', number, head, { ...payload, pull_request: pr }, head, delivery)],
-        ...(pushed ? { merge: { key: `${repositoryId}:review.pr:${number}:head:${head}`, data: trigger, trigger, head, kinds: ['review.pr'] } } : {}) };
+        merge: { key: `${repositoryId}:review.pr:${number}:head:${head}`, data: trigger, trigger, head, kinds: ['review.pr'] } };
     }
     if (action === 'labeled') {
       if (!labelUsable(pr)) return null;

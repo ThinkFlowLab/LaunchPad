@@ -9,7 +9,7 @@ import { resumeDispatchHandoffs } from '../dispatch/store.js';
 import { deleteDevelopmentCandidate } from '../storage/task-payload-blobs.js';
 import { expr, updateTask } from '../tasks/repo/tasks.js';
 import { oldRow } from '../tasks/repo/shape.js';
-import { filterKnownHeadUpdates, reviewUpdateCursor, reviewUpdateLog, roundUpdatesAfter } from './sessions.js';
+import { filterKnownHeadUpdates, isHeadSyncReason, reviewUpdateCursor, reviewUpdateLog, roundUpdatesAfter } from './sessions.js';
 import { reviewPacingDetail, scheduleReviewContinuation } from './pacing.js';
 
 /**
@@ -21,6 +21,17 @@ import { reviewPacingDetail, scheduleReviewContinuation } from './pacing.js';
 const clip = (value: unknown, limit: number) => { const text = String(value ?? ''); return text.length > limit ? text.slice(0, limit) + '…' : text; };
 // The update as its trigger: the event fields, without the GitHub objects and the time it joined (`at`) the row also carries.
 const triggerOf = (data: any) => { const { object: _object, comment: _comment, review: _review, at: _at, ...trigger } = data || {}; return trigger; };
+
+const updateDedupKey = (data: any): string => {
+  const trigger = triggerOf(data);
+  if (trigger?.source?.type && trigger?.source?.id != null) {
+    return `source:${trigger.source.type}:${trigger.source.id}:${trigger.edited ? `edited:${String(trigger.previous?.body ?? '')}` : 'created'}`;
+  }
+  if (isHeadSyncReason(trigger?.reason) && trigger?.after) {
+    return `head:${trigger.reason}:${trigger.after}`;
+  }
+  return `raw:${JSON.stringify(trigger)}`;
+};
 
 /**
  * The updates that give a review a next round: those after what it covers (its update cursor once it has published, which
@@ -400,47 +411,133 @@ export async function resumeDormantDevelopments(store: Store, pageSize = 500) {
 }
 
 /**
- * Starts the next round of a finished review that has updates to take; false when it has none, is not a finished review, or
+ * Starts the next round of a finished review (or, when explicitly resumed by an open non-draft continuation event,
+ * a review cancelled by `object_closed_or_draft`) that has updates to take; false when it has none, is not eligible, or
  * is still held by the run that just finished it (that run's engine calls this again once it has let go). The round runs on
  * the project's current configuration, as a new task would, and is fenced like a retry: a new attempt, a new claim.
  */
-export async function continueFinishedReview(store: Store, taskId: string): Promise<boolean> {
+export async function continueFinishedReview(
+  store: Store,
+  taskId: string,
+  options: { includeDraftCancelled?: boolean; fallbackUpdate?: any } = {},
+): Promise<boolean> {
   return store.pg.transaction(async sql => {
+    const includeDraftCancelled = options.includeDraftCancelled === true;
     const [held] = await sql`SELECT t.* FROM tasks t WHERE t.id=${taskId} AND t.kind='task.request'
       AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND g.writes @> '["review"]')
-      AND t.status='succeeded' AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id) FOR UPDATE OF t`;
+      AND (t.status='succeeded' ${includeDraftCancelled ? sql`OR (t.status='cancelled' AND t.error_code='object_closed_or_draft')` : sql``})
+      AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id) FOR UPDATE OF t`;
     if (!held) return false;
-    const task = oldRow(held), cursor = Number(task.review_update_cursor || 0);
-    const rows = await readReviewUpdates(store, taskId, cursor);
-    if (!rows.length) return false;
-    const through = rows.at(-1)!.id;
-    const observed = await Promise.all(rows.map(async row => ({ id: row.id, data: await dispatchUpdateDataPg(store, row.data) })));
-    const updates = filterKnownHeadUpdates(store, task, observed);
-    // Pushes of heads the review already read count as observed, including any at the end of the batch.
+    const task = oldRow(held), isDraftCancelled = task.status === 'cancelled', cursor = Number(task.review_update_cursor || 0);
+    const input = taskInput(store, task.input);
+    const priorPublished = isDraftCancelled && input.previous_result && typeof input.previous_result === 'object'
+      ? input.previous_result
+      : null;
+    const priorReviewedSha = typeof priorPublished?.reviewed_sha === 'string' && /^[a-f0-9]{40}$/.test(priorPublished.reviewed_sha)
+      ? priorPublished.reviewed_sha
+      : null;
+
+    const rawRoundCursor = input.round_update_cursor;
+    const roundCursor = isDraftCancelled
+      ? (rawRoundCursor === undefined || rawRoundCursor === null
+          ? 0
+          : (Number.isSafeInteger(Number(rawRoundCursor)) && Number(rawRoundCursor) >= 0 ? Number(rawRoundCursor) : cursor))
+      : cursor;
+    const readAfter = isDraftCancelled ? Math.min(cursor, roundCursor) : cursor;
+    const rows = await readReviewUpdates(store, taskId, readAfter);
+    const through = rows.length ? Math.max(cursor, rows.at(-1)!.id) : cursor;
+    const newObserved = rows.length
+      ? await Promise.all(rows.map(async row => ({ id: row.id, data: await dispatchUpdateDataPg(store, row.data) })))
+      : [];
+    if (isDraftCancelled && options.fallbackUpdate) {
+      const fallbackKey = updateDedupKey(options.fallbackUpdate);
+      if (!newObserved.some(u => updateDedupKey(u.data) === fallbackKey)) {
+        newObserved.push({ id: cursor, data: options.fallbackUpdate });
+      }
+    }
+    const carriedFromInput: { id: number; data: any }[] = [];
+    if (isDraftCancelled) {
+      const newKeys = new Set(newObserved.map(u => updateDedupKey(u.data)));
+      const seenCarried = new Set<string>();
+      const addCarried = (data: any) => {
+        if (!data || typeof data !== 'object') return;
+        if (isHeadSyncReason(data.reason)) return;
+        const key = updateDedupKey(data);
+        if (newKeys.has(key) || seenCarried.has(key)) return;
+        seenCarried.add(key);
+        carriedFromInput.push({ id: readAfter, data });
+      };
+      if (Array.isArray(input.merged_updates)) {
+        for (const merged of input.merged_updates) addCarried(merged);
+      }
+      if (input.trigger && typeof input.trigger === 'object') {
+        addCarried({ ...input.trigger, ...(input.comment ? { comment: input.comment } : {}) });
+      }
+    }
+    const observed = isDraftCancelled ? [...carriedFromInput, ...newObserved] : newObserved;
+    if (!observed.length) return false;
+
+    const updates = isDraftCancelled
+      ? observed.filter(update => !isHeadSyncReason(update.data?.reason) || !priorReviewedSha || String(update.data?.after) !== priorReviewedSha)
+      : filterKnownHeadUpdates(store, task, observed);
+    // Pushes/ready_for_review of heads the review already published count as observed, including any at the end of the batch.
     if (!updates.length) {
-      await updateTask(store, taskId, { review_update_cursor: through });
+      if (through > cursor) await updateTask(store, taskId, { review_update_cursor: through });
       return false;
     }
-    const input = taskInput(store, task.input), done = Number(input.round || 1), round = done + 1, now = new Date().toISOString();
+    const done = isDraftCancelled
+      ? (priorPublished ? Number(priorPublished.round || Math.max(1, Number(input.round || 2) - 1)) : 0)
+      : Number(input.round || 1);
+    const round = done + 1, now = new Date().toISOString();
     const configuration = (await sql`SELECT revision FROM task_execution_configs WHERE task_id=${taskId}`)[0]?.revision ?? input.configuration_revision ?? 1;
     const roundStartedHistoryId = Number((await sql`SELECT coalesce(max(id),0) AS m FROM task_history WHERE task_id=${taskId}`)[0]?.m ?? 0);
     // The round is shaped like a review the updates would have created: the latest update a person made is its trigger (the
-    // summary comment answers that person; a push asks nobody's question) and the others are merged into it. What the
-    // earlier round answered is in its reopened Pi session, or in previous_result.
-    const askedIndex = updates.map(update => update.data?.reason !== 'pushed').lastIndexOf(true), asked = askedIndex < 0 ? null : updates[askedIndex]!.data;
+    // summary comment answers that person; a push/ready_for_review asks nobody's question) and the others are merged into it.
+    // What the earlier round answered is in its reopened Pi session, or in previous_result.
+    const askedIndex = updates.map(update => !isHeadSyncReason(update.data?.reason)).lastIndexOf(true), asked = askedIndex < 0 ? null : updates[askedIndex]!.data;
     const latestPushSha = [...updates].reverse().map(update => update.data?.after).find(sha => typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha)) ?? null;
     const schedule = await scheduleReviewContinuation(store, task, updates);
-    const { comment: _comment, trigger: _trigger, merged_updates: _merged, wait_for_review: _wait, delivery: _delivery, executor_role: _executorRole, debounce_started_at: _debounce, ...kept } = input;
-    const next = { ...kept, ...(kept.generic ? { delivery: null } : {}), ...(kept.target && latestPushSha ? { target: { ...kept.target, ref: latestPushSha }, move_to_sha: latestPushSha } : {}), round, round_started_history_id: roundStartedHistoryId, previous_result: previousResult(task, done), ...(asked ? { trigger: triggerOf(asked) } : {}),
-      ...(asked?.comment ? { comment: asked.comment } : {}), merged_updates: updates.filter((_, index) => index !== askedIndex).map(update => triggerOf(update.data)),
+    const {
+      comment: _comment,
+      trigger: _trigger,
+      merged_updates: _merged,
+      wait_for_review: _wait,
+      delivery: _delivery,
+      executor_role: _executorRole,
+      debounce_started_at: _debounce,
+      previous_result: _previousResult,
+      heads: _heads,
+      ...kept
+    } = input;
+    const preservedHeads = Array.isArray(input.heads)
+      ? (isDraftCancelled
+          ? (priorReviewedSha ? input.heads.map(String).filter(h => h !== String(task.head_sha) || h === priorReviewedSha) : [])
+          : input.heads)
+      : undefined;
+    const nextPreviousResult = isDraftCancelled ? priorPublished : previousResult(task, done);
+    const next = {
+      ...kept,
+      ...(kept.generic ? { delivery: null } : {}),
+      ...(kept.target && latestPushSha ? { target: { ...kept.target, ref: latestPushSha }, move_to_sha: latestPushSha } : {}),
+      ...(preservedHeads !== undefined ? { heads: preservedHeads } : {}),
+      round,
+      round_started_history_id: roundStartedHistoryId,
+      ...(nextPreviousResult ? { previous_result: nextPreviousResult } : {}),
+      ...(asked ? { trigger: triggerOf(asked) } : {}),
+      ...(asked?.comment ? { comment: asked.comment } : {}),
+      merged_updates: updates.filter((_, index) => index !== askedIndex).map(update => triggerOf(update.data)),
       ...(schedule.debounceStartedAt ? { debounce_started_at: schedule.debounceStartedAt } : {}),
-      configuration_revision: Number(configuration) + 1, round_update_cursor: through };
+      configuration_revision: Number(configuration) + 1,
+      round_update_cursor: through,
+    };
     // The round has taken these updates (they are its trigger and merged_updates): its turns are given only what joins later,
     // and a result of this round covers at least these (src/review/sessions.ts).
-    await updateTask(store, taskId, { status: 'queued', phase: 'prepare', input: await storedInput(store, next, String(task.repository_id)),
+    const changed = await updateTask(store, taskId, { status: 'queued', phase: 'prepare', input: await storedInput(store, next, String(task.repository_id)),
       head_sha: expr(sql => sql`coalesce(${latestPushSha}::text,head_sha)`), workspace_id: null, generation: null, result: null, model_started: 0, publication_started: 0,
       review_update_cursor: next.round_update_cursor, error_code: null, retry_count: 0, wait_count: 0, retry_error_code: null, retry_cycle_started_at: null, claim_token: null,
-      next_run_at: schedule.nextRunAt, attempt: expr(sql => sql`attempt+1`), updated_at: now }, sql => sql`status='succeeded'`);
+      next_run_at: schedule.nextRunAt, attempt: expr(sql => sql`attempt+1`), updated_at: now },
+      sql => includeDraftCancelled ? sql`(status='succeeded' OR (status='cancelled' AND error_code='object_closed_or_draft'))` : sql`status='succeeded'`);
+    if (!changed) return false;
     // As when a person adopts the current configuration: the previous round's delivery stays in the task history, the new
     // round submits and is accepted on its own under the configuration captured now. A role instance's Pi session is kept
     // (#1040): its next run reopens it with this round's update, under the current rules and in the current checkout. Other
@@ -454,7 +551,11 @@ export async function continueFinishedReview(store: Store, taskId: string): Prom
     const reasons = [...new Set(updates.map(update => String(update.data?.reason || 'update')))];
     const logged = (value: unknown) => insertTaskLog(store, task, JSON.stringify(value), now);
     await logged({ type: 'continued', round, updates: updates.length, reasons,
-      detail: `检视第 ${done} 轮已发布，之后收到 ${updates.length} 条更新；任务作为第 ${round} 轮继续，重新打开上一轮的 Pi 会话（会话文件已不在时带上一轮结果的摘要），改写同一条总结评论。` });
+      detail: isDraftCancelled
+        ? (priorPublished
+            ? `PR 从草稿恢复待检视，续接此前因草稿取消的检视任务为第 ${round} 轮（基于已发布的第 ${done} 轮，保留 Pi 会话与增量 diff）。`
+            : `PR 从草稿恢复待检视，在原检视任务上继续第 ${round} 轮检视（保留既有会话与任务记录）。`)
+        : `检视第 ${done} 轮已发布，之后收到 ${updates.length} 条更新；任务作为第 ${round} 轮继续，重新打开上一轮的 Pi 会话（会话文件已不在时带上一轮结果的摘要），改写同一条总结评论。` });
     if (schedule.reason && schedule.nextRunAt > 0) {
       await logged({
         type: 'review_paced',
@@ -467,7 +568,7 @@ export async function continueFinishedReview(store: Store, taskId: string): Prom
     }
     for (const update of updates) await logged(reviewUpdateLog(update.data));
     const continued = await traceEvent(store, taskId, 'task_continued', { round, updates: updates.map(update => update.id), reasons }, null, 'framework');
-    await publicationDecision(store, task, 'next_round', { reason: 'published_result_has_uncovered_updates', round, covered_through: Number(task.review_update_cursor || 0),
+    await publicationDecision(store, task, 'next_round', { reason: isDraftCancelled ? 'draft_cancelled_review_resumed' : 'published_result_has_uncovered_updates', round, covered_through: Number(task.review_update_cursor || 0),
       pending_updates: updates.length, pending_update_ids: updates.map(update => update.id), carried_updates: updates.length, reasons, caused_by: [continued] });
     return true;
   });

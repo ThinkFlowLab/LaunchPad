@@ -5,6 +5,7 @@ import type { Store, Row } from '../storage/database.js';
 import { dispatchPayloads } from '../storage/dispatch-payloads.js';
 import { randomId } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
+import { continuationMatchesRequiredWrites } from './continuation-matching.js';
 import {
   applyDecision,
   dispatchContext,
@@ -241,10 +242,15 @@ export function ruleDecider(context: DispatchContext): Decision {
     && !(context.facts as any)?.bot_review_blocking?.blocking) {
     return { decision: 'ignore', option_ids: [], reason: 'rule: same-head bot blocking review already cleared', model: 'rule' };
   }
-  const updates = ['issue.updated', 'pull_request.updated', 'pull_request.synchronize', 'issue.mention', 'pull_request.mention', 'issue.labeled', 'pull_request.labeled'];
+  const updates = ['issue.updated', 'pull_request.opened', 'pull_request.updated', 'pull_request.synchronize', 'issue.mention', 'pull_request.mention', 'issue.labeled', 'pull_request.labeled'];
   const defaults = context.options.filter(option => option.default);
   const reviews = defaults.filter(option => option.work.startsWith('review.')), others = defaults.filter(option => !option.work.startsWith('review.'));
-  const joinable = context.continuations.filter(option => isObjectContinuation(option) && (option.status !== 'succeeded' || context.defaultReviewOffered));
+  const reviewOnlyEvent = ['pull_request.opened', 'pull_request.synchronize'].includes(String(context.event.type));
+  const joinable = context.continuations.filter(option =>
+    isObjectContinuation(option)
+    && (!['succeeded', 'cancelled'].includes(option.status) || context.defaultReviewOffered)
+    && (!reviewOnlyEvent || continuationMatchesRequiredWrites(option, ['review'])),
+  );
   if (updates.includes(String(context.event.type)) && joinable.length && !others.length) {
     return { decision: 'continue', option_ids: [joinable[0]!.id], reason: 'rule: update joins the review', model: 'rule' };
   }

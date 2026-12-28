@@ -42,7 +42,7 @@ export function findRuleContinuation(
 ): ContinueOption | undefined {
   return candidates.find(task =>
     isObjectContinuation(task)
-    && (!activeOnly || !['succeeded', 'completed', 'pr_opened'].includes(task.status))
+    && (!activeOnly || !['succeeded', 'completed', 'pr_opened', 'cancelled'].includes(task.status))
     && continuationMatchesRequiredWrites(task, requiredWrites),
   );
 }

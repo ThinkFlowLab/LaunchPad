@@ -29,7 +29,7 @@ export const allowedRuleWrites = ['review', 'github', 'actions_rerun'] as const;
 
 export const builtinRules: StandingRule[] = [
   { id: 'issue-opened', event: 'issue.opened', action: 'create', writes: ['review'], reason: '常设规则：新 Issue 交由 Manager 团队检视。' },
-  { id: 'pull-request-opened', event: 'pull_request.opened', action: 'create', writes: ['review'], reason: '常设规则：新 PR 交由 Manager 团队检视。' },
+  { id: 'pull-request-opened', event: 'pull_request.opened', action: 'continue_or_create', writes: ['review'], reason: '常设规则：PR 打开或转为 Ready 时续接已有检视，否则交由 Manager 团队检视当前 head。' },
   { id: 'pull-request-push', event: 'pull_request.synchronize', action: 'continue_or_create', writes: ['review'], reason: '常设规则：新提交并入进行中的 PR 检视，否则交由 Manager 团队检视当前 head。' },
   { id: 'issue-update', event: 'issue.updated', action: 'continue_active', reason: '常设规则：更新并入还在进行的 Issue 任务。' },
   { id: 'pull-request-update', event: 'pull_request.updated', action: 'continue_active', reason: '常设规则：更新并入还在进行的 PR 任务。' },

@@ -6,7 +6,7 @@ import {harness,setup,account,repository} from '../../../fixtures/helpers.mjs';
 import {queueWebhook} from '../../../../dist/review/queue.js';
 import {setGrant} from '../../../../dist/tasks/grants.js';
 import {randomBytes} from 'node:crypto';
-import {reviewObjectState,pendingReviewUpdates,resultCoverage,reviewUpdateFacts} from '../../../../dist/review/sessions.js';
+import {reviewObjectState,pendingReviewUpdates,resultCoverage,reviewUpdateFacts,reviewUpdateLog,pushUpdate,updateFact} from '../../../../dist/review/sessions.js';
 import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import {continueFinishedReview,continuationUpdates,resumeFinishedReviews} from '../../../../dist/review/continuation.js';
 
@@ -105,6 +105,40 @@ test('a finished review takes the next update as its next round, once; a push of
   await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?",id);
   await resumeFinishedReviews(h.store);
   assert.deepEqual(Object.values(copyGet(h.store, 'SELECT status,attempt FROM tasks WHERE id=?',id)),['queued',3]);
+});
+
+test('ready_for_review head-sync updates skip known heads and continue finished reviews on new heads without forging a trigger (#490)', async t => {
+  const h = await fixture(t), head1 = 'a'.repeat(40), head2 = 'b'.repeat(40);
+  const pr = { ...issue, draft: false, head: { sha: head1 } };
+  const id = await enqueueUnified(h.store, '101', 'review.pr', 1, head1, { pull_request: pr, heads: [head1], round: 4 });
+  await seed(
+    h.store,
+    "UPDATE tasks SET status='succeeded',phase='done',result=? WHERE id=?",
+    JSON.stringify({ summary: 'Round 4 done.', reviewed_sha: head1, findings: [], outputs: [{ html_url: 'https://github.invalid/c/4' }] }),
+    id,
+  );
+  // Known-head ready_for_review is filtered by filterKnownHeadUpdates and only advances review_update_cursor.
+  await seed(h.store, "INSERT INTO review_updates(task_id,event_key,data) VALUES(?,'ready-same',?)", id, JSON.stringify({ event: 'pull_request', action: 'ready_for_review', reason: 'ready_for_review', actor: 'alice', before: null, after: head1 }));
+  assert.equal(await continueFinishedReview(h.store, id), false);
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', id).status, 'succeeded');
+  assert.equal(copyGet(h.store, 'SELECT review_update_cursor c FROM tasks WHERE id=?', id).c, copyGet(h.store, 'SELECT max(id) m FROM review_updates').m);
+
+  // Session helpers recognize ready_for_review as a head-sync update carrying `after`.
+  assert.equal(pushUpdate({ reason: 'ready_for_review', after: head2 }), true);
+  assert.equal(reviewUpdateLog({ reason: 'ready_for_review', actor: 'alice', after: head2 }).after, head2);
+  assert.deepEqual(updateFact({ id: 9, data: { reason: 'ready_for_review', actor: 'alice', before: null, after: head2 } }), {
+    id: 9, reason: 'ready_for_review', push: true, actor: 'alice', at: null, url: null, excerpt: null, before: null, after: head2,
+  });
+
+  // New-head ready_for_review via webhook continues the finished review into round 5 with ruleDecider too.
+  assert.equal(await queueWebhook(h.store, '101', 'pull_request', { action: 'ready_for_review', pull_request: { ...pr, head: { sha: head2 } }, sender: user }, 'ready-new'), 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 1);
+  const task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id), input = JSON.parse(task.input);
+  assert.deepEqual([task.status, task.head_sha, input.round], ['queued', head2, 5]);
+  assert.equal(input.trigger, undefined);
+  assert.equal(input.previous_result.round, 4);
+  assert.equal(input.previous_result.reviewed_sha, head1);
+  assert.deepEqual(input.merged_updates.map(u => [u.reason, u.after]), [['ready_for_review', head2]]);
 });
 
 test('a next round keeps each role instance\'s Pi session binding, clears other backends and keeps no conversation copy',async t=>{

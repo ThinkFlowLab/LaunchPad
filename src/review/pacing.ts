@@ -211,7 +211,7 @@ export async function scheduleReviewContinuation(
 
   const objectNumber = Number(task.object_number || 0);
   const taskUpdatedMs = task.updated_at ? Date.parse(String(task.updated_at)) : NaN;
-  const fallbackAt = Number.isFinite(taskUpdatedMs) && taskUpdatedMs <= now ? taskUpdatedMs : null;
+  const fallbackAt = task.status === 'succeeded' && Number.isFinite(taskUpdatedMs) && taskUpdatedMs <= now ? taskUpdatedMs : null;
   const history = objectNumber > 0
     ? await objectReviewPublishHistory(store, String(task.repository_id), objectNumber, now, fallbackAt)
     : { lastPublishedAt: fallbackAt ?? 0, recentCount: fallbackAt && fallbackAt > now - HOUR_MS ? 1 : 0, recentPublishes: [] };

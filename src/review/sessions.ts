@@ -5,11 +5,15 @@ import { oldRow } from '../tasks/repo/shape.js';
 
 export { saveReviewObject as reviewObjectState } from './repo.js';
 
+/** PR head-sync update reasons that advance a PR review to `after` without posing a human question. */
+export const isHeadSyncReason = (reason: unknown): boolean =>
+  reason === 'pushed' || reason === 'ready_for_review' || reason === 'opened';
+
 /** The timeline entry of an update a review took (#770): who, what, a link, and the heads of a push or of a head move. */
 export function reviewUpdateLog(data: any) {
   return { type: 'review_update', actor: data?.actor ?? null, reason: data?.reason ?? null, url: data?.url || data?.comment?.html_url || null,
     ...(data?.reason === 'pull_request_head_changed' ? { previous_head: data.previous_head, current_head: data.current_head } : {}),
-    ...(data?.reason === 'pushed' ? { after: data.after ?? null } : {}),
+    ...(isHeadSyncReason(data?.reason) ? { after: data.after ?? null } : {}),
     detail: JSON.stringify({ ...data, object: undefined, comment: undefined, review: undefined }) };
 }
 /** The updates the task's review sessions have not been given yet: those after its delivery cursor. */
@@ -42,12 +46,12 @@ export function resultCoverage(task: Row, result: any): number {
   return Math.max(round, Number.isSafeInteger(stamped) && stamped > 0 ? stamped : 0);
 }
 
-/** Filters out a push to a head the review already read. */
+/** Filters out a push or ready_for_review sync for a head the review already read. */
 export function filterKnownHeadUpdates(store: Store, task: Row, updates: { id: number; data: any }[]) {
   let heads: string[] = [];
   try { const input = taskInput(store, task.input); heads = Array.isArray(input.heads) ? input.heads.map(String) : []; } catch { heads = []; }
   if (task.head_sha) heads.push(String(task.head_sha));
-  return updates.filter(update => update.data?.reason !== 'pushed' || !heads.includes(String(update.data.after)));
+  return updates.filter(update => !isHeadSyncReason(update.data?.reason) || !heads.includes(String(update.data.after)));
 }
 
 export async function roundUpdatesAfter(store: Store, task: Row, through: number) {
@@ -57,8 +61,8 @@ export async function roundUpdatesAfter(store: Store, task: Row, through: number
 }
 
 const clip = (value: unknown, limit: number) => { if (value == null || value === '') return null; const text = String(value); return text.length > limit ? text.slice(0, limit) + '…' : text; };
-/** A new head of the pull request: the push webhook, or the head move the engine found itself. */
-export const pushUpdate = (data: any) => ['pushed', 'pull_request_head_changed'].includes(data?.reason);
+/** A new head of the pull request: push/ready_for_review webhook, or the head move the engine found itself. */
+export const pushUpdate = (data: any) => isHeadSyncReason(data?.reason) || data?.reason === 'pull_request_head_changed';
 
 /** One update as the Manager reads it: who, when, where, an excerpt, and whether it is a push. */
 export function updateFact(update: { id: number; data: any }) {
@@ -68,7 +72,7 @@ export function updateFact(update: { id: number; data: any }) {
     at: d.at ?? d.comment?.created_at ?? d.review?.submitted_at ?? null, url: d.url || d.comment?.html_url || d.review?.html_url || null,
     ...(d.state || d.review?.state ? { state: String(d.state ?? d.review?.state) } : {}),
     excerpt: clip(d.comment?.body ?? d.review?.body ?? (d.reason === 'issue_edited' || d.reason === 'pull_request_edited' ? d.object?.body : null), 600),
-    ...(d.reason === 'pushed' ? { before: d.before ?? null, after: d.after ?? null } : {}),
+    ...(isHeadSyncReason(d.reason) ? { before: d.before ?? null, after: d.after ?? null } : {}),
     ...(d.reason === 'pull_request_head_changed' ? { before: d.previous_head ?? null, after: d.current_head ?? null } : {}),
     ...(Array.isArray(d.changed) ? { changed: d.changed } : {}) };
 }
