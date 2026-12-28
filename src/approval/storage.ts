@@ -142,12 +142,28 @@ export async function saveApprovalPolicy(
   actorId: string | null,
   rawNote?: unknown,
 ): Promise<{ revision: number; policy: ApprovalPolicyDocument }> {
-  const policy = parseApprovalPolicy(input);
-  const note = changeNote(rawNote);
   return store.pg.transaction(async sql => {
     await lockProjectConfiguration(sql, repositoryId);
-    return appendRevision(store, sql, repositoryId, policy, actorId, note);
+    return saveApprovalPolicyWithin(store, sql, repositoryId, input, actorId, rawNote);
   });
+}
+
+/**
+ * The validation and the append of `saveApprovalPolicy`, inside a transaction the caller opened and locked with
+ * `lockProjectConfiguration`. A change proposal of the policy (`assistant/proposal.ts`) applies through here, so an
+ * application and a save meet exactly the same rules.
+ */
+export async function saveApprovalPolicyWithin(
+  store: Store,
+  sql: Queryable,
+  repositoryId: string,
+  input: unknown,
+  actorId: string | null,
+  rawNote?: unknown,
+): Promise<{ revision: number; policy: ApprovalPolicyDocument }> {
+  const policy = parseApprovalPolicy(input);
+  const note = changeNote(rawNote);
+  return appendRevision(store, sql, repositoryId, policy, actorId, note);
 }
 
 /**
