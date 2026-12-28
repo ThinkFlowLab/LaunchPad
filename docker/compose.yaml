@@ -54,7 +54,9 @@ services:
       - -c
       - max_connections=${BOT_POSTGRES_MAX_CONNECTIONS:-100}
       - -c
-      - max_wal_size=4GB
+      - max_wal_size=${BOT_POSTGRES_MAX_WAL_SIZE:-4GB}
+      - -c
+      - random_page_cost=${BOT_POSTGRES_RANDOM_PAGE_COST:-4.0}
       - -c
       - checkpoint_timeout=15min
       - -c
@@ -65,7 +67,7 @@ services:
       - log_min_duration_statement=${BOT_POSTGRES_LOG_MIN_DURATION:-500ms}
       - -c
       - log_lock_waits=on
-    shm_size: 1g
+    shm_size: "${BOT_POSTGRES_SHM_SIZE:-1g}"
     volumes:
       - postgres-data:/var/lib/postgresql
       - database-keys-postgres:/run/database-keys:ro
@@ -132,6 +134,7 @@ services:
       BOT_DATABASE_PATH: /data/control.sqlite
       BOT_DATABASE_URL: postgres://bot@postgres:5432/bot
       BOT_DATABASE_PASSWORD_FILE: /run/database-keys/password
+      BOT_DATABASE_POOL_MAX: "${BOT_DATABASE_POOL_MAX:-20}"
       BOT_TOOL_RESULTS_DIR: /tool-results
       BOT_PROJECT_TOOLS_DIR: /project-tools
       BOT_SKILL_STORE_DIR: /skill-store
@@ -395,6 +398,7 @@ services:
       TMPDIR: /tmp
       MANAGER_DATABASE_URL: postgres://bot_manager@postgres:5432/bot_manager
       MANAGER_DATABASE_PASSWORD_FILE: /run/database-keys/password
+      MANAGER_DATABASE_POOL_MAX: "${MANAGER_DATABASE_POOL_MAX:-20}"
       BOT_MANAGER_TOKEN_FILE: /internal/manager.token
       # The manager only inspects this image and never pulls; it must equal the project-image reference below, tag included.
       BOT_PROJECT_IMAGE: ghcr.io/thinkflowlab/bot-project-computer:${BOT_IMAGE_TAG:-latest}

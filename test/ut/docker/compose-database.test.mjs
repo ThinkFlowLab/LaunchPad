@@ -20,6 +20,9 @@ test('postgres is a pinned, unpublished, locked-down service on an internal netw
   assert.equal(postgres.read_only, true);
   assert.deepEqual(postgres.cap_drop, ['ALL']);
   assert.ok(postgres.command.includes('shared_preload_libraries=pg_stat_statements'));
+  assert.equal(postgres.shm_size, '${BOT_POSTGRES_SHM_SIZE:-1g}');
+  assert.ok(postgres.command.includes('max_wal_size=${BOT_POSTGRES_MAX_WAL_SIZE:-4GB}'));
+  assert.ok(postgres.command.includes('random_page_cost=${BOT_POSTGRES_RANDOM_PAGE_COST:-4.0}'));
 });
 
 test('key-init writes the three passwords and each volume reaches only the containers that log in with it', () => {
@@ -30,7 +33,9 @@ test('key-init writes the three passwords and each volume reaches only the conta
   assert.deepEqual(holders('database-keys-bot'), ['bot', 'db-init', 'key-init']);
   assert.deepEqual(holders('database-keys-manager'), ['db-init', 'key-init', 'manager']);
   assert.equal(bot.environment.BOT_DATABASE_URL, 'postgres://bot@postgres:5432/bot');
+  assert.equal(bot.environment.BOT_DATABASE_POOL_MAX, '${BOT_DATABASE_POOL_MAX:-20}');
   assert.equal(manager.environment.MANAGER_DATABASE_URL, 'postgres://bot_manager@postgres:5432/bot_manager');
+  assert.equal(manager.environment.MANAGER_DATABASE_POOL_MAX, '${MANAGER_DATABASE_POOL_MAX:-20}');
   for (const service of [bot, manager]) assert.equal(service.depends_on['db-init'].condition, 'service_completed_successfully');
   assert.equal(init.depends_on.postgres.condition, 'service_healthy');
   assert.deepEqual(compose.services['db-init'].command, ['node', 'dist/db-init.js']);

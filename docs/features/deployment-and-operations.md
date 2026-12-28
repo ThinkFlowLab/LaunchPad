@@ -101,18 +101,23 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 
 ### 数据库参数
 
-中心实例通过 Compose 读取以下环境变量。调整连接数时为初始化、通知、锁会话和维护连接留出余量，内存参数按宿主机容量和并发查询数配置。
+中心实例通过 `docker/compose.yaml` 透传以下 PostgreSQL 与连接池环境变量（均保持向后兼容默认值，可直接在 `.env` 中覆盖）。调整连接数时为初始化、通知、锁会话和维护连接留出余量，内存与共享内存参数按宿主机容量和并发查询数配置。
 
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `BOT_POSTGRES_SHARED_BUFFERS` | `1GB` | PostgreSQL 共享缓冲区 |
+| `BOT_POSTGRES_SHM_SIZE` | `1g` | PostgreSQL 容器 `/dev/shm` 共享内存大小（调大 `shared_buffers` 或并行查询工作负载时同步扩容，防 `ENOSPC`） |
 | `BOT_POSTGRES_EFFECTIVE_CACHE_SIZE` | `4GB` | 查询规划器对可用缓存的估计 |
 | `BOT_POSTGRES_WORK_MEM` | `16MB` | 单个排序或哈希操作的内存基准 |
 | `BOT_POSTGRES_MAINTENANCE_WORK_MEM` | `512MB` | 维护操作的内存上限 |
 | `BOT_POSTGRES_MAX_CONNECTIONS` | `100` | 数据库实例连接总数上限 |
+| `BOT_POSTGRES_MAX_WAL_SIZE` | `4GB` | 检查点之间的 WAL 软上限（高写入负载调大可减少频繁 checkpoint） |
+| `BOT_POSTGRES_RANDOM_PAGE_COST` | `4.0` | 查询规划器的随机页读取代价（NVMe / SSD 宿主机可调低至 `1.1`） |
 | `BOT_POSTGRES_LOG_MIN_DURATION` | `500ms` | 记录慢查询的时长门限 |
+| `BOT_DATABASE_POOL_MAX` | `20` | 控制面（`bot`）PostgreSQL 连接池上限（最小 `2`） |
+| `MANAGER_DATABASE_POOL_MAX` | `20` | 中心 `manager` PostgreSQL 连接池上限（最小 `2`） |
 
-控制面使用 `BOT_DATABASE_` 前缀，Manager 与远端节点使用 `MANAGER_DATABASE_` 前缀。服务的 `URL` 指向各自的数据库，`PASSWORD_FILE` 指向只读挂载的 `/run/database-keys/password`。不要把密码写进连接串或日志。`POOL_MAX` 默认 20，最小 2。`STATEMENT_TIMEOUT_MS` 和 `IDLE_IN_TRANSACTION_TIMEOUT_MS` 分别默认 120000、60000 毫秒。要改应用连接参数，在 Compose 覆盖文件中显式设置对应服务的 `environment`（例如 `BOT_DATABASE_POOL_MAX`），仅在 `.env` 中增加未被 Compose 引用的变量不会生效。
+控制面使用 `BOT_DATABASE_` 前缀，Manager 与远端节点使用 `MANAGER_DATABASE_` 前缀。服务的 `URL` 指向各自的数据库，`PASSWORD_FILE` 指向只读挂载的 `/run/database-keys/password`。不要把密码写进连接串或日志。`POOL_MAX` 默认 `20`（最小 `2`，中心部署已由 `docker/compose.yaml` 直接透传，可直接写在 `.env` 中）；`MAX_PIPELINE` 默认 `1`（最小 `1`，关闭单连接多查询管线化以防止慢查询队头阻塞无关短查询）；`STATEMENT_TIMEOUT_MS` 和 `IDLE_IN_TRANSACTION_TIMEOUT_MS` 分别默认 `120000`、`60000` 毫秒。若要覆盖未在 `docker/compose.yaml` 中直接透传的其他连接参数（例如 `BOT_DATABASE_STATEMENT_TIMEOUT_MS`、`BOT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS`、`BOT_DATABASE_MAX_PIPELINE`，或独立远端节点 `docker/compose.node.yaml` 的参数），请在 Compose 覆盖文件中显式设置对应服务的 `environment`，仅在 `.env` 中增加未被 Compose 引用的变量不会生效。
 
 ### 联网搜索（SearXNG）
 
