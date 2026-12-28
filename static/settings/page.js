@@ -311,20 +311,141 @@ const settingsCards = {
     const { settings, version } = await api('/api/settings');
     const about = settingsCard('当前运行版本');
     about.append(version.image_tag ? facts([['镜像标签', version.image_tag]]) : note('源码运行：没有设置镜像标签（BOT_IMAGE_TAG），版本以部署所用的源码提交为准。'));
-    const [min, max] = settings.task_concurrency_bounds, concurrency = settingsCard('同时运行的任务');
-    const form = document.createElement('form'), value = input('task_concurrency', settings.task_concurrency, { type: 'number', min, max, step: 1, required: true });
+    const [min, max] = settings.task_concurrency_bounds || [1, 32];
+    const [pMin, pMax] = settings.platform_task_concurrency_bounds || [1, 256];
+    let savedTask = settings.task_concurrency;
+    let savedPlatform = settings.platform_task_concurrency ?? null;
+    let currentSummary = settings.platform_capacity_summary || null;
+
+    const concurrency = settingsCard('同时运行的任务');
+    concurrency.dataset.testid = 'settings-concurrency-card';
+    const form = document.createElement('form');
+    form.className = 'project-form';
+    form.noValidate = true;
+
+    const value = input('task_concurrency', savedTask, { type: 'number', min, max, step: 1, required: true });
+    const platformInput = input('platform_task_concurrency', savedPlatform ?? '', {
+      type: 'number',
+      min: pMin,
+      max: pMax,
+      step: 1,
+      placeholder: '留空表示不限制',
+    });
+    const grid = element('div', '', 'field-grid concurrency-field-grid');
+    const defaultBox = element('div', '', 'concurrency-field-group');
+    defaultBox.append(
+      field('单项目默认并发数', value),
+      note(`取 ${min}–${max}。各项目未单独覆写时沿用此上限，同一项目内并发任务共享该电脑 CPU、内存与进程配额。`),
+    );
+    const platformBox = element('div', '', 'concurrency-field-group');
+    platformBox.append(
+      field('平台全局总并发上限（护栏）', platformInput),
+      note(`取 ${pMin}–${pMax}，留空不限。控制跨全部已启用项目的总运行任务上限，多仓竞争剩余名额时按最少运行优先与轮询公平调度。`),
+    );
+    grid.append(defaultBox, platformBox);
+
+    const summaryHost = element('div', '', 'concurrency-summary-host');
+    summaryHost.dataset.testid = 'platform-capacity-summary';
+    const advisoriesHost = element('div', '', 'concurrency-advisories');
+    advisoriesHost.dataset.testid = 'platform-concurrency-advisories';
+    advisoriesHost.setAttribute('role', 'status');
+
+    const formatMemory = mb => (typeof mb === 'number' && Number.isFinite(mb) ? (mb >= 1024 ? `${Number((mb / 1024).toFixed(1))} GB` : `${mb} MB`) : '未知');
+    const parseDraftPlatform = () => {
+      const text = String(platformInput.value ?? '').trim();
+      if (text === '') return { valid: true, value: null };
+      if (!/^\d+$/.test(text)) return { valid: false, value: null };
+      const num = Number(text);
+      return { valid: Number.isSafeInteger(num) && num >= pMin && num <= pMax, value: num };
+    };
+    const renderCapacitySummary = () => {
+      summaryHost.replaceChildren();
+      advisoriesHost.replaceChildren();
+      const summary = currentSummary;
+      const draftPlatform = parseDraftPlatform();
+      const activePlatformLimit = draftPlatform.valid ? draftPlatform.value : savedPlatform;
+      if (summary && typeof summary === 'object') {
+        const enabledProjects = Number(summary.enabled_projects ?? 0);
+        const overridesCount = Number(summary.project_overrides_count ?? 0);
+        const effSum = Number(summary.effective_concurrency_sum ?? 0);
+        const reservedSum = Number(summary.review_reserved_slots_sum ?? 0);
+        const runningTasks = Number(summary.running_tasks ?? 0);
+        const nominalCpus = summary.nominal_cpus_sum;
+        const nominalMem = summary.nominal_memory_mb_sum;
+        const hostCpus = summary.host_cpus;
+        const hostMem = summary.host_memory_mb;
+
+        const gridBox = element('div', '', 'concurrency-summary-grid');
+        const metricCard = (label, main, sub) => {
+          const item = element('div', '', 'concurrency-summary-item');
+          item.append(element('span', label, 'concurrency-summary-label'), element('strong', main, 'concurrency-summary-value'));
+          if (sub) item.append(element('span', sub, 'concurrency-summary-sub'));
+          return item;
+        };
+        gridBox.append(
+          metricCard('已启用项目', `${enabledProjects} 个`, overridesCount > 0 ? `含 ${overridesCount} 个自定义并发` : '均跟随默认并发'),
+          metricCard('有效并发之和', `${effSum} 槽`, reservedSum > 0 ? `含检视保底 ${reservedSum} 槽` : '未设检视保底'),
+          metricCard('当前运行中任务', activePlatformLimit != null ? `${runningTasks} / ${activePlatformLimit}` : `${runningTasks} 个`, activePlatformLimit != null ? `全局护栏 ${activePlatformLimit} 槽` : '未设全局护栏'),
+          metricCard(
+            '电脑名义资源合计',
+            nominalCpus != null && nominalMem != null ? `${nominalCpus} CPU · ${formatMemory(nominalMem)}` : '暂不可读',
+            hostCpus != null && hostMem != null ? `宿主机 ${hostCpus} CPU · ${formatMemory(hostMem)}` : '未连接 manager',
+          ),
+        );
+        summaryHost.append(element('h3', '全平台并发与电脑资源汇总', 'concurrency-summary-title'), gridBox);
+
+        const notices = [];
+        if (activePlatformLimit != null && effSum > activePlatformLimit) {
+          notices.push(['info', `已启用项目有效并发之和（${effSum}）高于平台全局护栏（${activePlatformLimit}）；高峰期将由全局护栏按多仓公平调度自动限流。`]);
+        }
+        if (activePlatformLimit == null && enabledProjects > 1 && effSum > (hostCpus ? Math.max(8, Math.round(hostCpus * 2)) : 16)) {
+          notices.push(['warning', `当前未设置平台全局总并发护栏，已启用项目有效并发之和为 ${effSum}；建议结合宿主机算力与外部配额设置全局护栏，避免多仓突发争抢。`]);
+        }
+        if (nominalMem != null && hostMem != null && nominalMem > hostMem) {
+          notices.push(['info', `已启用项目名义内存上限合计（${formatMemory(nominalMem)}）高于宿主机内存（${formatMemory(hostMem)}）；空闲容器常驻内存较低，高并发满载时请配合全局护栏控制同时运行任务数。`]);
+        }
+        for (const [tone, text] of notices) {
+          const box = element('p', text, `concurrency-advisory concurrency-advisory-${tone}`);
+          advisoriesHost.append(box);
+        }
+      }
+      summaryHost.hidden = !summaryHost.children.length;
+      advisoriesHost.hidden = !advisoriesHost.children.length;
+    };
+
     const message = element('p', '', 'view-error'), actions = element('div', '', 'actions form-actions'), submit = element('button', '保存');
-    form.className = 'project-form'; form.noValidate = true; submit.type = 'submit'; message.setAttribute('role', 'status'); actions.append(submit);
-    form.append(field('每台电脑默认同时运行的任务数', value),
-      note(`取 ${min}–${max}。各项目未单独设置时沿用此并发上限，同时运行的任务共用该电脑 CPU、内存与进程配额。`),
-      message, actions);
+    submit.type = 'submit'; message.setAttribute('role', 'status'); actions.append(submit);
+    form.append(grid, summaryHost, advisoriesHost, message, actions);
+    platformInput.addEventListener('input', renderCapacitySummary);
+    renderCapacitySummary();
+
     form.addEventListener('submit', async event => {
       event.preventDefault(); message.className = 'view-error'; announceSave(message, '', false);
-      if (!value.checkValidity()) { announceSave(message, `需要 ${min}–${max} 之间的整数`, true); value.focus(); return; }
+      if (!value.checkValidity()) { announceSave(message, `单项目默认并发数需要 ${min}–${max} 之间的整数`, true); value.focus(); return; }
+      const parsedPlatform = parseDraftPlatform();
+      if (!parsedPlatform.valid) { announceSave(message, `平台全局总并发上限需要 ${pMin}–${pMax} 之间的整数，或留空表示不限制`, true); platformInput.focus(); return; }
+      const nextTask = Number(value.value);
+      const nextPlatform = parsedPlatform.value;
+      const payload = {};
+      if (nextTask !== savedTask || nextPlatform === savedPlatform) payload.task_concurrency = nextTask;
+      if (nextPlatform !== savedPlatform) payload.platform_task_concurrency = nextPlatform;
       submit.disabled = true;
       try {
-        const saved = await api('/api/settings', 'PATCH', { task_concurrency: Number(value.value) });
-        value.value = saved.settings.task_concurrency; message.className = 'view-success'; announceSave(message, '已保存，新任务按这个并发数排队', false);
+        const saved = await api('/api/settings', 'PATCH', payload);
+        savedTask = saved.settings.task_concurrency;
+        savedPlatform = saved.settings.platform_task_concurrency ?? null;
+        if (saved.settings.platform_capacity_summary) currentSummary = saved.settings.platform_capacity_summary;
+        value.value = savedTask;
+        platformInput.value = savedPlatform ?? '';
+        renderCapacitySummary();
+        message.className = 'view-success';
+        announceSave(
+          message,
+          savedPlatform != null
+            ? `已保存：单项目默认并发 ${savedTask}，平台全局总并发护栏 ${savedPlatform}`
+            : `已保存：单项目默认并发 ${savedTask}（未设平台全局护栏）`,
+          false,
+        );
       } catch (err) { message.className = 'view-error'; announceSave(message, readErrorText(err), true); } finally { submit.disabled = false; }
     });
     concurrency.append(form);

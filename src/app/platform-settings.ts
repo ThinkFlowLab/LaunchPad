@@ -16,7 +16,7 @@ import type { Notifications } from '../db/notify.js';
 /** A value as JSON stores it. */
 export type SettingValue = string | number | boolean | null | SettingValue[] | { [key: string]: SettingValue };
 
-export const platformSettingKeys = ['tasks.concurrency', 'project_tools.quota_gb', 'identity.github_login',
+export const platformSettingKeys = ['tasks.concurrency', 'tasks.platform_concurrency', 'project_tools.quota_gb', 'identity.github_login',
   // The sealed list of login-only OAuth Apps a super administrator registered (src/identity/github-login.ts).
   'identity.github_login_oauth_apps',
   // The platform wizard (src/onboarding/service.ts): the verified public address, the selected App, the default shared

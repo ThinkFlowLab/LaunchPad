@@ -7,7 +7,7 @@ import { hasActiveEventSubscriptions, nextEventSubscriptionTimeout, onSubscripti
 import { onEventTriggerTaskCreated } from '../triggers/engine.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { taskReadScopes } from '../tasks/management.js';
-import { claimQueuedTask, preemptedCode } from '../tasks/priority.js';
+import { claimQueuedTask, PREEMPTED_CLAIM, preemptedCode, selectFairRepository, type FairRepoCandidate } from '../tasks/priority.js';
 import { resumeCoordinatedTasks, coordinationApi } from '../tasks/coordination.js';
 import { taskConfiguration, executionRuleFiles, taskPermissions } from '../tasks/configuration.js';
 import { TaskCommands } from '../tasks/commands.js';
@@ -54,7 +54,7 @@ import { recoverWithManager } from '../roles/manager-recovery.js';
 import { automaticState, failureCause, isAttemptFailure } from './failures.js';
 import { clip, Redactor, sha, operationId, stop, TaskError } from './common.js';
 import { RuleService, resolveRules, ruleErrors, skillIndex, skillFilePath, computerRequest, projectLabels } from '../rules/service.js';
-import { defaultConcurrency } from '../app/settings.js';
+import { defaultConcurrency, platformConcurrency } from '../app/settings.js';
 import { continueFinishedReview, resumeDormantDevelopments, resumeDormantDevelopmentTask, resumeFinishedReviews } from '../review/continuation.js';
 import { type GitCache } from './git-cache.js';
 import { covers, projectCeiling, stopAboveCeiling, taskRequiredCeiling } from '../projects/ceiling.js';
@@ -146,6 +146,9 @@ export class TaskEngine {
   private readonly finishing = new Set<string>();
   // The parallel runner calls last granted by the manager, per repository.
   private readonly granted = new Map<string, number>();
+  // Fair-share round-robin cursor across repositories (#493): incremented each time a repository claims a task.
+  private readonly repoServedSeq = new Map<string, number>();
+  private fairServeCounter = 0;
   private timer: ReturnType<typeof setInterval> | undefined;
   private scheduledTick: ReturnType<typeof setImmediate> | undefined;
   private closing = false;
@@ -340,26 +343,93 @@ export class TaskEngine {
       await this.recoverClaims(false);
     }
     if (!probe?.due_tasks && !wokeAny) return;
-    // The due tasks (only their project: claimQueuedTask reads and claims the row itself), then each of their projects'
-    // limit in one read: two PostgreSQL reads per tick, whatever the number of projects.
-    const tasks = await this.store.pg.sql`SELECT id,repository_id FROM tasks WHERE kind=ANY(${engineKindList}) AND
-      status IN ('queued','retry_wait','waiting_configuration','waiting_environment','waiting_pr_head') AND next_run_at<=${new Date(Date.now())} ORDER BY priority,queue_seq,id`;
-    const limits = await projectLimits(this.store, [...new Set(tasks.map(task => String(task.repository_id)))]);
-    for (const listed of tasks) {
-      const repo = String(listed.repository_id);
+    // Read due task queues per repository alongside live platform-wide running claim counts so multi-repo claiming
+    // enforces `tasks.platform_concurrency` and refreshes each repository's live head priority/queue_seq after every
+    // claim within the same tick (#493).
+    const nowDate = new Date(Date.now());
+    const [dueRows, runningClaimRows] = await Promise.all([
+      this.store.pg.sql`SELECT id, repository_id, priority, queue_seq
+        FROM tasks
+        WHERE kind=ANY(${engineKindList})
+          AND status IN ('queued','retry_wait','waiting_configuration','waiting_environment','waiting_pr_head') AND next_run_at<=${nowDate}
+        ORDER BY priority, queue_seq, id`,
+      this.store.pg.sql`SELECT c.repository_id, count(*)::int AS n
+        FROM task_claims c JOIN tasks t ON t.id=c.task_id
+        WHERE t.status='running'
+        GROUP BY c.repository_id`,
+    ]);
+    if (!dueRows.length) return;
+    const dueRepoIds = [...new Set(dueRows.map(row => String(row.repository_id)))];
+    const limits = await projectLimits(this.store, dueRepoIds);
+    const platformLimit = platformConcurrency(this.store);
+    const repoRunning = new Map<string, number>();
+    let totalRunning = 0;
+    for (const row of runningClaimRows) {
+      const count = Number(row.n);
+      repoRunning.set(String(row.repository_id), count);
+      totalRunning += count;
+    }
+    const pendingRepos = new Map<string, Array<{ id: string; priority: string; queueSeq: number }>>();
+    for (const row of dueRows) {
+      const repo = String(row.repository_id);
       if (this.clearing.has(repo)) continue;
-      const running = this.running.get(repo) || new Set<string>();
+      const limit = limits.get(repo) ?? 0;
+      if (limit <= 0) continue;
+      let queue = pendingRepos.get(repo);
+      if (!queue) {
+        queue = [];
+        pendingRepos.set(repo, queue);
+      }
+      queue.push({
+        id: String(row.id),
+        priority: String(row.priority ?? 'P2'),
+        queueSeq: Number(row.queue_seq ?? 0),
+      });
+    }
+    while (pendingRepos.size > 0) {
+      const candidates: FairRepoCandidate[] = [];
+      for (const [repo, queue] of pendingRepos) {
+        const head = queue[0];
+        if (!head) continue;
+        const liveRunning = Math.max(repoRunning.get(repo) ?? 0, this.running.get(repo)?.size ?? 0);
+        // When the platform guardrail is full, only a project with running work may still attempt a zero-net-growth
+        // same-project priority preemption (#476, total or non-review bucket cap); over-limit deployments drain first.
+        if (platformLimit !== null) {
+          if (totalRunning > platformLimit) continue;
+          if (totalRunning >= platformLimit && liveRunning <= 0) continue;
+        }
+        candidates.push({
+          repositoryId: repo,
+          running: liveRunning,
+          minPriority: head.priority,
+          lastServedSeq: this.repoServedSeq.get(repo) ?? 0,
+          minQueueSeq: head.queueSeq,
+        });
+      }
+      const next = selectFairRepository(candidates);
+      if (!next) break;
+      const repo = next.repositoryId;
+      const queue = pendingRepos.get(repo)!;
       const limit = limits.get(repo)!;
-      // A full project still lets strictly higher priority work in: the scheduler moves one running lower priority task
-      // back to its own queue ticket and the new task starts in the same tick (#476). A computer being rebuilt admits
-      // nothing, so its limit of 0 is not something to preempt into. The two tasks overlap only until the victim reaches
-      // its next guard, which is why the runner is told to allow that extra call (share()).
-      if (running.size >= limit && !limit) continue;
-      const task = await claimQueuedTask(this.store, repo, engineKindList, limit, Date.now(), [...this.active.keys()], running.size >= limit);
-      if (!task) continue;
+      const running = this.running.get(repo) || new Set<string>();
+      const liveRunning = Math.max(repoRunning.get(repo) ?? 0, running.size);
+      const task = await claimQueuedTask(this.store, repo, engineKindList, limit, Date.now(), [...this.active.keys()], true, platformLimit);
+      if (!task) {
+        pendingRepos.delete(repo);
+        continue;
+      }
       const token = String(task.claim_token);
       running.add(task.id);
       this.running.set(repo, running);
+      this.repoServedSeq.set(repo, ++this.fairServeCounter);
+      if (!(task as any)[PREEMPTED_CLAIM]) {
+        repoRunning.set(repo, liveRunning + 1);
+        totalRunning++;
+      }
+      const claimedIdx = queue.findIndex(item => item.id === String(task.id));
+      if (claimedIdx >= 0) queue.splice(claimedIdx, 1);
+      else queue.shift();
+      if (!queue.length) pendingRepos.delete(repo);
       const work = this.store.withoutAuthorizationGuard(() => this.run(task.id, token).finally(async () => {
         try {
           await this.store.pg.sql`DELETE FROM task_claims WHERE task_id=${String(task.id)} AND token=${token}`;

@@ -61,21 +61,21 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
 
     // 3. 同时运行的任务 — this form was the reverse: alert for everything, including a success.
     await page.goto(h.admin + '/#/settings/work-computers');
-    const concurrency = page.locator('form').filter({ has: page.getByLabel('每台电脑默认同时运行的任务数', { exact: true }) });
-    const field = concurrency.getByLabel('每台电脑默认同时运行的任务数', { exact: true });
+    const concurrency = page.locator('form').filter({ has: page.getByLabel('单项目默认并发数', { exact: true }) });
+    const field = concurrency.getByLabel('单项目默认并发数', { exact: true });
     await expect(concurrency).toBeVisible();
     const [min, max] = [Number(await field.getAttribute('min')), Number(await field.getAttribute('max'))];
     await field.fill(String(min - 1));
     await concurrency.getByRole('button', { name: '保存', exact: true }).click();
     await expect.poll(async () => (await reading(concurrency)).role).toBe('alert');
-    expect((await reading(concurrency)).text).toBe(`需要 ${min}–${max} 之间的整数`);
+    expect((await reading(concurrency)).text).toBe(`单项目默认并发数需要 ${min}–${max} 之间的整数`);
     await field.fill(String(max));
     await concurrency.getByRole('button', { name: '保存', exact: true }).click();
     await expect.poll(async () => (await reading(concurrency)).role).toBe('alert');
     expect((await reading(concurrency)).text).toBe('500 · settings_write_failed');
     faults.concurrency = false;
     await concurrency.getByRole('button', { name: '保存', exact: true }).click();
-    await expect.poll(() => reading(concurrency)).toEqual({ role: 'status', text: '已保存，新任务按这个并发数排队' });
+    await expect.poll(() => reading(concurrency)).toEqual({ role: 'status', text: `已保存：单项目默认并发 ${max}（未设平台全局护栏）` });
 
     // Narrow screen: the roles are viewport-independent, but a region whose role changed must not start overflowing.
     await page.setViewportSize({ width: 390, height: 900 });

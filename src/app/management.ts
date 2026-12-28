@@ -20,7 +20,7 @@ import { Store, type Row } from '../storage/database.js';
 import { type Actor, pgScope, repository, superAdmin } from './auth.js';
 import { fail, fields, hashPassword, password, randomId, text, type Json } from '../core/security.js';
 import { accountRow, accountRows, createAccount, createEndpoint, updateAccount, updateEndpointSecret, type AccountType } from './accounts.js';
-import { concurrencyValue, defaultConcurrency } from './settings.js';
+import { concurrencyValue, defaultConcurrency, platformConcurrency, reviewReservedSlotsValue } from './settings.js';
 import { setDeliveryGates } from '../tasks/grants.js';
 import { policyView, roleBoard, roleConcurrency, roleConcurrencyValue } from '../roles/board.js';
 import { activateActions, actionsScanView } from '../actions/storage.js';
@@ -419,9 +419,9 @@ export async function management(store: Store, user: Actor, method: string, url:
   const repoMatch = /^\/api\/repositories\/([^/]+)(\/policy)?$/.exec(path);
   if (repoMatch) {
     const id = repoMatch[1]!; repository(store, user, id);
-    // The project's own concurrency is task_concurrency (null follows the default); the default comes with it so a project
-    // administrator sees what an empty field means without reading the global settings.
-    const concurrency = () => ({ task_concurrency_default: defaultConcurrency(store) });
+    // The project's own concurrency is task_concurrency (null follows the default); the default and platform guardrail
+    // come with it so a project administrator sees what an empty field means without reading global settings.
+    const concurrency = () => ({ task_concurrency_default: defaultConcurrency(store), platform_task_concurrency: platformConcurrency(store) });
     const canConfigure = () => { try { if (user.context) authorize(user.context, 'config.write', { project_id: id }); return true; } catch { return false; } };
     if (method === 'GET') {
       const { tenant_id: _, ...repoRow } = store.directory.project(id)!;
@@ -451,7 +451,7 @@ export async function management(store: Store, user: Actor, method: string, url:
 export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):Promise<Json> {
   repository(store,user,id);
       fields(body, ['model_id', 'capability_ceiling', 'review_enabled', 'development_enabled', 'actions_failures_enabled', 'steward_enabled', 'enabled', 'base_branch',
-        'review_issues','review_pull_requests','review_pr_updates','review_issue_updates','review_pr_discussion','review_language','review_learning_mode','task_concurrency','role_concurrency','command_timeout_seconds','delivery_gates',
+        'review_issues','review_pull_requests','review_pr_updates','review_issue_updates','review_pr_discussion','review_language','review_learning_mode','task_concurrency','review_reserved_slots','role_concurrency','command_timeout_seconds','delivery_gates',
         'review_label','development_label','developing_label','needs_human_label','auto_merge_policy','direct_branch_writes']);
       const labels = Object.fromEntries(['review_label', 'development_label', 'developing_label', 'needs_human_label']
         .filter(key => body[key] !== undefined).map(key => [key, body[key]])) as Partial<Labels>;
@@ -464,11 +464,25 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
       if (body.review_language !== undefined && (typeof body.review_language !== 'string' || !['auto', 'zh', 'en'].includes(body.review_language))) fail(400, 'invalid_review_language');
       if (body.review_learning_mode !== undefined && (typeof body.review_learning_mode !== 'string' || !['confirm', 'direct'].includes(body.review_learning_mode))) fail(400, 'invalid_review_learning_mode');
       for (const key of ['review_enabled', 'development_enabled', 'actions_failures_enabled', 'steward_enabled', 'enabled']) if (body[key] !== undefined && typeof body[key] !== 'boolean') fail(400, 'invalid_policy');
+      let clampedReviewReserved: { previous: number; current: number; effective_task_concurrency: number } | undefined;
       const policy = await store.pg.transaction(async sql => {
       await lockProjectConfiguration(sql, id);
       if (await removalMark(sql, id)) return fail(409, 'repository_deleting');
       const previous = await readPolicy(store, id);
       if (!previous) return fail(404, 'repository_not_found');
+      const nextTaskConcurrency = taskConcurrency === undefined ? previous.task_concurrency : taskConcurrency;
+      const effectiveLimit = nextTaskConcurrency == null ? defaultConcurrency(store) : Number(nextTaskConcurrency);
+      let nextReviewReserved: number | null | undefined;
+      if (body.review_reserved_slots !== undefined) {
+        nextReviewReserved = reviewReservedSlotsValue(body.review_reserved_slots, effectiveLimit);
+      } else if (taskConcurrency !== undefined && previous.review_reserved_slots != null) {
+        const prevReserved = Number(previous.review_reserved_slots);
+        const maxAllowed = Math.max(0, effectiveLimit - 1);
+        if (prevReserved > maxAllowed) {
+          nextReviewReserved = maxAllowed;
+          clampedReviewReserved = { previous: prevReserved, current: maxAllowed, effective_task_concurrency: effectiveLimit };
+        }
+      }
       if (Object.keys(labels).length) await checkedLabels(store, id, labels);
       const roleConfig = body.role_concurrency === undefined ? undefined : await liveRoleConfiguration(store, id);
       const roleConcurrencyLimits = roleConfig ? roleConcurrencyValue(store, id, body.role_concurrency, roleConfig) : undefined;
@@ -500,6 +514,7 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
           ...(body.auto_merge_policy !== undefined ? { auto_merge_policy: String(body.auto_merge_policy) } : {}),
           ...(body.direct_branch_writes !== undefined ? { direct_branch_writes: Number(body.direct_branch_writes) } : {}),
           ...(taskConcurrency === undefined ? {} : { task_concurrency: taskConcurrency as number | null }),
+          ...(nextReviewReserved === undefined ? {} : { review_reserved_slots: nextReviewReserved }),
           ...(commandTimeout === undefined ? {} : { command_timeout_seconds: commandTimeout }),
           ...(roleConcurrencyLimits === undefined ? {} : { role_concurrency: JSON.stringify({ ...roleConcurrency(store, id, previous, roleConfig!), ...roleConcurrencyLimits }) }),
         });
@@ -523,9 +538,20 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
             store.audit(user.id, 'policy.direct_branch_writes', `${directBranchWrites(store, id, previous)} -> ${body.direct_branch_writes}`, id);
           if (body.review_learning_mode !== undefined && body.review_learning_mode !== (previous.review_learning_mode || 'confirm'))
             store.audit(user.id, 'policy.review_learning_mode', `${previous.review_learning_mode || 'confirm'} -> ${body.review_learning_mode}`, id);
+          if (clampedReviewReserved)
+            store.audit(user.id, 'policy.review_reserved_slots', `${clampedReviewReserved.previous} -> ${clampedReviewReserved.current} (clamped)`, id);
+          else if (nextReviewReserved !== undefined && nextReviewReserved !== (previous.review_reserved_slots == null ? null : Number(previous.review_reserved_slots)))
+            store.audit(user.id, 'policy.review_reserved_slots', `${previous.review_reserved_slots ?? 'null'} -> ${nextReviewReserved ?? 'null'}`, id);
           store.audit(user.id, 'policy.updated', id, id);
         });
         return await readPolicy(store, id);
       });
-      return { policy: (await policyView(store, policy, id))!, execution_available: true, role_concurrency_default: null, task_concurrency_default: defaultConcurrency(store) };
+      return {
+        policy: (await policyView(store, policy, id))!,
+        execution_available: true,
+        role_concurrency_default: null,
+        task_concurrency_default: defaultConcurrency(store),
+        platform_task_concurrency: platformConcurrency(store),
+        ...(clampedReviewReserved ? { review_reserved_slots_clamped: clampedReviewReserved } : {}),
+      };
 }

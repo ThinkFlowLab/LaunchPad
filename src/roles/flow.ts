@@ -1,7 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
 import { roleKind } from './catalog.js';
-import { currentRoleConfiguration, entryEnabled, liveRoleConfiguration, type RoleConfiguration } from './definition.js';
+import { currentRoleConfiguration, liveRoleConfiguration, type RoleConfiguration } from './definition.js';
 import { memoryAuthorize, type MemoryAccess } from '../memory/access.js';
 import { traceClean } from '../tasks/trace.js';
 import { oldRows } from '../tasks/repo/shape.js';
@@ -14,46 +14,19 @@ import {
   type MergeLogStep, type RunStepSummary,
 } from './step-summary.js';
 
-/** Attributes a due `queued` task under controller or direct executor-role dispatch. */
-export function attributeControllerQueuedRole(task: Row, config: RoleConfiguration, origin?: Row | null): string | null {
-  const enabled = new Set(config.roles.filter(r => r.enabled).map(r => r.role_id));
-  if (task.phase === 'acceptance') return enabled.has('qa') ? 'qa' : null;
-  const explicitRole = typeof origin?.executor_role === 'string' && origin.executor_role
-    ? origin.executor_role
-    : (() => { const r = parseJson(task.input)?.executor_role; return typeof r === 'string' && r ? r : null; })();
-  if (explicitRole) {
-    return enabled.has(explicitRole) ? explicitRole : null;
-  }
-  const kind = String(task.kind ?? '');
-  let target: string | null = null;
-  if (kind === 'development.issue' || kind === 'development.pr' || kind === 'task.development') {
-    target = entryEnabled(config, 'development') ? config.controller.role : 'dev';
-  } else if (kind === 'task.request') {
-    target = entryEnabled(config, 'request') ? config.controller.role : 'dev';
-  } else if (kind === 'review.issue' || kind === 'review.pr') {
-    target = enabled.has('reviewer') ? 'reviewer' : entryEnabled(config, 'review') ? config.controller.role : 'dev';
-  } else if (kind === 'actions.failures') {
-    target = entryEnabled(config, 'actions') ? config.controller.role : 'dev';
-  } else if (kind.startsWith('workflow.') || kind === 'release.observe' || kind === 'release.notes') {
-    target = 'dev';
-  }
-  return target && enabled.has(target) ? target : null;
-}
+import {
+  attributeAdmissionRole,
+  attributeCapacityWaitingRole,
+  attributeControllerQueuedRole,
+  attributeQueuedEntryRole,
+} from './admission-role.js';
 
-/** Resolves the exact role whose concurrency limit blocked a `status='retry_wait' & error_code='role_capacity'` task (#283). */
-export async function attributeCapacityWaitingRole(store: Store, taskId: string, config: RoleConfiguration): Promise<string | null> {
-  const enabled = new Set(config.roles.filter(r => r.enabled).map(r => r.role_id));
-  const sql = store.pg.sql;
-  const [stoppedRun] = await sql`SELECT role FROM task_runs WHERE task_id=${taskId} AND stop_reason='role_capacity' AND role IS NOT NULL ORDER BY seq DESC LIMIT 1`;
-  if (stoppedRun?.role && enabled.has(String(stoppedRun.role))) return String(stoppedRun.role);
-  const [admission] = await sql`SELECT task_history_field(data,'role') AS role FROM task_history WHERE task_id=${taskId} AND type='role_run_admission' ORDER BY id DESC LIMIT 1`;
-  if (admission?.role && enabled.has(String(admission.role))) return String(admission.role);
-  // task_history_json reads a log that is not JSON as NULL, where a cast would fail the query.
-  const [fault] = await sql`SELECT task_history_json(content)->>'detail' AS detail FROM task_logs WHERE task_id=${taskId} AND length(content)<=4096
-    AND task_history_json(content)->>'type'='fault' AND task_history_json(content)->>'code'='role_capacity' ORDER BY seq DESC LIMIT 1`;
-  const prefix = typeof fault?.detail === 'string' ? /^([^：:\s]+)[：:]/.exec(fault.detail)?.[1] : null;
-  return prefix && enabled.has(prefix) ? prefix : null;
-}
+export {
+  attributeAdmissionRole,
+  attributeCapacityWaitingRole,
+  attributeControllerQueuedRole,
+  attributeQueuedEntryRole,
+};
 
 function overlapObserverRuns(a: Row, b: Row): boolean {
   if (a.role === b.role) return false;

@@ -139,7 +139,7 @@ async function loadProject(id,section=current.section) {
   const availableAccounts = Array.isArray(repo.available_accounts)
     ? repo.available_accounts
     : (Array.isArray(installedRow?.available_accounts) ? installedRow.available_accounts : []);
-  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canManageSchedules: repo.can_manage_schedules, actorWriteTier: repo.actor_write_tier || null, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
+  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canManageSchedules: repo.can_manage_schedules, actorWriteTier: repo.actor_write_tier || null, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, platformConcurrency: repo.platform_task_concurrency ?? null, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
 async function reloadProject() {

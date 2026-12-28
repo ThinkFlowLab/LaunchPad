@@ -38,7 +38,7 @@ export const projectReadCopies = {
     review_label TEXT NOT NULL DEFAULT '',automation TEXT NOT NULL DEFAULT '{}',auto_merge_policy TEXT NOT NULL DEFAULT 'disallow',
     direct_branch_writes INTEGER NOT NULL DEFAULT 0,review_issues INTEGER NOT NULL DEFAULT 1,review_pull_requests INTEGER NOT NULL DEFAULT 1,
     review_pr_updates INTEGER NOT NULL DEFAULT 1,review_issue_updates INTEGER NOT NULL DEFAULT 1,review_pr_discussion INTEGER NOT NULL DEFAULT 1,
-    review_language TEXT NOT NULL DEFAULT 'auto',review_learning_mode TEXT NOT NULL DEFAULT 'confirm',review_instructions TEXT NOT NULL DEFAULT '',rule_overrides TEXT NOT NULL DEFAULT '{}',task_concurrency INTEGER,
+    review_language TEXT NOT NULL DEFAULT 'auto',review_learning_mode TEXT NOT NULL DEFAULT 'confirm',review_instructions TEXT NOT NULL DEFAULT '',rule_overrides TEXT NOT NULL DEFAULT '{}',task_concurrency INTEGER,review_reserved_slots INTEGER,
     task_models TEXT NOT NULL DEFAULT '{}',role_concurrency TEXT NOT NULL DEFAULT '{}',command_timeout_seconds INTEGER,
     actions_failures_enabled INTEGER NOT NULL DEFAULT 0,delivery_gates TEXT NOT NULL DEFAULT '{}',work_settings TEXT NOT NULL DEFAULT '{}',
     event_filters TEXT NOT NULL DEFAULT '{}',capability_ceiling TEXT,steward_enabled INTEGER NOT NULL DEFAULT 0`, 'repository_id'),

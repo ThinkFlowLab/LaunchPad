@@ -9,11 +9,13 @@ import { fail, type Json } from '../core/security.js';
 import { liveRoleConfiguration, type RoleConfiguration } from './definition.js';
 import { builtinSkillEntry } from './skill-library.js';
 import { harnesses } from './harness.js';
-import { concurrencyBounds, defaultConcurrency } from '../app/settings.js';
+import { concurrencyBounds, defaultConcurrency, effectiveReviewReservedSlots, platformConcurrency } from '../app/settings.js';
 import { reviewWaitSatisfied } from '../tasks/priority.js';
 import { historyStatuses } from '../app/task-states.js';
 import { statusIn, taskGroups } from '../app/project-activity.js';
-import { attributeCapacityWaitingRole, attributeControllerQueuedRole } from './flow.js';
+import { attributeCapacityWaitingRole, attributeControllerQueuedRole, roleConcurrency } from './admission-role.js';
+
+export { roleConcurrency };
 import { parseTaskTargetMeta, taskTargetSelectPg } from '../tasks/external-links.js';
 import { modelCatalog } from '../models/catalog.js';
 import { oldRows } from '../tasks/repo/shape.js';
@@ -25,21 +27,6 @@ const maxReady = 100;
 const defaultReadyLimit = 50;
 const queueScanLimit = 500;
 const roleKeys = new Set(['__proto__']);
-
-export function roleConcurrency(store: Store, repositoryId: string, policy: Row | Json | undefined, config: RoleConfiguration): Record<string, number | null> {
-  const raw = (policy as Row | undefined)?.role_concurrency;
-  let value: unknown;
-  try { value = JSON.parse(String(raw ?? '{}')); } catch { return {}; }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const defined = new Set(config.roles.map(role => role.role_id));
-  const limits: Record<string, number | null> = Object.create(null) as Record<string, number | null>;
-  for (const [role, limit] of Object.entries(value as Record<string, unknown>)) {
-    if (!defined.has(role)) continue;
-    if (limit === null) { limits[role] = null; continue; }
-    if (Number.isSafeInteger(limit) && (limit as number) >= concurrencyBounds[0] && (limit as number) <= concurrencyBounds[1]) limits[role] = limit as number;
-  }
-  return limits;
-}
 
 /**
  * The role's concurrency limit in the project and how many of its runs are running. With `admittedOnly`, a role run whose
@@ -78,7 +65,7 @@ export async function policyView(store: Store, policy: Json | undefined, reposit
   // Retired policy columns (#935, #1104, #1122): max_revisions, work_settings, task_models, automation, test_command.
   const { max_revisions: _retired, work_settings: _work, task_models: _models, automation: _auto, test_command: _testCommand, ...kept } = policy as any;
   const reviewGates = reviewCheckGates(policy as any);
-  return { ...kept, ...await projectLabels(store, repositoryId), capability_ceiling: projectCeiling(store, repositoryId, policy), role_concurrency: roleConcurrency(store, repositoryId, policy, config),
+  return { ...kept, review_reserved_slots: (policy as Row)?.review_reserved_slots == null ? null : Number((policy as Row).review_reserved_slots), ...await projectLabels(store, repositoryId), capability_ceiling: projectCeiling(store, repositoryId, policy), role_concurrency: roleConcurrency(store, repositoryId, policy, config),
     delivery_gates: {
       pull_request_qa: pullRequestQaGate(store, repositoryId, policy as any),
       review_check_blocking_conclusion: reviewGates.blocking_conclusion,
@@ -345,6 +332,8 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
     project: {
       task_concurrency: policy?.task_concurrency == null ? defaultConcurrency(store) : Number(policy.task_concurrency),
       task_concurrency_default: defaultConcurrency(store),
+      review_reserved_slots: effectiveReviewReservedSlots(policy?.review_reserved_slots, policy?.task_concurrency == null ? defaultConcurrency(store) : Number(policy.task_concurrency)),
+      platform_task_concurrency: platformConcurrency(store),
       running_tasks: Number(counts?.running_tasks ?? 0),
       queued_tasks: Number(counts?.queued_tasks ?? 0),
       capacity_waiting_tasks: Number(counts?.capacity_waiting_tasks ?? 0),

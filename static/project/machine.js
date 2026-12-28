@@ -1044,15 +1044,190 @@ function concurrencyPage() {
   page.append(concurrency); attachUnifiedSettingsBar(page, [concurrency]);
   return page;
 }
-// How many tasks this computer runs at once: the project's own value, or empty for the global default. Project
-// administrators change it too; it never rebuilds the computer.
+// Pure helper deriving spec-coupled concurrency recommendations, split preview, and non-blocking advisories (#493).
+function computeConcurrencyGuidance({ cpus, memoryMb, pids, tmpMb, effectiveConcurrency, reviewReserved, platformConcurrency }) {
+  const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+  const hasNum = v => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  const dims = [];
+  if (hasNum(cpus)) dims.push({ label: 'CPU', max: Math.max(1, Math.floor(cpus * 1.5)), rec: Math.max(1, Math.floor(cpus)) });
+  if (hasNum(memoryMb)) dims.push({ label: '内存', max: Math.max(1, Math.floor(memoryMb / 1536)), rec: Math.max(1, Math.floor(memoryMb / 2048)) });
+  if (hasNum(pids)) dims.push({ label: '进程数', max: Math.max(1, Math.floor(pids / 128)), rec: Math.max(1, Math.floor(pids / 256)) });
+  if (hasNum(tmpMb)) dims.push({ label: '/tmp', max: Math.max(1, Math.floor(tmpMb / 256)), rec: Math.max(1, Math.floor(tmpMb / 512)) });
+
+  let recommendedMin = null, recommendedMax = null, bottleneck = null;
+  if (dims.length) {
+    const sorted = [...dims].sort((a, b) => a.max - b.max);
+    recommendedMax = clamp(sorted[0].max, 1, 32);
+    const recFloor = Math.min(...dims.map(d => d.rec));
+    recommendedMin = clamp(Math.min(recommendedMax, recFloor), 1, recommendedMax);
+    bottleneck = sorted[0].label;
+  }
+
+  const N = Number.isSafeInteger(effectiveConcurrency) && effectiveConcurrency >= 1 ? effectiveConcurrency : 1;
+  const maxReserved = Math.max(0, N - 1);
+  const rawR = reviewReserved == null ? 0 : reviewReserved;
+  const validR = Number.isSafeInteger(rawR) && rawR >= 0 && rawR <= maxReserved;
+  const effR = validR ? rawR : Math.min(Math.max(0, Math.trunc(Number(rawR) || 0)), maxReserved);
+  const nonReviewCap = Math.max(0, N - effR);
+
+  const splitText = !validR
+    ? `当前总并发 ${N} 时，检视保底槽位最大可设 ${maxReserved}（需满足 0 ≤ R < 总并发）。`
+    : effR > 0
+      ? `总并发 ${N}：非检视上限 ${nonReviewCap}，检视保底 ${effR} / 空闲时可用 ${N}（工作保守分桶：非检视占满 ${nonReviewCap} 槽时，后续检视任务可越过排队的非检视任务立即认领）。`
+      : `总并发 ${N}：未设置检视保底（R = 0），全部任务按优先级与队列顺序共享 ${N} 个并发名额。`;
+
+  const advisories = [];
+  if (recommendedMax != null && N > recommendedMax) {
+    advisories.push({
+      tone: 'warning',
+      code: 'exceeds_computer_spec',
+      text: `项目总并发（${N}）高于当前电脑规格建议上限（${recommendedMax}，主要受 ${bottleneck} 约束），满载时可能出现 OOM、CPU 争抢或构建超时；此为软提示，仍可保存。`,
+    });
+  }
+  if (typeof platformConcurrency === 'number' && Number.isSafeInteger(platformConcurrency) && platformConcurrency >= 1 && N > platformConcurrency) {
+    advisories.push({
+      tone: 'warning',
+      code: 'exceeds_platform_guardrail',
+      text: `项目总并发（${N}）高于平台全局总并发护栏（${platformConcurrency}），实际跨仓同时运行任务总数仍受全局护栏 ${platformConcurrency} 限制。`,
+    });
+  }
+  return { recommendedMin, recommendedMax, bottleneck, effectiveConcurrency: N, effectiveReserved: effR, maxReserved, nonReviewCap, validReserved: validR, splitText, advisories };
+}
+
+// How many tasks this computer runs at once: the project's own value, or empty for the global default,
+// coupled with work-conserving review reserved slots and live computer-spec guidance (#493).
 function concurrencyForm(editable = true) {
-  const own = current.policy.task_concurrency, fallback = current.concurrencyDefault;
+  const own = current.policy.task_concurrency;
+  const ownReserved = current.policy.review_reserved_slots ?? null;
+  const fallback = current.concurrencyDefault ?? 1;
+  const platformLimit = current.platformConcurrency ?? null;
+  const pc = current.environment?.environment?.computer || null;
+  const effectiveComputer = pc ? { ...pc, ...(current.rules?.computer || {}) } : null;
+  const specCpus = typeof effectiveComputer?.cpus === 'number' ? effectiveComputer.cpus : null;
+  const specMemMb = typeof effectiveComputer?.memory_mb === 'number' ? effectiveComputer.memory_mb : null;
+  const specPids = typeof effectiveComputer?.pids === 'number' ? effectiveComputer.pids : null;
+  const specTmpMb = typeof effectiveComputer?.tmp_mb === 'number' ? effectiveComputer.tmp_mb : null;
+  const formatMem = mb => (typeof mb === 'number' && Number.isFinite(mb) ? (mb >= 1024 ? `${Number((mb / 1024).toFixed(1))} GB` : `${mb} MB`) : '未知');
+
   const value = input('task_concurrency', own ?? '', { type: 'number', min: 1, max: 32, step: 1, placeholder: `留空使用系统默认（${fallback}）` });
-  return settingsForm('同时运行的任务', [field('这台虚拟电脑同时运行的任务数', value),
-    note(`当前生效 ${own ?? fallback} 个（${own == null ? '系统默认' : '项目覆写'}）。这是项目任务并发，与角色并发限额分开。取 1–32，留空跟随系统默认；超出的任务继续排队。每个任务用自己的工作目录，共用这台电脑的 CPU、内存和进程数上限；保存不会重建虚拟电脑。`)],
-  form => { const text = form.elements.task_concurrency.value.trim(); return patchPolicy(changed({ task_concurrency: text === '' ? null : Number(text) }, { task_concurrency: own ?? null })); },
-  { editable, draftKey: 'concurrency', hideActions: editable });
+  const reserved = input('review_reserved_slots', ownReserved ?? '', { type: 'number', min: 0, max: 31, step: 1, placeholder: '留空等价 0（不保底）' });
+
+  const specStrip = element('div', '', 'concurrency-spec-strip');
+  specStrip.dataset.testid = 'concurrency-spec-strip';
+  const splitPreview = element('p', '', 'concurrency-split-note');
+  splitPreview.dataset.testid = 'concurrency-split-preview';
+  splitPreview.setAttribute('role', 'status');
+  const advisoriesHost = element('div', '', 'concurrency-advisories');
+  advisoriesHost.dataset.testid = 'concurrency-advisories';
+  advisoriesHost.setAttribute('role', 'status');
+
+  const parseDraft = () => {
+    const taskText = String(value.value ?? '').trim();
+    const resText = String(reserved.value ?? '').trim();
+    const parsedTask = taskText === '' ? null : (/^\d+$/.test(taskText) ? Number(taskText) : NaN);
+    const parsedReserved = resText === '' ? null : (/^\d+$/.test(resText) ? Number(resText) : NaN);
+    const effN = parsedTask === null ? fallback : (Number.isSafeInteger(parsedTask) && parsedTask >= 1 && parsedTask <= 32 ? parsedTask : fallback);
+    return { taskText, resText, parsedTask, parsedReserved, effN };
+  };
+
+  const renderLiveGuidance = () => {
+    const { parsedTask, parsedReserved, effN } = parseDraft();
+    const draftReservedNum = parsedReserved === null ? 0 : (Number.isSafeInteger(parsedReserved) ? parsedReserved : NaN);
+    const guidance = computeConcurrencyGuidance({
+      cpus: specCpus,
+      memoryMb: specMemMb,
+      pids: specPids,
+      tmpMb: specTmpMb,
+      effectiveConcurrency: effN,
+      reviewReserved: Number.isSafeInteger(draftReservedNum) ? draftReservedNum : 0,
+      platformConcurrency: platformLimit,
+    });
+
+    specStrip.replaceChildren();
+    const specLine = effectiveComputer
+      ? `${specCpus ?? '未知'} CPU · 内存 ${formatMem(specMemMb)} · 进程 ${specPids ?? '未知'} 个 · /tmp ${formatMem(specTmpMb)}`
+      : '电脑规格暂不可读（未连接 manager）';
+    const recRange = guidance.recommendedMax != null
+      ? (guidance.recommendedMin === guidance.recommendedMax
+        ? `建议并发参考：${guidance.recommendedMax} 个（主要受 ${guidance.bottleneck} 约束）`
+        : `建议并发参考：${guidance.recommendedMin}–${guidance.recommendedMax} 个（主要受 ${guidance.bottleneck} 约束）`)
+      : '连接电脑后自动按规格给出建议并发参考范围';
+    const specRows = [
+      ['生效电脑规格', specLine],
+      ['规格建议参考', recRange],
+      ['平台全局护栏', platformLimit != null ? `${platformLimit} 个（跨全平台所有启用项目共享上限）` : '未限制（仅受单项目上限约束）'],
+    ];
+    specStrip.append(facts(specRows));
+
+    const reservedUntouchedAndWillClamp =
+      parsedReserved === (ownReserved ?? null)
+      && ownReserved != null
+      && Number.isSafeInteger(parsedTask)
+      && parsedTask < ownReserved + 1;
+    if (reservedUntouchedAndWillClamp) {
+      splitPreview.textContent = `总并发下调至 ${effN} 时，检视保底槽位将在保存时自动收紧为 ${guidance.maxReserved}（非检视上限 ${Math.max(0, effN - guidance.maxReserved)}，检视保底 ${guidance.maxReserved} / 空闲时可用 ${effN}）。`;
+    } else if (Number.isNaN(draftReservedNum)) {
+      splitPreview.textContent = '检视保底槽位需填写非负整数或留空。';
+    } else {
+      splitPreview.textContent = guidance.splitText;
+    }
+
+    advisoriesHost.replaceChildren();
+    for (const item of guidance.advisories) {
+      advisoriesHost.append(element('p', item.text, `concurrency-advisory concurrency-advisory-${item.tone}`));
+    }
+    advisoriesHost.hidden = !advisoriesHost.children.length;
+  };
+
+  const fieldsGrid = element('div', '', 'field-grid concurrency-field-grid');
+  const concGroup = element('div', '', 'concurrency-field-group');
+  concGroup.append(
+    field('项目任务并发上限', value),
+    note(`当前生效 ${own ?? fallback} 个（${own == null ? '跟随系统默认' : '项目覆写'}）。取 1–32，留空跟随系统默认（${fallback}）；保存不会重建虚拟电脑。`),
+  );
+  const reserveGroup = element('div', '', 'concurrency-field-group');
+  reserveGroup.append(
+    field('检视保底槽位数', reserved),
+    note('默认留空等价 0（不保底）；取值需满足 0 ≤ R < 生效总并发。工作保守：非检视任务上限为 N - R，检视任务在空闲时可用满全部 N 槽。'),
+  );
+  fieldsGrid.append(concGroup, reserveGroup);
+
+  const section = settingsForm('同时运行的任务', [
+    specStrip,
+    fieldsGrid,
+    splitPreview,
+    advisoriesHost,
+    note('这是项目任务并发，与角色并发限额（role_concurrency）分开；每个任务使用独立工作目录，共用这台电脑的 CPU、内存、进程数与 /tmp 上限。'),
+  ], async form => {
+    const taskText = String(form.elements.task_concurrency.value ?? '').trim();
+    const resText = String(form.elements.review_reserved_slots.value ?? '').trim();
+    const nextTask = taskText === '' ? null : Number(taskText);
+    const nextReserved = resText === '' ? null : Number(resText);
+    const effN = nextTask ?? fallback;
+    const taskChanged = nextTask !== (own ?? null);
+    const reservedChanged = nextReserved !== (ownReserved ?? null);
+    if (reservedChanged && nextReserved !== null) {
+      const maxAllowed = Math.max(0, effN - 1);
+      if (!Number.isSafeInteger(nextReserved) || nextReserved < 0 || nextReserved > maxAllowed) {
+        throw new Error(`检视保底槽位数需在 0–${maxAllowed} 之间（必须小于生效项目并发上限 ${effN}）`);
+      }
+    }
+    const patch = {};
+    if (taskChanged) patch.task_concurrency = nextTask;
+    if (reservedChanged) patch.review_reserved_slots = nextReserved;
+    if (!Object.keys(patch).length) return '没有改动';
+    const res = await patchPolicy(patch);
+    if (res?.review_reserved_slots_clamped) {
+      return `已保存（检视保底槽位已随总并发自动收紧为 ${res.review_reserved_slots_clamped.current}）`;
+    }
+    return '已保存';
+  }, { editable, draftKey: 'concurrency', hideActions: editable });
+
+  section.dataset.testid = 'project-concurrency-card';
+  section.settingForm?.addEventListener('input', renderLiveGuidance);
+  section.settingForm?.addEventListener('change', renderLiveGuidance);
+  renderLiveGuidance();
+  return section;
 }
 // Status cards of the machine section, re-rendered by the refresh loop without touching the form.
 function machineStatus() {

@@ -5,6 +5,7 @@ import {traceEvent} from './trace.js';
 import {reviewUpdateFacts} from '../review/sessions.js';
 import {oldRows} from './repo/shape.js';
 import {savedDevelopmentCandidate} from './repo/reads.js';
+import {isReviewTask} from './classification.js';
 
 /** Observations describe publication facts, never a decision to replace, merge or block a task. */
 export async function publicationFact(s:Store,task:Row,event:string,data:any){
@@ -15,7 +16,7 @@ export async function publicationDecision(s:Store,task:Row,decision:'publish'|'d
  // Reads the same updates a publication would carry. A failure here is unknown coverage, never a real zero: the fields it
  // would fill stay null and `coverage` says unavailable, so a defer never pretends to have answered every update.
  let facts:any=null;
- const isReview=String(task.kind||'').startsWith('review.')||(task.kind==='task.request'&&(await s.pg.sql`SELECT 1 FROM task_write_grants WHERE task_id=${String(task.id)} AND writes::text LIKE '%review%'`).length>0);
+ const isReview=await isReviewTask(s,task);
  if(isReview)try{facts=await reviewUpdateFacts(s,task,1000);}catch{facts=null;}
  const coverage=facts&&Number.isSafeInteger(facts.covered_through)?'available':'unavailable';
  const clean=(list:any[])=>list.map(Number).filter((id:number,index:number,all:number[])=>Number.isSafeInteger(id)&&id>0&&all.indexOf(id)===index);

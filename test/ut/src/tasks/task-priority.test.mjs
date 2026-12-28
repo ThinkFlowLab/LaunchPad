@@ -4,7 +4,8 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 // Import first: store fixtures can mask cycles through the role pool.
-import {claimQueuedTask,setTaskPriority} from '../../../../dist/tasks/priority.js';
+import {claimQueuedTask,preemptedCode,selectFairRepository,setTaskPriority} from '../../../../dist/tasks/priority.js';
+import {isReviewTask,isReviewTaskRow} from '../../../../dist/tasks/classification.js';
 import { openStore, storeDatabaseUrl, seed } from '../../../fixtures/store.mjs';
 import {TaskRecords} from '../../../../dist/tasks/service.js';
 import { deliverDispatchHandoffs, dispatchHandoffMaxAttempts, enqueueDispatchHandoff } from '../../../../dist/dispatch/handoffs.js';
@@ -168,4 +169,192 @@ test('two real worker processes claim FIFO exactly once under the shared project
 test('Manager cannot silently create duplicate work with a contradictory new-plus-existing-reference plan',async t=>{
  const f=await fixture(t);await f.create('parent');await f.create('existing');const candidate=await stage(f,'parent');
  await assert.rejects(()=>validateFollowupPlan(f.s,copyGet(f.s, "SELECT * FROM tasks WHERE id='parent'"),candidate,[residual],{items:[decision('docs','P3','new','existing')]}),/followup_new_has_reference/);
+});
+
+test('#493: shared review task classification covers review.* and task.request review signals while excluding development tasks', async t => {
+ assert.equal(isReviewTaskRow({ kind: 'review.pr' }), true);
+ assert.equal(isReviewTaskRow({ kind: 'review.issue' }), true);
+ assert.equal(isReviewTaskRow({ kind: 'task.development' }), false);
+ assert.equal(isReviewTaskRow({ kind: 'release.notes' }), false);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', writes: ['review'] }), true);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', input: JSON.stringify({ intent: 'review' }) }), true);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', input: JSON.stringify({ task_type: 'review' }) }), true);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', contractEndpoint: 'review' }), true);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', originExecutorRole: 'reviewer' }), true);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', input: JSON.stringify({ suggested_role: 'reviewer' }) }), true);
+ // PR-writing development tasks must never classify as review even if they also mention review or reviewer.
+ assert.equal(isReviewTaskRow({ kind: 'task.request', writes: ['pull_request', 'review'] }), false);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', writes: ['review'], input: JSON.stringify({ intent: 'development' }) }), false);
+ assert.equal(isReviewTaskRow({ kind: 'task.request', writes: ['review'], contractEndpoint: 'reviewable_pull_request' }), false);
+
+ const f = await fixture(t);
+ await f.create('rev-req');
+ await seed(f.s, "INSERT INTO task_write_grants(task_id,writes,revision,updated_at) VALUES('rev-req','[\"review\"]',1,'now')");
+ await f.create('dev-req');
+ await seed(f.s, "INSERT INTO task_write_grants(task_id,writes,revision,updated_at) VALUES('dev-req','[\"pull_request\"]',1,'now')");
+ assert.equal(await isReviewTask(f.s, copyGet(f.s, "SELECT * FROM tasks WHERE id='rev-req'")), true);
+ assert.equal(await isReviewTask(f.s, copyGet(f.s, "SELECT * FROM tasks WHERE id='dev-req'")), false);
+});
+
+test('#493: selectFairRepository favors fewest running tasks, then priority, then round-robin sequence', () => {
+ // Idle repo always beats busy repo even when busy repo has higher priority or earlier queue ticket.
+ assert.equal(selectFairRepository([
+  { repositoryId: 'hot', running: 2, minPriority: 'P0', lastServedSeq: 1, minQueueSeq: 1 },
+  { repositoryId: 'quiet', running: 0, minPriority: 'P2', lastServedSeq: 5, minQueueSeq: 99 },
+ ])?.repositoryId, 'quiet');
+ // Tied running count and priority rotates by least-recently-served sequence.
+ assert.equal(selectFairRepository([
+  { repositoryId: 'a', running: 1, minPriority: 'P2', lastServedSeq: 3, minQueueSeq: 1 },
+  { repositoryId: 'b', running: 1, minPriority: 'P2', lastServedSeq: 2, minQueueSeq: 50 },
+ ])?.repositoryId, 'b');
+ // Tied running count lets strictly higher priority go first.
+ assert.equal(selectFairRepository([
+  { repositoryId: 'a', running: 0, minPriority: 'P2', lastServedSeq: 0, minQueueSeq: 1 },
+  { repositoryId: 'b', running: 0, minPriority: 'P0', lastServedSeq: 4, minQueueSeq: 20 },
+ ])?.repositoryId, 'b');
+});
+
+test('#493: review_reserved_slots enforces work-conserving bucketing and skips head-of-line non-review tasks', async t => {
+ const f = await fixture(t);
+ // N = 3, R = 1 => non-review cap = 2, review may use all 3 when non-review is idle.
+ await seed(f.s, "UPDATE policies SET task_concurrency=3, review_reserved_slots=1 WHERE repository_id='r'");
+ await f.create('dev-1', 'P2');
+ await f.create('dev-2', 'P2');
+ await f.create('dev-3', 'P2');
+ await f.create('rev-1', 'P2');
+ await seed(f.s, "INSERT INTO task_write_grants(task_id,writes,revision,updated_at) VALUES('rev-1','[\"review\"]',1,'now')");
+ await f.create('rev-2', 'P2');
+ await seed(f.s, "UPDATE tasks SET input=? WHERE id='rev-2'", JSON.stringify({ intent: 'review' }));
+ await f.create('rev-3', 'P2');
+ await seed(f.s, "UPDATE tasks SET input=? WHERE id='rev-3'", JSON.stringify({ suggested_role: 'reviewer' }));
+
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3)).id, 'dev-1');
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3)).id, 'dev-2');
+ // Non-review bucket (N - R = 2) is full: dev-3 at head-of-line is skipped and rev-1 is claimed immediately!
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3)).id, 'rev-1');
+ assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='dev-3'").status, 'queued');
+ assert.equal(await claimQueuedTask(f.s, 'r', kind, 3), undefined);
+
+ // Work-conserving: once dev-1 and dev-2 finish, review tasks borrow the idle non-review slots up to full N = 3.
+ await release(f.s, 'dev-1');
+ await release(f.s, 'dev-2');
+ await seed(f.s, "UPDATE tasks SET status='paused' WHERE id='dev-3'");
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3)).id, 'rev-2');
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3)).id, 'rev-3');
+ assert.equal(await claimQueuedTask(f.s, 'r', kind, 3), undefined);
+});
+
+test('#493: pre-admission role_concurrency skips saturated roles without claim/retry_wait churn while letting other roles run', async t => {
+ const f = await fixture(t);
+ await seed(f.s, "UPDATE policies SET task_concurrency=4, role_concurrency=? WHERE repository_id='r'", JSON.stringify({ dev: 1, manager: 1 }));
+ // Two tasks directly entering dev, one task in retry_wait/role_capacity waiting on dev, and one flat-routed PR review (observer).
+ await f.create('dev-a', 'P2');
+ await seed(f.s, "UPDATE tasks SET input=? WHERE id='dev-a'", JSON.stringify({ executor_role: 'dev' }));
+ await f.create('dev-b', 'P2');
+ await seed(f.s, "UPDATE tasks SET input=? WHERE id='dev-b'", JSON.stringify({ executor_role: 'dev' }));
+ await f.create('dev-cap', 'P2', 'retry_wait');
+ await seed(f.s, "UPDATE tasks SET error_code='role_capacity', next_run_at=0 WHERE id='dev-cap'");
+ await seed(f.s, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,stop_reason,context_snapshot,config_snapshot,role,harness) VALUES('r-stop','dev-cap','role',1,1,'2026-12-01T00:00:00Z','2026-12-01T00:00:01Z','stopped','role_capacity','{}','{}','dev','pi')");
+ await f.create('mgr-1', 'P2');
+ await f.create('pr-rev', 'P2');
+ await seed(f.s, "UPDATE tasks SET input=? WHERE id='pr-rev'", JSON.stringify({ target: { type: 'pr', number: 7 }, intent: 'review' }));
+ await seed(f.s, "INSERT INTO task_write_grants(task_id,writes,revision,updated_at) VALUES('pr-rev','[\"review\"]',1,'now')");
+
+ // Claim 1 takes dev-a; before dev-a even inserts a task_runs row, dev-b and dev-cap are skipped pre-admission!
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 4)).id, 'dev-a');
+ // Claim 2 skips dev-b & dev-cap and immediately claims mgr-1.
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 4)).id, 'mgr-1');
+ // Claim 3 skips dev-b & dev-cap; manager is now full (1/1), yet pr-rev flat-routes to observer reviewer and IS claimed!
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 4)).id, 'pr-rev');
+ // Claim 4 finds only dev-b & dev-cap left; both are skipped with zero new task_runs rows created.
+ assert.equal(await claimQueuedTask(f.s, 'r', kind, 4), undefined);
+ assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='dev-b'").status, 'queued');
+ assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_runs WHERE task_id='dev-b'").n, 0);
+ assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_runs WHERE task_id='dev-cap'").n, 1);
+
+ // Once dev-a's dev run completes (and dev-a itself ends), dev-b is immediately claimed.
+ await release(f.s, 'dev-a');
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 4)).id, 'dev-b');
+});
+
+test('#493: tasks.platform_concurrency enforces an atomic cross-repository running guardrail under concurrent claims', async t => {
+ const dir = mkdtempSync(join(tmpdir(), 'priority-platform-cap-'));
+ t.after(() => rmSync(dir, { recursive: true, force: true }));
+ const dbPath = join(dir, 'db');
+ const f = await fixture(t, dbPath);
+ for (const repo of ['r2', 'r3', 'r4']) {
+  await seed(f.s, "INSERT INTO repositories VALUES(?,?,'o','a')", repo, 'fixture/' + repo);
+  await seed(f.s, "INSERT INTO policies(repository_id,enabled,task_concurrency) VALUES(?,1,3)", repo);
+ }
+ await f.s.settings.set('tasks.platform_concurrency', 2, 'admin');
+
+ // Open a second independent Store + PostgreSQL pool against the same database to race concurrent cross-repo claims.
+ const { Store } = await import('../../../../dist/storage/database.js');
+ const { Database } = await import('../../../../dist/db/database.js');
+ const peerDb = new Database({ url: storeDatabaseUrl(dbPath), applicationName: 'bot-test-peer', max: 6 });
+ const peer = await Store.open(dbPath, Buffer.alloc(32, 7), { database: peerDb });
+ t.after(async () => { await peer.closeAsync(); await peerDb.close(); });
+
+ // Run 3 concurrent waves across 4 repos simultaneously (6 concurrent transactions per wave, cap = 2).
+ const nowIso = new Date().toISOString();
+ for (let wave = 1; wave <= 3; wave++) {
+  for (const repo of ['r', 'r2', 'r3', 'r4']) {
+   await seed(f.s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,priority,created_at,updated_at) VALUES(?,?,'task.request','queued',?,'{}','P2',?,?)", `${repo}-w${wave}-a`, repo, `${repo}-w${wave}-a`, nowIso, nowIso);
+   await seed(f.s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,priority,created_at,updated_at) VALUES(?,?,'task.request','queued',?,'{}','P2',?,?)", `${repo}-w${wave}-b`, repo, `${repo}-w${wave}-b`, nowIso, nowIso);
+  }
+  const raced = await Promise.all([
+   claimQueuedTask(f.s, 'r', kind, 3),
+   claimQueuedTask(peer, 'r2', kind, 3),
+   claimQueuedTask(f.s, 'r3', kind, 3),
+   claimQueuedTask(peer, 'r4', kind, 3),
+   claimQueuedTask(peer, 'r', kind, 3),
+   claimQueuedTask(f.s, 'r2', kind, 3),
+  ]);
+  const winners = raced.filter(Boolean);
+  assert.equal(winners.length, 2, `wave ${wave} must admit strictly platform_concurrency=2 concurrent cross-repo claims`);
+  const runningCount = Number((await f.s.pg.sql`SELECT count(*)::int AS n FROM task_claims c JOIN tasks t ON t.id=c.task_id WHERE t.status='running'`)[0].n);
+  assert.equal(runningCount, 2);
+  // No additional claim may slip through while 2 tasks are running.
+  assert.equal(await claimQueuedTask(f.s, 'r3', kind, 3), undefined);
+  for (const winner of winners) await release(f.s, winner.id);
+ }
+});
+
+test('#493: review_reserved_slots preemption lets P0 non-review preempt P3 non-review but never preempts reserved review tasks', async t => {
+ const f = await fixture(t);
+ // limit=3, reserved=2 => nonReviewCap=1, review gets 2 reserved slots.
+ await seed(f.s, "UPDATE policies SET task_concurrency=3, review_reserved_slots=2 WHERE repository_id='r'");
+ const now = Date.now();
+ const oldStart = new Date(now - 5 * 60000).toISOString();
+ await f.create('dev-low', 'P3');
+ await f.create('rev-low-1', 'P3');
+ await seed(f.s, "INSERT INTO task_write_grants(task_id,writes,revision,updated_at) VALUES('rev-low-1','[\"review\"]',1,'now')");
+ await f.create('dev-p0', 'P0');
+ await f.create('rev-low-2', 'P3');
+ await seed(f.s, "INSERT INTO task_write_grants(task_id,writes,revision,updated_at) VALUES('rev-low-2','[\"review\"]',1,'now')");
+ await f.create('dev-p0-blocked', 'P0');
+
+ // Claim dev-low (1/1 non-review) and rev-low-1 (1/2 review), leaving 1 reserved review slot free (claimed=2 < limit=3).
+ await seed(f.s, "UPDATE tasks SET status='paused' WHERE id IN ('dev-p0','rev-low-2','dev-p0-blocked')");
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3, now)).id, 'dev-low');
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3, now)).id, 'rev-low-1');
+ await seed(f.s, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-dev-low','dev-low','role',1,1,?,'running','{}','{}','dev','pi'),('run-rev-low-1','rev-low-1','role',1,1,?,'running','{}','{}','reviewer','pi')", oldStart, oldStart);
+
+ // Unpause dev-p0 and rev-low-2; with preempt=true, dev-p0 preempts dev-low (never rev-low-1!) even though claimed=2 < 3.
+ await seed(f.s, "UPDATE tasks SET status='queued' WHERE id IN ('dev-p0','rev-low-2')");
+ const claimedP0 = await claimQueuedTask(f.s, 'r', kind, 3, now, [], true);
+ assert.equal(claimedP0.id, 'dev-p0');
+ assert.equal(copyGet(f.s, "SELECT status, error_code FROM tasks WHERE id='dev-low'").error_code, preemptedCode);
+ assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='rev-low-1'").status, 'running');
+ // The remaining reserved review slot is still free for rev-low-2 (now project is full: 1 P0 non-review + 2 P3 review).
+ assert.equal((await claimQueuedTask(f.s, 'r', kind, 3, now, [], true)).id, 'rev-low-2');
+ await seed(f.s, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-dev-p0','dev-p0','role',1,1,?,'running','{}','{}','dev','pi'),('run-rev-low-2','rev-low-2','role',1,1,?,'running','{}','{}','reviewer','pi')", oldStart, oldStart);
+
+ // Negative full-limit guard: non-review cap (1/1) is held by non-preemptible P0 dev-p0 while both reserved review slots
+ // are held by lower-priority P3 review tasks. Another P0 non-review task MUST NOT preempt either reserved review task!
+ await seed(f.s, "UPDATE tasks SET status='queued' WHERE id='dev-p0-blocked'");
+ assert.equal(await claimQueuedTask(f.s, 'r', kind, 3, now, [], true), undefined);
+ assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='rev-low-1'").status, 'running');
+ assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='rev-low-2'").status, 'running');
+ assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='dev-p0-blocked'").status, 'queued');
 });

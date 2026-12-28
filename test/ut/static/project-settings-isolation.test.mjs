@@ -242,3 +242,63 @@ test('a late project refresh cannot reopen Manager after switching to Dev', asyn
   await page.run('reloadProject()');
   assert.deepEqual(Array.from(page.run('renderedItems')), ['dev']);
 });
+
+test('#493: computeConcurrencyGuidance derives spec recommendations, split copy, and non-blocking advisories', () => {
+  const page = loadConsole(scripts, () => [200, {}]);
+  const runGuidance = args => JSON.parse(JSON.stringify(page.run(`computeConcurrencyGuidance(${JSON.stringify(args)})`)));
+
+  const normal = runGuidance({ cpus: 4, memoryMb: 8192, pids: 1024, tmpMb: 2048, effectiveConcurrency: 4, reviewReserved: 1, platformConcurrency: 12 });
+  assert.equal(normal.recommendedMin, 4);
+  assert.equal(normal.recommendedMax, 5);
+  assert.equal(normal.bottleneck, '内存');
+  assert.equal(normal.validReserved, true);
+  assert.match(normal.splitText, /总并发 4：非检视上限 3，检视保底 1 \/ 空闲时可用 4/);
+  assert.deepEqual(normal.advisories, []);
+
+  const overloaded = runGuidance({ cpus: 2, memoryMb: 4096, pids: 512, tmpMb: 1024, effectiveConcurrency: 12, reviewReserved: 6, platformConcurrency: 8 });
+  assert.equal(overloaded.recommendedMax, 2);
+  assert.match(overloaded.splitText, /总并发 12：非检视上限 6，检视保底 6 \/ 空闲时可用 12/);
+  assert.deepEqual(overloaded.advisories.map(a => a.code), ['exceeds_computer_spec', 'exceeds_platform_guardrail']);
+
+  const invalidR = runGuidance({ cpus: 2, memoryMb: 4096, pids: 512, tmpMb: 1024, effectiveConcurrency: 3, reviewReserved: 3, platformConcurrency: null });
+  assert.equal(invalidR.validReserved, false);
+  assert.match(invalidR.splitText, /最大可设 2/);
+});
+
+test('#493: project concurrencyForm renders computer specs, review_reserved_slots, and saves clamped updates cleanly', () => {
+  const page = loadConsole(scripts, () => [200, {}]);
+  const textOf = node => [node.textContent, ...(node.children || []).flatMap(textOf)].join(' ');
+  const envPayload = {
+    can_configure: true,
+    observation: { status: 'available', state: 'running', checked_at: '2026-12-28T00:00:00Z' },
+    environment: {
+      state: 'running',
+      generation: 1,
+      computer: {
+        cpus: 4, memory_mb: 8192, pids: 1024, tmp_mb: 2048,
+        network_policy: 'internet egress',
+      },
+    },
+    running_tasks: [],
+    queued_tasks: [],
+  };
+  page.run(`
+    me = { id: 'u-admin', role: 'super_admin', csrf_token: 'csrf' };
+    location.hash = '#/projects/101/machine';
+    current = {
+      id: '101', section: 'machine', canConfigure: true,
+      concurrencyDefault: 2, platformConcurrency: 6,
+      policy: { task_concurrency: 10, review_reserved_slots: 4 },
+      rules: { computer: {} },
+      environment: ${JSON.stringify(envPayload)},
+    };
+  `);
+  const card = page.run('concurrencyForm(true)');
+  const rendered = textOf(card);
+  assert.match(rendered, /4 CPU · 内存 8 GB · 进程 1024 个 · \/tmp 2 GB/);
+  assert.match(rendered, /建议并发参考：4–5 个/);
+  assert.match(rendered, /平台全局护栏/);
+  assert.match(rendered, /总并发 10：非检视上限 6，检视保底 4 \/ 空闲时可用 10/);
+  assert.match(rendered, /高于当前电脑规格建议上限（5/);
+  assert.match(rendered, /高于平台全局总并发护栏（6）/);
+});

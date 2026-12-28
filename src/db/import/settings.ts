@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { concurrencyValue } from '../../app/settings.js';
+import { concurrencyValue, platformConcurrencyValue } from '../../app/settings.js';
 import { validateProjectToolsQuotaGb } from '../../projects/tools.js';
 import type { ImportStep, ImportedTable } from './control.js';
 import type { SettingValue } from '../../app/platform-settings.js';
@@ -21,6 +21,7 @@ const count = number(value => Number.isSafeInteger(value) && (value as number) >
 const plain = (value: string): SettingValue => value || fail(400, 'empty');
 const moved: Record<string, (text: string) => SettingValue> = {
   'tasks.concurrency': number(concurrencyValue),
+  'tasks.platform_concurrency': text => text.trim() === 'null' ? null : platformConcurrencyValue(/^-?\d+$/.test(text.trim()) ? Number(text) : NaN),
   'project_tools.quota_gb': number(validateProjectToolsQuotaGb),
   'identity.github_login': text => text || fail(400, 'empty'),
   'onboarding.public': json(object),

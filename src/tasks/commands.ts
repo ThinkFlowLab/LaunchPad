@@ -23,6 +23,7 @@ import { readEvidence } from './evidence.js';
 import { obsoleteOrigin } from './obsolete.js';
 import { taskTraceAccess,taskControllerReads } from '../memory/access.js';
 import { assertRequestPullRequest, genericTask, isRequestedTask, pullRequestRefusal, softwareRequest } from './pull-request.js';
+import { isReviewTask } from './classification.js';
 import { assertGrantable, currentProjectRefusal, grantedWrites, grantTaskWrites, requestedWrites, setGrant } from './grants.js';
 import { assertCeiling } from '../projects/ceiling.js';
 import { recordBasis, requestBasis } from '../dispatch/basis.js';
@@ -65,7 +66,6 @@ export function normalizeTaskTarget(raw: unknown): NormalizedTaskTarget | undefi
 }
 
 const terminal=['succeeded','pr_opened','completed','cancelled','superseded'];
-const replies=(kind:string)=>kind.startsWith('review.')||kind.startsWith('workflow.');
 /** Whether a task's writes include changing code and delivering it as a pull request. */
 const holdsDevelopment=async(store:Store,task:Row)=>{const writes=(await taskPermissions(store,task)).writes;return ['code','pull_request'].every(write=>writes.includes(write));};
 /** Shared task mutation boundary for the console, management tools and future message adapters. */
@@ -475,12 +475,13 @@ export class TaskCommands {
       if(!['paused','waiting_coordination','waiting_event','failed','waiting_configuration','waiting_environment','waiting_permission','waiting_publication','waiting_pr_head','retry_wait','needs_replan','needs_help'].includes(task.status))fail(409,'task_not_retryable');
       // A publish-phase task restarts only when re-planning it cannot strand a branch or PR it already wrote.
       const wrote=(await sql`SELECT 1 FROM github_effects WHERE task_id=${task.id} AND state<>'pending'`).length>0;
-      const isReviewTask=replies(task.kind)||(isRequestedTask(task)&&((await grantedWrites(this.store,String(task.id)))??[]).includes('review'));
-      const resetRequested=isRequestedTask(task)&&(task.status==='needs_replan'&&!wrote||isReviewTask&&!wrote&&['failed','waiting_environment'].includes(task.status));
-      if(resetRequested||!isRequestedTask(task)&&(replies(task.kind)&&!wrote || (task.phase!=='publish'||task.status==='needs_replan'&&!wrote)&&['failed','waiting_environment','needs_replan'].includes(task.status))){
+      const isReviewTaskFlag=await isReviewTask(this.store,task);
+      const isWorkflowReply=String(task.kind).startsWith('workflow.');
+      const resetRequested=isRequestedTask(task)&&(task.status==='needs_replan'&&!wrote||isReviewTaskFlag&&!wrote&&['failed','waiting_environment'].includes(task.status));
+      if(resetRequested||!isRequestedTask(task)&&((isReviewTaskFlag||isWorkflowReply)&&!wrote || (task.phase!=='publish'||task.status==='needs_replan'&&!wrote)&&['failed','waiting_environment','needs_replan'].includes(task.status))){
         // A review's update cursor stays (#1100): what an earlier attempt's result covered is not pending again.
         await updateTask(this.store,task.id,{phase:'prepare',workspace_id:null,generation:null,result:null,model_started:0,publication_started:0,attempt:expr(sql=>sql`attempt+1`)});
-        if(isReviewTask)await sql`DELETE FROM github_effects WHERE task_id=${task.id} AND state='pending'`;
+        if(isReviewTaskFlag||isWorkflowReply)await sql`DELETE FROM github_effects WHERE task_id=${task.id} AND state='pending'`;
         await deleteDevelopmentCandidate(this.store, String(task.id));
       }
       // Pressing 重试 on 发布待确认 is the confirmation the pause waits for: the write is looked up once more and,

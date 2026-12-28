@@ -7,7 +7,7 @@ export const policyColumns = [
   'repository_id', 'model_id', 'review_enabled', 'development_enabled', 'enabled', 'test_command',
   'base_branch', 'max_revisions', 'review_label', 'automation', 'auto_merge_policy', 'direct_branch_writes',
   'review_issues', 'review_pull_requests', 'review_pr_updates', 'review_issue_updates', 'review_pr_discussion',
-  'review_language', 'review_learning_mode', 'review_instructions', 'rule_overrides', 'task_concurrency', 'task_models',
+  'review_language', 'review_learning_mode', 'review_instructions', 'rule_overrides', 'task_concurrency', 'review_reserved_slots', 'task_models',
   'role_concurrency', 'command_timeout_seconds', 'actions_failures_enabled', 'work_settings', 'event_filters',
   'delivery_gates', 'capability_ceiling', 'steward_enabled',
 ] as const;

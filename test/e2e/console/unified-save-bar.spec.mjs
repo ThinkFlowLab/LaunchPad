@@ -189,7 +189,7 @@ test('项目管理员在运行环境通过保存栏修改「同时运行的任�
     await expect(page.locator('.machine-config-card')).toBeVisible();
     await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveCount(0);
     await expect(consoleSaveStatus(page)).toHaveText('已保存');
-    await page.getByLabel('这台虚拟电脑同时运行的任务数', { exact: true }).fill('3');
+    await page.getByLabel('项目任务并发上限', { exact: true }).fill('3');
     await expect(consoleSaveStatus(page)).toHaveText('有未保存的更改');
     await expect(page.getByRole('button', { name: '保存', exact: true })).toHaveCount(1);
     await consoleSave(page).click();
@@ -209,7 +209,7 @@ test('读不到电脑记录时，「同时运行的任务」仍有保存栏可�
     await page.setViewportSize({ width: 1440, height: 900 });
     await loginAs(page, h.admin + '/#/projects/101/machine', 'administrator', password);
     await expect(page.getByText('暂时读不到虚拟电脑规格', { exact: false })).toBeVisible();
-    await page.getByLabel('这台虚拟电脑同时运行的任务数', { exact: true }).fill('2');
+    await page.getByLabel('项目任务并发上限', { exact: true }).fill('2');
     await expect(consoleSaveStatus(page)).toHaveText('有未保存的更改');
     await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.task_concurrency).toBe(2);

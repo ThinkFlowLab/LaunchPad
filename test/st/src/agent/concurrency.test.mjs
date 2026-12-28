@@ -168,7 +168,31 @@ test('only super administrators read and change global settings; project adminis
   const h = await harness(t, undefined, { imageTag: 'v9.9.9' }), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101'); await repository(admin, a.id, '202');
   // Without a manager the default computer resources cannot be read.
-  assert.deepEqual((await admin('/api/settings')).value, { settings: { task_concurrency: 1, task_concurrency_bounds: [1, 32], project_tools_quota_gb: 20, project_tools_quota_bounds: [1, 200], eval_task_bank_ui: false, computer_defaults: null, assistant_computers: null }, version: { image_tag: 'v9.9.9', source: 'image' } });
+  assert.deepEqual((await admin('/api/settings')).value, {
+    settings: {
+      task_concurrency: 1,
+      task_concurrency_bounds: [1, 32],
+      platform_task_concurrency: null,
+      platform_task_concurrency_bounds: [1, 256],
+      platform_capacity_summary: {
+        enabled_projects: 2,
+        project_overrides_count: 0,
+        effective_concurrency_sum: 2,
+        review_reserved_slots_sum: 0,
+        running_tasks: 0,
+        nominal_cpus_sum: null,
+        nominal_memory_mb_sum: null,
+        host_cpus: null,
+        host_memory_mb: null,
+      },
+      project_tools_quota_gb: 20,
+      project_tools_quota_bounds: [1, 200],
+      eval_task_bank_ui: false,
+      computer_defaults: null,
+      assistant_computers: null,
+    },
+    version: { image_tag: 'v9.9.9', source: 'image' },
+  });
   assert.equal((await admin('/api/settings', 'PATCH', { computer_defaults: { cpus: 1 } })).status, 503);
   // Nor are there assistant computers without a manager and the HOME volume (#457).
   assert.equal((await admin('/api/settings', 'PATCH', { assistant_computers: { idle_minutes: 5 } })).status, 503);
@@ -487,4 +511,246 @@ test('#476: a strictly higher priority task takes the slot of a running one in t
   assert.equal(explainFailure(f.task(1).error_code, f.task(1).status, f.task(1).error_detail, f.task(1).retry_cycle_started_at), null);
   await f.finish(1);
   assert.equal(f.task(1).status, 'succeeded');
+});
+
+test('#493: platform_task_concurrency guardrail, multi-repo fair-share scheduling, and platform_capacity_summary', { timeout: 20000 }, async t => {
+  const comments = new Map();
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const path = new URL(req.url, 'http://fixture').pathname, send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    const issue = /\/issues\/(\d+)(\/.*)?$/.exec(path);
+    if (path === '/user') return send({ id: 999, login: 'fixture-bot' });
+    if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
+    if (path === '/repositories/202') return send({ id: 202, owner: { id: 10 }, full_name: 'fixture/project-202', default_branch: 'main' });
+    if (path.endsWith('/git/ref/heads/main')) return send({ object: { sha: commit } });
+    if (path.endsWith('/git/commits/' + commit)) return send({ sha: commit, tree: { sha: tree } });
+    if (path.endsWith('/git/trees/' + tree)) return send({ sha: tree, tree: [], truncated: false });
+    if (path.endsWith('/labels')) return send([]);
+    if (issue && !issue[2]) return send({ id: Number(issue[1]), number: Number(issue[1]), state: 'open', title: 'Issue ' + issue[1], body: 'Please review.' });
+    if (issue?.[2] === '/comments') {
+      const list = comments.get(path) || []; comments.set(path, list);
+      if (req.method !== 'POST') return send(list);
+      const value = { id: Number(issue[1]) * 100 + list.length, body: JSON.parse(raw).body, user: { id: 999 }, html_url: 'https://github.invalid/c' }; list.push(value); return send(value, 201);
+    }
+    if (issue?.[2] === '/labels') return send([]);
+    return send({}, 404);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const gates = new Map();
+  const gate = key => {
+    if (!gates.has(key)) {
+      let reach, release;
+      gates.set(key, { reached: new Promise(r => { reach = r; }), released: new Promise(r => { release = r; }), reach, release });
+    }
+    return gates.get(key);
+  };
+  t.after(() => { for (const g of gates.values()) g.release(); });
+
+  let h;
+  const manager = {
+    call: async (method, path, body) => {
+      if (path === '/v1/defaults') return { defaults: { cpus: 2, memory_mb: 4096, pids: 1024, tmp_mb: 1024 }, host: { cpus: 8, memory_mb: 16384 } };
+      if (path.endsWith('/parallel')) return { parallel: body.tasks };
+      if (!path.endsWith('/execute')) {
+        const repoId = /\/v1\/projects\/([^/]+)/.exec(path)?.[1] || '101';
+        return { repository_id: repoId, state: 'ready', generation: 1, desired: 'ready', revision: 1 };
+      }
+      const request = body.request;
+      if (request.type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+      if (request.type === 'workspace_snapshot') return { ok: true, result: { tree_sha: request.tree_sha } };
+      if (request.type === 'workspace_finalize') return { ok: true, result: { tree_sha: tree, local_sha: commit, files: [] } };
+      if (request.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+      if (['workspace_agent_gateway', 'workspace_agent_config', 'workspace_context'].includes(request.type)) return { ok: true, result: { written: true } };
+      if (request.type === 'workspace_agent_poll') {
+        const taskRow = copyGet(h.store, 'SELECT repository_id, object_number FROM tasks WHERE workspace_id=?', request.workspace_id)
+          ?? copyGet(h.store, "SELECT t.repository_id, t.object_number FROM role_instances r JOIN tasks t ON t.id=r.task_id WHERE json_extract(r.runtime,'$.workspace_id')=?", request.workspace_id);
+        const g = gate(`${taskRow.repository_id}:${taskRow.object_number}`);
+        g.reach(); await g.released;
+        return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
+      }
+      return { ok: true, result: {} };
+    },
+  };
+  let engine;
+  h = await harness(t, manager, store => ({ engine: engine = new TaskEngine(store, manager, 'http://127.0.0.1:' + server.address().port, undefined, acceptanceFixture) }));
+  t.after(() => engine.close());
+  const { admin } = await setup(h), a = await account(admin);
+  await repository(admin, a.id, '101');
+  await repository(admin, a.id, '202');
+  const sharedModel = (await admin('/api/models', 'POST', { repository_id: null, api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
+  await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: sharedModel.id, task_concurrency: 4, review_reserved_slots: 1 });
+  await admin('/api/repositories/202/policy', 'PATCH', { review_enabled: true, model_id: sharedModel.id, task_concurrency: 4 });
+  await seed(h.store, "INSERT INTO computer_console_specs(repository_id,spec,spec_revision) VALUES('101',?,1)", JSON.stringify({ cpus: 4, memory_mb: 8192 }));
+
+  // Verify platform_task_concurrency validation & capacity summary with nominal CPU/memory calculation.
+  for (const bad of [0, 257, -1, 1.5, '4']) {
+    assert.equal((await admin('/api/settings', 'PATCH', { platform_task_concurrency: bad })).status, 400);
+  }
+  const patched = await admin('/api/settings', 'PATCH', { platform_task_concurrency: 3 });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.value.settings.platform_task_concurrency, 3);
+  assert.deepEqual(patched.value.settings.platform_capacity_summary, {
+    enabled_projects: 2,
+    project_overrides_count: 2,
+    effective_concurrency_sum: 8,
+    review_reserved_slots_sum: 1,
+    running_tasks: 0,
+    nominal_cpus_sum: 6,
+    nominal_memory_mb_sum: 12288,
+    host_cpus: 8,
+    host_memory_mb: 16384,
+  });
+
+  // Queue 4 tasks on hot repo 101 first, then 2 tasks on quiet repo 202.
+  for (const n of [1, 2, 3, 4]) {
+    await h.hook(a.path, a.secret, `r101-issue-${n}`, { repository: { id: 101 }, action: 'opened', issue: { number: n, title: 'Hot ' + n, body: 'Please review.' } });
+  }
+  for (const n of [1, 2]) {
+    await h.hook(a.path, a.secret, `r202-issue-${n}`, { repository: { id: 202 }, action: 'opened', issue: { number: n, title: 'Quiet ' + n, body: 'Please review.' } });
+  }
+  await pinLegacyTaskConfiguration(h.store);
+
+  await engine.tick();
+  // Platform guardrail caps total running to 3; fair-share gives repo 101 two slots and repo 202 one slot (never 3:0!).
+  await Promise.all([gate('101:1').reached, gate('101:2').reached, gate('202:1').reached]);
+  await settle();
+  const runningByRepo = () => {
+    const rows = copyAll(h.store, "SELECT repository_id, count(*) n FROM tasks WHERE status='running' GROUP BY repository_id ORDER BY repository_id");
+    return Object.fromEntries(rows.map(r => [r.repository_id, Number(r.n)]));
+  };
+  assert.deepEqual(runningByRepo(), { '101': 2, '202': 1 });
+  assert.equal((await admin('/api/settings')).value.settings.platform_capacity_summary.running_tasks, 3);
+
+  // Release one task on repo 101 -> freed global slot goes to repo 202 (fair-share least-recently-served tie-break at 1:1).
+  const first101Id = copyGet(h.store, "SELECT id FROM tasks WHERE repository_id='101' AND object_number=1").id;
+  gate('101:1').release();
+  await engine.active.get(first101Id);
+  await engine.tick();
+  await gate('202:2').reached;
+  await settle();
+  assert.deepEqual(runningByRepo(), { '101': 1, '202': 2 });
+
+  // Clear platform guardrail back to null (unlimited) and drain remaining tasks cleanly.
+  const cleared = await admin('/api/settings', 'PATCH', { platform_task_concurrency: null });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.value.settings.platform_task_concurrency, null);
+  for (const g of gates.values()) g.release();
+  await Promise.allSettled([...engine.active.values()]);
+
+  // Same-tick priority refresh regression: repo 101 has [P0, P3], repo 202 has [P1, P1], platform_task_concurrency = 3.
+  // After repo 101 claims P0 and repo 202 claims its first P1 (both now running=1), repo 101's remaining head must
+  // refresh from P0 to P3 so repo 202's second P1 wins the 3rd global slot instead of repo 101's P3.
+  gates.clear();
+  assert.equal((await admin('/api/settings', 'PATCH', { platform_task_concurrency: 3 })).status, 200);
+  for (const [repo, num, prio] of [['101', 10, 'P0'], ['101', 11, 'P3'], ['202', 10, 'P1'], ['202', 11, 'P1']]) {
+    await h.hook(a.path, a.secret, `prio-${repo}-${num}`, { repository: { id: Number(repo) }, action: 'opened', issue: { number: num, title: `${prio} ${num}`, body: 'Please review.' } });
+    await seed(h.store, "UPDATE tasks SET priority=? WHERE repository_id=? AND object_number=?", prio, repo, num);
+  }
+  await pinLegacyTaskConfiguration(h.store);
+  await engine.tick();
+  await Promise.all([gate('101:10').reached, gate('202:10').reached, gate('202:11').reached]);
+  await settle();
+  assert.deepEqual(runningByRepo(), { '101': 1, '202': 2 });
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE repository_id='101' AND object_number=11").status, 'queued');
+  for (const g of gates.values()) g.release();
+  await Promise.allSettled([...engine.active.values()]);
+});
+
+test('#493: TaskEngine pre-admission role_concurrency prevents claim/stopped/retry_wait churn across repeated ticks', { timeout: 20000 }, async t => {
+  const f = await fixture(t, {
+    beforeQueue: async ({ admin }) => {
+      assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { task_concurrency: 3, role_concurrency: { manager: 1 } })).status, 200);
+    },
+  });
+  // Force issues 1 & 2 into team coordination (entry role `manager`, limited to 1), while issue 3 stays flat-routed to `reviewer` (observer).
+  await seed(f.h.store, "UPDATE tasks SET input=json_set(input,'$.flat_routing',json('false')) WHERE object_number IN (1, 2)");
+  await f.engine.tick();
+  await Promise.all([f.reached(1), f.reached(3)]);
+  // Repeated ticks while issue 1 holds the single `manager` slot must skip issue 2 pre-admission with zero stopped task_runs.
+  await f.engine.tick();
+  await f.engine.tick();
+  await settle();
+  assert.deepEqual(f.statuses(), ['running', 'queued', 'running']);
+  assert.equal(Number(copyGet(f.h.store, 'SELECT count(*) n FROM task_runs WHERE task_id=?', f.task(2).id).n), 0);
+  // Once issue 1 finishes and frees `manager`, issue 2 is claimed and succeeds on the next tick.
+  await f.finish(1);
+  await f.finish(3);
+  await f.engine.tick();
+  await f.reached(2);
+  await f.finish(2);
+  assert.deepEqual(f.statuses(), ['succeeded', 'succeeded', 'succeeded']);
+});
+
+test('#493: policy API and management project.update validate, auto-clamp, and authorize review_reserved_slots', async t => {
+  const h = await harness(t), { admin } = await setup(h), a = await account(admin);
+  await repository(admin, a.id, '101');
+  await repository(admin, a.id, '202');
+
+  // Default effective concurrency is 1, so only 0 or null is valid until concurrency rises.
+  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { review_reserved_slots: 1 })).status, 400);
+  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { review_reserved_slots: -1 })).status, 400);
+  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { review_reserved_slots: 0 })).status, 200);
+
+  // Setting task_concurrency=6 and review_reserved_slots=4 succeeds.
+  const setBoth = await admin('/api/repositories/101/policy', 'PATCH', { task_concurrency: 6, review_reserved_slots: 4 });
+  assert.equal(setBoth.status, 200);
+  assert.equal(setBoth.value.policy.task_concurrency, 6);
+  assert.equal(setBoth.value.policy.review_reserved_slots, 4);
+
+  // Reject review_reserved_slots >= effective task_concurrency.
+  const tooHigh = await admin('/api/repositories/101/policy', 'PATCH', { review_reserved_slots: 6 });
+  assert.equal(tooHigh.status, 400);
+  assert.equal(tooHigh.value.error, 'invalid_review_reserved_slots');
+
+  // Lowering task_concurrency without passing review_reserved_slots auto-clamps review_reserved_slots to N - 1.
+  const lowered = await admin('/api/repositories/101/policy', 'PATCH', { task_concurrency: 3 });
+  assert.equal(lowered.status, 200);
+  assert.equal(lowered.value.policy.task_concurrency, 3);
+  assert.equal(lowered.value.policy.review_reserved_slots, 2);
+  assert.deepEqual(lowered.value.review_reserved_slots_clamped, { previous: 4, current: 2, effective_task_concurrency: 3 });
+  await h.store.auditWritten();
+  assert.ok(await auditGet(h.store, "SELECT 1 FROM audit WHERE action='policy.review_reserved_slots' AND repository_id='101'"));
+
+  // Platform guardrail is surfaced on GET /api/repositories/:id for non-super project admins too.
+  await admin('/api/settings', 'PATCH', { platform_task_concurrency: 10 });
+  const password = testPassword();
+  await admin('/api/users', 'POST', { username: 'proj-admin', password, role: 'project_admin', repository_ids: ['101'] });
+  const member = h.client();
+  assert.equal((await member('/api/auth/login', 'POST', { username: 'proj-admin', password })).status, 200);
+  const repoView = await member('/api/repositories/101');
+  assert.equal(repoView.status, 200);
+  assert.equal(repoView.value.platform_task_concurrency, 10);
+  assert.equal(repoView.value.policy.review_reserved_slots, 2);
+
+  // Project admin can update review_reserved_slots via ManagementService `project.update` on own repo, but not repo 202.
+  const cfg = await member('/api/management/query', 'POST', { operation: 'get_effective_config', target: { project_id: '101' }, arguments: {} });
+  assert.equal(cfg.status, 201);
+  assert.equal(cfg.value.review_reserved_slots, 2);
+  assert.equal(cfg.value.platform_task_concurrency, 10);
+  const cmdOk = await member('/api/management/commands', 'POST', {
+    operation: 'project.update',
+    target: { project_id: '101' },
+    arguments: { review_reserved_slots: 1 },
+    expected_revision: cfg.value.revision,
+    idempotency_key: 'idem-493-ok',
+    source_conversation: 'conv-493',
+    source_message: 'msg-493',
+  });
+  assert.equal(cmdOk.status, 201);
+  assert.equal(cmdOk.value.state, 'succeeded');
+  assert.equal(cmdOk.value.result.policy.review_reserved_slots, 1);
+
+  assert.equal((await member('/api/repositories/202/policy', 'PATCH', { review_reserved_slots: 0 })).status, 403);
+
+  // Lowering global default `tasks.concurrency` clamps stored `review_reserved_slots` on inheriting projects
+  // (`task_concurrency IS NULL`) while leaving projects with explicit `task_concurrency` overrides intact.
+  assert.equal((await admin('/api/settings', 'PATCH', { task_concurrency: 10 })).status, 200);
+  assert.equal((await admin('/api/repositories/202/policy', 'PATCH', { task_concurrency: null, review_reserved_slots: 4 })).status, 200);
+  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { task_concurrency: 6, review_reserved_slots: 4 })).status, 200);
+  assert.equal((await admin('/api/settings', 'PATCH', { task_concurrency: 2 })).status, 200);
+  assert.equal((await admin('/api/repositories/202')).value.policy.review_reserved_slots, 1);
+  assert.equal((await admin('/api/repositories/101')).value.policy.review_reserved_slots, 4);
+  await h.store.auditWritten();
+  assert.ok(await auditGet(h.store, "SELECT 1 FROM audit WHERE action='policy.review_reserved_slots' AND repository_id='202' AND resource_id LIKE '%4 -> 1 (clamped)%'"));
 });

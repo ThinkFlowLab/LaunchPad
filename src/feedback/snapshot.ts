@@ -138,6 +138,7 @@ export async function collectProjectSummary(store: Store, repositoryId: string |
     direct_branch_writes: policy ? Number(policy.direct_branch_writes ?? 0) === 1 : null,
     review_language: policy?.review_language ? String(policy.review_language) : null,
     task_concurrency: policy?.task_concurrency == null ? null : Number(policy.task_concurrency),
+    review_reserved_slots: policy?.review_reserved_slots == null ? null : Number(policy.review_reserved_slots),
     command_timeout_seconds: policy?.command_timeout_seconds == null ? null : Number(policy.command_timeout_seconds),
   };
 }

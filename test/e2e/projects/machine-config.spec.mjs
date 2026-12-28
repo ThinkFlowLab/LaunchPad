@@ -407,3 +407,67 @@ test('a refused field keeps the saved number when the offending letter is delete
     expect((await f.manager.projects.own('101')).cpus).toBe(3);
   } finally { await f.close(); }
 });
+
+test('#493: global concurrency guardrail, capacity summary, and project spec-coupled review reservation work across desktop and mobile', async ({ page }) => {
+  const f = await fixture(), errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  try {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto(f.h.admin + '/#/settings/computers');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(f.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+
+    // 1. Global settings card separates default per-project concurrency from platform guardrail and shows capacity summary.
+    const globalCard = page.getByTestId('settings-concurrency-card');
+    await expect(globalCard).toBeVisible();
+    const summary = page.getByTestId('platform-capacity-summary');
+    await expect(summary).toContainText('已启用项目');
+    await expect(summary).toContainText('1 个');
+    await expect(summary).toContainText('有效并发之和');
+    await expect(summary).toContainText('电脑名义资源合计');
+    await globalCard.getByLabel('单项目默认并发数', { exact: true }).fill('3');
+    await globalCard.getByLabel('平台全局总并发上限（护栏）', { exact: true }).fill('6');
+    await globalCard.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(globalCard).toContainText('已保存：单项目默认并发 3，平台全局总并发护栏 6');
+    await expect(summary).toContainText('3 槽');
+    await expect(summary).toContainText('全局护栏 6 槽');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // 2. Project machine settings shows live computer specs, recommendation, review_reserved_slots split, and non-blocking advisories.
+    await page.goto(f.h.admin + '/#/projects/101/machine');
+    const projCard = page.getByTestId('project-concurrency-card');
+    await expect(projCard).toBeVisible();
+    await expect(page.getByTestId('concurrency-spec-strip')).toContainText('3 CPU');
+    await expect(page.getByTestId('concurrency-spec-strip')).toContainText('建议并发参考');
+    await expect(page.getByTestId('concurrency-spec-strip')).toContainText('6 个');
+
+    await projCard.getByLabel('项目任务并发上限', { exact: true }).fill('8');
+    await projCard.getByLabel('检视保底槽位数', { exact: true }).fill('3');
+    await expect(page.getByTestId('concurrency-split-preview')).toContainText('总并发 8：非检视上限 5，检视保底 3 / 空闲时可用 8');
+    await expect(page.getByTestId('concurrency-advisories')).toContainText('高于当前电脑规格建议上限');
+    await expect(page.getByTestId('concurrency-advisories')).toContainText('高于平台全局总并发护栏（6）');
+    await consoleSave(page).click();
+    await expect(page.locator('#project-page .flash')).toHaveText('已保存');
+
+    // Reload verifies persistence and tests automatic clamping when lowering concurrency without editing review_reserved_slots.
+    await page.reload();
+    await expect(projCard.getByLabel('项目任务并发上限', { exact: true })).toHaveValue('8');
+    await expect(projCard.getByLabel('检视保底槽位数', { exact: true })).toHaveValue('3');
+    await projCard.getByLabel('项目任务并发上限', { exact: true }).fill('2');
+    await expect(page.getByTestId('concurrency-split-preview')).toContainText('自动收紧为 1');
+    await consoleSave(page).click();
+    await expect(page.locator('#project-page .flash')).toContainText('自动收紧为 1');
+    await expect(projCard.getByLabel('检视保底槽位数', { exact: true })).toHaveValue('1');
+
+    // 3. Mobile viewport (390px) layout checks for both project machine concurrency and global computers settings.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(projCard).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.goto(f.h.admin + '/#/settings/computers');
+    await expect(globalCard).toBeVisible();
+    await expect(summary).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    expect(errors).toEqual([]);
+  } finally { await f.close(); }
+});
