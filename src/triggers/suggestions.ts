@@ -53,6 +53,8 @@ export const RULE_SUGGESTION_DEFAULTS = {
   dismiss_cooldown_days: 7,
   max_sample_events: 10,
   max_events_scanned: 5000,
+  scan_batch_size: 500,
+  scan_budget_ms: 5000,
 } as const;
 
 const DISMISS_COOLDOWN_MS = RULE_SUGGESTION_DEFAULTS.dismiss_cooldown_days * 86_400_000;
@@ -90,9 +92,22 @@ function stableFingerprint(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(norm(value))).digest('hex').slice(0, 32);
 }
 
-function sampleUrlFromFacts(facts: Record<string, any>, repoFullName: string, objectType: string | null, objectNumber: number | null): string | null {
-  const candidates = [facts?.object?.url, facts?.trigger?.url, facts?.run?.url, facts?.html_url];
-  for (const c of candidates) {
+interface ProjectedFacts {
+  label: string | null;
+  triggerLabel: string | null;
+  workflowPath: string | null;
+  workflow: string | null;
+  objectLabels: unknown[];
+  urls: Array<string | null>;
+}
+
+function sampleUrlFromProjected(
+  urls: readonly (string | null)[],
+  repoFullName: string,
+  objectType: string | null,
+  objectNumber: number | null,
+): string | null {
+  for (const c of urls) {
     if (typeof c === 'string' && /^https?:\/\//i.test(c.trim())) return c.trim().slice(0, 500);
   }
   if (repoFullName.includes('/') && objectNumber != null && Number.isSafeInteger(objectNumber) && objectNumber >= 1) {
@@ -109,7 +124,7 @@ interface PatternBucketKey {
   specificity: number;
 }
 
-function extractPatternBuckets(eventType: AutomationRuleEventType, facts: Record<string, any>): PatternBucketKey[] {
+function extractPatternBuckets(eventType: AutomationRuleEventType, facts: ProjectedFacts): PatternBucketKey[] {
   const buckets: PatternBucketKey[] = [];
   const seen = new Set<string>();
   const add = (pattern: EventTriggerFilters, specificity: number) => {
@@ -120,10 +135,10 @@ function extractPatternBuckets(eventType: AutomationRuleEventType, facts: Record
   };
 
   if (eventType === 'issue.labeled' || eventType === 'pull_request.labeled') {
-    const rawLabel = typeof facts?.label === 'string'
+    const rawLabel = typeof facts.label === 'string'
       ? facts.label.trim()
-      : typeof facts?.trigger?.label === 'string'
-        ? facts.trigger.label.trim()
+      : typeof facts.triggerLabel === 'string'
+        ? facts.triggerLabel.trim()
         : '';
     if (rawLabel) {
       add({ labels_any: [rawLabel.toLowerCase()] }, 2);
@@ -132,10 +147,10 @@ function extractPatternBuckets(eventType: AutomationRuleEventType, facts: Record
   }
 
   if (eventType === 'actions.run_failed') {
-    const wf = typeof facts?.run?.workflow_path === 'string' && facts.run.workflow_path.trim()
-      ? facts.run.workflow_path.trim()
-      : typeof facts?.run?.workflow === 'string' && facts.run.workflow.trim()
-        ? facts.run.workflow.trim()
+    const wf = typeof facts.workflowPath === 'string' && facts.workflowPath.trim()
+      ? facts.workflowPath.trim()
+      : typeof facts.workflow === 'string' && facts.workflow.trim()
+        ? facts.workflow.trim()
         : '';
     if (wf) add({ workflow: wf }, 2);
     add({}, 1);
@@ -143,10 +158,10 @@ function extractPatternBuckets(eventType: AutomationRuleEventType, facts: Record
   }
 
   // Issue / PR / review events: mine label-conditioned patterns (high specificity) plus bare event-level pattern.
-  const rawLabels = Array.isArray(facts?.object?.labels) ? facts.object.labels : [];
+  const rawLabels = Array.isArray(facts.objectLabels) ? facts.objectLabels : [];
   const labelSet = new Set<string>();
   for (const item of rawLabels) {
-    const name = typeof item === 'string' ? item : item?.name;
+    const name = typeof item === 'string' ? item : (item as { name?: unknown } | null)?.name;
     if (typeof name === 'string' && name.trim() && name.trim().length <= 50) {
       labelSet.add(name.trim().toLowerCase());
       if (labelSet.size >= 5) break;
@@ -338,6 +353,10 @@ export interface MineRuleSuggestionsOptions {
   windowDays?: number;
   minSamples?: number;
   minConsistency?: number;
+  batchSize?: number;
+  maxEventsScanned?: number;
+  scanBudgetMs?: number;
+  monotonicNow?: () => number;
 }
 
 export interface MineRuleSuggestionsResult {
@@ -345,6 +364,7 @@ export interface MineRuleSuggestionsResult {
   window_days: number;
   configured_retention_days: number | null;
   scanned_events: number;
+  truncated: boolean;
   created: number;
   updated: number;
   expired: number;
@@ -367,6 +387,25 @@ export async function mineProjectRuleSuggestions(
   const targetWindowDays = options.windowDays ?? RULE_SUGGESTION_DEFAULTS.window_days;
   const minSamples = options.minSamples ?? RULE_SUGGESTION_DEFAULTS.min_samples;
   const minConsistency = options.minConsistency ?? RULE_SUGGESTION_DEFAULTS.min_consistency_ratio;
+  const maxEventsScanned = Math.max(
+    1,
+    Math.min(
+      RULE_SUGGESTION_DEFAULTS.max_events_scanned,
+      Math.floor(options.maxEventsScanned ?? RULE_SUGGESTION_DEFAULTS.max_events_scanned),
+    ),
+  );
+  const batchSize = Math.max(
+    1,
+    Math.min(
+      maxEventsScanned,
+      Math.floor(options.batchSize ?? RULE_SUGGESTION_DEFAULTS.scan_batch_size),
+    ),
+  );
+  const rawScanBudgetMs = options.scanBudgetMs ?? RULE_SUGGESTION_DEFAULTS.scan_budget_ms;
+  const scanBudgetMs = Number.isFinite(rawScanBudgetMs)
+    ? Math.max(0, Math.floor(rawScanBudgetMs))
+    : RULE_SUGGESTION_DEFAULTS.scan_budget_ms;
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
 
   const configuredRetentionDays = trajectoryDays(retentionSettings(store), projectId);
   const effectiveRetentionDays = configuredRetentionDays !== null
@@ -379,21 +418,7 @@ export async function mineProjectRuleSuggestions(
   await ensureBuiltinAutomationRules(store, projectId, { nowMs });
 
   const sql = store.pg.sql;
-  const [rows, activeRuleRows, configSnapshotHash] = await Promise.all([
-    sql`
-      SELECT id, type, object_type, object_number, summary, decision, reason, model, result, facts, created_at, decided_at
-        FROM dispatch_events
-       WHERE repository_id = ${projectId}
-         AND state = 'decided'
-         AND model IS NOT NULL
-         AND btrim(model) <> ''
-         AND rule IS NULL
-         AND decision IN ('ignore', 'create', 'continue')
-         AND COALESCE(decided_at, created_at) >= ${windowStartIso}
-         AND COALESCE(decided_at, created_at) <= ${windowEndIso}
-       ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC
-       LIMIT ${RULE_SUGGESTION_DEFAULTS.max_events_scanned}
-    `,
+  const [activeRuleRows, configSnapshotHash] = await Promise.all([
     sql`
       SELECT event_type, spec
         FROM project_event_triggers
@@ -416,46 +441,207 @@ export async function mineProjectRuleSuggestions(
   };
 
   const buckets = new Map<string, BucketAccumulator>();
-  for (const row of rows) {
-    const eventType = String(row.type) as AutomationRuleEventType;
-    if (EXCLUDED_EVENT_TYPES.has(eventType)) continue;
-    const decision = String(row.decision || '');
-    const result = parseJson(row.result, {});
-    const facts = parseJson(row.facts, {});
-    const variant = classifyDecisionVariant(eventType, decision, result);
-    if (!variant) continue;
+  let scannedEvents = 0;
+  let truncated = false;
+  let cursorSortAt: string | null = null;
+  let cursorSeq: number | null = null;
+  const scanStartedAtMs = monotonicNow();
 
-    const sample: RuleSuggestionSampleEvent = {
-      event_id: String(row.id),
-      event_type: eventType,
-      object_type: row.object_type ? String(row.object_type) : null,
-      object_number: row.object_number != null ? Number(row.object_number) : null,
-      summary: String(row.summary || '').slice(0, 200),
-      decision,
-      reason: String(row.reason || '').slice(0, 300),
-      model: String(row.model || ''),
-      url: sampleUrlFromFacts(facts, repoFullName, row.object_type ? String(row.object_type) : null, row.object_number != null ? Number(row.object_number) : null),
-      created_at: String(row.created_at || ''),
-      decided_at: row.decided_at ? String(row.decided_at) : null,
-    };
+  // Keyset-paginated projection scan: extracts only the small `facts`/`result` fields needed by bucket/sample
+  // derivation in PostgreSQL so 5,000 full `facts` blobs are never transferred or JSON-parsed in Node.js at once.
+  // Fetch `limit + 1` rows per batch to detect with certainty whether additional matching rows remain beyond
+  // either the wall-clock budget or the `maxEventsScanned` cap.
+  while (scannedEvents < maxEventsScanned) {
+    const remaining = maxEventsScanned - scannedEvents;
+    const limit = Math.min(batchSize, remaining);
+    const fetchLimit = limit + 1;
+    const rawRows: Row[] = cursorSortAt === null || cursorSeq === null
+      ? await sql`
+          WITH page AS (
+            SELECT id, seq, type, object_type, object_number, summary, decision, reason, model, result, facts,
+                   created_at, decided_at, COALESCE(decided_at, created_at) AS sort_at
+              FROM dispatch_events
+             WHERE repository_id = ${projectId}
+               AND state = 'decided'
+               AND model IS NOT NULL
+               AND btrim(model) <> ''
+               AND rule IS NULL
+               AND decision IN ('ignore', 'create', 'continue')
+               AND type <> 'subscription.check'
+               AND COALESCE(decided_at, created_at) >= ${windowStartIso}
+               AND COALESCE(decided_at, created_at) <= ${windowEndIso}
+             ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC
+             LIMIT ${fetchLimit}
+          )
+          SELECT p.id,
+                 p.seq,
+                 p.type,
+                 p.object_type,
+                 p.object_number,
+                 left(p.summary, 200) AS summary,
+                 p.decision,
+                 left(COALESCE(p.reason, ''), 300) AS reason,
+                 p.model,
+                 p.created_at,
+                 p.decided_at,
+                 p.sort_at,
+                 CASE WHEN jsonb_typeof(j.r) = 'object' AND jsonb_typeof(j.r -> 'role') = 'string' THEN j.r ->> 'role' END AS result_role,
+                 CASE WHEN jsonb_typeof(j.r) = 'object' AND jsonb_typeof(j.r -> 'writes') = 'array' THEN j.r -> 'writes' END AS result_writes,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f -> 'label') = 'string' THEN j.f ->> 'label' END AS fact_label,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{trigger,label}') = 'string' THEN j.f #>> '{trigger,label}' END AS fact_trigger_label,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{run,workflow_path}') = 'string' THEN j.f #>> '{run,workflow_path}' END AS fact_workflow_path,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{run,workflow}') = 'string' THEN j.f #>> '{run,workflow}' END AS fact_workflow,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{object,labels}') = 'array' THEN j.f #> '{object,labels}' END AS fact_object_labels,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{object,url}') = 'string' THEN left(j.f #>> '{object,url}', 512) END AS fact_object_url,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{trigger,url}') = 'string' THEN left(j.f #>> '{trigger,url}', 512) END AS fact_trigger_url,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{run,url}') = 'string' THEN left(j.f #>> '{run,url}', 512) END AS fact_run_url,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f -> 'html_url') = 'string' THEN left(j.f ->> 'html_url', 512) END AS fact_html_url
+            FROM page p
+            CROSS JOIN LATERAL (
+              SELECT CASE WHEN p.facts IS NOT NULL AND pg_input_is_valid(p.facts, 'jsonb') THEN p.facts::jsonb END AS f,
+                     CASE WHEN p.decision = 'create' AND p.result IS NOT NULL AND pg_input_is_valid(p.result, 'jsonb') THEN p.result::jsonb END AS r
+            ) j
+        `
+      : await sql`
+          WITH page AS (
+            SELECT id, seq, type, object_type, object_number, summary, decision, reason, model, result, facts,
+                   created_at, decided_at, COALESCE(decided_at, created_at) AS sort_at
+              FROM dispatch_events
+             WHERE repository_id = ${projectId}
+               AND state = 'decided'
+               AND model IS NOT NULL
+               AND btrim(model) <> ''
+               AND rule IS NULL
+               AND decision IN ('ignore', 'create', 'continue')
+               AND type <> 'subscription.check'
+               AND COALESCE(decided_at, created_at) >= ${windowStartIso}
+               AND COALESCE(decided_at, created_at) <= ${cursorSortAt}
+               AND (COALESCE(decided_at, created_at), seq) < (${cursorSortAt}, ${cursorSeq})
+             ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC
+             LIMIT ${fetchLimit}
+          )
+          SELECT p.id,
+                 p.seq,
+                 p.type,
+                 p.object_type,
+                 p.object_number,
+                 left(p.summary, 200) AS summary,
+                 p.decision,
+                 left(COALESCE(p.reason, ''), 300) AS reason,
+                 p.model,
+                 p.created_at,
+                 p.decided_at,
+                 p.sort_at,
+                 CASE WHEN jsonb_typeof(j.r) = 'object' AND jsonb_typeof(j.r -> 'role') = 'string' THEN j.r ->> 'role' END AS result_role,
+                 CASE WHEN jsonb_typeof(j.r) = 'object' AND jsonb_typeof(j.r -> 'writes') = 'array' THEN j.r -> 'writes' END AS result_writes,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f -> 'label') = 'string' THEN j.f ->> 'label' END AS fact_label,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{trigger,label}') = 'string' THEN j.f #>> '{trigger,label}' END AS fact_trigger_label,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{run,workflow_path}') = 'string' THEN j.f #>> '{run,workflow_path}' END AS fact_workflow_path,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{run,workflow}') = 'string' THEN j.f #>> '{run,workflow}' END AS fact_workflow,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{object,labels}') = 'array' THEN j.f #> '{object,labels}' END AS fact_object_labels,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{object,url}') = 'string' THEN left(j.f #>> '{object,url}', 512) END AS fact_object_url,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{trigger,url}') = 'string' THEN left(j.f #>> '{trigger,url}', 512) END AS fact_trigger_url,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f #> '{run,url}') = 'string' THEN left(j.f #>> '{run,url}', 512) END AS fact_run_url,
+                 CASE WHEN jsonb_typeof(j.f) = 'object' AND jsonb_typeof(j.f -> 'html_url') = 'string' THEN left(j.f ->> 'html_url', 512) END AS fact_html_url
+            FROM page p
+            CROSS JOIN LATERAL (
+              SELECT CASE WHEN p.facts IS NOT NULL AND pg_input_is_valid(p.facts, 'jsonb') THEN p.facts::jsonb END AS f,
+                     CASE WHEN p.decision = 'create' AND p.result IS NOT NULL AND pg_input_is_valid(p.result, 'jsonb') THEN p.result::jsonb END AS r
+            ) j
+        `;
+    if (!rawRows.length) break;
+    const hasMore = rawRows.length > limit;
+    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    scannedEvents += pageRows.length;
 
-    for (const bucketKey of extractPatternBuckets(eventType, facts)) {
-      let acc = buckets.get(bucketKey.patternKey);
-      if (!acc) {
-        acc = { meta: bucketKey, total: 0, byVariant: new Map() };
-        buckets.set(bucketKey.patternKey, acc);
-      }
-      acc.total++;
-      let entry = acc.byVariant.get(variant.sig);
-      if (!entry) {
-        entry = { variant, count: 0, samples: [] };
-        acc.byVariant.set(variant.sig, entry);
-      }
-      entry.count++;
-      if (entry.samples.length < RULE_SUGGESTION_DEFAULTS.max_sample_events) {
-        entry.samples.push(sample);
+    for (const row of pageRows) {
+      const eventType = String(row.type) as AutomationRuleEventType;
+      if (EXCLUDED_EVENT_TYPES.has(eventType)) continue;
+      const decision = String(row.decision || '');
+      const resultObj: Record<string, unknown> = {
+        ...(typeof row.result_role === 'string' ? { role: row.result_role } : {}),
+        ...(row.result_writes != null ? { writes: parseJson(row.result_writes, []) } : {}),
+      };
+      const variant = classifyDecisionVariant(eventType, decision, resultObj);
+      if (!variant) continue;
+
+      const projectedFacts: ProjectedFacts = {
+        label: typeof row.fact_label === 'string' ? row.fact_label : null,
+        triggerLabel: typeof row.fact_trigger_label === 'string' ? row.fact_trigger_label : null,
+        workflowPath: typeof row.fact_workflow_path === 'string' ? row.fact_workflow_path : null,
+        workflow: typeof row.fact_workflow === 'string' ? row.fact_workflow : null,
+        objectLabels: row.fact_object_labels != null ? parseJson(row.fact_object_labels, []) : [],
+        urls: [
+          typeof row.fact_object_url === 'string' ? row.fact_object_url : null,
+          typeof row.fact_trigger_url === 'string' ? row.fact_trigger_url : null,
+          typeof row.fact_run_url === 'string' ? row.fact_run_url : null,
+          typeof row.fact_html_url === 'string' ? row.fact_html_url : null,
+        ],
+      };
+
+      const sample: RuleSuggestionSampleEvent = {
+        event_id: String(row.id),
+        event_type: eventType,
+        object_type: row.object_type ? String(row.object_type) : null,
+        object_number: row.object_number != null ? Number(row.object_number) : null,
+        summary: String(row.summary || '').slice(0, 200),
+        decision,
+        reason: String(row.reason || '').slice(0, 300),
+        model: String(row.model || ''),
+        url: sampleUrlFromProjected(
+          projectedFacts.urls,
+          repoFullName,
+          row.object_type ? String(row.object_type) : null,
+          row.object_number != null ? Number(row.object_number) : null,
+        ),
+        created_at: String(row.created_at || ''),
+        decided_at: row.decided_at ? String(row.decided_at) : null,
+      };
+
+      for (const bucketKey of extractPatternBuckets(eventType, projectedFacts)) {
+        let acc = buckets.get(bucketKey.patternKey);
+        if (!acc) {
+          acc = { meta: bucketKey, total: 0, byVariant: new Map() };
+          buckets.set(bucketKey.patternKey, acc);
+        }
+        acc.total++;
+        let entry = acc.byVariant.get(variant.sig);
+        if (!entry) {
+          entry = { variant, count: 0, samples: [] };
+          acc.byVariant.set(variant.sig, entry);
+        }
+        entry.count++;
+        if (entry.samples.length < RULE_SUGGESTION_DEFAULTS.max_sample_events) {
+          entry.samples.push(sample);
+        }
       }
     }
+
+    const last = pageRows[pageRows.length - 1]!;
+    cursorSortAt = String(last.sort_at);
+    cursorSeq = Number(last.seq);
+    if (!hasMore) break;
+    if (scannedEvents >= maxEventsScanned || monotonicNow() - scanStartedAtMs >= scanBudgetMs) {
+      truncated = true;
+      break;
+    }
+  }
+
+  // An incomplete scan cut off by either the wall-clock budget or the row cap while more matching rows exist
+  // is not authoritative: never overwrite suggestion metrics or expire valid pending suggestions from partial data.
+  if (truncated) {
+    return {
+      project_id: projectId,
+      window_days: windowDays,
+      configured_retention_days: configuredRetentionDays,
+      scanned_events: scannedEvents,
+      truncated: true,
+      created: 0,
+      updated: 0,
+      expired: 0,
+      skipped_cooldown: 0,
+      skipped_covered: 0,
+    };
   }
 
   // Sort more specific patterns first; suppress redundant bare event-level suggestion if a specific pattern
@@ -638,7 +824,8 @@ export async function mineProjectRuleSuggestions(
     project_id: projectId,
     window_days: windowDays,
     configured_retention_days: configuredRetentionDays,
-    scanned_events: rows.length,
+    scanned_events: scannedEvents,
+    truncated: false,
     created,
     updated,
     expired,

@@ -1,9 +1,10 @@
 import test from 'node:test';
-import { seed } from '../../../fixtures/store.mjs';
+import { pgStatements, seed } from '../../../fixtures/store.mjs';
 import assert from 'node:assert/strict';
 import { oldSql } from '../../../../dist/db/old-sql.js';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { PR_METRICS_DEFINITIONS } from '../../../../dist/pr-metrics/definitions.js';
+import { computeDeliveryObservability } from '../../../../dist/pr-metrics/observability.js';
 import { getRepositoryDeliverySnapshot, sanitizeDeliverySnapshotForPublicBoard } from '../../../../dist/pr-metrics/snapshot.js';
 
 test('observability APIs: definitions/RBAC/cross-project isolation, compare/trends/drilldown, retired export/efficiency-review return 404', async (t) => {
@@ -282,4 +283,88 @@ test('my contributions are scoped to this principal, this repository and confirm
   assert.deepEqual((await admin(url + '?principal_id=' + principal)).value.items, []);
   await seed(h.store, "UPDATE external_identities SET status='revoked' WHERE id='gh'");
   assert.equal((await me(url)).value.items.length, 3);
+});
+
+test('#479 computeAiTaskRoi joins tasks via covering model_requests index instead of dynamic task_id IN (...) and preserves ROI math', async t => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  await repository(admin, acc.id, '102');
+
+  const nowMs = Date.parse('2026-12-28T12:00:00Z');
+  const fromIso = new Date(nowMs - 7 * 86_400_000).toISOString();
+  const toIso = new Date(nowMs).toISOString();
+  const at = (hoursAgo) => new Date(nowMs - hoursAgo * 3_600_000).toISOString();
+  const sql = h.store.pg.sql;
+
+  // Seed 40 tasks across categories + 1 out-of-window task + 1 other-repo task to verify join scoping and math.
+  for (let i = 1; i <= 20; i++) {
+    await sql`INSERT INTO tasks(id, repository_id, kind, status, summary, runtime_ms, runtime_complete, created_at, updated_at)
+      VALUES (${`t-pr-${i}`}, '101', 'review.pr', 'succeeded', 'PR review', ${3_600_000}, true, ${at(24)}, ${at(22)})`;
+    await sql`INSERT INTO model_requests(id, task_id, repository_id, request_id, model_id, model_name, requested_at, state, input_tokens, cached_input_tokens, currency, cost)
+      VALUES (${`mr-pr-${i}-a`}, ${`t-pr-${i}`}, '101', ${`req-pr-${i}-a`}, 'm1', 'gpt-test', ${at(23)}, 'succeeded', 1000, 500, 'USD', 0.25),
+             (${`mr-pr-${i}-b`}, ${`t-pr-${i}`}, '101', ${`req-pr-${i}-b`}, 'm1', 'gpt-test', ${at(22.5)}, 'succeeded', 1000, 500, 'USD', 0.25)`;
+  }
+  await sql`INSERT INTO tasks(id, repository_id, kind, status, summary, runtime_ms, runtime_complete, created_at, updated_at)
+    VALUES ('t-dev-1', '101', 'development.issue', 'succeeded', 'Dev PR', ${7_200_000}, true, ${at(12)}, ${at(8)}),
+           ('t-old-1', '101', 'review.pr', 'succeeded', 'Old task', ${3_600_000}, true, ${at(24 * 20)}, ${at(24 * 19)}),
+           ('t-other-1', '102', 'review.pr', 'succeeded', 'Other repo', ${3_600_000}, true, ${at(12)}, ${at(10)})`;
+  await sql`INSERT INTO model_requests(id, task_id, repository_id, request_id, model_id, model_name, requested_at, state, input_tokens, cached_input_tokens, currency, cost)
+    VALUES ('mr-dev-1', 't-dev-1', '101', 'req-dev-1', 'm1', 'gpt-test', ${at(11)}, 'succeeded', 4000, 1000, 'CNY', 2.0),
+           ('mr-old-1', 't-old-1', '101', 'req-old-1', 'm1', 'gpt-test', ${at(11)}, 'succeeded', 9999, 0, 'USD', 99.0),
+           ('mr-other-1', 't-other-1', '102', 'req-other-1', 'm1', 'gpt-test', ${at(11)}, 'succeeded', 9999, 0, 'USD', 99.0)`;
+  // Seed 400 other-repo / out-of-window rows + VACUUM ANALYZE so PG visibility map & planner statistics reflect real
+  // multi-repo tables and pick an Index Only Scan on `model_request_repo_task_date`.
+  await sql`INSERT INTO model_requests(id, task_id, repository_id, request_id, model_id, model_name, requested_at, state, input_tokens, cached_input_tokens, currency, cost)
+    SELECT 'mr-noise-' || g, 't-other-1', '102', 'req-noise-' || g, 'm1', 'gpt-test', ${at(24 * 40)}::timestamptz + (g * interval '1 minute'), 'succeeded', 100, 0, 'USD', 0.01
+    FROM generate_series(1, 400) AS g`;
+  await sql`VACUUM ANALYZE tasks`;
+  await sql`VACUUM ANALYZE model_requests`;
+
+  const { result: obs, calls } = await pgStatements(h.store, () =>
+    computeDeliveryObservability(h.store, '101', { fromIso, toIso, nowMs }),
+  );
+
+  // Verify ROI math across categories while strictly excluding out-of-window tasks and other repositories.
+  const prRow = obs.ai_roi.tasks.find(r => r.category === 'pr_review');
+  const devRow = obs.ai_roi.tasks.find(r => r.category === 'dev_pr');
+  assert.ok(prRow && devRow, JSON.stringify(obs.ai_roi.tasks));
+  assert.equal(prRow.tasks, 20);
+  assert.equal(prRow.avg_e2e_hours, 2);
+  assert.equal(prRow.p50_execution_hours, 1);
+  assert.equal(prRow.model_requests, 40);
+  assert.equal(prRow.cache_hit_rate_pct, 50);
+  assert.deepEqual(prRow.cost_by_currency, [{ currency: 'USD', amount: 10 }]);
+  assert.deepEqual(prRow.avg_cost_by_currency, [{ currency: 'USD', amount: 0.5 }]);
+  assert.equal(devRow.tasks, 1);
+  assert.equal(devRow.model_requests, 1);
+  assert.equal(devRow.cache_hit_rate_pct, 25);
+  assert.deepEqual(devRow.cost_by_currency, [{ currency: 'CNY', amount: 2 }]);
+
+  // Verify SQL query uses static INNER JOIN tasks instead of dynamic `task_id IN ($2, $3, ...)`.
+  const usageQuery = calls.find(c => /FROM\s+model_requests\s+m/i.test(c.statement));
+  assert.ok(usageQuery, `expected joined model_requests query, saw: ${calls.map(c => c.statement).join('\n')}`);
+  assert.doesNotMatch(usageQuery.statement, /task_id\s+IN\s*\(/i);
+  assert.match(usageQuery.statement, /INNER\s+JOIN\s+tasks\s+t/i);
+  assert.equal(usageQuery.parameters.length, 6);
+
+  // Verify the covering index `model_request_repo_task_date` exists and PG uses Index Only Scan under EXPLAIN.
+  const [idx] = await sql`SELECT indexname FROM pg_indexes WHERE tablename='model_requests' AND indexname='model_request_repo_task_date'`;
+  assert.ok(idx, 'covering partial index model_request_repo_task_date must exist');
+  await h.store.pg.transaction(async tx => {
+    await tx`SET LOCAL enable_seqscan = off`;
+    const [{ 'QUERY PLAN': [plan] }] = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${usageQuery.statement}`, usageQuery.parameters);
+    const collectNodes = node => [node, ...(node.Plans ?? []).flatMap(collectNodes)];
+    const nodes = collectNodes(plan.Plan);
+    assert.equal(nodes.some(n => n['Node Type'] === 'Seq Scan'), false, JSON.stringify(nodes));
+    assert.ok(
+      nodes.some(n => n['Index Name'] === 'model_request_repo_task_date'),
+      `expected scan using model_request_repo_task_date, got: ${JSON.stringify(nodes)}`,
+    );
+    assert.ok(
+      nodes.some(n => n['Index Name'] === 'tasks_repo_created'),
+      `expected scan using tasks_repo_created, got: ${JSON.stringify(nodes)}`,
+    );
+  });
 });

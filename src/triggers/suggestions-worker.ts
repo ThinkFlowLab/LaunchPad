@@ -52,7 +52,12 @@ export class RuleSuggestionWorker {
       for (const row of rows) {
         if (this.stopped || this.store.isClosed) break;
         try {
-          await mineProjectRuleSuggestions(this.store, String(row.id), { nowMs: this.now() });
+          const mined = await mineProjectRuleSuggestions(this.store, String(row.id), { nowMs: this.now() });
+          if (mined.truncated) {
+            console.warn(
+              `[rule-suggestions] scan truncated for ${String(row.id)} after ${mined.scanned_events} events (budget or row cap reached); skipped suggestion update/expiration`,
+            );
+          }
         } catch (error) {
           console.error(`[rule-suggestions] mining failed for ${String(row.id)}:`, error);
         }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Database, databaseConfigFromEnv, isRetryable } from '../../../../dist/db/database.js';
+import { Database, databaseConfigFromEnv, DEFAULT_DATABASE_MAX_PIPELINE, isRetryable } from '../../../../dist/db/database.js';
 import { MemoryView } from '../../../../dist/db/memory-view.js';
 import { Notifications } from '../../../../dist/db/notify.js';
 import { testDatabase } from '../../../fixtures/postgres.mjs';
@@ -361,4 +361,55 @@ test('notification listeners registered or notified from inside a transaction ru
     { consumer: 'second', inTx: false },
   ]);
   assert.deepEqual(notifyTxStates, [{ payload: 'after-commit', inTx: false }]);
+});
+
+test('#479 default max_pipeline=1 prevents a slow query from head-of-line blocking concurrent short queries on the pool', async t => {
+  assert.equal(DEFAULT_DATABASE_MAX_PIPELINE, 1);
+  assert.equal(databaseConfigFromEnv('BOT', { BOT_DATABASE_URL: 'postgres://x', BOT_DATABASE_MAX_PIPELINE: '4' }).maxPipeline, 4);
+  assert.throws(() => databaseConfigFromEnv('BOT', { BOT_DATABASE_URL: 'postgres://x', BOT_DATABASE_MAX_PIPELINE: '0' }), /at least 1/);
+  assert.throws(() => databaseConfigFromEnv('BOT', { BOT_DATABASE_URL: 'postgres://x', BOT_DATABASE_MAX_PIPELINE: '-2' }), /non-negative integer/);
+
+  // Pool of size 2: one connection runs a slow query while 24 concurrent short queries arrive at the same time.
+  // With max_pipeline=1 (default), none of the short queries may be pipelined behind the sleeping backend;
+  // every short query runs on the second connection and finishes well before the slow query ends.
+  const { db } = await open(t, { max: 2 });
+  // Warm both connections so connection setup time does not skew the timing comparison.
+  const warmPids = await Promise.all([
+    db.sql`SELECT pg_backend_pid() AS pid, pg_sleep(0.05)`,
+    db.sql`SELECT pg_backend_pid() AS pid, pg_sleep(0.05)`,
+  ]);
+  assert.equal(new Set(warmPids.map(r => r[0].pid)).size, 2, 'pool should open both connections');
+
+  const startedAt = performance.now();
+  let slowFinishedAt = 0;
+  const slowPromise = db.sql`SELECT pg_backend_pid() AS pid, pg_sleep(1.2)`.then(rows => {
+    slowFinishedAt = performance.now() - startedAt;
+    return rows[0].pid;
+  });
+
+  // Give the slow query a brief tick to dispatch onto connection #1 before launching the burst of short queries.
+  await new Promise(resolve => setTimeout(resolve, 60));
+
+  const shortStart = performance.now();
+  const shortResults = await Promise.all(
+    Array.from({ length: 24 }, (_, idx) =>
+      db.sql`SELECT pg_backend_pid() AS pid, ${idx}::int AS idx`.then(rows => ({
+        pid: rows[0].pid,
+        idx: rows[0].idx,
+        elapsedMs: performance.now() - shortStart,
+      })),
+    ),
+  );
+  const shortBatchElapsedMs = performance.now() - shortStart;
+  const slowPid = await slowPromise;
+
+  assert.equal(shortResults.length, 24);
+  assert.ok(
+    shortResults.every(r => r.pid !== slowPid),
+    `short queries must not pipeline onto slow backend ${slowPid}: ${JSON.stringify(shortResults.map(r => r.pid))}`,
+  );
+  assert.ok(
+    shortBatchElapsedMs < 800,
+    `short query burst took ${shortBatchElapsedMs.toFixed(1)}ms (slow query took ${slowFinishedAt.toFixed(1)}ms); expected no head-of-line blocking`,
+  );
 });

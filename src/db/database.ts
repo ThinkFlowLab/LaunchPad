@@ -24,6 +24,13 @@ export type TransactionSql = postgres.TransactionSql<Types>;
 export type Queryable = Sql | TransactionSql;
 export type Isolation = 'read committed' | 'repeatable read' | 'serializable';
 
+/**
+ * Default per-connection query pipeline cap for `postgres.js` pools (`max_pipeline`).
+ * Keeping this at 1 eliminates head-of-line blocking where a single slow analytical query on one physical
+ * connection traps dozens of subsequent lightweight pool queries behind it while other pool connections are free.
+ */
+export const DEFAULT_DATABASE_MAX_PIPELINE = 1;
+
 export interface DatabaseConfig {
   url: string;
   /** Read on every new connection, so a rotated password file needs no restart. */
@@ -31,6 +38,8 @@ export interface DatabaseConfig {
   applicationName: string;
   /** Pool size. */
   max?: number;
+  /** Max queries pipelined per pooled connection; defaults to `DEFAULT_DATABASE_MAX_PIPELINE` (1). */
+  maxPipeline?: number;
   /** Server-side limit for one statement; 0 for none. */
   statementTimeoutMs?: number;
   /**
@@ -54,13 +63,16 @@ export function databaseConfigFromEnv(prefix: 'BOT' | 'MANAGER', env: NodeJS.Pro
     const parsed = Number(raw);
     if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${prefix}_DATABASE_${name} must be a non-negative integer`);
     if (name === 'POOL_MAX' && parsed < 2) throw new Error(`${prefix}_DATABASE_POOL_MAX must be at least 2`);
+    if (name === 'MAX_PIPELINE' && parsed < 1) throw new Error(`${prefix}_DATABASE_MAX_PIPELINE must be at least 1`);
     return parsed;
   };
+  const maxPipeline = number('MAX_PIPELINE');
   return {
     url,
     passwordFile: value('PASSWORD_FILE'),
     applicationName,
     max: number('POOL_MAX'),
+    ...(maxPipeline !== undefined ? { maxPipeline } : {}),
     statementTimeoutMs: number('STATEMENT_TIMEOUT_MS'),
     idleInTransactionTimeoutMs: number('IDLE_IN_TRANSACTION_TIMEOUT_MS'),
   };
@@ -112,9 +124,14 @@ export class Database {
   constructor(config: DatabaseConfig) {
     this.log = config.log ?? (line => console.error(line));
     const { passwordFile } = config;
+    const maxPipeline = config.maxPipeline ?? DEFAULT_DATABASE_MAX_PIPELINE;
+    if (!Number.isInteger(maxPipeline) || maxPipeline < 1) {
+      throw new Error(`database maxPipeline must be a positive integer, got ${maxPipeline}`);
+    }
     const options = {
       idle_timeout: 60,
       connect_timeout: 15,
+      max_pipeline: maxPipeline,
       ...(passwordFile ? { password: () => readFileSync(passwordFile, 'utf8').trim() } : {}),
       onnotice: (notice: postgres.Notice) => this.log(`[db] ${notice.severity}: ${notice.message}`),
       ...(config.onStatement ? { debug: (_connection: number, statement: string, parameters: unknown[]) => config.onStatement!(statement, parameters) } : {}),

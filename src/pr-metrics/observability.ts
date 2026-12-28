@@ -890,26 +890,34 @@ async function computeAiTaskRoi(
   nowMs: number,
 ): Promise<AiTaskRoiRow[]> {
   const taskRows = await fastAll(store,
-    `SELECT t.id, t.kind, t.created_at, t.updated_at, t.runtime_ms, t.runtime_complete, t.active_since,
-            t.result IS NOT NULL AS has_result
+    `SELECT t.id, t.kind, t.created_at, t.updated_at, t.runtime_ms, t.runtime_complete, t.active_since
      FROM tasks t
      WHERE t.repository_id=? AND t.created_at >= ? AND t.created_at <= ?`,
     repositoryId, fromIso, toIso,
   );
   if (!taskRows.length) return [];
-  const taskIds = taskRows.map(r => String(r.id));
+  // Join `tasks` directly in SQL instead of interpolating a dynamic `task_id IN (?, ?, ...)` list so the plan stays
+  // cacheable and PostgreSQL can pair `tasks_repo_created` with the covering `model_request_repo_task_date` index.
   const usageRows = await fastAll(store,
-    `SELECT task_id,
+    `SELECT m.task_id,
             count(*) AS requests,
-            sum(coalesce(input_tokens,0)) AS input_tokens,
-            sum(coalesce(cached_input_tokens,0)) AS cached_input_tokens,
-            currency,
-            sum(cost) AS cost
-     FROM model_requests
-     WHERE repository_id=? AND task_id IN (${taskIds.map(() => '?').join(',')})
-       AND requested_at >= ? AND requested_at <= ?
-     GROUP BY task_id, currency`,
-    repositoryId, ...taskIds, fromIso, toIso,
+            sum(coalesce(m.input_tokens, 0)) AS input_tokens,
+            sum(coalesce(m.cached_input_tokens, 0)) AS cached_input_tokens,
+            m.currency,
+            sum(m.cost) AS cost
+     FROM model_requests m
+     INNER JOIN tasks t
+       ON t.id = m.task_id
+      AND t.repository_id = m.repository_id
+     WHERE m.repository_id=?
+       AND m.task_id IS NOT NULL
+       AND m.requested_at >= ?
+       AND m.requested_at <= ?
+       AND t.repository_id=?
+       AND t.created_at >= ?
+       AND t.created_at <= ?
+     GROUP BY m.task_id, m.currency`,
+    repositoryId, fromIso, toIso, repositoryId, fromIso, toIso,
   );
   const usageByTask = new Map<string, Array<{ currency: string | null; requests: number; input: number; cached: number; cost: number | null }>>();
   for (const row of usageRows) {

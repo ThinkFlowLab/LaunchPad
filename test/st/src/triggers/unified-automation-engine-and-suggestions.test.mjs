@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
-import { seed } from '../../../fixtures/store.mjs';
+import { pgStatements, seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
@@ -920,4 +920,158 @@ test('M2 regressions: F1 script budget skip settles, F3 tenant_id matches direct
   ruleNow = (await listAutomationRules(h.store, '101')).rules.find(r => r.builtin_key === 'issue-opened');
   assert.equal(ruleNow.enabled, true);
   assert.equal(ruleNow.spec.standing_bypass, false);
+});
+
+test('#479 mineProjectRuleSuggestions narrows SQL projection, paginates cleanly in batches, and uses partial AI-decided index', async t => {
+  const { h } = await makeProjectFixture(t, 'comment');
+  const nowMs = Date.parse('2026-12-28T09:00:00Z');
+  const sql = h.store.pg.sql;
+  const bigBlob = 'X'.repeat(16 * 1024);
+
+  // Seed 24 AI-decided events with heavy 16 KiB `facts` payloads sharing identical timestamps in groups (tests seq tie-breaker).
+  for (let i = 1; i <= 14; i++) {
+    const atIso = new Date(nowMs - Math.ceil(i / 4) * 3_600_000).toISOString();
+    await sql`
+      INSERT INTO dispatch_events(
+        id, repository_id, event_key, type, source, object_type, object_number,
+        summary, facts, options, thread_key, state, decision, reason, result, model, rule, created_at, decided_at
+      ) VALUES (
+        ${`ev-479-docs-${i}`}, '101', ${`ek:479:docs:${i}`}, 'issue.labeled', 'github', 'issue', ${1000 + i},
+        'Labeled docs', ${JSON.stringify({ label: 'docs', object: { number: 1000 + i, labels: ['docs'], url: `https://github.com/org/repo/issues/${1000 + i}`, body_excerpt: bigBlob } })},
+        '[]', ${`101:issue:${1000 + i}`}, 'decided', 'ignore', 'skip docs', '{}', 'gpt-test', NULL, ${atIso}, ${atIso}
+      )
+    `;
+  }
+  for (let i = 1; i <= 10; i++) {
+    const atIso = new Date(nowMs - 2 * 86_400_000).toISOString();
+    await sql`
+      INSERT INTO dispatch_events(
+        id, repository_id, event_key, type, source, object_type, object_number,
+        summary, facts, options, thread_key, state, decision, reason, result, model, rule, created_at, decided_at
+      ) VALUES (
+        ${`ev-479-wf-${i}`}, '101', ${`ek:479:wf:${i}`}, 'actions.run_failed', 'github', 'branch', ${i},
+        'Workflow failed', ${JSON.stringify({ run: { workflow_path: '.github/workflows/nightly.yml', url: `https://github.com/org/repo/actions/runs/${i}` }, raw_dump: bigBlob })},
+        '[]', ${`101:branch:${i}`}, 'decided', 'create', 'triage nightly', ${JSON.stringify({ role: 'reviewer', writes: ['review'], extra_blob: bigBlob })},
+        'gpt-test', NULL, ${atIso}, ${atIso}
+      )
+    `;
+  }
+  await sql`ANALYZE dispatch_events`;
+
+  // Run with small batchSize=4 across 24 rows -> must execute 7 paginated queries (6 full + 1 trailing empty/partial)
+  // without ever returning raw `facts` in the outer SELECT list, and with zero missed/duplicated rows across tie timestamps.
+  const { result: mined, calls } = await pgStatements(h.store, () =>
+    mineProjectRuleSuggestions(h.store, '101', { nowMs, batchSize: 4 }),
+  );
+  assert.equal(mined.scanned_events, 24);
+  assert.equal(mined.truncated, false);
+  assert.equal(mined.created, 2);
+
+  const pageCalls = calls.filter(c => /FROM\s+dispatch_events/i.test(c.statement) && /WITH\s+page\s+AS/i.test(c.statement));
+  assert.ok(pageCalls.length >= 6, `expected batched keyset pagination (>= 6 batches for 24 rows / batchSize=4), saw ${pageCalls.length}`);
+  for (const call of pageCalls) {
+    // Outer SELECT projects narrow extracted columns (`fact_label`, `fact_workflow_path`, ...), never `p.facts` or `p.result`.
+    const outerSelect = call.statement.split(/FROM\s+page\s+p/i)[0].split(/\)\s*SELECT/i)[1] ?? '';
+    assert.doesNotMatch(outerSelect, /\bp\.facts\b/i, outerSelect);
+    assert.doesNotMatch(outerSelect, /\bp\.result\b/i, outerSelect);
+    assert.match(call.statement, /type\s*<>\s*'subscription\.check'/i);
+  }
+
+  // Verify mined counts and sample URLs are 100% equivalent to unbatched full-row parsing.
+  const pending = await listRuleSuggestions(h.store, '101', { status: 'pending' });
+  const docsSug = pending.suggestions.find(s => s.event_type === 'issue.labeled' && s.pattern?.labels_any?.[0] === 'docs');
+  const wfSug = pending.suggestions.find(s => s.event_type === 'actions.run_failed' && s.pattern?.workflow === '.github/workflows/nightly.yml');
+  assert.ok(docsSug && wfSug, JSON.stringify(pending.suggestions));
+  assert.equal(docsSug.total_matches, 14);
+  assert.equal(docsSug.sample_events.length, 10);
+  assert.match(docsSug.sample_events[0].url, /^https:\/\/github\.com\/org\/repo\/issues\/\d+$/);
+  assert.equal(wfSug.total_matches, 10);
+  assert.deepEqual(wfSug.suggested_writes, ['review']);
+  assert.equal(wfSug.suggested_role, 'reviewer');
+  assert.match(wfSug.sample_events[0].url, /^https:\/\/github\.com\/org\/repo\/actions\/runs\/\d+$/);
+
+  // Regression: when the scan time budget stops pagination early (1 batch or partial 3 batches where
+  // `docs` has partial 12/14 hits and `wf` has 0/10 hits), `mineProjectRuleSuggestions` must report
+  // `truncated: true` and neither overwrite existing aggregates nor expire unseen pending suggestions.
+  let clockAfterOneBatch = 0;
+  const truncatedOneBatch = await mineProjectRuleSuggestions(h.store, '101', {
+    nowMs: nowMs + 60_000,
+    batchSize: 4,
+    scanBudgetMs: 100,
+    monotonicNow: () => {
+      const value = clockAfterOneBatch;
+      clockAfterOneBatch += 150;
+      return value;
+    },
+  });
+  assert.equal(truncatedOneBatch.truncated, true);
+  assert.equal(truncatedOneBatch.scanned_events, 4);
+  assert.equal(truncatedOneBatch.created, 0);
+  assert.equal(truncatedOneBatch.updated, 0);
+  assert.equal(truncatedOneBatch.expired, 0);
+
+  // Stop after 3 batches (12 newest `docs` rows -> would falsely qualify `docs` with 12 instead of 14 and miss all 10 `wf` rows).
+  const clockTicks = [0, 30, 60, 120];
+  let tickIndex = 0;
+  const truncatedPartial = await mineProjectRuleSuggestions(h.store, '101', {
+    nowMs: nowMs + 120_000,
+    batchSize: 4,
+    scanBudgetMs: 100,
+    monotonicNow: () => clockTicks[Math.min(tickIndex++, clockTicks.length - 1)],
+  });
+  assert.equal(truncatedPartial.truncated, true);
+  assert.equal(truncatedPartial.scanned_events, 12);
+  assert.equal(truncatedPartial.created, 0);
+  assert.equal(truncatedPartial.updated, 0);
+  assert.equal(truncatedPartial.expired, 0);
+
+  const afterTruncated = await listRuleSuggestions(h.store, '101', { status: 'all' });
+  assert.equal(afterTruncated.suggestions.filter(s => s.status === 'expired').length, 0, 'no valid pending suggestion may expire on truncated scan');
+  const docsAfter = afterTruncated.suggestions.find(s => s.id === docsSug.id);
+  const wfAfter = afterTruncated.suggestions.find(s => s.id === wfSug.id);
+  assert.equal(docsAfter?.status, 'pending');
+  assert.equal(docsAfter?.total_matches, 14, 'docs total_matches must not be rewritten from partial 12-row scan');
+  assert.equal(docsAfter?.updated_at_ms, docsSug.updated_at_ms);
+  assert.equal(wfAfter?.status, 'pending', 'wf suggestion must not expire when unseen due to truncation');
+  assert.equal(wfAfter?.total_matches, 10);
+  assert.equal(wfAfter?.updated_at_ms, wfSug.updated_at_ms);
+
+  // Verify `maxEventsScanned` truncation: stopping at 10 of 24 matching events reports `truncated: true`
+  // and preserves existing pending suggestions (neither rewriting `docs` from 14 -> 10 nor expiring `wf`).
+  const capped = await mineProjectRuleSuggestions(h.store, '101', { nowMs: nowMs + 180_000, batchSize: 4, maxEventsScanned: 10 });
+  assert.equal(capped.scanned_events, 10);
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.created, 0);
+  assert.equal(capped.updated, 0);
+  assert.equal(capped.expired, 0);
+  const afterCapped = await listRuleSuggestions(h.store, '101', { status: 'all' });
+  assert.equal(afterCapped.suggestions.filter(s => s.status === 'expired').length, 0, 'row-capped scan must not expire unseen pending suggestions');
+  const docsAfterCap = afterCapped.suggestions.find(s => s.id === docsSug.id);
+  const wfAfterCap = afterCapped.suggestions.find(s => s.id === wfSug.id);
+  assert.equal(docsAfterCap?.status, 'pending');
+  assert.equal(docsAfterCap?.total_matches, 14, 'row-capped scan must not overwrite docs total_matches from 14 to 10');
+  assert.equal(docsAfterCap?.updated_at_ms, docsSug.updated_at_ms);
+  assert.equal(wfAfterCap?.status, 'pending');
+  assert.equal(wfAfterCap?.total_matches, 10);
+  assert.equal(wfAfterCap?.updated_at_ms, wfSug.updated_at_ms);
+
+  // Verify exact-boundary completion (`maxEventsScanned: 24` over 24 rows) is NOT falsely flagged as truncated.
+  const exactBoundary = await mineProjectRuleSuggestions(h.store, '101', { nowMs, batchSize: 4, maxEventsScanned: 24 });
+  assert.equal(exactBoundary.scanned_events, 24);
+  assert.equal(exactBoundary.truncated, false);
+  assert.equal(exactBoundary.expired, 0);
+
+  // Verify the partial index `dispatch_events_ai_decided_mine` exists and is selected by EXPLAIN.
+  const [idx] = await sql`SELECT indexname FROM pg_indexes WHERE tablename='dispatch_events' AND indexname='dispatch_events_ai_decided_mine'`;
+  assert.ok(idx, 'partial index dispatch_events_ai_decided_mine must exist');
+  await h.store.pg.transaction(async tx => {
+    await tx`SET LOCAL enable_seqscan = off`;
+    const [{ 'QUERY PLAN': [plan] }] = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${pageCalls[0].statement}`, pageCalls[0].parameters);
+    const collectNodes = node => [node, ...(node.Plans ?? []).flatMap(collectNodes)];
+    const nodes = collectNodes(plan.Plan);
+    assert.ok(
+      nodes.some(n => n['Index Name'] === 'dispatch_events_ai_decided_mine'),
+      `expected partial index dispatch_events_ai_decided_mine, got: ${JSON.stringify(nodes)}`,
+    );
+  });
 });
