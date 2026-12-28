@@ -1232,6 +1232,18 @@
     const win = STATE.deliveryWindow === '30d' ? '30d' : '7d';
     const { data: dh } = currentDelivery(win);
     try {
+      if (window.GSBManagementInlineEditor?.isActive?.()) {
+        window.GSBManagementInlineEditor.renderInto(panel, {
+          snap: STATE.snap,
+          delivery: dh,
+          report: STATE.report,
+          window: win,
+          enabledTabs: enabledSet,
+          reportLoading: STATE.reportLoading,
+          reportError: STATE.reportError,
+        });
+        return;
+      }
       if (window.GSBManagementView?.render) {
         panel.innerHTML = window.GSBManagementView.render(STATE.snap, dh, STATE.report, {
           window: win,
@@ -1864,7 +1876,7 @@
     }
   }
   // Shared helpers for the board and CI modules (static/board.js, static/board-local.js, static/ci-view.js).
-  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, refreshIssuesView, snapshot: () => STATE.snap, manifest: () => STATE.manifest, ageBucketOf, AGE_BUCKETS, ageFilter: () => STATE.ageFilter, setAgeFilter };
+  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, refreshIssuesView, renderManagementTab, setManagementWindow: (w) => { void loadDeliveryWindow(w); }, snapshot: () => STATE.snap, manifest: () => STATE.manifest, ageBucketOf, AGE_BUCKETS, ageFilter: () => STATE.ageFilter, setAgeFilter };
   window.GSBCiView?.bindEvents?.(() => renderCiTab);
   STATE.tab = activeTab();
   load({ force: false });

@@ -1752,6 +1752,89 @@ td.nowrap { white-space: nowrap; }
 .mgmt-ext-item-side { text-align: right; white-space: nowrap; }
 .mgmt-ext-owner { font-size: 12px; color: var(--muted); }
 
+/* Committed plan origin tag, progress timeline & transparent change audit log */
+.mgmt-weekly-item.is-closed .mgmt-weekly-title {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.mgmt-origin-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.mgmt-progress-log {
+  margin: 6px 0 0;
+  padding: 6px 0 0 12px;
+  list-style: none;
+  border-left: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mgmt-progress-log li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.mgmt-log-time {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mgmt-log-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mgmt-change-log {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mgmt-change-log li {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn, #d97706);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mgmt-weekly-item.is-closed .mgmt-change-log li {
+  border-left-color: var(--muted);
+}
+.mgmt-change-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.mgmt-change-adj {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.mgmt-change-reason {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
 /* Safe Markdown rendering */
 .mgmt-markdown { display: flex; flex-direction: column; gap: 10px; font-size: 13.5px; line-height: 1.6; color: var(--ink); }
 .mgmt-md-heading { margin: 4px 0 0; font-size: 14px; font-weight: 650; color: var(--ink); }

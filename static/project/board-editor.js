@@ -216,7 +216,28 @@ function boardEditorSection() {
     runningCollect: false,
     flash: null,
     assistant: null,
-    managementSideMode: 'form', // 'form' | 'assistant' when builtin management tab is selected
+    mgmt: {
+      loading: false,
+      loadError: null,
+      bundle: null,
+      selectedPeriodKey: '',
+      isDraftNewPeriod: false,
+      draftPeriodKey: '',
+      draftPeriodLabel: '',
+      editable: true,
+      aiDrawerOpen: false,
+      iframeReady: false,
+      dirty: false,
+      roadmapDirty: false,
+      periodDirty: false,
+      roadmapPayload: null,
+      periodPayload: null,
+      periodKey: '',
+      validationError: null,
+      saving: false,
+      rollingOver: false,
+      deleting: false,
+    },
   };
 
   let previewIframeEl = null;
@@ -225,11 +246,15 @@ function boardEditorSection() {
   let viewportContentSlotEl = null;
   let splitEl = null;
   let sidePaneEl = null;
-  let sideSwitchSlotEl = null;
-  let reportPanelSlotEl = null;
-  let reportPanelMounted = false;
+  let drawerHeadSlotEl = null;
+  let drawerBackdropEl = null;
   let sessionSeq = 0;
+  let mgmtLoadSeq = 0;
   let flashTimer = null;
+
+  function isMgmtCanvasActive() {
+    return state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === 'management';
+  }
 
   function currentExtension() {
     if (state.selectedTabKind !== 'extension') return null;
@@ -253,9 +278,337 @@ function boardEditorSection() {
   }
 
   function syncPreviewPickerState() {
-    postToPreviewFrame({ type: 'launchpad:board-picker:set-mode', active: state.pickMode });
-    if (state.selectedRegion?.selector) {
+    const pickerActive = isMgmtCanvasActive() ? false : state.pickMode;
+    postToPreviewFrame({ type: 'launchpad:board-picker:set-mode', active: pickerActive });
+    if (pickerActive && state.selectedRegion?.selector) {
       postToPreviewFrame({ type: 'launchpad:board-picker:highlight', selector: state.selectedRegion.selector });
+    } else if (!pickerActive) {
+      postToPreviewFrame({ type: 'launchpad:board-picker:clear-highlight' });
+    }
+  }
+
+  function syncMgmtToFrame(type = 'launchpad:mgmt-editor:init') {
+    if (!state.mgmt.iframeReady || !state.mgmt.bundle || !state.previewSession || state.previewSession.source !== 'builtin') return;
+    const canConfigure = state.data?.can_configure === true;
+    postToPreviewFrame({
+      type,
+      canConfigure,
+      editable: canConfigure && state.mgmt.editable,
+      bundle: state.mgmt.bundle,
+      isDraftNewPeriod: state.mgmt.isDraftNewPeriod,
+      draftPeriodKey: state.mgmt.draftPeriodKey,
+      draftPeriodLabel: state.mgmt.draftPeriodLabel,
+    });
+  }
+
+  async function loadMgmtBundle(requestedPeriod = '', { silent = false } = {}) {
+    const seq = ++mgmtLoadSeq;
+    state.mgmt.loading = true;
+    state.mgmt.loadError = null;
+    if (!silent) renderToolbar();
+    try {
+      const qs = requestedPeriod ? `?period=${encodeURIComponent(requestedPeriod)}` : '';
+      const data = await api(`/api/repositories/${encodeURIComponent(projectId)}/board/reports${qs}`);
+      if (!live() || seq !== mgmtLoadSeq) return;
+      state.mgmt.loading = false;
+      state.mgmt.bundle = data;
+      state.mgmt.dirty = false;
+      state.mgmt.roadmapDirty = false;
+      state.mgmt.periodDirty = false;
+      state.mgmt.validationError = null;
+      if (data.report) {
+        state.mgmt.selectedPeriodKey = data.report.period_key;
+        state.mgmt.isDraftNewPeriod = false;
+        state.mgmt.draftPeriodKey = data.report.period_key;
+        state.mgmt.draftPeriodLabel = data.report.period_label || '';
+      } else {
+        const def = typeof defaultIsoWeekPeriod === 'function' ? defaultIsoWeekPeriod() : { periodKey: '2026-W53', periodLabel: '' };
+        state.mgmt.selectedPeriodKey = '';
+        state.mgmt.isDraftNewPeriod = true;
+        state.mgmt.draftPeriodKey = def.periodKey;
+        state.mgmt.draftPeriodLabel = def.periodLabel;
+      }
+      renderToolbar();
+      syncMgmtToFrame('launchpad:mgmt-editor:load-bundle');
+    } catch (err) {
+      if (!live() || seq !== mgmtLoadSeq) return;
+      state.mgmt.loading = false;
+      state.mgmt.loadError = err;
+      renderToolbar();
+      const msg = typeof projectBoardReportErrorMessage === 'function'
+        ? projectBoardReportErrorMessage(err)
+        : boardEditorErrorText(err);
+      setFlash('读取项目管理汇报失败：' + msg, 'error');
+    }
+  }
+
+  async function confirmDiscardMgmtDirty(actionLabel = '继续操作') {
+    if (!state.mgmt.dirty) return true;
+    return await askConfirm({
+      title: `放弃未保存的改动并${actionLabel}？`,
+      body: ['当前在「项目管理」画布上有未保存的修改。如果不先保存，这些改动将会丢失。'],
+      action: `放弃并${actionLabel}`,
+    });
+  }
+
+  async function switchMgmtPeriod(periodKey) {
+    if (!periodKey || periodKey === '__new__') return;
+    if (!state.mgmt.isDraftNewPeriod && periodKey === state.mgmt.selectedPeriodKey) return;
+    if (!(await confirmDiscardMgmtDirty(`切换到 ${periodKey}`))) {
+      renderToolbar();
+      return;
+    }
+    await loadMgmtBundle(periodKey);
+  }
+
+  async function saveMgmtAll() {
+    if (!state.data?.can_configure || state.mgmt.saving) return;
+    if (state.mgmt.validationError) {
+      setFlash(state.mgmt.validationError, 'error');
+      return;
+    }
+    if (!state.mgmt.roadmapDirty && !state.mgmt.periodDirty) {
+      setFlash('当前没有需要保存的改动。', 'info');
+      return;
+    }
+    const targetPeriodKey = String(state.mgmt.periodKey || state.mgmt.draftPeriodKey || state.mgmt.selectedPeriodKey || '').trim();
+    if (state.mgmt.periodDirty && !targetPeriodKey) {
+      setFlash('请填写汇报周期标识（例如 2026-W53）。', 'error');
+      return;
+    }
+    const savedPeriod = Boolean(state.mgmt.periodDirty && state.mgmt.periodPayload);
+    const savedRoadmap = Boolean(state.mgmt.roadmapDirty && state.mgmt.roadmapPayload);
+    state.mgmt.saving = true;
+    renderToolbar();
+    try {
+      if (savedRoadmap) {
+        await api(`/api/repositories/${encodeURIComponent(projectId)}/board/reports/roadmap`, 'PUT', state.mgmt.roadmapPayload);
+        if (!live()) return;
+      }
+      if (savedPeriod) {
+        await api(
+          `/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(targetPeriodKey)}`,
+          'PUT',
+          state.mgmt.periodPayload,
+        );
+        if (!live()) return;
+      }
+      state.mgmt.saving = false;
+      await loadMgmtBundle(savedPeriod ? targetPeriodKey : state.mgmt.selectedPeriodKey, { silent: true });
+      if (!live()) return;
+      renderToolbar();
+      setFlash(
+        savedPeriod
+          ? `已保存并发布 ${targetPeriodKey} 项目管理汇报，公开看板已即时生效！`
+          : '已保存并发布 Roadmap 里程碑，公开看板已即时生效！',
+        'success',
+      );
+    } catch (err) {
+      if (!live()) return;
+      state.mgmt.saving = false;
+      renderToolbar();
+      const msg = typeof projectBoardReportErrorMessage === 'function'
+        ? projectBoardReportErrorMessage(err)
+        : boardEditorErrorText(err);
+      setFlash('保存失败：' + msg, 'error');
+    }
+  }
+
+  function suggestNextUnusedPeriod() {
+    const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
+    const existing = new Set(periods.map(p => p.period_key));
+    const cur = typeof defaultIsoWeekPeriod === 'function' ? defaultIsoWeekPeriod() : { periodKey: '2026-W53', periodLabel: '' };
+    if (!existing.has(cur.periodKey)) return cur;
+    let candidate = periods[0]?.period_key || cur.periodKey;
+    for (let i = 0; i < 6; i++) {
+      const next = typeof nextIsoWeekFromKey === 'function' ? nextIsoWeekFromKey(candidate) : cur;
+      if (!existing.has(next.periodKey)) return next;
+      candidate = next.periodKey;
+    }
+    return cur;
+  }
+
+  async function openMgmtRolloverModal() {
+    if (!state.data?.can_configure || state.mgmt.rollingOver) return;
+    const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
+    if (!periods.length) {
+      setFlash('尚未找到可用于结转的历史周期，请先保存至少一期周报。', 'warn');
+      return;
+    }
+    if (!(await confirmDiscardMgmtDirty('从上周结转'))) return;
+
+    const suggested = suggestNextUnusedPeriod();
+    openDialog('从上周结转本周计划', (body, dlg) => {
+      dlg.dataset.testid = 'board-mgmt-rollover-dialog';
+      body.append(note('将来源周期的「下周计划」结转为新周期的「本周计划」（自动锁定为原定承诺，后续仅可增加进展或留痕调整/关闭），同时沿用附加模块结构。'));
+      const srcSel = document.createElement('select');
+      srcSel.dataset.testid = 'board-mgmt-rollover-source';
+      for (const p of periods) {
+        const opt = document.createElement('option');
+        opt.value = p.period_key;
+        opt.textContent = p.period_label ? `${p.period_key}（${p.period_label}）` : p.period_key;
+        srcSel.append(opt);
+      }
+      const keyInp = input('rollover_target_key', suggested.periodKey, { maxLength: 24, placeholder: '例如 2026-W53' });
+      keyInp.dataset.testid = 'board-mgmt-rollover-target';
+      const lblInp = input('rollover_target_label', suggested.periodLabel, { maxLength: 64, placeholder: '例如 12/28 – 1/3' });
+      lblInp.dataset.testid = 'board-mgmt-rollover-label';
+      const errP = element('p', '', 'view-error');
+      errP.hidden = true;
+      body.append(field('结转来源周期', srcSel), field('目标周期标识', keyInp), field('目标日期范围标签', lblInp), errP);
+
+      const submit = async () => {
+        const targetKey = keyInp.value.trim();
+        const sourceKey = srcSel.value;
+        if (!targetKey) {
+          errP.textContent = '请填写目标周期标识。';
+          errP.hidden = false;
+          return;
+        }
+        const existsTarget = periods.some(p => p.period_key === targetKey);
+        state.mgmt.rollingOver = true;
+        errP.hidden = true;
+        try {
+          const res = await api(
+            `/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(targetKey)}/rollover`,
+            'POST',
+            {
+              source_period_key: sourceKey,
+              period_label: lblInp.value.trim(),
+              overwrite: existsTarget,
+            },
+          );
+          if (!live()) return;
+          state.mgmt.rollingOver = false;
+          dlg.close();
+          await loadMgmtBundle(targetKey);
+          setFlash(
+            `已从 ${res.source_period_key || sourceKey} 结转至 ${targetKey}（承接 ${res.carried_items ?? 0} 项本周计划与 ${res.carried_sections ?? 0} 个模块）。`,
+            'success',
+          );
+        } catch (err) {
+          if (!live()) return;
+          state.mgmt.rollingOver = false;
+          errP.textContent = typeof projectBoardReportErrorMessage === 'function'
+            ? projectBoardReportErrorMessage(err)
+            : boardEditorErrorText(err);
+          errP.hidden = false;
+        }
+      };
+      dlg._submitRollover = submit;
+    }, (foot, dlg) => {
+      const cancelBtn = button('取消', () => dlg.close(), 'quiet');
+      const okBtn = button('确认结转并进入编辑', () => { void dlg._submitRollover?.(); }, 'btn-primary');
+      okBtn.dataset.testid = 'board-mgmt-rollover-confirm';
+      foot.append(cancelBtn, okBtn);
+    });
+  }
+
+  async function openMgmtNewPeriodModal() {
+    if (!state.data?.can_configure) return;
+    if (!(await confirmDiscardMgmtDirty('新建周期'))) return;
+    const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
+    const suggested = suggestNextUnusedPeriod();
+    const latest = periods[0] || null;
+
+    openDialog('新建汇报周期', (body, dlg) => {
+      dlg.dataset.testid = 'board-mgmt-new-period-dialog';
+      const keyInp = input('new_period_key', suggested.periodKey, { maxLength: 24, placeholder: '例如 2026-W53' });
+      keyInp.dataset.testid = 'board-mgmt-new-key';
+      const lblInp = input('new_period_label', suggested.periodLabel, { maxLength: 64, placeholder: '例如 12/28 – 1/3' });
+      lblInp.dataset.testid = 'board-mgmt-new-label';
+      let carryChk = null;
+      body.append(field('周期标识', keyInp), field('日期范围标签', lblInp));
+      if (latest) {
+        const carryWrap = checkbox(
+          'new_period_rollover',
+          true,
+          `从最近周期 ${latest.period_key} 自动结转「下周计划」为本期「本周计划」（锁定原定承诺）`,
+        );
+        carryChk = carryWrap.querySelector('input');
+        carryChk.dataset.testid = 'board-mgmt-new-carry-checkbox';
+        body.append(carryWrap);
+      }
+      const errP = element('p', '', 'view-error');
+      errP.hidden = true;
+      body.append(errP);
+
+      dlg._submitNewPeriod = async () => {
+        const nextKey = keyInp.value.trim();
+        const nextLabel = lblInp.value.trim();
+        if (!nextKey) {
+          errP.textContent = '请填写周期标识（如 2026-W53）。';
+          errP.hidden = false;
+          return;
+        }
+        if (periods.some(p => p.period_key === nextKey)) {
+          errP.textContent = `周期 ${nextKey} 已存在，请直接从顶栏切换或换一个新标识。`;
+          errP.hidden = false;
+          return;
+        }
+        if (latest && carryChk?.checked) {
+          try {
+            const res = await api(
+              `/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(nextKey)}/rollover`,
+              'POST',
+              { source_period_key: latest.period_key, period_label: nextLabel, overwrite: false },
+            );
+            if (!live()) return;
+            dlg.close();
+            await loadMgmtBundle(nextKey);
+            setFlash(`已新建 ${nextKey} 并从 ${latest.period_key} 结转 ${res.carried_items ?? 0} 项计划。`, 'success');
+          } catch (err) {
+            if (!live()) return;
+            errP.textContent = typeof projectBoardReportErrorMessage === 'function'
+              ? projectBoardReportErrorMessage(err)
+              : boardEditorErrorText(err);
+            errP.hidden = false;
+          }
+          return;
+        }
+        dlg.close();
+        state.mgmt.isDraftNewPeriod = true;
+        state.mgmt.selectedPeriodKey = '';
+        state.mgmt.draftPeriodKey = nextKey;
+        state.mgmt.draftPeriodLabel = nextLabel;
+        state.mgmt.editable = true;
+        renderToolbar();
+        syncMgmtToFrame('launchpad:mgmt-editor:load-bundle');
+        setFlash(`已在画布创建空白周期 ${nextKey}，编辑完成后点击右上角「保存并发布」。`, 'info');
+      };
+    }, (foot, dlg) => {
+      const cancelBtn = button('取消', () => dlg.close(), 'quiet');
+      const okBtn = button('创建周期', () => { void dlg._submitNewPeriod?.(); }, 'btn-primary');
+      okBtn.dataset.testid = 'board-mgmt-new-confirm';
+      foot.append(cancelBtn, okBtn);
+    });
+  }
+
+  async function deleteMgmtCurrentPeriod() {
+    if (!state.data?.can_configure || state.mgmt.deleting || state.mgmt.isDraftNewPeriod || !state.mgmt.selectedPeriodKey) return;
+    const key = state.mgmt.selectedPeriodKey;
+    if (!await askConfirm({
+      title: `删除 ${key} 周期汇报？`,
+      body: ['删除后将立即从公开看板「项目管理」页签移除该期归档，且无法恢复。'],
+      action: '删除该期汇报',
+      destructive: true,
+    })) return;
+    state.mgmt.deleting = true;
+    renderToolbar();
+    try {
+      await api(`/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(key)}`, 'DELETE', {});
+      if (!live()) return;
+      state.mgmt.deleting = false;
+      await loadMgmtBundle('');
+      setFlash(`已删除周期 ${key} 的汇报归档。`, 'success');
+    } catch (err) {
+      if (!live()) return;
+      state.mgmt.deleting = false;
+      renderToolbar();
+      const msg = typeof projectBoardReportErrorMessage === 'function'
+        ? projectBoardReportErrorMessage(err)
+        : boardEditorErrorText(err);
+      setFlash('删除失败：' + msg, 'error');
     }
   }
 
@@ -279,6 +632,29 @@ function boardEditorSection() {
 
     if (msg.type === 'launchpad:board-picker:ready') {
       syncPreviewPickerState();
+    } else if (msg.type === 'launchpad:mgmt-editor:ready') {
+      const wasReady = state.mgmt.iframeReady;
+      state.mgmt.iframeReady = true;
+      if (wasReady && state.mgmt.dirty) return;
+      if (state.mgmt.bundle) {
+        syncMgmtToFrame('launchpad:mgmt-editor:init');
+      } else if (isMgmtCanvasActive() && !state.mgmt.loading) {
+        void loadMgmtBundle();
+      }
+    } else if (msg.type === 'launchpad:mgmt-editor:draft') {
+      state.mgmt.dirty = Boolean(msg.dirty);
+      state.mgmt.roadmapDirty = Boolean(msg.roadmapDirty);
+      state.mgmt.periodDirty = Boolean(msg.periodDirty);
+      state.mgmt.roadmapPayload = msg.roadmapPayload || null;
+      state.mgmt.periodPayload = msg.periodPayload || null;
+      state.mgmt.periodKey = typeof msg.periodKey === 'string' ? msg.periodKey : '';
+      state.mgmt.validationError = typeof msg.validationError === 'string' && msg.validationError ? msg.validationError : null;
+      if (typeof msg.isDraftNewPeriod === 'boolean') state.mgmt.isDraftNewPeriod = msg.isDraftNewPeriod;
+      if (isMgmtCanvasActive()) renderToolbar();
+    } else if (msg.type === 'launchpad:mgmt-editor:request-save') {
+      void saveMgmtAll();
+    } else if (msg.type === 'launchpad:mgmt-editor:request-period' && typeof msg.periodKey === 'string') {
+      void switchMgmtPeriod(msg.periodKey);
     } else if (msg.type === 'launchpad:board-picker:selected' && msg.region && typeof msg.region === 'object') {
       state.selectedRegion = {
         block_id: typeof msg.region.block_id === 'string' && msg.region.block_id ? msg.region.block_id.slice(0, 80) : null,
@@ -306,12 +682,27 @@ function boardEditorSection() {
       renderLiveTabBar();
       renderToolbar();
       renderSidePane();
+      syncPreviewPickerState();
+      if (isMgmtCanvasActive() && !state.mgmt.bundle && !state.mgmt.loading) {
+        void loadMgmtBundle();
+      }
       state.assistant?.syncSelection();
     }
   };
 
   const onWindowKeyDown = ev => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's' && live() && isMgmtCanvasActive() && state.data?.can_configure && state.mgmt.editable) {
+      ev.preventDefault();
+      void saveMgmtAll();
+      return;
+    }
     if (ev.key === 'Escape' && live() && !document.querySelector('dialog[open]')) {
+      if (state.mgmt.aiDrawerOpen) {
+        state.mgmt.aiDrawerOpen = false;
+        renderSidePane();
+        renderToolbar();
+        return;
+      }
       if (state.renamingSlug) {
         state.renamingSlug = null;
         renderLiveTabBar();
@@ -572,6 +963,9 @@ function boardEditorSection() {
       renderShell();
       if (flashText) setFlash(flashText, flashTone);
       if (nextKind === 'builtin') {
+        if (nextBuiltin === 'management' && !state.mgmt.bundle) {
+          void loadMgmtBundle('', { silent: true });
+        }
         await ensurePreviewSession(forceReloadFrame || prevKind !== 'builtin');
       } else if (nextKind === 'extension' && nextExt && state.viewMode !== 'diff') {
         await ensurePreviewSession(forceReloadFrame || targetChanged);
@@ -589,8 +983,16 @@ function boardEditorSection() {
     if (state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === tabId && state.previewSession?.source === 'builtin') {
       return;
     }
+    if (isMgmtCanvasActive() && tabId !== 'management') {
+      if (!(await confirmDiscardMgmtDirty(`切换到「${BOARD_BUILTIN_TAB_MAP[tabId].label}」`))) return;
+      state.mgmt.dirty = false;
+      state.mgmt.roadmapDirty = false;
+      state.mgmt.periodDirty = false;
+      postToPreviewFrame({ type: 'launchpad:mgmt-editor:discard' });
+    }
     const wasBuiltin = state.selectedTabKind === 'builtin' && state.previewSession?.source === 'builtin' && previewIframeEl?.isConnected;
     state.renamingSlug = null;
+    if (tabId !== 'management') state.mgmt.aiDrawerOpen = false;
     state.selectedTabKind = 'builtin';
     state.selectedSlug = null;
     state.selectedBuiltinTab = tabId;
@@ -603,11 +1005,22 @@ function boardEditorSection() {
     renderLiveTabBar();
     renderToolbar();
     renderSidePane();
+    syncPreviewPickerState();
     state.assistant?.syncSelection();
     if (wasBuiltin) {
       postToPreviewFrame({ type: 'launchpad:board-picker:set-tab', tab: tabId });
       postToPreviewFrame({ type: 'launchpad:board-picker:clear-highlight' });
+      if (tabId === 'management') {
+        if (!state.mgmt.bundle && !state.mgmt.loading) {
+          void loadMgmtBundle();
+        } else if (!state.mgmt.dirty) {
+          syncMgmtToFrame('launchpad:mgmt-editor:init');
+        }
+      }
       return;
+    }
+    if (tabId === 'management' && !state.mgmt.bundle && !state.mgmt.loading) {
+      void loadMgmtBundle();
     }
     await ensurePreviewSession(true);
   }
@@ -615,7 +1028,9 @@ function boardEditorSection() {
   async function selectCustomTab(slug) {
     if (!slug) return;
     if (state.selectedTabKind === 'extension' && state.selectedSlug === slug) return;
+    if (isMgmtCanvasActive() && !(await confirmDiscardMgmtDirty(`切换到「${slug}」`))) return;
     state.renamingSlug = null;
+    state.mgmt.aiDrawerOpen = false;
     state.selectedTabKind = 'extension';
     state.selectedSlug = slug;
     state.selectedRegion = null;
@@ -1281,17 +1696,190 @@ function boardEditorSection() {
     const builtinMeta = currentBuiltinMeta();
     const isCustom = Boolean(ext);
     const isBuiltin = Boolean(builtinMeta);
+    const isMgmt = isMgmtCanvasActive();
     const canConfigure = state.data.can_configure === true;
     const hasOrigin = Boolean(state.data.board_origin?.origin);
     const boardEnabled = Boolean(state.data.board?.enabled);
 
-    const bar = element('div', '', 'board-editor-toolbar');
+    const bar = element('div', '', 'board-editor-toolbar' + (isMgmt ? ' is-mgmt-toolbar' : ''));
     bar.setAttribute('role', 'toolbar');
-    bar.setAttribute('aria-label', '公开看板编辑器工具栏');
+    bar.setAttribute('aria-label', isMgmt ? '项目管理直接编辑工具栏' : '公开看板编辑器工具栏');
     bar.dataset.testid = 'board-editor-toolbar';
 
     const srHeading = element('h1', '公开看板编辑器', 'board-editor-sr-only');
     bar.append(srHeading);
+
+    // Dedicated slim single toolbar when editing `#management` directly on full-width canvas
+    if (isMgmt) {
+      const left = element('div', '', 'board-editor-toolbar-group');
+      const back = element('a', '← 设置', 'button-link quiet');
+      back.href = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
+      back.title = `${repoFullName} · 返回公开看板设置`;
+      back.setAttribute('aria-label', '返回看板设置');
+      left.append(back);
+
+      const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
+      const periodSel = document.createElement('select');
+      periodSel.className = 'board-mgmt-period-select';
+      periodSel.setAttribute('aria-label', '切换汇报周期');
+      periodSel.dataset.testid = 'board-mgmt-period-select';
+      if (state.mgmt.isDraftNewPeriod) {
+        const draftOpt = document.createElement('option');
+        draftOpt.value = '__new__';
+        draftOpt.textContent = `新建：${state.mgmt.periodKey || state.mgmt.draftPeriodKey || '未保存'}`;
+        draftOpt.selected = true;
+        periodSel.append(draftOpt);
+      }
+      periods.forEach((p, idx) => {
+        const opt = document.createElement('option');
+        opt.value = p.period_key;
+        const suffix = p.period_label ? `（${p.period_label}${idx === 0 ? ' · 最新' : ''}）` : (idx === 0 ? ' · 最新' : '');
+        opt.textContent = `${p.period_key}${suffix}`;
+        if (!state.mgmt.isDraftNewPeriod && p.period_key === state.mgmt.selectedPeriodKey) opt.selected = true;
+        periodSel.append(opt);
+      });
+      if (!periods.length && !state.mgmt.isDraftNewPeriod) {
+        const opt = document.createElement('option');
+        opt.value = '__new__';
+        opt.textContent = state.mgmt.loading ? '读取周期中…' : '暂无周期';
+        periodSel.append(opt);
+      }
+      periodSel.disabled = state.mgmt.loading || state.mgmt.saving;
+      periodSel.addEventListener('change', () => {
+        if (periodSel.value && periodSel.value !== '__new__') {
+          void switchMgmtPeriod(periodSel.value);
+        }
+      });
+      left.append(periodSel);
+
+      if (canConfigure) {
+        const rollBtn = button(state.mgmt.rollingOver ? '结转中…' : '↻ 从上周结转', () => { void openMgmtRolloverModal(); }, 'quiet');
+        rollBtn.disabled = state.mgmt.rollingOver || state.mgmt.saving || !periods.length;
+        rollBtn.title = periods.length ? '把上一期的「下周计划」结转为新周期的「本周计划」' : '请先保存至少一期周报';
+        rollBtn.dataset.testid = 'board-mgmt-rollover-btn';
+
+        const newBtn = button('+ 新建周期', () => { void openMgmtNewPeriodModal(); }, 'quiet');
+        newBtn.disabled = state.mgmt.saving || state.mgmt.rollingOver;
+        newBtn.dataset.testid = 'board-mgmt-new-period-btn';
+
+        const moreDetails = document.createElement('details');
+        moreDetails.className = 'board-mgmt-more';
+        const moreSum = element('summary', '···', 'board-mgmt-more-trigger');
+        moreSum.setAttribute('aria-label', '更多操作');
+        moreSum.dataset.testid = 'board-mgmt-more-btn';
+        const moreMenu = element('div', '', 'board-mgmt-more-menu');
+        if (!state.mgmt.isDraftNewPeriod && state.mgmt.selectedPeriodKey) {
+          const delBtn = button(state.mgmt.deleting ? '删除中…' : `删除 ${state.mgmt.selectedPeriodKey}`, () => {
+            moreDetails.open = false;
+            void deleteMgmtCurrentPeriod();
+          }, 'quiet destructive');
+          delBtn.disabled = state.mgmt.deleting || state.mgmt.saving;
+          delBtn.dataset.testid = 'board-mgmt-delete-period-btn';
+          moreMenu.append(delBtn);
+        }
+        if (boardEnabled && hasOrigin) {
+          const collectBtn = button(state.runningCollect ? '采集中…' : '刷新看板快照', () => {
+            moreDetails.open = false;
+            void runBuiltinCollect();
+          }, 'quiet');
+          collectBtn.disabled = state.runningCollect;
+          collectBtn.dataset.testid = 'board-editor-collect-builtin';
+          moreMenu.append(collectBtn);
+        }
+        if (boardEnabled && state.data.board?.url) {
+          const openLive = link(`${state.data.board.url}#management`, '打开公开页 ↗', 'button-link quiet');
+          openLive.dataset.testid = 'board-editor-open-public';
+          moreMenu.append(openLive);
+        }
+        moreDetails.append(moreSum, moreMenu);
+        left.append(rollBtn, newBtn);
+        if (moreMenu.childElementCount > 0) left.append(moreDetails);
+      } else {
+        const roPill = element('span', '只读模式', 'board-editor-pill is-info');
+        roPill.dataset.testid = 'board-editor-readonly-banner';
+        left.append(roPill);
+      }
+
+      const center = element('div', '', 'board-editor-toolbar-group');
+      if (canConfigure) {
+        const editSeg = element('div', '', 'board-editor-seg');
+        editSeg.setAttribute('role', 'group');
+        editSeg.setAttribute('aria-label', '画布编辑与预览切换');
+        for (const [isEdit, label, tid] of [
+          [true, '✎ 直接编辑', 'board-mgmt-mode-edit'],
+          [false, '预览只读', 'board-mgmt-mode-preview'],
+        ]) {
+          const active = state.mgmt.editable === isEdit;
+          const b = button(label, () => {
+            if (state.mgmt.editable === isEdit) return;
+            state.mgmt.editable = isEdit;
+            postToPreviewFrame({ type: 'launchpad:mgmt-editor:set-editable', editable: isEdit });
+            renderToolbar();
+          }, active ? 'quiet is-active' : 'quiet');
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+          b.dataset.testid = tid;
+          editSeg.append(b);
+        }
+        center.append(editSeg);
+      }
+
+      const vpSeg = element('div', '', 'board-editor-seg');
+      vpSeg.setAttribute('role', 'group');
+      vpSeg.setAttribute('aria-label', '多分辨率视口预览');
+      vpSeg.dataset.testid = 'board-editor-viewport-switcher';
+      for (const [key, label, title] of [
+        ['auto', '自适应', '自适应视口'],
+        ['1440', '1440', '宽屏桌面 1440px'],
+        ['390', '390', '手机 390px'],
+      ]) {
+        const b = button(label, () => {
+          state.viewport = key;
+          if (viewportFrameEl) viewportFrameEl.dataset.viewport = key;
+          renderToolbar();
+        }, state.viewport === key ? 'quiet is-active' : 'quiet');
+        b.title = title;
+        b.setAttribute('aria-pressed', state.viewport === key ? 'true' : 'false');
+        b.dataset.testid = `board-viewport-${key}`;
+        vpSeg.append(b);
+      }
+      center.append(vpSeg);
+
+      const right = element('div', '', 'board-editor-toolbar-group');
+      const aiBtn = button(state.mgmt.aiDrawerOpen ? '✦ 收起助手' : '✦ AI 助手', () => {
+        state.mgmt.aiDrawerOpen = !state.mgmt.aiDrawerOpen;
+        renderSidePane();
+        renderToolbar();
+      }, state.mgmt.aiDrawerOpen ? 'btn-secondary' : 'quiet');
+      aiBtn.dataset.testid = 'board-mgmt-ai-toggle';
+      aiBtn.setAttribute('aria-expanded', state.mgmt.aiDrawerOpen ? 'true' : 'false');
+      right.append(aiBtn);
+
+      if (canConfigure) {
+        if (state.mgmt.dirty) {
+          const dirtyPill = element('span', '● 未保存', 'board-editor-pill is-warn');
+          dirtyPill.dataset.testid = 'board-mgmt-dirty-pill';
+          const discardBtn = button('放弃', () => {
+            postToPreviewFrame({ type: 'launchpad:mgmt-editor:discard' });
+          }, 'quiet');
+          discardBtn.disabled = state.mgmt.saving;
+          discardBtn.dataset.testid = 'board-mgmt-discard-btn';
+          right.append(dirtyPill, discardBtn);
+        }
+        const saveBtn = button(state.mgmt.saving ? '保存中…' : '保存并发布', () => { void saveMgmtAll(); }, 'btn-primary');
+        saveBtn.disabled = state.mgmt.saving || (!state.mgmt.dirty && !state.mgmt.isDraftNewPeriod);
+        saveBtn.title = '保存 Roadmap 与本期汇报并即时发布到公开看板（Ctrl/Cmd+S）';
+        saveBtn.dataset.testid = 'board-mgmt-save-btn';
+        right.append(saveBtn);
+      } else if (boardEnabled && state.data.board?.url) {
+        const openLive = link(`${state.data.board.url}#management`, '公开页 ↗', 'button-link quiet');
+        openLive.dataset.testid = 'board-editor-open-public';
+        right.append(openLive);
+      }
+
+      bar.append(left, center, right);
+      toolbarSlot.replaceChildren(bar);
+      return;
+    }
 
     // Left: back link + active tab status badge + read-only indicator
     const left = element('div', '', 'board-editor-toolbar-group');
@@ -1634,6 +2222,7 @@ function boardEditorSection() {
     if (!viewportContentSlotEl || !viewportFrameEl || !state.data) return;
     viewportContentSlotEl.replaceChildren();
     previewIframeEl = null;
+    state.mgmt.iframeReady = false;
 
     const ext = currentExtension();
     const builtinMeta = currentBuiltinMeta();
@@ -1813,56 +2402,42 @@ function boardEditorSection() {
   }
 
   function renderSidePane() {
-    if (!sidePaneEl || !sideSwitchSlotEl || !reportPanelSlotEl || !state.assistant || !state.data) return;
-    const isMgmt = state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === 'management';
-    const showReportForm = isMgmt && state.managementSideMode === 'form' && typeof projectBoardReportSection === 'function';
+    if (!sidePaneEl || !state.assistant || !state.data) return;
+    const isMgmt = isMgmtCanvasActive();
+    const drawerOpen = isMgmt && state.mgmt.aiDrawerOpen;
 
-    if (splitEl) splitEl.classList.toggle('is-report-editor', showReportForm);
-
-    if (isMgmt && typeof projectBoardReportSection === 'function') {
-      const seg = element('div', '', 'board-editor-seg board-editor-side-switch');
-      seg.setAttribute('role', 'tablist');
-      seg.setAttribute('aria-label', '项目管理编辑面板切换');
-      for (const [mode, label] of [['form', '结构化汇报编辑'], ['assistant', '看板编辑助手']]) {
-        const active = state.managementSideMode === mode;
-        const b = button(label, () => {
-          state.managementSideMode = mode;
+    if (splitEl) {
+      splitEl.classList.toggle('is-mgmt-canvas', isMgmt);
+      splitEl.classList.toggle('is-mgmt-drawer-open', drawerOpen);
+    }
+    if (drawerBackdropEl) {
+      drawerBackdropEl.hidden = !drawerOpen;
+    }
+    if (drawerHeadSlotEl) {
+      if (drawerOpen) {
+        const bar = element('div', '', 'board-mgmt-drawer-bar');
+        bar.append(element('strong', 'AI 看板汇报助手'));
+        const acts = element('div', '', 'board-editor-toolbar-group');
+        const syncBtn = button('↻ 同步最新汇报', () => { void loadMgmtBundle(state.mgmt.selectedPeriodKey); }, 'quiet');
+        syncBtn.title = '如果助手刚修改了汇报数据，点此刷新画布';
+        syncBtn.dataset.testid = 'board-mgmt-drawer-sync';
+        const closeBtn = button('收起 ×', () => {
+          state.mgmt.aiDrawerOpen = false;
           renderSidePane();
-        }, active ? 'quiet is-active' : 'quiet');
-        b.setAttribute('role', 'tab');
-        b.setAttribute('aria-selected', active ? 'true' : 'false');
-        b.dataset.testid = `board-editor-mgmt-side-${mode}`;
-        seg.append(b);
+          renderToolbar();
+        }, 'quiet');
+        closeBtn.dataset.testid = 'board-mgmt-drawer-close';
+        acts.append(syncBtn, closeBtn);
+        bar.append(acts);
+        drawerHeadSlotEl.replaceChildren(bar);
+        drawerHeadSlotEl.hidden = false;
+      } else {
+        drawerHeadSlotEl.replaceChildren();
+        drawerHeadSlotEl.hidden = true;
       }
-      sideSwitchSlotEl.replaceChildren(seg);
-      sideSwitchSlotEl.hidden = false;
-    } else {
-      sideSwitchSlotEl.replaceChildren();
-      sideSwitchSlotEl.hidden = true;
     }
-
-    if (showReportForm) {
-      if (!reportPanelMounted) {
-        reportPanelSlotEl.replaceChildren(projectBoardReportSection({
-          repoId: projectId,
-          board: state.data.board,
-          canConfigure: state.data.can_configure === true,
-          live,
-          compact: true,
-          onSaved: () => {
-            if (state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === 'management') {
-              void ensurePreviewSession(true);
-            }
-          },
-        }));
-        reportPanelMounted = true;
-      }
-      reportPanelSlotEl.hidden = false;
-      state.assistant.element.hidden = true;
-    } else {
-      reportPanelSlotEl.hidden = true;
-      state.assistant.element.hidden = false;
-    }
+    sidePaneEl.classList.toggle('is-drawer-open', drawerOpen);
+    state.assistant.element.hidden = isMgmt && !drawerOpen;
   }
 
   function renderShell() {
@@ -1985,13 +2560,18 @@ function boardEditorSection() {
         },
       });
       splitEl = split;
+      drawerBackdropEl = element('div', '', 'board-mgmt-drawer-backdrop');
+      drawerBackdropEl.hidden = true;
+      drawerBackdropEl.addEventListener('click', () => {
+        state.mgmt.aiDrawerOpen = false;
+        renderSidePane();
+        renderToolbar();
+      });
       sidePaneEl = element('div', '', 'board-editor-side-pane');
-      sideSwitchSlotEl = element('div', '', 'board-editor-side-switch-bar');
-      sideSwitchSlotEl.hidden = true;
-      reportPanelSlotEl = element('div', '', 'board-editor-report-slot');
-      reportPanelSlotEl.hidden = true;
-      sidePaneEl.append(sideSwitchSlotEl, reportPanelSlotEl, state.assistant.element);
-      split.append(canvasPaneEl, sidePaneEl);
+      drawerHeadSlotEl = element('div', '', 'board-mgmt-drawer-head');
+      drawerHeadSlotEl.hidden = true;
+      sidePaneEl.append(drawerHeadSlotEl, state.assistant.element);
+      split.append(canvasPaneEl, drawerBackdropEl, sidePaneEl);
       bodySlot.replaceChildren(split);
     }
 

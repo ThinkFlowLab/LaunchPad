@@ -360,3 +360,110 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
     assert.equal(html7.includes(forbidden), false, `detailed pulse HTML must not expose "${forbidden}"`);
   }
 });
+
+test('GSBManagementView renders committed plan origin tags, append-only progress updates, change logs, and frozen next-week badge without forbidden words', () => {
+  const M = loadManagementView();
+  const snap = {
+    repo: 'ThinkFlowLab/LaunchPad',
+    repo_url: 'https://github.com/ThinkFlowLab/LaunchPad',
+    sections: { prs: { data: {} }, issues: { data: {} }, ci: { data: {} } },
+  };
+  const reportData = {
+    repository: 'ThinkFlowLab/LaunchPad',
+    roadmap: [],
+    periods: [
+      { period_key: '2026-W53', period_label: '12/28 – 1/3', health_status: 'on_track', revision: 2, updated_at: '2026-12-28T08:00:00Z' },
+    ],
+    selected_period_key: '2026-W53',
+    report: {
+      period_key: '2026-W53',
+      period_label: '12/28 – 1/3',
+      health_status: 'on_track',
+      executive_summary: '承接上周计划并透明留痕推进。',
+      next_week_plan_locked: true,
+      next_week_plan_lock_reason: 'period_elapsed',
+      weekly_plan: [
+        {
+          id: 'wp_1',
+          title: '完成 v2.5 正式版发版',
+          status: 'adjusted',
+          progress: 60,
+          note: '正在灰度验证',
+          refs: ['#475'],
+          locked_plan: true,
+          origin_period_key: '2026-W52',
+          progress_updates: [{ id: 'pu_1', at: '2026-12-28T07:00:00Z', text: 'RC2 已全量通过（#475）' }],
+          change_log: [{ id: 'cl_1', at: '2026-12-28T08:00:00Z', action: 'defer', reason: '配合下游窗口顺延两天', adjusted_title: '1/2 正式发版' }],
+        },
+        {
+          id: 'wp_2',
+          title: '专项手工回归演练',
+          status: 'closed',
+          progress: 0,
+          note: '',
+          refs: [],
+          locked_plan: true,
+          origin_period_key: '2026-W52',
+          change_log: [{ id: 'cl_2', at: '2026-12-28T08:15:00Z', action: 'close', reason: '已并入自动 Nightly 流水线' }],
+        },
+      ],
+      next_week_plan: [
+        { id: 'nw_1', title: '完成跨区灾备演练', target: 'RTO < 5 分钟', owner: '基础架构组' },
+      ],
+      custom_sections: [],
+    },
+    extension_summaries: [],
+  };
+
+  const html = M.render(snap, null, reportData, { window: '7d' });
+  assert.match(html, /已调整 1/);
+  assert.match(html, /已关闭 1/);
+  assert.match(html, /承接自 2026-W52/);
+  assert.match(html, /RC2 已全量通过/);
+  assert.match(html, /順延处理|顺延处理/);
+  assert.match(html, /调整后：1\/2 正式发版/);
+  assert.match(html, /配合下游窗口顺延两天/);
+  assert.match(html, /mgmt-weekly-item is-closed/);
+  assert.match(html, /已并入自动 Nightly 流水线/);
+  assert.match(html, /计划已定稿/);
+
+  for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
+    assert.equal(html.includes(forbidden), false, `governed plan HTML must not expose "${forbidden}"`);
+  }
+});
+
+test('inline GFM table serializer/parser and management-view renderer round-trip backslashes, pipes, and trailing backslashes without column drift', () => {
+  const M = loadManagementView();
+  const code = readFileSync(resolve('public-board/single-repo/editor/management-inline-editor.js'), 'utf8');
+  const windowObj = {
+    __LP_MGMT_INLINE_CFG__: { consoleOrigin: 'https://console.example.test', nonce: 'n1' },
+    addEventListener: () => {},
+    location: { hash: '#management' },
+    parent: null,
+  };
+  vm.runInNewContext(code, {
+    window: windowObj,
+    document: { addEventListener: () => {} },
+    URL,
+    Date,
+    console,
+  }, { filename: 'management-inline-editor.js' });
+  const E = windowObj.GSBManagementInlineEditor;
+
+  const headers = ['路径\\列', '规则 | 条件', '末尾反斜杠\\'];
+  const rows = [
+    ['C:\\bot\\data', 'a | b \\| c', 'tail\\'],
+    ['plain', 'x\\\\y', 'done'],
+  ];
+  const serialized = E.serializeGfmTable(headers, rows);
+  const parsed = JSON.parse(JSON.stringify(E.parsePureGfmTable(serialized)));
+  assert.deepEqual(parsed, { headers, rows });
+
+  const renderedHtml = M.renderSafeMarkdown(serialized);
+  assert.match(renderedHtml, /<th>路径\\列<\/th>/);
+  assert.match(renderedHtml, /<th>规则 \| 条件<\/th>/);
+  assert.match(renderedHtml, /<th>末尾反斜杠\\<\/th>/);
+  assert.match(renderedHtml, /<td>C:\\bot\\data<\/td>/);
+  assert.match(renderedHtml, /<td>a \| b \\\| c<\/td>/);
+  assert.match(renderedHtml, /<td>tail\\<\/td>/);
+});

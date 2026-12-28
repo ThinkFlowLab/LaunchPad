@@ -1138,14 +1138,25 @@ test('public board Management (#management) tab renders one-page report, extensi
     await mgmtPanel.locator('[data-mgmt-window="30d"]').click();
     await expect(mgmtPanel).toContainText('汇总近 30 天代码交付');
 
-    // Instant cache invalidation: updating via REST API reflects immediately on refresh (<1s, zero rebuild).
+    // Elapsed period's next_week_plan is locked against silent edits; updating executive_summary without changing it reflects immediately (<1s, zero rebuild).
+    const w52Blocked = await f.admin('/api/repositories/101/board/reports/2026-W52', 'PUT', {
+      expected_revision: 1,
+      period_label: '12/21 – 12/27',
+      health_status: 'on_track',
+      executive_summary: '尝试清空已过期下周计划',
+      weekly_plan: [],
+      next_week_plan: [],
+      custom_sections: [],
+    });
+    expect(w52Blocked.status).toBe(400);
+    expect(w52Blocked.value?.error).toBe('board_report_next_week_plan_locked');
+
     const w52Update = await f.admin('/api/repositories/101/board/reports/2026-W52', 'PUT', {
       expected_revision: 1,
       period_label: '12/21 – 12/27',
       health_status: 'on_track',
       executive_summary: '秒级热更新验证通过。',
       weekly_plan: [],
-      next_week_plan: [],
       custom_sections: [],
     });
     expect(w52Update.status).toBe(200);

@@ -71,15 +71,22 @@ test('project board UI maps server error codes cleanly and parses contributor li
     Array.from(page.run(`parseProjectBoardContributors('alice, bob\\nALICE，charlie  dave')`)),
     ['alice', 'bob', 'charlie', 'dave'],
   );
-  // Management report editor helpers & error mapping.
+  // Management report helpers & governance error mapping.
   assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_secret_blocked' })`), /安全扫描/);
   assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_revision_conflict' })`), /版本冲突/);
   assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_period_exists' })`), /目标周期已存在/);
-  assert.deepEqual(Array.from(page.run(`parseBoardReportNumberList('#412, 408，412 abc 399')`)), [412, 408, 399]);
-  assert.deepEqual(Array.from(page.run(`parseBoardReportRefs('#412, v2.4.0-rc1 #412')`)), ['#412', 'v2.4.0-rc1']);
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_next_week_plan_locked' })`), /已定稿不可静默编辑/);
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_committed_item_delete_forbidden' })`), /不允许静默删除/);
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_committed_item_edit_forbidden' })`), /不允许静默改写/);
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_audit_log_tampered' })`), /禁止篡改历史留痕/);
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_adjustment_reason_required' })`), /必须填写明确的调整或关闭原因/);
   assert.deepEqual(
     JSON.parse(JSON.stringify(page.run(`defaultIsoWeekPeriod(new Date('2026-12-27T08:00:00Z'))`))),
     { periodKey: '2026-W52', periodLabel: '12/21 – 12/27' },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run(`nextIsoWeekFromKey('2026-W52')`))),
+    { periodKey: '2026-W53', periodLabel: '12/28 – 1/3' },
   );
 });
 

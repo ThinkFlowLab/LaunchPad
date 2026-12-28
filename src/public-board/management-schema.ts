@@ -83,6 +83,20 @@ const boardReportRoadmapItemSchema = obj({
   summary: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
 }, ['title']);
 
+const boardReportProgressUpdateSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  at: { type: 'string', maxLength: 40 },
+  text: { ...str, maxLength: BOARD_REPORT_LIMITS.max_progress_update_length },
+}, ['text']);
+
+const boardReportPlanChangeLogSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  at: { type: 'string', maxLength: 40 },
+  action: { type: 'string', enum: ['adjust', 'defer', 'close'] },
+  reason: { ...str, maxLength: BOARD_REPORT_LIMITS.max_change_reason_length },
+  adjusted_title: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_title_length },
+}, ['action', 'reason']);
+
 const boardReportWeeklyItemSchema = obj({
   id: { type: 'string', maxLength: 64 },
   title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
@@ -90,6 +104,14 @@ const boardReportWeeklyItemSchema = obj({
   progress: { type: 'integer', minimum: 0, maximum: 100 },
   note: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
   refs: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_refs_per_item, items: { ...str, maxLength: 64 } },
+  locked_plan: bool,
+  origin_period_key: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
+  origin_item_id: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
+  original_title: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  original_target: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
+  original_owner: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_owner_length },
+  progress_updates: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_progress_updates_per_item, items: boardReportProgressUpdateSchema },
+  change_log: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_change_log_per_item, items: boardReportPlanChangeLogSchema },
 }, ['title']);
 
 const boardReportNextWeekItemSchema = obj({
@@ -287,7 +309,7 @@ export const boardCommands = {
         ],
       },
     }, ['period_key']),
-    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, weekly plan progress, next week plan, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Omitted fields preserve existing values when updating an existing period; fails closed on secret detection and updates data/report.json immediately.',
+    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, weekly plan progress, next week plan, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Elapsed or superseded periods freeze next_week_plan against edits. Omitted fields preserve existing values when updating an existing period; fails closed on secret detection and updates data/report.json immediately.',
   },
   'board.report.period.rollover': {
     capability: 'config.write',

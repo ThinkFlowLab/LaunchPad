@@ -10,13 +10,20 @@ import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   BOARD_REPORT_LIMITS,
   buildPublicBoardReportPayload,
+  computeNextWeekPlanLock,
   deleteBoardReportPeriod,
+  isoWeekEndUtcMs,
   readBoardReportBundle,
   readPublishedExtensionSummaries,
   rolloverBoardReportPeriod,
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
 } from '../../../../dist/public-board/reports.js';
+import {
+  clearEditorPreviewSessions,
+  issueBuiltinEditorPreviewSession,
+  serveEditorPreviewAsset,
+} from '../../../../dist/public-board/editor-preview.js';
 import { buildManifestExtensions, deleteBoardExtensionRecord, listBoardExtensions } from '../../../../dist/public-board/extensions.js';
 import { configurePublicBoard } from '../../../../dist/public-board/state.js';
 import {
@@ -329,7 +336,260 @@ test('servePublishedBoard serves GET /boards/<owner>/<repo>/data/report.json wit
   const body3 = await r3.json();
   assert.equal(body3.report.executive_summary, '第二版秒级直出总结');
 
-  // 4. Reserved slug /apps/management/ is strictly blocked (404)
+  // 4. Reserved slug /apps/management/ and editor-only inline assets are strictly blocked (404) on public serve
   const rReserved = await fetch(`${baseUrl}/boards/acme/sci/apps/management/`);
   assert.equal(rReserved.status, 404);
+  const rEditorJs = await fetch(`${baseUrl}/boards/acme/sci/__editor__/management-inline-editor.js`);
+  assert.equal(rEditorJs.status, 404);
+  const rEditorCss = await fetch(`${baseUrl}/boards/acme/sci/__editor__/management-inline-editor.css`);
+  assert.equal(rEditorCss.status, 404);
+
+  // 5. Authenticated builtin editor-preview serves inline editor assets exclusively inside preview session
+  clearEditorPreviewSessions();
+  const previewServer = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const m = /^\/boards\/([^/]+\/[^/]+)\/editor-preview\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
+      if (m) {
+        const handled = await serveEditorPreviewAsset(store, req, res, url, {
+          kind: 'independent_origin',
+          repoKey: m[1],
+          token: m[2],
+          subpath: m[3],
+          boardRedactorForRepo: (s, id) => configuredRedactor(s, id),
+          regularFileExists: async target => { try { return (await stat(target)).isFile(); } catch { return false; } },
+        });
+        if (handled) return;
+      }
+      res.writeHead(404);
+      res.end('not_found');
+    } catch (err) {
+      res.writeHead(err.status || 500);
+      res.end(String(err.code || err.message));
+    }
+  });
+  previewServer.listen(0, '127.0.0.1');
+  await once(previewServer, 'listening');
+  t.after(() => new Promise(resolve => { previewServer.close(resolve); previewServer.closeAllConnections?.(); }));
+  const previewBase = `http://127.0.0.1:${previewServer.address().port}`;
+  configurePublicBoard(store, { publicBoardOrigin: previewBase });
+
+  const session = await issueBuiltinEditorPreviewSession(store, activeDir, '101', { tab: 'management' }, {
+    consoleOrigin: 'https://console.example.test',
+    principalId: 'u-admin',
+  });
+  const previewRootUrl = session.preview_url.split('#')[0];
+  const prevHtmlRes = await fetch(previewRootUrl);
+  assert.equal(prevHtmlRes.status, 200);
+  const prevHtml = await prevHtmlRes.text();
+  assert.match(prevHtml, /__editor__\/management-inline-editor\.js/);
+  assert.match(prevHtml, /__editor__\/management-inline-editor\.css/);
+
+  const prevJsRes = await fetch(`${previewRootUrl}__editor__/management-inline-editor.js`);
+  assert.equal(prevJsRes.status, 200);
+  assert.match(await prevJsRes.text(), /GSBManagementInlineEditor/);
+
+  const prevCssRes = await fetch(`${previewRootUrl}__editor__/management-inline-editor.css`);
+  assert.equal(prevCssRes.status, 200);
+  assert.match(await prevCssRes.text(), /\.ie-page/);
+});
+
+test('plan commitment governance freezes elapsed/superseded next_week_plan and enforces append-only progress & audited adjustment/closure', async t => {
+  const store = await setupRepoFixture(t);
+
+  // 1. ISO week end & lock calculation
+  const w52End = isoWeekEndUtcMs('2026-W52');
+  assert.equal(w52End, Date.UTC(2026, 11, 28, 0, 0, 0));
+  assert.deepEqual(computeNextWeekPlanLock('2026-W52', { hasNewerPeriod: false, nowMs: w52End - 1000 }), {
+    locked: false,
+    reason: null,
+  });
+  assert.deepEqual(computeNextWeekPlanLock('2026-W52', { hasNewerPeriod: false, nowMs: w52End }), {
+    locked: true,
+    reason: 'period_elapsed',
+  });
+  assert.deepEqual(computeNextWeekPlanLock('2026-W52', { hasNewerPeriod: true, nowMs: w52End - 86_400_000 }), {
+    locked: true,
+    reason: 'superseded_by_newer_period',
+  });
+
+  // 2. While inside 2026-W52, next_week_plan can be created and updated freely
+  const duringW52 = w52End - 3_600_000;
+  const created = await saveBoardReportPeriod(store, '101', '2026-W52', {
+    expected_revision: 0,
+    period_label: '12/21 – 12/27',
+    executive_summary: '初稿',
+    next_week_plan: [
+      { id: 'nw_release', title: '完成 v2.5 正式版发版', target: '0 阻塞回归', owner: '发版组' },
+    ],
+  }, 'u-admin', { nowMs: duringW52 });
+  assert.equal(created.report.next_week_plan_locked, false);
+
+  const editedBeforeEnd = await saveBoardReportPeriod(store, '101', '2026-W52', {
+    expected_revision: 1,
+    executive_summary: '定稿前更新',
+    next_week_plan: [
+      { id: 'nw_release', title: '完成 v2.5 正式版发版', target: '0 阻塞回归且完成灰度', owner: '发版组' },
+      { id: 'nw_perf', title: '32 节点压测回归', target: '吞吐不降级', owner: '性能组' },
+    ],
+  }, 'u-admin', { nowMs: duringW52 });
+  assert.equal(editedBeforeEnd.report.next_week_plan.length, 2);
+
+  // 3. Once 2026-W52 elapses, next_week_plan is frozen and silent edits are rejected
+  const afterW52 = w52End + 60_000;
+  const readElapsed = await readBoardReportBundle(store, '101', '2026-W52', { nowMs: afterW52 });
+  assert.equal(readElapsed.report.next_week_plan_locked, true);
+  assert.equal(readElapsed.report.next_week_plan_lock_reason, 'period_elapsed');
+
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W52', {
+      expected_revision: 2,
+      next_week_plan: [
+        { id: 'nw_release', title: '偷偷删掉第二条', target: '', owner: '' },
+      ],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_next_week_plan_locked',
+  );
+
+  // Updating summary on the elapsed period WITHOUT altering next_week_plan still succeeds
+  const summaryOnlyAfterEnd = await saveBoardReportPeriod(store, '101', '2026-W52', {
+    expected_revision: 2,
+    executive_summary: '补充周报总评',
+    next_week_plan: editedBeforeEnd.report.next_week_plan,
+  }, 'u-admin', { nowMs: afterW52 });
+  assert.equal(summaryOnlyAfterEnd.report.revision, 3);
+  assert.equal(summaryOnlyAfterEnd.report.next_week_plan.length, 2);
+
+  // 4. Rollover to 2026-W53 locks carried-over weekly_plan items with original commitment baseline
+  const rolled = await rolloverBoardReportPeriod(store, '101', '2026-W53', {
+    source_period_key: '2026-W52',
+    period_label: '12/28 – 1/3',
+  }, 'u-admin');
+  assert.equal(rolled.carried_items, 2);
+  const [c1, c2] = rolled.report.weekly_plan;
+  assert.equal(c1.locked_plan, true);
+  assert.equal(c1.origin_period_key, '2026-W52');
+  assert.equal(c1.origin_item_id, 'nw_release');
+  assert.equal(c1.original_title, '完成 v2.5 正式版发版');
+  assert.equal(c1.original_target, '0 阻塞回归且完成灰度');
+  assert.equal(c1.original_owner, '发版组');
+
+  // 5. Reject silent deletion of a committed item
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 1,
+      weekly_plan: [c1],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_committed_item_delete_forbidden',
+  );
+
+  // 6. Reject silent title edit or unlocking of a committed item
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 1,
+      weekly_plan: [{ ...c1, title: '静默改名' }, c2],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_committed_item_edit_forbidden',
+  );
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 1,
+      weekly_plan: [{ ...c1, locked_plan: false }, c2],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_committed_item_edit_forbidden',
+  );
+
+  // 7. Reject marking adjusted/closed without matching change_log reason
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 1,
+      weekly_plan: [{ ...c1, status: 'adjusted' }, c2],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_adjustment_reason_required',
+  );
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 1,
+      weekly_plan: [c1, { ...c2, status: 'closed' }],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_adjustment_reason_required',
+  );
+
+  // 8. Allow append-only progress_updates, audited adjustment/closure, and adding ad-hoc weekly items
+  const updatedW53 = await saveBoardReportPeriod(store, '101', '2026-W53', {
+    expected_revision: 1,
+    weekly_plan: [
+      {
+        ...c1,
+        status: 'adjusted',
+        progress: 60,
+        progress_updates: [{ id: 'pu_1', at: '2026-12-28T08:00:00.000Z', text: 'RC2 已完成灰度部署' }],
+        change_log: [{ id: 'cl_1', at: '2026-12-28T09:00:00.000Z', action: 'defer', reason: '等待外部集群升级窗口顺延两天', adjusted_title: '1/2 完成 v2.5 正式版发版' }],
+      },
+      {
+        ...c2,
+        status: 'closed',
+        change_log: [{ id: 'cl_2', at: '2026-12-28T09:10:00.000Z', action: 'close', reason: '已合并入全链路 Nightly 自动回归，不再单列' }],
+      },
+      {
+        id: 'wp_adhoc',
+        title: '临时新增：紧急修复缓存穿透',
+        status: 'done',
+        progress: 100,
+        note: '当日修复上线',
+        refs: ['#501'],
+      },
+    ],
+  }, 'u-admin', { nowMs: afterW52 });
+  assert.equal(updatedW53.report.revision, 2);
+  assert.equal(updatedW53.report.weekly_plan[0].progress_updates.length, 1);
+  assert.equal(updatedW53.report.weekly_plan[0].change_log[0].action, 'defer');
+  assert.equal(updatedW53.report.weekly_plan[1].status, 'closed');
+
+  // 9. Reject tampering with or truncating historical progress_updates / change_log
+  const [u1, u2, uAdhoc] = updatedW53.report.weekly_plan;
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 2,
+      weekly_plan: [{ ...u1, progress_updates: [] }, u2, uAdhoc],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_audit_log_tampered',
+  );
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 2,
+      weekly_plan: [{ ...u1, change_log: [{ ...u1.change_log[0], reason: '篡改历史原因' }] }, u2, uAdhoc],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_audit_log_tampered',
+  );
+
+  // 10. Reject overwrite rollover once target period already has recorded progress/change audit trail (both locked & unlocked items)
+  await assert.rejects(
+    () => rolloverBoardReportPeriod(store, '101', '2026-W53', {
+      source_period_key: '2026-W52',
+      overwrite: true,
+    }, 'u-admin'),
+    err => err.status === 409 && err.code === 'board_report_committed_item_delete_forbidden',
+  );
+
+  // Also protect unlocked ad-hoc weekly items that have recorded progress_updates or change_log
+  await saveBoardReportPeriod(store, '101', '2027-W01', {
+    expected_revision: 0,
+    weekly_plan: [
+      {
+        id: 'wp_manual_audited',
+        title: '手工创建带进展记录事项',
+        status: 'in_progress',
+        progress: 40,
+        progress_updates: [{ id: 'pu_m1', at: '2026-12-28T10:00:00.000Z', text: '已记录首条进展' }],
+      },
+    ],
+  }, 'u-admin', { nowMs: afterW52 });
+  await assert.rejects(
+    () => rolloverBoardReportPeriod(store, '101', '2027-W01', {
+      source_period_key: '2026-W52',
+      overwrite: true,
+    }, 'u-admin'),
+    err => err.status === 409 && err.code === 'board_report_committed_item_delete_forbidden',
+  );
 });

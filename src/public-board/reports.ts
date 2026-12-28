@@ -14,8 +14,13 @@ export type BoardReportHealthStatus = (typeof BOARD_REPORT_HEALTH_STATUSES)[numb
 export const BOARD_REPORT_ROADMAP_STATUSES = ['done', 'on_track', 'at_risk', 'delayed', 'not_started'] as const;
 export type BoardReportRoadmapStatus = (typeof BOARD_REPORT_ROADMAP_STATUSES)[number];
 
-export const BOARD_REPORT_WEEKLY_STATUSES = ['done', 'in_progress', 'at_risk', 'blocked', 'not_started'] as const;
+export const BOARD_REPORT_WEEKLY_STATUSES = ['done', 'in_progress', 'at_risk', 'blocked', 'not_started', 'adjusted', 'closed'] as const;
 export type BoardReportWeeklyStatus = (typeof BOARD_REPORT_WEEKLY_STATUSES)[number];
+
+export const BOARD_REPORT_CHANGE_ACTIONS = ['adjust', 'defer', 'close'] as const;
+export type BoardReportChangeAction = (typeof BOARD_REPORT_CHANGE_ACTIONS)[number];
+
+export type NextWeekPlanLockReason = 'period_elapsed' | 'superseded_by_newer_period' | null;
 
 export const BOARD_REPORT_BADGE_TONES = ['good', 'info', 'warn', 'bad', 'neutral'] as const;
 export type BoardReportBadgeTone = (typeof BOARD_REPORT_BADGE_TONES)[number];
@@ -44,6 +49,10 @@ export const BOARD_REPORT_LIMITS = {
   max_owner_length: 64,
   max_url_length: 500,
   max_markdown_length: 64_000,
+  max_progress_updates_per_item: 50,
+  max_change_log_per_item: 30,
+  max_progress_update_length: 500,
+  max_change_reason_length: 500,
 } as const;
 
 export const ISO_WEEK_PERIOD_RE = /^[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
@@ -52,6 +61,7 @@ export const BOARD_REPORT_PERIOD_KEY_RE = /^(?:[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[
 const HEALTH_SET = new Set<string>(BOARD_REPORT_HEALTH_STATUSES);
 const ROADMAP_STATUS_SET = new Set<string>(BOARD_REPORT_ROADMAP_STATUSES);
 const WEEKLY_STATUS_SET = new Set<string>(BOARD_REPORT_WEEKLY_STATUSES);
+const CHANGE_ACTION_SET = new Set<string>(BOARD_REPORT_CHANGE_ACTIONS);
 const TONE_SET = new Set<string>(BOARD_REPORT_BADGE_TONES);
 const LAYOUT_SET = new Set<string>(BOARD_REPORT_SECTION_LAYOUTS);
 const REF_TOKEN_RE = /^(?:#[1-9]\d{0,7}|[A-Za-z0-9][A-Za-z0-9._/@-]{0,63})$/;
@@ -85,6 +95,20 @@ export interface BoardReportHighlights {
   issues: number[];
 }
 
+export interface BoardReportProgressUpdate {
+  id: string;
+  at: string;
+  text: string;
+}
+
+export interface BoardReportPlanChangeLog {
+  id: string;
+  at: string;
+  action: BoardReportChangeAction;
+  reason: string;
+  adjusted_title?: string;
+}
+
 export interface BoardReportWeeklyItem {
   id: string;
   title: string;
@@ -92,6 +116,14 @@ export interface BoardReportWeeklyItem {
   progress: number;
   note: string;
   refs: string[];
+  locked_plan?: boolean;
+  origin_period_key?: string | null;
+  origin_item_id?: string | null;
+  original_title?: string;
+  original_target?: string;
+  original_owner?: string;
+  progress_updates?: BoardReportProgressUpdate[];
+  change_log?: BoardReportPlanChangeLog[];
 }
 
 export interface BoardReportNextWeekItem {
@@ -146,6 +178,8 @@ export interface BoardReportPeriodView {
   next_week_plan: BoardReportNextWeekItem[];
   custom_sections: BoardReportCustomSection[];
   roadmap_snapshot: BoardReportRoadmapItem[] | null;
+  next_week_plan_locked: boolean;
+  next_week_plan_lock_reason: NextWeekPlanLockReason;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -296,6 +330,209 @@ export function validatePeriodKey(raw: unknown, field = 'period_key'): string {
   return key;
 }
 
+/**
+ * Returns the exclusive UTC end timestamp (Monday 00:00:00Z of the following week) for an ISO week
+ * key (`YYYY-Www`), or `null` when `periodKey` is not a valid ISO week.
+ */
+export function isoWeekEndUtcMs(periodKey: string): number | null {
+  const m = /^([0-9]{4})-W(0[1-9]|[1-4][0-9]|5[0-3])$/.exec(periodKey);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const week = Number(m[2]);
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const jan4Dow = jan4.getUTCDay() || 7;
+  const week1MonMs = jan4.getTime() - (jan4Dow - 1) * 86_400_000;
+  const thuMs = week1MonMs + (week - 1) * 7 * 86_400_000 + 3 * 86_400_000;
+  if (new Date(thuMs).getUTCFullYear() !== year) return null;
+  return week1MonMs + week * 7 * 86_400_000;
+}
+
+/**
+ * Determines whether a period's `next_week_plan` is frozen because the period has already elapsed
+ * or a newer period has superseded it. Frozen next-week plans cannot be silently edited.
+ */
+export function computeNextWeekPlanLock(
+  periodKey: string,
+  options: { hasNewerPeriod: boolean; nowMs?: number },
+): { locked: boolean; reason: NextWeekPlanLockReason } {
+  if (options.hasNewerPeriod) {
+    return { locked: true, reason: 'superseded_by_newer_period' };
+  }
+  const endMs = isoWeekEndUtcMs(periodKey);
+  const nowMs = options.nowMs ?? Date.now();
+  if (endMs !== null && nowMs >= endMs) {
+    return { locked: true, reason: 'period_elapsed' };
+  }
+  return { locked: false, reason: null };
+}
+
+function nextWeekPlansEqual(a: BoardReportNextWeekItem[], b: BoardReportNextWeekItem[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.id !== y.id || x.title !== y.title || x.target !== y.target || x.owner !== y.owner) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseIsoTimestampField(raw: unknown, field: string, fallbackIso: string): string {
+  if (raw === undefined || raw === null || raw === '') return fallbackIso;
+  if (typeof raw !== 'string') return fail(400, 'invalid_board_report_field', field);
+  const ms = Date.parse(raw.trim());
+  if (!Number.isFinite(ms)) return fail(400, 'invalid_board_report_field', field);
+  return new Date(ms).toISOString();
+}
+
+function parseProgressUpdatesInput(raw: unknown, field: string, nowIso: string): BoardReportProgressUpdate[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_progress_updates_per_item) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_progress_updates_per_item });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'at', 'text']);
+    let id = parseItemId(item.id, 'pu', `${field}[${idx}].id`);
+    while (seen.has(id)) id = `pu_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const at = parseIsoTimestampField(item.at, `${field}[${idx}].at`, nowIso);
+    const text = parseTextField(item.text, `${field}[${idx}].text`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_progress_update_length,
+      allowNewlines: true,
+    });
+    return { id, at, text };
+  });
+}
+
+function parseChangeLogInput(raw: unknown, field: string, nowIso: string): BoardReportPlanChangeLog[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_change_log_per_item) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_change_log_per_item });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'at', 'action', 'reason', 'adjusted_title']);
+    let id = parseItemId(item.id, 'cl', `${field}[${idx}].id`);
+    while (seen.has(id)) id = `cl_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const at = parseIsoTimestampField(item.at, `${field}[${idx}].at`, nowIso);
+    if (typeof item.action !== 'string' || !CHANGE_ACTION_SET.has(item.action)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].action`);
+    }
+    const reason = parseTextField(item.reason, `${field}[${idx}].reason`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_change_reason_length,
+      allowNewlines: true,
+    });
+    const adjusted_title = parseTextField(item.adjusted_title, `${field}[${idx}].adjusted_title`, {
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    return {
+      id,
+      at,
+      action: item.action as BoardReportChangeAction,
+      reason,
+      ...(adjusted_title ? { adjusted_title } : {}),
+    };
+  });
+}
+
+/**
+ * Enforces plan commitment & audit trail invariants:
+ * - Any item marked `adjusted` or `closed` must include a matching non-empty change_log entry.
+ * - Committed items (`locked_plan: true`) carried over from an earlier period's `next_week_plan`
+ *   cannot be silently deleted, unlocked, or have their original commitment title/baseline edited;
+ *   existing progress_updates and change_log entries are strictly append-only.
+ */
+function assertWeeklyPlanGovernance(
+  existing: BoardReportWeeklyItem[] | null,
+  incoming: BoardReportWeeklyItem[],
+): void {
+  for (const item of incoming) {
+    const logs = item.change_log ?? [];
+    if (item.status === 'adjusted') {
+      const ok = logs.some(e => (e.action === 'adjust' || e.action === 'defer') && e.reason.trim().length > 0);
+      if (!ok) {
+        return fail(400, 'board_report_adjustment_reason_required', 'weekly_plan', {
+          item_id: item.id,
+          status: item.status,
+        });
+      }
+    } else if (item.status === 'closed') {
+      const ok = logs.some(e => e.action === 'close' && e.reason.trim().length > 0);
+      if (!ok) {
+        return fail(400, 'board_report_adjustment_reason_required', 'weekly_plan', {
+          item_id: item.id,
+          status: item.status,
+        });
+      }
+    }
+  }
+
+  if (!existing?.length) return;
+  const byId = new Map(incoming.map(it => [it.id, it]));
+  for (const prev of existing) {
+    if (!prev.locked_plan) continue;
+    const next = byId.get(prev.id);
+    if (!next) {
+      return fail(400, 'board_report_committed_item_delete_forbidden', 'weekly_plan', {
+        item_id: prev.id,
+        title: prev.original_title || prev.title,
+      });
+    }
+    const expectedTitle = prev.original_title || prev.title;
+    if (
+      next.locked_plan !== true
+      || next.title !== expectedTitle
+      || (next.original_title || next.title) !== expectedTitle
+      || (next.original_target || '') !== (prev.original_target || '')
+      || (next.original_owner || '') !== (prev.original_owner || '')
+      || (next.origin_period_key || null) !== (prev.origin_period_key || null)
+      || (next.origin_item_id || null) !== (prev.origin_item_id || null)
+    ) {
+      return fail(400, 'board_report_committed_item_edit_forbidden', 'weekly_plan', {
+        item_id: prev.id,
+        title: expectedTitle,
+      });
+    }
+    const prevUpdates = prev.progress_updates ?? [];
+    const nextUpdates = next.progress_updates ?? [];
+    if (nextUpdates.length < prevUpdates.length) {
+      return fail(400, 'board_report_audit_log_tampered', 'weekly_plan', { item_id: prev.id });
+    }
+    for (let i = 0; i < prevUpdates.length; i++) {
+      const pu = prevUpdates[i]!;
+      const nu = nextUpdates[i]!;
+      if (nu.id !== pu.id || nu.at !== pu.at || nu.text !== pu.text) {
+        return fail(400, 'board_report_audit_log_tampered', 'weekly_plan', { item_id: prev.id });
+      }
+    }
+    const prevLogs = prev.change_log ?? [];
+    const nextLogs = next.change_log ?? [];
+    if (nextLogs.length < prevLogs.length) {
+      return fail(400, 'board_report_audit_log_tampered', 'weekly_plan', { item_id: prev.id });
+    }
+    for (let i = 0; i < prevLogs.length; i++) {
+      const pl = prevLogs[i]!;
+      const nl = nextLogs[i]!;
+      if (
+        nl.id !== pl.id
+        || nl.at !== pl.at
+        || nl.action !== pl.action
+        || nl.reason !== pl.reason
+        || (nl.adjusted_title || '') !== (pl.adjusted_title || '')
+      ) {
+        return fail(400, 'board_report_audit_log_tampered', 'weekly_plan', { item_id: prev.id });
+      }
+    }
+  }
+}
+
 export function parseRoadmapInput(raw: unknown, field = 'roadmap'): BoardReportRoadmapItem[] {
   if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_roadmap_items) {
     return fail(400, 'invalid_board_report_roadmap', field, { limit: BOARD_REPORT_LIMITS.max_roadmap_items });
@@ -375,14 +612,29 @@ export function parseHighlightsInput(raw: unknown, field = 'highlights'): BoardR
   };
 }
 
-export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan'): BoardReportWeeklyItem[] {
+export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan', nowIso = new Date().toISOString()): BoardReportWeeklyItem[] {
   if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_weekly_plan_items) {
     return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_weekly_plan_items });
   }
   const seen = new Set<string>();
   return raw.map((entry, idx) => {
     const item = object(entry);
-    fields(item, ['id', 'title', 'status', 'progress', 'note', 'refs']);
+    fields(item, [
+      'id',
+      'title',
+      'status',
+      'progress',
+      'note',
+      'refs',
+      'locked_plan',
+      'origin_period_key',
+      'origin_item_id',
+      'original_title',
+      'original_target',
+      'original_owner',
+      'progress_updates',
+      'change_log',
+    ]);
     let id = parseItemId(item.id, 'wp', `${field}[${idx}].id`);
     while (seen.has(id)) id = `wp_${randomId().slice(0, 12)}`;
     seen.add(id);
@@ -418,7 +670,44 @@ export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan'): Board
         }
       }
     }
-    return { id, title, status, progress, note, refs };
+    const locked_plan = item.locked_plan === true;
+    const origin_period_key = item.origin_period_key === undefined || item.origin_period_key === null || item.origin_period_key === ''
+      ? null
+      : validatePeriodKey(item.origin_period_key, `${field}[${idx}].origin_period_key`);
+    const origin_item_id = item.origin_item_id === undefined || item.origin_item_id === null || item.origin_item_id === ''
+      ? null
+      : parseItemId(item.origin_item_id, 'nw', `${field}[${idx}].origin_item_id`);
+    const original_title = parseTextField(item.original_title, `${field}[${idx}].original_title`, {
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+      fallback: locked_plan ? title : '',
+    });
+    const original_target = parseTextField(item.original_target, `${field}[${idx}].original_target`, {
+      maxLength: BOARD_REPORT_LIMITS.max_note_length,
+    });
+    const original_owner = parseTextField(item.original_owner, `${field}[${idx}].original_owner`, {
+      maxLength: BOARD_REPORT_LIMITS.max_owner_length,
+    });
+    const progress_updates = parseProgressUpdatesInput(item.progress_updates, `${field}[${idx}].progress_updates`, nowIso);
+    const change_log = parseChangeLogInput(item.change_log, `${field}[${idx}].change_log`, nowIso);
+
+    return {
+      id,
+      title,
+      status,
+      progress,
+      note,
+      refs,
+      ...(locked_plan ? {
+        locked_plan: true,
+        origin_period_key,
+        origin_item_id,
+        original_title: original_title || title,
+        original_target,
+        original_owner,
+      } : {}),
+      ...(progress_updates.length ? { progress_updates } : {}),
+      ...(change_log.length ? { change_log } : {}),
+    };
   });
 }
 
@@ -616,6 +905,53 @@ function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
     const refs = Array.isArray(o.refs)
       ? o.refs.filter((r): r is string => typeof r === 'string' && REF_TOKEN_RE.test(r.trim())).map(r => r.trim()).slice(0, BOARD_REPORT_LIMITS.max_refs_per_item)
       : [];
+    const locked_plan = o.locked_plan === true;
+    const origin_period_key = typeof o.origin_period_key === 'string' && BOARD_REPORT_PERIOD_KEY_RE.test(o.origin_period_key.trim())
+      ? o.origin_period_key.trim()
+      : null;
+    const origin_item_id = typeof o.origin_item_id === 'string' && ITEM_ID_RE.test(o.origin_item_id.trim())
+      ? o.origin_item_id.trim()
+      : null;
+    const original_title = safeStr(o.original_title, BOARD_REPORT_LIMITS.max_title_length) || (locked_plan ? title : '');
+    const original_target = safeStr(o.original_target, BOARD_REPORT_LIMITS.max_note_length);
+    const original_owner = safeStr(o.original_owner, BOARD_REPORT_LIMITS.max_owner_length);
+    const progress_updates: BoardReportProgressUpdate[] = Array.isArray(o.progress_updates)
+      ? o.progress_updates
+          .filter((u): u is Record<string, unknown> => Boolean(u && typeof u === 'object' && !Array.isArray(u)))
+          .map((u, idx) => {
+            const text = safeStr(u.text, BOARD_REPORT_LIMITS.max_progress_update_length);
+            const ms = typeof u.at === 'string' ? Date.parse(u.at) : NaN;
+            return {
+              id: safeStr(u.id, 64) || `pu_${idx + 1}`,
+              at: Number.isFinite(ms) ? new Date(ms).toISOString() : '',
+              text,
+            };
+          })
+          .filter(u => u.text.length > 0 && u.at.length > 0)
+          .slice(0, BOARD_REPORT_LIMITS.max_progress_updates_per_item)
+      : [];
+    const change_log: BoardReportPlanChangeLog[] = Array.isArray(o.change_log)
+      ? o.change_log
+          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c)))
+          .map((c, idx) => {
+            const action = typeof c.action === 'string' && CHANGE_ACTION_SET.has(c.action)
+              ? (c.action as BoardReportChangeAction)
+              : null;
+            const reason = safeStr(c.reason, BOARD_REPORT_LIMITS.max_change_reason_length);
+            const adjusted_title = safeStr(c.adjusted_title, BOARD_REPORT_LIMITS.max_title_length);
+            const ms = typeof c.at === 'string' ? Date.parse(c.at) : NaN;
+            if (!action || !reason || !Number.isFinite(ms)) return null;
+            return {
+              id: safeStr(c.id, 64) || `cl_${idx + 1}`,
+              at: new Date(ms).toISOString(),
+              action,
+              reason,
+              ...(adjusted_title ? { adjusted_title } : {}),
+            };
+          })
+          .filter((c): c is BoardReportPlanChangeLog => c !== null)
+          .slice(0, BOARD_REPORT_LIMITS.max_change_log_per_item)
+      : [];
     out.push({
       id: safeStr(o.id, 64) || `wp_${out.length + 1}`,
       title,
@@ -623,6 +959,16 @@ function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
       progress: safeProgress(o.progress),
       note: safeStr(o.note, BOARD_REPORT_LIMITS.max_note_length),
       refs,
+      ...(locked_plan ? {
+        locked_plan: true,
+        origin_period_key,
+        origin_item_id,
+        original_title,
+        original_target,
+        original_owner,
+      } : {}),
+      ...(progress_updates.length ? { progress_updates } : {}),
+      ...(change_log.length ? { change_log } : {}),
     });
   }
   return out;
@@ -733,16 +1079,24 @@ function projectSettingsRow(repositoryId: string, row: Row | undefined): BoardRe
   };
 }
 
-function projectReportRow(row: Row): BoardReportPeriodView {
+function projectReportRow(
+  row: Row,
+  lockOpts: { hasNewerPeriod?: boolean; nowMs?: number } = {},
+): BoardReportPeriodView {
+  const period_key = String(row.period_key);
   const healthRaw = String(row.health_status || 'on_track');
   const health_status: BoardReportHealthStatus = HEALTH_SET.has(healthRaw) ? (healthRaw as BoardReportHealthStatus) : 'on_track';
   const snapshotRaw = row.roadmap_snapshot_json;
   const roadmap_snapshot = typeof snapshotRaw === 'string' && snapshotRaw.trim()
     ? normalizeRoadmapSafe(snapshotRaw)
     : null;
+  const lock = computeNextWeekPlanLock(period_key, {
+    hasNewerPeriod: Boolean(lockOpts.hasNewerPeriod),
+    nowMs: lockOpts.nowMs,
+  });
   return {
     repository_id: String(row.repository_id),
-    period_key: String(row.period_key),
+    period_key,
     period_label: typeof row.period_label === 'string' ? row.period_label : '',
     health_status,
     executive_summary: typeof row.executive_summary === 'string' ? row.executive_summary : '',
@@ -751,6 +1105,8 @@ function projectReportRow(row: Row): BoardReportPeriodView {
     next_week_plan: normalizeNextWeekPlanSafe(row.next_week_plan_json),
     custom_sections: normalizeCustomSectionsSafe(row.custom_sections_json),
     roadmap_snapshot,
+    next_week_plan_locked: lock.locked,
+    next_week_plan_lock_reason: lock.reason,
     revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
@@ -793,18 +1149,29 @@ export async function readBoardReportPeriod(
   store: Store,
   repositoryId: string,
   periodKey: string,
+  options: { hasNewerPeriod?: boolean; nowMs?: number } = {},
 ): Promise<BoardReportPeriodView | null> {
   const cleanKey = validatePeriodKey(periodKey);
   const [row] = await store.pg.sql`
     SELECT * FROM public_board_reports
      WHERE repository_id=${repositoryId} AND period_key=${cleanKey}`;
-  return row ? projectReportRow(oldRow(row) as Row) : null;
+  if (!row) return null;
+  let hasNewer = options.hasNewerPeriod;
+  if (hasNewer === undefined) {
+    const [newer] = await store.pg.sql`
+      SELECT 1 AS hit FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key > ${cleanKey}
+       LIMIT 1`;
+    hasNewer = Boolean(newer);
+  }
+  return projectReportRow(oldRow(row) as Row, { hasNewerPeriod: hasNewer, nowMs: options.nowMs });
 }
 
 export async function readBoardReportBundle(
   store: Store,
   repositoryId: string,
   requestedPeriodKey?: string | null,
+  options: { nowMs?: number } = {},
 ): Promise<{
   settings: BoardReportSettingsView;
   periods: BoardReportPeriodSummary[];
@@ -829,7 +1196,11 @@ export async function readBoardReportBundle(
         report: null,
       };
     }
-    const found = await readBoardReportPeriod(store, repositoryId, cleanRequested);
+    const hasNewer = periods.some(p => p.period_key > cleanRequested);
+    const found = await readBoardReportPeriod(store, repositoryId, cleanRequested, {
+      hasNewerPeriod: hasNewer,
+      nowMs: options.nowMs,
+    });
     return {
       settings,
       periods,
@@ -839,7 +1210,9 @@ export async function readBoardReportBundle(
     };
   }
   const latestKey = periods[0]?.period_key ?? null;
-  const report = latestKey ? await readBoardReportPeriod(store, repositoryId, latestKey) : null;
+  const report = latestKey
+    ? await readBoardReportPeriod(store, repositoryId, latestKey, { hasNewerPeriod: false, nowMs: options.nowMs })
+    : null;
   return {
     settings,
     periods,
@@ -912,7 +1285,7 @@ export async function saveBoardReportPeriod(
   rawPeriodKey: string,
   rawInput: unknown,
   actorId: string,
-  options: { partial?: boolean } = {},
+  options: { partial?: boolean; nowMs?: number } = {},
 ): Promise<{ report: BoardReportPeriodView; created: boolean }> {
   const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
   const input = object(rawInput);
@@ -935,6 +1308,9 @@ export async function saveBoardReportPeriod(
     expectedRevision = input.expected_revision;
   }
 
+  const nowMs = options.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
   const saved = await store.pg.transaction(async sql => {
     const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
     if (!repo) return fail(404, 'repository_not_found');
@@ -943,7 +1319,12 @@ export async function saveBoardReportPeriod(
       SELECT * FROM public_board_reports
        WHERE repository_id=${repositoryId} AND period_key=${periodKey}
        FOR UPDATE`) as Row[];
-    const current = existingRow ? projectReportRow(existingRow) : null;
+    const [newerRow] = await sql`
+      SELECT 1 AS hit FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key > ${periodKey}
+       LIMIT 1`;
+    const hasNewerPeriod = Boolean(newerRow);
+    const current = existingRow ? projectReportRow(existingRow, { hasNewerPeriod, nowMs }) : null;
 
     if (current) {
       if (expectedRevision !== undefined && current.revision !== expectedRevision) {
@@ -986,11 +1367,30 @@ export async function saveBoardReportPeriod(
       ? parseHighlightsInput(input.highlights, 'highlights')
       : (keepExisting ? current!.highlights : { prs: [], issues: [] });
     const weekly_plan = input.weekly_plan !== undefined
-      ? parseWeeklyPlanInput(input.weekly_plan, 'weekly_plan')
+      ? parseWeeklyPlanInput(input.weekly_plan, 'weekly_plan', nowIso)
       : (keepExisting ? current!.weekly_plan : []);
-    const next_week_plan = input.next_week_plan !== undefined
-      ? parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan')
-      : (keepExisting ? current!.next_week_plan : []);
+
+    // Enforce plan commitment & adjustment audit trail governance
+    assertWeeklyPlanGovernance(current ? current.weekly_plan : null, weekly_plan);
+
+    // Enforce next_week_plan freeze once a saved period has elapsed or been superseded by a newer period
+    let next_week_plan: BoardReportNextWeekItem[];
+    if (current && current.next_week_plan_locked) {
+      if (input.next_week_plan !== undefined) {
+        const parsedNext = parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan');
+        if (!nextWeekPlansEqual(parsedNext, current.next_week_plan)) {
+          return fail(400, 'board_report_next_week_plan_locked', 'next_week_plan', {
+            reason: current.next_week_plan_lock_reason,
+          });
+        }
+      }
+      next_week_plan = current.next_week_plan;
+    } else {
+      next_week_plan = input.next_week_plan !== undefined
+        ? parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan')
+        : (keepExisting ? current!.next_week_plan : []);
+    }
+
     const custom_sections = input.custom_sections !== undefined
       ? parseCustomSectionsInput(input.custom_sections, 'custom_sections')
       : (keepExisting ? current!.custom_sections : []);
@@ -1012,7 +1412,7 @@ export async function saveBoardReportPeriod(
       roadmap_snapshot,
     });
 
-    const now = new Date();
+    const now = new Date(nowMs);
     const nextRevision = current ? current.revision + 1 : 1;
     const snapshotJson = roadmap_snapshot ? JSON.stringify(roadmap_snapshot) : null;
     const [written] = await sql`
@@ -1038,7 +1438,7 @@ export async function saveBoardReportPeriod(
         updated_by = excluded.updated_by
       RETURNING *`;
     store.audit(actorId, 'repository.board.report_period_saved', `${repositoryId}/${periodKey}`, repositoryId);
-    return { report: projectReportRow(oldRow(written!) as Row), created: !current };
+    return { report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod, nowMs }), created: !current };
   });
 
   invalidateBoardReportCache(store, repositoryId);
@@ -1077,8 +1477,17 @@ export async function rolloverBoardReportPeriod(
       SELECT * FROM public_board_reports
        WHERE repository_id=${repositoryId} AND period_key=${targetPeriodKey}
        FOR UPDATE`) as Row[];
-    if (existingTarget && !overwrite) {
-      return fail(409, 'board_report_period_exists', 'period_key');
+    if (existingTarget) {
+      if (!overwrite) {
+        return fail(409, 'board_report_period_exists', 'period_key');
+      }
+      const existingProjected = projectReportRow(existingTarget);
+      const hasRecordedTrail = existingProjected.weekly_plan.some(
+        it => (it.progress_updates?.length ?? 0) > 0 || (it.change_log?.length ?? 0) > 0,
+      );
+      if (hasRecordedTrail) {
+        return fail(409, 'board_report_committed_item_delete_forbidden', 'period_key');
+      }
     }
     if (!existingTarget) {
       const [counted] = await sql`SELECT count(*)::int AS count FROM public_board_reports WHERE repository_id=${repositoryId}`;
@@ -1128,6 +1537,14 @@ export async function rolloverBoardReportPeriod(
             progress: 0,
             note: noteParts.join(' · ').slice(0, BOARD_REPORT_LIMITS.max_note_length),
             refs: [],
+            locked_plan: true,
+            origin_period_key: source.period_key,
+            origin_item_id: item.id,
+            original_title: item.title,
+            original_target: item.target,
+            original_owner: item.owner,
+            progress_updates: [],
+            change_log: [],
           };
         })
       : [];
@@ -1181,8 +1598,12 @@ export async function rolloverBoardReportPeriod(
         updated_by = excluded.updated_by
       RETURNING *`;
     store.audit(actorId, 'repository.board.report_period_rolled_over', `${repositoryId}/${targetPeriodKey}`, repositoryId);
+    const [newerRow] = await sql`
+      SELECT 1 AS hit FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key > ${targetPeriodKey}
+       LIMIT 1`;
     return {
-      report: projectReportRow(oldRow(written!) as Row),
+      report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod: Boolean(newerRow) }),
       source_period_key: source?.period_key ?? null,
       carried_items: weekly_plan.length,
       carried_sections: custom_sections.length,
@@ -1326,6 +1747,8 @@ export async function buildPublicBoardReportPayload(
         next_week_plan: bundle.report.next_week_plan,
         custom_sections: bundle.report.custom_sections.filter(sec => sec.enabled !== false),
         roadmap_snapshot: bundle.report.roadmap_snapshot,
+        next_week_plan_locked: bundle.report.next_week_plan_locked,
+        next_week_plan_lock_reason: bundle.report.next_week_plan_lock_reason,
         revision: bundle.report.revision,
         created_at: bundle.report.created_at,
         updated_at: bundle.report.updated_at,

@@ -76,7 +76,14 @@
     in_progress: { label: '进行中', tone: 'info' },
     at_risk: { label: '有风险', tone: 'warn' },
     blocked: { label: '已阻塞', tone: 'bad' },
+    adjusted: { label: '已调整', tone: 'warn' },
+    closed: { label: '已关闭', tone: 'neutral' },
     not_started: { label: '未开始', tone: 'neutral' },
+  };
+  const CHANGE_ACTION_META = {
+    adjust: { label: '调整计划', tone: 'warn' },
+    defer: { label: '顺延处理', tone: 'warn' },
+    close: { label: '关闭记录', tone: 'neutral' },
   };
 
   const pill = (text, tone = 'neutral', withDot = false) => {
@@ -137,10 +144,31 @@
   }
 
   function splitMarkdownTableRow(line) {
-    let trimmed = line.trim();
-    if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
-    if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
-    return trimmed.split('|').map((cell) => cell.trim());
+    let t = String(line ?? '').trim();
+    if (t.startsWith('|')) t = t.slice(1);
+    if (t.endsWith('|')) {
+      let bs = 0;
+      for (let i = t.length - 2; i >= 0 && t[i] === '\\'; i--) bs++;
+      if (bs % 2 === 0) t = t.slice(0, -1);
+    }
+    const cells = [];
+    let cur = '';
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (ch === '\\' && i + 1 < t.length && (t[i + 1] === '|' || t[i + 1] === '\\')) {
+        cur += t[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === '|') {
+        cells.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
   }
 
   function isMarkdownTableSeparator(line) {
@@ -962,30 +990,61 @@
     const inProgCount = weekly.filter((i) => i.status === 'in_progress').length;
     const riskCount = weekly.filter((i) => i.status === 'at_risk').length;
     const blockedCount = weekly.filter((i) => i.status === 'blocked').length;
+    const adjustedCount = weekly.filter((i) => i.status === 'adjusted').length;
+    const closedCount = weekly.filter((i) => i.status === 'closed').length;
     const weeklyPills = [];
     if (weekly.length) weeklyPills.push(pill(`已完成 ${doneCount}/${weekly.length}`, 'good'));
     if (inProgCount > 0) weeklyPills.push(pill(`进行中 ${inProgCount}`, 'info'));
     if (riskCount > 0) weeklyPills.push(pill(`有风险 ${riskCount}`, 'warn'));
     if (blockedCount > 0) weeklyPills.push(pill(`已阻塞 ${blockedCount}`, 'bad'));
+    if (adjustedCount > 0) weeklyPills.push(pill(`已调整 ${adjustedCount}`, 'warn'));
+    if (closedCount > 0) weeklyPills.push(pill(`已关闭 ${closedCount}`, 'neutral'));
 
     const weeklyRows = weekly.length
       ? `<ul class="mgmt-weekly-list">${weekly.map((item) => {
           const meta = WEEKLY_STATUS_META[item.status] || WEEKLY_STATUS_META.in_progress;
           const prog = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
           const refsHtml = (item.refs || []).map((r) => renderRefChip(r, repoUrl)).join('');
-          return `<li class="mgmt-weekly-item">
+          const originHtml = item.origin_period_key
+            ? `<span class="mgmt-origin-tag">承接自 ${esc(item.origin_period_key)}</span>`
+            : '';
+          const updates = Array.isArray(item.progress_updates) ? item.progress_updates : [];
+          const updatesHtml = updates.length
+            ? `<ul class="mgmt-progress-log">${updates.map((u) => {
+                const ts = shortStamp(u.at);
+                return `<li>${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}<span class="mgmt-log-text">${linkifyRepoRefs(esc(u.text || ''), repoUrl)}</span></li>`;
+              }).join('')}</ul>`
+            : '';
+          const changes = Array.isArray(item.change_log) ? item.change_log : [];
+          const changesHtml = changes.length
+            ? `<ul class="mgmt-change-log">${changes.map((c) => {
+                const cm = CHANGE_ACTION_META[c.action] || CHANGE_ACTION_META.adjust;
+                const ts = shortStamp(c.at);
+                const adjTitle = c.adjusted_title ? `<span class="mgmt-change-adj">调整后：${esc(c.adjusted_title)}</span>` : '';
+                return `<li><div class="mgmt-change-head">${pill(cm.label, cm.tone)}${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}${adjTitle}</div><div class="mgmt-change-reason">${linkifyRepoRefs(esc(c.reason || ''), repoUrl)}</div></li>`;
+              }).join('')}</ul>`
+            : '';
+          const itemCls = item.status === 'closed' ? 'mgmt-weekly-item is-closed' : 'mgmt-weekly-item';
+          return `<li class="${itemCls}">
             <div class="mgmt-weekly-top">
               <div class="mgmt-weekly-title-wrap">
                 ${pill(meta.label, meta.tone)}
                 <strong class="mgmt-weekly-title">${esc(item.title)}</strong>
+                ${originHtml}
                 ${refsHtml ? `<span class="mgmt-refs">${refsHtml}</span>` : ''}
               </div>
               <span class="mgmt-weekly-pct num">${prog}%</span>
             </div>
             ${item.note ? `<p class="mgmt-weekly-note">${linkifyRepoRefs(esc(item.note), repoUrl)}</p>` : ''}
+            ${updatesHtml}
+            ${changesHtml}
           </li>`;
         }).join('')}</ul>`
       : '<div class="empty">本期尚未填写本周计划条目</div>';
+
+    const nextPills = [];
+    if (nextWeek.length) nextPills.push(pill(`${nextWeek.length} 项重点`, 'neutral'));
+    if (report?.next_week_plan_locked) nextPills.push(pill('计划已定稿', 'neutral'));
 
     const nextRows = nextWeek.length
       ? `<ol class="mgmt-next-list">${nextWeek.map((item, idx) => {
@@ -1017,7 +1076,7 @@
         <article class="card mgmt-plan-card">
           <div class="mgmt-card-head">
             <h3>下周计划</h3>
-            <div class="mgmt-head-pills">${nextWeek.length ? pill(`${nextWeek.length} 项重点`, 'neutral') : ''}</div>
+            <div class="mgmt-head-pills">${nextPills.join('')}</div>
           </div>
           ${nextRows}
         </article>
@@ -1171,7 +1230,12 @@
 
   window.GSBManagementView = {
     render,
+    renderPulseCards,
     renderSafeMarkdown,
     renderInlineMarkdown,
+    HEALTH_META,
+    ROADMAP_STATUS_META,
+    WEEKLY_STATUS_META,
+    CHANGE_ACTION_META,
   };
 })();

@@ -655,7 +655,7 @@ export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string):
   };
 
   const onMouseMove = (ev) => {
-    if (!active) return;
+    if (!active || window.__LP_MGMT_INLINE_EDITING__) return;
     const region = findSemanticRegion(ev.target);
     hoverEl = region;
     ensureOverlays();
@@ -669,7 +669,7 @@ export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string):
   };
 
   const onClick = (ev) => {
-    if (!active) return;
+    if (!active || window.__LP_MGMT_INLINE_EDITING__) return;
     ev.preventDefault();
     ev.stopPropagation();
     ev.stopImmediatePropagation();
@@ -776,15 +776,25 @@ export function injectBoardPickerIntoHtml(html: string, consoleOrigin: string, n
 
 /**
  * Injects embedded-chrome CSS (hides duplicate built-in `.topbar` because the visual editor hosts
- * the unified live-board tab bar above the preview frame) plus the read-only picker script.
+ * the unified live-board tab bar above the preview frame), authenticated-only in-place `#management`
+ * canvas editor assets (`./__editor__/management-inline-editor.{css,js}`), plus the read-only picker script.
  */
 export function injectBuiltinEditorEmbedIntoHtml(html: string, consoleOrigin: string, nonce: string): string {
-  const embedStyle = '<style data-launchpad-editor-embed="1">header.topbar{display:none!important;}</style>';
+  const embedHead = '<style data-launchpad-editor-embed="1">header.topbar{display:none!important;}</style>'
+    + '<link rel="stylesheet" href="./__editor__/management-inline-editor.css" data-launchpad-mgmt-inline-css="1">';
   const headIdx = html.indexOf('</head>');
-  const withStyle = headIdx >= 0
-    ? `${html.slice(0, headIdx)}${embedStyle}${html.slice(headIdx)}`
-    : `${embedStyle}\n${html}`;
-  return injectBoardPickerIntoHtml(withStyle, consoleOrigin, nonce);
+  const withHead = headIdx >= 0
+    ? `${html.slice(0, headIdx)}${embedHead}${html.slice(headIdx)}`
+    : `${embedHead}\n${html}`;
+  const inlineCfg = escapeInlineJson({ consoleOrigin, nonce });
+  const inlineScripts = `<script data-launchpad-mgmt-inline-cfg="1">window.__LP_MGMT_INLINE_CFG__=${inlineCfg};</script>`
+    + '<script src="./__editor__/management-inline-editor.js" data-launchpad-mgmt-inline-js="1"></script>';
+  const withPicker = injectBoardPickerIntoHtml(withHead, consoleOrigin, nonce);
+  const bodyIdx = withPicker.lastIndexOf('</body>');
+  if (bodyIdx >= 0) {
+    return `${withPicker.slice(0, bodyIdx)}${inlineScripts}${withPicker.slice(bodyIdx)}`;
+  }
+  return `${withPicker}\n${inlineScripts}`;
 }
 
 export interface ServeEditorPreviewOptions {
@@ -924,7 +934,14 @@ export async function serveEditorPreviewAsset(
       res.end(req.method === 'HEAD' ? undefined : outBuf);
       return true;
     }
-    if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) {
+    if (asset === '__editor__/management-inline-editor.js' || asset === '__editor__/management-inline-editor.css') {
+      const editorFile = asset.slice('__editor__/'.length);
+      const candidate = resolve('public-board/single-repo/editor', editorFile);
+      if (await opts.regularFileExists(candidate)) {
+        resolvedFile = candidate;
+        isBuiltinStaticAsset = true;
+      }
+    } else if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) {
       const candidate = resolve('public-board/single-repo/static', asset);
       if (await opts.regularFileExists(candidate)) {
         resolvedFile = candidate;

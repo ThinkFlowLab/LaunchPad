@@ -179,6 +179,12 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
 
+    // Project settings shows the slim management report summary card + direct canvas editor CTA (no old sprawling form wall).
+    const reportEntryCard = page.getByTestId('project-board-report-card');
+    await expect(reportEntryCard).toBeVisible({ timeout: 15000 });
+    await expect(reportEntryCard.getByTestId('project-board-open-management-editor')).toBeVisible();
+    await expect(page.getByTestId('board-report-save-period')).toHaveCount(0);
+
     // Open visual board editor from project board settings CTA.
     const openEditorBtn = page.getByTestId('project-board-open-editor');
     await expect(openEditorBtn).toBeVisible({ timeout: 15000 });
@@ -203,24 +209,74 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
     await expect(previewFrame.locator('#tab-overview.active')).toBeVisible({ timeout: 20000 });
     await expect(previewFrame.locator('header.topbar')).toBeHidden();
-    // Instant tab switch between built-in tabs via postMessage, including built-in Management tab + structured report editor!
+
+    // Instant tab switch to built-in Management tab -> full-width direct in-place canvas editor (no right sidebar form!).
     await page.getByTestId('board-tab-builtin-management').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=management/, { timeout: 15000 });
-    await expect(previewFrame.locator('#tab-management.active')).toBeVisible({ timeout: 15000 });
-    const reportPanel = page.getByTestId('board-editor-report-panel');
-    await expect(reportPanel).toBeVisible({ timeout: 15000 });
-    await reportPanel.getByTestId('board-report-period-key').fill('2026-W52');
-    await reportPanel.getByTestId('board-report-period-label').fill('12/21 – 12/27');
-    await reportPanel.getByTestId('board-report-exec-summary').fill('本周完成可视化汇报直出闭环。');
-    await reportPanel.getByTestId('board-report-add-section').click();
-    await reportPanel.getByTestId('board-report-section-title-0').fill('生态建设');
-    await reportPanel.locator('input[name="cs_0_it_title_0"]').fill('开源文档');
-    await reportPanel.locator('input[name="cs_0_it_detail_0"]').fill('同步最新架构文档');
-    await reportPanel.getByTestId('board-report-save-period').click();
-    await expect(reportPanel).toContainText('已保存 2026-W52 周期汇报', { timeout: 15000 });
-    await expect(previewFrame.locator('#tab-management')).toContainText('本周完成可视化汇报直出闭环。', { timeout: 15000 });
+    await expect(page.getByTestId('board-editor-report-panel')).toHaveCount(0);
+    await expect(page.getByTestId('board-editor-split')).toHaveClass(/is-mgmt-canvas/);
+    await expect(previewFrame.getByTestId('mgmt-inline-editor-canvas')).toBeVisible({ timeout: 15000 });
+
+    // Edit an elapsed period (2026-W52) directly on the board canvas: summary, next-week commitment, and full-width custom module.
+    await previewFrame.getByTestId('ie-period-key').fill('2026-W52');
+    await previewFrame.getByTestId('ie-period-label').fill('12/21 – 12/27');
+    await previewFrame.getByTestId('ie-exec-summary').fill('本周完成看板页面直接编辑与承诺留痕闭环。');
+    await previewFrame.getByTestId('ie-add-next-week').click();
+    await previewFrame.getByTestId('ie-nw-title-0').fill('完成全链路性能回归');
+    await previewFrame.getByTestId('ie-nw-target-0').fill('吞吐不降级');
+    await previewFrame.getByTestId('ie-nw-owner-0').fill('核心研发组');
+    await previewFrame.getByTestId('ie-add-tpl-items').click();
+    await previewFrame.getByTestId('ie-sec-title-0').fill('生态建设');
+    await previewFrame.getByTestId('ie-sec-0-it-title-0').fill('开源文档');
+    await previewFrame.getByTestId('ie-sec-0-it-detail-0').fill('同步最新架构文档');
+
+    // Unified save & publish from the slim top toolbar.
+    await expect(page.getByTestId('board-mgmt-dirty-pill')).toBeVisible();
+    await page.getByTestId('board-mgmt-save-btn').click();
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2026-W52 项目管理汇报', { timeout: 15000 });
+
+    // Elapsed period's next-week plan is now locked read-only (cannot silently edit or add items).
+    await expect(previewFrame.getByTestId('ie-next-week-locked-badge')).toBeVisible({ timeout: 15000 });
+    await expect(previewFrame.getByTestId('ie-add-next-week')).toHaveCount(0);
+
+    // Rollover 2026-W52 -> 2026-W53: carried item is locked with origin tag, no delete button, supports progress & audited adjust!
+    await page.getByTestId('board-mgmt-rollover-btn').click();
+    const rollDlg = page.getByTestId('board-mgmt-rollover-dialog');
+    await expect(rollDlg).toBeVisible();
+    await rollDlg.getByTestId('board-mgmt-rollover-target').fill('2026-W53');
+    await rollDlg.getByTestId('board-mgmt-rollover-label').fill('12/28 – 1/3');
+    await rollDlg.getByTestId('board-mgmt-rollover-confirm').click();
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已从 2026-W52 结转至 2026-W53', { timeout: 15000 });
+
+    const carriedRow = previewFrame.getByTestId('ie-weekly-item-0');
+    await expect(carriedRow).toHaveAttribute('data-locked-plan', 'true', { timeout: 15000 });
+    await expect(previewFrame.getByTestId('ie-wp-locked-title-0')).toContainText('完成全链路性能回归');
+    await expect(previewFrame.getByTestId('ie-weekly-del-0')).toHaveCount(0);
+
+    // Append progress update + record explicit adjustment with reason, then save.
+    await previewFrame.getByTestId('ie-weekly-add-progress-0').click();
+    await previewFrame.getByTestId('ie-gov-text-0').fill('已完成 80% 集群压测验证');
+    await previewFrame.getByTestId('ie-gov-submit-progress-0').click();
+    await previewFrame.getByTestId('ie-weekly-adjust-0').click();
+    await previewFrame.getByTestId('ie-gov-adj-title-0').fill('1/2 完成全链路性能回归');
+    await previewFrame.getByTestId('ie-gov-text-0').fill('配合外部压测机维护窗口顺延两天');
+    await previewFrame.getByTestId('ie-gov-submit-adjust-0').click();
+    await page.getByTestId('board-mgmt-save-btn').click();
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2026-W53 项目管理汇报', { timeout: 15000 });
+
+    // Switch to read-only preview mode -> pure public board rendering with transparent audit log & zero admin labels!
+    await page.getByTestId('board-mgmt-mode-preview').click();
+    await expect(previewFrame.locator('#tab-management')).toContainText('承接自 2026-W52', { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-management')).toContainText('已完成 80% 集群压测验证');
+    await expect(previewFrame.locator('#tab-management')).toContainText('配合外部压测机维护窗口顺延两天');
     await expect(previewFrame.locator('#tab-management')).toContainText('生态建设');
     await expect(previewFrame.locator('#tab-management')).not.toContainText('自定义');
+
+    // On-demand AI assistant slide-over drawer opens and closes cleanly.
+    await page.getByTestId('board-mgmt-ai-toggle').click();
+    await expect(page.getByTestId('board-mgmt-drawer-close')).toBeVisible();
+    await page.getByTestId('board-mgmt-drawer-close').click();
+    await expect(page.getByTestId('board-mgmt-drawer-close')).toHaveCount(0);
 
     await page.getByTestId('board-tab-builtin-ci').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=ci/, { timeout: 15000 });
