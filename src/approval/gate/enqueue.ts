@@ -105,9 +105,11 @@ export async function approvalGateMergeDecision(options: GateMergeDecisionOption
   }
   if (!enforced) return { allowed: true };
   if (!/^[0-9a-f]{40}$/.test(headSha)) return refuse('not_evaluated', 'the pull request has no head to match an evaluation to.', null);
+  // Only an evaluation this pull request wrote itself is adopted. Evaluations are kept one per head, and two pull
+  // requests can point at the same head; the other pull request's evaluation counts as none.
   let evaluation: EvaluationHead | undefined;
   try {
-    evaluation = (await store.pg.sql`SELECT mode, outcome, would_auto_enqueue, policy_revision, missing_approvals FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND head_sha = ${headSha}`)[0] as EvaluationHead | undefined;
+    evaluation = (await store.pg.sql`SELECT mode, outcome, would_auto_enqueue, policy_revision, missing_approvals FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${headSha}`)[0] as EvaluationHead | undefined;
   } catch {
     return refuse('evaluation_unreadable', "the head's evaluation could not be read.", null);
   }
@@ -192,10 +194,10 @@ async function staleEvaluation(
     : null;
 }
 
-/** Whether an evaluation of the head was recorded. One that cannot be read counts as none. */
-export async function approvalGateHeadEvaluated(store: Pick<Store, 'pg'>, repositoryId: string, headSha: string): Promise<boolean> {
+/** Whether the pull request's own evaluation of the head was recorded. One that cannot be read counts as none. */
+export async function approvalGateHeadEvaluated(store: Pick<Store, 'pg'>, repositoryId: string, prNumber: number, headSha: string): Promise<boolean> {
   try {
-    return (await store.pg.sql`SELECT 1 FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND head_sha = ${headSha} LIMIT 1`).length > 0;
+    return (await store.pg.sql`SELECT 1 FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${headSha} LIMIT 1`).length > 0;
   } catch {
     return false;
   }

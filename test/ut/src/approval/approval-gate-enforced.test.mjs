@@ -89,7 +89,8 @@ function fakeStore(options = {}) {
     }
     // What the gate wrote is what the merge decision and the queue evaluation read back.
     if (text.includes('FROM approval_gate_evaluations')) {
-      const head = String(values[1]);
+      // The merge decision and the queue evaluation name the pull request's number in front of the head.
+      const head = String(/pr_number\s*=\s*\?/.test(text) ? values[2] : values[1]);
       return options.evaluations?.[head] ?? writes.filter(values => values[1] === head).slice(-1).map(evaluationRow);
     }
     if (text.includes('FROM policies')) return [{ enabled: true, auto_merge_policy: options.autoMergePolicy ?? 'allow_all' }];

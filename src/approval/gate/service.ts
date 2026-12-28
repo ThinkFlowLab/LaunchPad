@@ -219,7 +219,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   // The suite may outlive the pull request's stay in the queue; a check on a commit nobody waits for is noise.
   if (queueSha && !await pullRequestInMergeQueue(github, prNumber)) return { ok: true, skipped: 'not_in_queue' };
   // The queue's check stands in for the head's: an enforced policy fails a head that was never evaluated.
-  if (queueSha && !await approvalGateHeadEvaluated(store, repositoryId, headSha)) return fail(context, 'not_evaluated', headSha, prNumber);
+  if (queueSha && !await approvalGateHeadEvaluated(store, repositoryId, prNumber, headSha)) return fail(context, 'not_evaluated', headSha, prNumber);
 
   let files: Awaited<ReturnType<typeof fetchGateChangedFiles>>;
   let reviews: Awaited<ReturnType<typeof fetchGateReviews>>;

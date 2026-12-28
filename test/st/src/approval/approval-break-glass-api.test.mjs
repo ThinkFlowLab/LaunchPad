@@ -4,7 +4,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { saveApprovalPolicy } from '../../../../dist/approval/index.js';
 import { approvalBreakGlassApi } from '../../../../dist/approval/break-glass/api.js';
 import { evaluateApprovalGate } from '../../../../dist/approval/gate/service.js';
-import { approvalGateMergeDecision } from '../../../../dist/approval/gate/enqueue.js';
+import { approvalGateHeadEvaluated, approvalGateMergeDecision } from '../../../../dist/approval/gate/enqueue.js';
 import { runApprovalStickinessSweep } from '../../../../dist/approval/gate/sweep.js';
 import { stickySweepCandidates } from '../../../../dist/approval/gate/sticky-storage.js';
 
@@ -328,4 +328,27 @@ test('sweep candidates: two pull requests with one head are told apart (Security
   // The first pull request's decision for the same commit does not count for the second one.
   assert.ok(candidates.some(candidate => candidate.pr_number === 8 && candidate.head_sha === HEAD));
   assert.equal(candidates.some(candidate => candidate.pr_number === 7), false);
+});
+
+test('merge decision: a pull request does not adopt another pull request\'s evaluation under a window for the same head (review finding F1)', async (t) => {
+  const { h, clock, evaluate, api } = await project(t);
+  await saveApprovalPolicy(h.store, '201', policy(), 'admin');
+  const under = fakeGithub(7);
+  const bare = fakeGithub(8);
+  // Both pull requests point at the same commit, and neither has the approval the policy asks for.
+  assert.equal((await evaluate({ store: h.store, repositoryId: '201', prNumber: 8, trigger: 'pr_opened', eventHeadSha: HEAD, github: bare })).record.outcome, 'pending');
+  // A window is opened for the first pull request alone; its head is then found satisfied because of the window.
+  const opened = await api(h.store, under, 'POST', '/api/repositories/201/break-glass', { pr_number: 7, reason: 'payment outage', duration_minutes: 30 });
+  assert.equal(opened.evaluation.outcome, 'satisfied');
+  const decision = prNumber => approvalGateMergeDecision({ store: h.store, repositoryId: '201', prNumber, headSha: HEAD, initiator: 'console', via: 'merge', now: clock });
+  // The first pull request's own decision is allowed under its window.
+  assert.deepEqual(await decision(7), { allowed: true });
+  // The second pull request has no window and no approval. The evaluation stored for the same commit is the first
+  // pull request's, so it is not adopted: the decision waits for the second pull request's own evaluation.
+  const other = await decision(8);
+  assert.equal(other.allowed, false);
+  assert.equal(other.reason, 'not_evaluated');
+  // The check the merge queue's path makes of a head is told apart in the same way.
+  assert.equal(await approvalGateHeadEvaluated(h.store, '201', 7, HEAD), true);
+  assert.equal(await approvalGateHeadEvaluated(h.store, '201', 8, HEAD), false);
 });
