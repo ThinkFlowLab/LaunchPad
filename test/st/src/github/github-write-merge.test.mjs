@@ -316,8 +316,8 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
     invariants: [], human_decision_triggers: [],
   });
   /** The gate's stored evaluation of the head, as its evaluator writes it. */
-  const evaluation = outcome => upsertApprovalGateEvaluation(f.store, 'r', {
-    head_sha: head, pr_number: 7, policy_revision: 2, policy_definitions_version: '2026-12-approval-policy-v1', mode: 'enforced', trigger_source: 'pr_opened',
+  const evaluation = (outcome, prNumber = 7) => upsertApprovalGateEvaluation(f.store, 'r', {
+    head_sha: head, pr_number: prNumber, policy_revision: 2, policy_definitions_version: '2026-12-approval-policy-v1', mode: 'enforced', trigger_source: 'pr_opened',
     outcome, conclusion: outcome === 'satisfied' ? 'success' : 'neutral', required_approvals: 1,
     qualifying_approvals: outcome === 'satisfied' ? 1 : 0, missing_approvals: outcome === 'satisfied' ? 0 : 1,
     would_auto_enqueue: outcome === 'satisfied', platform_floor_triggered: false, platform_floor_hits: [], matched_risk_types: [], signals: [],
@@ -338,10 +338,12 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
   assert.equal(unevaluated.error, 'approval_gate_blocked');
   assert.equal(unevaluated.approval_gate, 'not_evaluated');
   assert.match(unevaluated.detail, /has not been evaluated yet/);
-  // An evaluation still waiting for its approval refuses a direct merge and an enqueue alike.
+  // An evaluation still waiting for its approval refuses a direct merge.
   await evaluation('pending');
   const blocked = await f.write(merge(7, { key: 'gate-blocked' }));
   assert.deepEqual([blocked.error, blocked.approval_gate], ['approval_gate_blocked', 'blocked']);
+  // The enqueue is asked for pull request 9, which points at the same head. A pull request adopts only its own
+  // evaluation of a head, so it is refused as not evaluated: the evaluation written for pull request 7 is not its own.
   const blockedQueue = await f.write(merge(9, { body: { sha: head, merge_method: 'squash' }, key: 'gate-blocked-queue' }), 'task:queue');
   assert.equal(blockedQueue.error, 'approval_gate_blocked');
   // A failed evaluation allows nothing either.
@@ -353,7 +355,7 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
   const refusalsOf = async (action, prNumber) => (await f.store.pg.sql`SELECT occurrence_count FROM approval_gate_actions WHERE repository_id='r' AND action=${action} AND pr_number=${prNumber}`)
     .map(row => row.occurrence_count);
   assert.deepEqual((await refusals()).sort(), [
-    ['enqueue', 'refused', 'github_write', 9, 'blocked'],
+    ['enqueue', 'refused', 'github_write', 9, 'not_evaluated'],
     ['merge', 'refused', 'github_write', 7, 'evaluation_failed'],
   ].sort());
   assert.deepEqual(await refusalsOf('merge', 7), [3]);
@@ -364,9 +366,10 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
   assert.deepEqual(await refusalsOf('merge', 7), [4]);
   assert.deepEqual((await refusals()).filter(row => row[0] === 'merge'), [['merge', 'refused', 'github_write', 7, 'blocked']]);
 
-  // Once the evaluation allows the merge, the platform merges and enqueues as before.
+  // Once each pull request's own evaluation allows the merge, the platform merges and enqueues as before.
   await evaluation('satisfied');
   assert.equal((await f.write(merge(7, { key: 'gate-allowed' }))).merged, true);
+  await evaluation('satisfied', 9);
   assert.equal((await f.write(merge(9, { body: { sha: head, merge_method: 'squash' }, key: 'gate-allowed-queue' }), 'task:queue-allowed')).queued, true);
   assert.deepEqual(f.merges(), ['/repos/fixture/r/pulls/7/merge', '/repos/fixture/r/pulls/7/merge']);
   assert.equal(f.enqueues().length, 1);
