@@ -203,3 +203,160 @@ test('GSBManagementView degrades gracefully on zero-config empty report and fall
   assert.match(html, /data-testid="mgmt-empty-state"/);
   assert.doesNotMatch(html, /自定义|可编辑|自动采集/);
 });
+
+test('GSBManagementView renders 4 detailed R&D and test statistical modules with real delivery-health observability, aging/workflow breakdowns, and multi-extension test cards', () => {
+  const M = loadManagementView();
+  const snap = {
+    repo: 'agent-test-zone/bot-demo',
+    repo_url: 'https://github.com/agent-test-zone/bot-demo',
+    repository: { default_branch: 'main' },
+    releases: [],
+    sections: {
+      prs: {
+        data: {
+          open_count: 10,
+          draft_count: 1,
+          merged_30d: 14,
+          closed_unmerged_30d: 2,
+          waiting_review_count: 9,
+          review_sla_days: 3,
+          ci_states: { success: 8, pending: 1, failure: 1 },
+          median_time_to_merge_h: 5.5,
+          p90_time_to_merge_h: 18.0,
+          trend: { merged: [1, 0, 2, 1, 0, 1, 0], opened: [1, 1, 1, 2, 0, 1, 1] },
+          recent_merged: [],
+          items: [
+            { number: 30, title: 'Add truncate helper', url: 'https://github.com/agent-test-zone/bot-demo/pull/30', waiting_review: true, ci: { state: 'success' } },
+          ],
+        },
+      },
+      issues: {
+        data: {
+          open_count: 15,
+          unassigned_count: 12,
+          no_response_count: 2,
+          stale_count: 5,
+          stale_days_threshold: 30,
+          median_age_days: 24.5,
+          oldest_age_days: 64.7,
+          counts: { opened_7d: 4, closed_7d: 6, opened_30d: 18, closed_30d: 21, closed_total: 42 },
+          aging: [
+            { bucket: '<7d', count: 3 },
+            { bucket: '7-30d', count: 7 },
+            { bucket: '30-90d', count: 5 },
+            { bucket: '>90d', count: 0 },
+          ],
+          labels: [
+            { name: 'type/bug', color: 'd73a4a', count: 6 },
+            { name: 'area/ci', color: '0075ca', count: 4 },
+          ],
+          items: [
+            { number: 29, title: 'Fix truncation edge case', url: 'https://github.com/agent-test-zone/bot-demo/issues/29', age_days: 12, labels: [{ name: 'priority/high' }], updated_at: '2026-12-27T10:00:00Z' },
+          ],
+        },
+      },
+      ci: {
+        data: {
+          runs_sampled: 106,
+          failures_7d: 1,
+          red_streak_main: 0,
+          summary: { active_workflows: 7, problem_count: 2 },
+          main: { success: 63, failure: 6, cancelled: 16, total: 85, success_rate: 91.3, median_duration_s: 13, p90_duration_s: 20 },
+          pull_request: { success: 21, failure: 0, total: 21, success_rate: 100.0 },
+          workflows: [
+            { name: 'CI gates', all: { total: 49, success: 49, failure: 0, success_rate: 100.0 } },
+            { name: 'actions-probe', all: { total: 6, success: 3, failure: 3, success_rate: 50.0 } },
+          ],
+          problems: [{ severity: 'warn', workflow_name: 'actions-probe', text: 'main 上连续失败 3 次' }],
+        },
+      },
+    },
+  };
+  const delivery = {
+    default_branch: 'main',
+    velocity: {
+      merged_7d_count: 5,
+      merged_30d_count: 14,
+      merged_window_count: 5,
+      merge_time_window_p50_hours: 4.5,
+      merge_time_window_p90_hours: 16.0,
+    },
+    quality: { reverts_7d_count: 0, reverts_30d_count: 1 },
+    guardrails: {
+      open_conflicts: { conflicted_count: 1, conflict_ratio_pct: 10 },
+      main_ci: { status: 'healthy' },
+    },
+    nightly: {
+      workflows: [
+        { workflow_name: 'CI gates', runs_7d_passed: 7, runs_7d_total: 7, pass_rate_7d: 100, breached: false },
+      ],
+    },
+    observability: {
+      wip: { open_total: 10, draft: 1, waiting_review: 7, waiting_author: 1, waiting_ci: 0, conflicted: 1, aging_buckets: { gt_7d: 4 } },
+      ci_gate: { first_pass_rate_pct: 94.5, rerun_waste_rate_pct: 5.5 },
+      issues: { close_cycle: { p50_hours: 36 }, ttfr: { p50_hours: 2.5 } },
+    },
+  };
+  const reportData = {
+    repository: 'agent-test-zone/bot-demo',
+    roadmap: [],
+    periods: [],
+    selected_period_key: null,
+    report: null,
+    extension_summaries: [
+      {
+        slug: 'nightly',
+        tab_title: 'Nightly',
+        title: 'Nightly',
+        status: 'good',
+        headline: { value: '98.2%', label: 'Nightly 通过（164/167）' },
+        badges: [{ text: '3 用例失败待查', tone: 'warn' }],
+        notes: ['12/27 04:00 完成 · 3 项 GPU 边缘用例失败', '核心调度 68/68 · SDK 54/54'],
+        updated_at: '2026-12-27T04:00:00Z',
+        href: '#nightly',
+      },
+      {
+        slug: 'perf',
+        tab_title: 'Performance',
+        title: 'Performance',
+        status: 'good',
+        headline: { value: '+12%', label: '32 节点吞吐提升' },
+        badges: [{ text: '性能吞吐 +12%', tone: 'good' }],
+        notes: ['32 节点压测基线无回退，显存占用 -9%'],
+        updated_at: '2026-12-27T04:30:00Z',
+        href: '#perf',
+      },
+    ],
+  };
+
+  const html7 = M.render(snap, delivery, reportData, { window: '7d' });
+  assert.match(html7, /data-testid="mgmt-pulse-prs"/);
+  assert.match(html7, /data-testid="mgmt-pulse-issues"/);
+  assert.match(html7, /data-testid="mgmt-pulse-ci"/);
+  assert.match(html7, /data-testid="mgmt-pulse-tests"/);
+  assert.match(html7, /代码交付 · PR 状况/);
+  assert.match(html7, /近 7 天合入/);
+  assert.match(html7, /4\.5h/);
+  assert.match(html7, /P90 16\.0h/);
+  assert.match(html7, /开放 PR 等待与阻塞分布/);
+  assert.match(html7, /&gt;7 天老化 4 个/);
+  assert.match(html7, /存量年龄分布与高频标签/);
+  assert.match(html7, /type\/bug/);
+  assert.match(html7, /闭环周期 P50/);
+  assert.match(html7, /94\.5%/);
+  assert.match(html7, /100\.0%/);
+  assert.match(html7, /核心工作流运行健康度/);
+  assert.match(html7, /actions-probe/);
+  assert.match(html7, /mgmt-ext-test-card/);
+  assert.match(html7, /Nightly \/ Performance ↗/);
+  assert.match(html7, /\+12%/);
+  assert.match(html7, /定时回归基线/);
+
+  const html30 = M.render(snap, delivery, reportData, { window: '30d' });
+  assert.match(html30, /近 30 天合入/);
+  assert.match(html30, /\+18 \/ -21/);
+
+  for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
+    assert.equal(html7.includes(forbidden), false, `detailed pulse HTML must not expose "${forbidden}"`);
+  }
+});
