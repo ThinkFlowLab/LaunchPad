@@ -12,6 +12,7 @@ import { dispatchContext, readDispatchThread } from '../../../../dist/dispatch/s
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
 import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
+import { drainScheduledPoll } from './dispatch-fixture.mjs';
 import { scriptedRoles, scriptedHarnesses } from '../../../fixtures/scripted-roles.mjs';
 
 import { seed, seedRoleHead } from '../../../fixtures/store.mjs';
@@ -38,7 +39,12 @@ async function fixture(t) {
   t.after(() => new Promise(resolve => { provider.close(resolve); provider.closeAllConnections(); }));
   const model = (await admin('/api/models', 'POST', { repository_id: '101', model_name: 'Manager fixture', api_url: `http://127.0.0.1:${provider.address().port}/v1`, api_key: 'manager-fixture-key' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
-  const dispatcher = new Dispatcher(h.store), run = async () => { dispatcher.tick(); await dispatcher.idle(); };
+  const dispatcher = new Dispatcher(h.store);
+  const run = async () => {
+    await dispatcher.tick();
+    await dispatcher.idle();
+    await drainScheduledPoll(dispatcher);
+  };
   const last = () => copyGet(h.store, 'SELECT * FROM dispatch_events ORDER BY created_at DESC,rowid DESC LIMIT 1');
   const manager = async () => (await admin('/api/repositories/101/manager')).value.manager;
   return { h, admin, requests, state, run, last, manager };

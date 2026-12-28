@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { setImmediate as nextPollTurn } from 'node:timers/promises';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { Dispatcher } from '../../../../dist/dispatch/worker.js';
 import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
@@ -12,6 +13,13 @@ const issue = { number: 5, state: 'open', title: 'Parser drops the last line', b
 const head = 'a'.repeat(40);
 const tasks = h => copyAll(h.store, 'SELECT * FROM tasks ORDER BY created_at,rowid');
 const events = h => copyAll(h.store, 'SELECT * FROM dispatch_events ORDER BY created_at,rowid');
+
+// A finished attempt schedules a poll for the next event-loop turn. Drain it before committing more work,
+// otherwise tick() may join a scan that began before the write and miss the new event or retry.
+export async function drainScheduledPoll(dispatcher) {
+  await nextPollTurn();
+  await dispatcher.idle();
+}
 
 /** The Manager's tool call for a decision: create_task, continue_task or ignore_event (#815). */
 function decisionCall(decision, id) {

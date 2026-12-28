@@ -440,8 +440,10 @@ test.describe('eval-task-bank-ui', () => {
 
       await f.h.store.settings.set('eval.pr_replay', true, 'admin');
       await page.goto(f.h.admin + '/#/projects/101/roles?tab=eval');
+      // This hash change starts an async route. Reload the session flags only once the bank replaced activity.
+      await expect(page.getByTestId('admin-eval-bank')).toBeVisible();
       await page.reload();
-      await expect(page.getByTestId('admin-eval-subtabs').getByRole('button')).toHaveText(['题库', '回放运行', '配对对比', '晋升门禁', '回滚']);
+      await expect(nav.getByRole('button')).toHaveText(['题库', '回放运行', '配对对比', '晋升门禁', '回滚']);
       await page.getByTestId('admin-eval-subtab-replay').click();
       await expect(page.getByTestId('rsi-replay')).toBeVisible();
       await expect(page.getByTestId('rsi-replay-set')).toBeVisible();

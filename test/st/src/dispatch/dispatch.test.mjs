@@ -5,7 +5,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { setImmediate as nextPollTurn } from 'node:timers/promises';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
 import { queueWebhook, enqueue } from '../../../../dist/review/queue.js';
@@ -15,19 +14,12 @@ import { readManagerPrompt, saveManager } from '../../../../dist/dispatch/settin
 import { managerDecision } from '../../../../dist/dispatch/manager.js';
 import { recordEvent, checkDecision, dispatchContext, applyDecision } from '../../../../dist/dispatch/store.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
-import { alice, issue, head, tasks, events, decisionCall, fixture, toolCall } from './dispatch-fixture.mjs';
+import { alice, issue, head, tasks, events, decisionCall, drainScheduledPoll, fixture, toolCall } from './dispatch-fixture.mjs';
 
 import { seed } from '../../../fixtures/store.mjs';
 import { copyAll, auditGet, copyGet } from '../../../fixtures/identity-copies.mjs';
 // These tests ask the Manager for real: events wait for its model call instead of the rule decider other tests use.
 configureDispatch(null);
-
-// A finished attempt schedules a poll for the next event-loop turn. Drain it before making a retry due,
-// otherwise tick() may join a scan that started before the update and never observe the retry.
-async function drainScheduledPoll(dispatcher) {
-  await nextPollTurn();
-  await dispatcher.idle();
-}
 
 test('event dispatch decouples managerPrompt from Manager role persona_prompt and still honors live permission revocation', async t => {
   const f = await fixture(t), save = async values => saveConfiguration(f.h.store, '101', { expected_revision: (await liveRoleConfiguration(f.h.store, '101')).revision, enabled: true, roles: [{ role_id: 'manager', ...values }] }, 'fixture');
