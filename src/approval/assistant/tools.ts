@@ -87,7 +87,8 @@ export async function invokeApprovalProposalTool(
   store: Store,
   actor: ActorContext,
   raw: unknown,
-  sourceMessage: string,
+  /** The text the administrator wrote in this turn. */
+  userMessage: string,
   deps: ProposalToolDeps = {},
 ): Promise<Json> {
   const args = toolArguments(raw);
@@ -114,7 +115,7 @@ export async function invokeApprovalProposalTool(
       if (!proposal) return fail(404, 'approval_policy_proposal_not_found');
       // Only the administrator's own message applies a proposal, and only for the proposal it names. What the assistant
       // says, or wrote, never counts.
-      if (!appliesProposal(sourceMessage, proposal.proposal_number)) {
+      if (!appliesProposal(userMessage, proposal.proposal_number)) {
         return fail(409, 'approval_policy_proposal_confirmation_required', undefined, {
           proposal_number: proposal.proposal_number,
           reply: applyMessage(proposal.proposal_number),

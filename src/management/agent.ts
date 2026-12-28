@@ -1089,7 +1089,8 @@ export class ManagementAgent {
         }else if(name===approvalProposalName){
           // The assistant's own tasks never decide a policy change; the tool checks the administrator's grant itself.
           if(!approvalProposalTurn||ownTaskId)fail(403,'tool_not_allowed');
-          result=await invokeApprovalProposalTool(this.store,actor,args,String(input.source_message??''));
+          // The text the administrator wrote decides an application; `source_message` only names the message.
+          result=await invokeApprovalProposalTool(this.store,actor,args,String(input.content??''));
         }else if(name==='management_query'){
           if(!permitsManagement(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions),String(args?.operation)))fail(403,'operation_not_allowed');
           result=await this.service.query(actor,args);
