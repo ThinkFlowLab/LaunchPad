@@ -38,7 +38,7 @@ flowchart LR
 
 > 第三方镜像和四个核心镜像的基础镜像只从本组织的 GHCR 镜像仓库 `ghcr.io/thinkflowlab/mirror` 拉取，引用时带上固定 digest。由 `.github/workflows/mirror.yml` 从上游按 digest 原样复制，Docker Hub 不可用或限流时，构建、测试和部署都不受影响。
 
-> 四个核心常驻服务（`bot`、`manager`、`webhook`、`tunnel`）在 `docker/compose.yaml` 中统一启用 `init: true`，且各进程在收到 `SIGTERM`/`SIGINT` 后立即关闭空闲 HTTP keep-alive 连接、经有限排空后主动收口并在 `stop_grace_period` 之前自主退出，避免升级重建时因连接滞留触发 Docker `SIGKILL`。`bot` 在关闭前先做最多 40 秒的安全停机（运行停在模型请求之前并保存，见 [部署与运维](../features/deployment-and-operations.md#安全停机更新前暂停在途工作)）；版本更新则在重建之前显式执行安全停机，因为重建会先停 `manager` 及其项目电脑。
+> 四个核心常驻服务（`bot`、`manager`、`webhook`、`tunnel`）在 `docker/compose.yaml` 中统一启用 `init: true`，且各进程在收到 `SIGTERM`/`SIGINT` 后立即关闭空闲 HTTP keep-alive 连接、经有限排空后主动收口并在 `stop_grace_period` 之前自主退出，避免升级重建时因连接滞留触发 Docker `SIGKILL`。`bot` 在关闭前先做最多 40 秒的安全停机（运行停在模型请求之前并保存，见 [部署与运维](../features/deployment-and-operations.md#安全停机更新前暂停在途工作)），并在关闭阶段显式 `terminate()` 所有池化 Worker（事件过滤沙箱、确定性脚本沙箱与公开看板脱敏 Worker）；同时在 `docker/compose.yaml` 中默认注入 `MALLOC_ARENA_MAX=2` 与可覆写的 `NODE_OPTIONS=${BOT_NODE_OPTIONS:---max-old-space-size=4096}`，控制多线程与 WASM 场景下的 glibc 碎片与 V8 老生代水位。版本更新则在重建之前显式执行安全停机，因为重建会先停 `manager` 及其项目电脑。
 
 ## 2. 核心设计原则
 

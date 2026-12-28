@@ -55,6 +55,8 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `BOT_IMAGE_TAG` | `latest` | 固定镜像标签，如 `v0.4.8` 或 `sha-<12 位提交>`。镜像由每天北京时间 0 点的 Nightly 在 `main` 上构建发布，`latest` 指向最近一次发布成功的 Nightly 所构建的提交，不一定是 `main` 的最新提交 |
+| `BOT_NODE_OPTIONS` / `NODE_OPTIONS` | `--max-old-space-size=4096` | 控制面 Node.js V8 老生代堆上限（Compose `bot` 服务同时默认设置 `MALLOC_ARENA_MAX=2` 抑制多线程/WASM 场景下的 glibc 内存碎片）。若在外部 Compose 覆盖文件中为 `bot` 设置了容器 `mem_limit`（如 `4g`），建议将 `BOT_NODE_OPTIONS` 调至容器内存上限的 60%–75%（如 `--max-old-space-size=2560` 或 `3072`），为 Worker/WASM、`undici` 响应缓冲与公开看板采集子进程留出原生内存余量 |
+| `BOT_APPROVAL_GATE_MAX_CONCURRENCY` / `BOT_APPROVAL_GATE_MAX_QUEUE` | `4` / `128` | 审批门禁 Webhook 触发评估的跨 PR 全局并发上限与有界等待队列长度（同仓库同 PR 同 head 仍自动合并去重） |
 | `BOT_PORT` | `8791` | 业务端口的宿主机映射端口 |
 | `BOT_BIND_ADDRESS` | `127.0.0.1` | 宿主机绑定地址；反向代理在另一台机器时才改为 `0.0.0.0` 并配防火墙 |
 | `BOT_PUBLIC_ORIGIN` | 空 | 统一公网 HTTPS 入口（如 `https://bot.example.com`，不含路径）；同时作为合法写 Origin |

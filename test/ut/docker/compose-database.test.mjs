@@ -35,3 +35,10 @@ test('key-init writes the three passwords and each volume reaches only the conta
   assert.equal(init.depends_on.postgres.condition, 'service_healthy');
   assert.deepEqual(compose.services['db-init'].command, ['node', 'dist/db-init.js']);
 });
+
+test('bot control-plane sets glibc malloc arena limit, configurable Node.js heap limit, and approval gate bounds', () => {
+  assert.equal(bot.environment.MALLOC_ARENA_MAX, '2');
+  assert.equal(bot.environment.NODE_OPTIONS, '${BOT_NODE_OPTIONS:---max-old-space-size=4096}');
+  assert.equal(bot.environment.BOT_APPROVAL_GATE_MAX_CONCURRENCY, '${BOT_APPROVAL_GATE_MAX_CONCURRENCY:-4}');
+  assert.equal(bot.environment.BOT_APPROVAL_GATE_MAX_QUEUE, '${BOT_APPROVAL_GATE_MAX_QUEUE:-128}');
+});
