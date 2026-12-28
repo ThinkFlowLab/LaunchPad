@@ -3,7 +3,7 @@ import { fail, fields, type Json } from '../../core/security.js';
 import { requireProjectConfigWrite } from '../../projects/service.js';
 import type { Store } from '../../storage/database.js';
 import { applyPolicyProposal, listProposals, proposePolicyChange, readProposal, rejectPolicyProposal, type PolicyChangeProposal } from './proposal.js';
-import { loadReplayPullRequests, type ReplayPullRequest } from './replay.js';
+import { loadReplayPullRequests, type ReplayBudget, type ReplayPullRequest } from './replay.js';
 import type { GateClassifierCall } from '../gate/model.js';
 import type { ReplayClassify } from './replay.js';
 
@@ -19,7 +19,7 @@ const PROPOSAL_ID = '[a-f0-9]{48}';
 export interface ProposalApiDeps {
   draft?: GateClassifierCall;
   classify?: ReplayClassify;
-  pulls?: () => Promise<ReplayPullRequest[]>;
+  pulls?: (budget: ReplayBudget) => Promise<ReplayPullRequest[]>;
 }
 
 const presentation = (proposal: PolicyChangeProposal): Json => ({ ...proposal }) as unknown as Json;
@@ -49,7 +49,7 @@ export async function approvalProposalApi(
       actorId,
       instruction: input.instruction,
       source: 'console_api',
-      pulls: deps.pulls ?? (() => loadReplayPullRequests(store, id)),
+      pulls: deps.pulls ?? (budget => loadReplayPullRequests(store, id, budget)),
       draft: deps.draft,
       classify: deps.classify,
     });

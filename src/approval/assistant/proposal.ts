@@ -8,7 +8,7 @@ import { MAX_CHANGE_NOTE_CHARS, readApprovalPolicy, saveApprovalPolicyWithin } f
 import { createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall } from '../gate/model.js';
 import { buildClassifierMessages } from '../gate/classifier.js';
 import { createPolicyDrafter, DRAFT_TIMEOUT_MS, draftRiskTypes, instructionText } from './draft.js';
-import { REPLAY_LIMIT_MS, replayPolicyChange, type ReplayClassify, type ReplayPullRequest, type ReplayReport } from './replay.js';
+import { REPLAY_LIMIT_MS, ReplayPullRequestsUnread, replayPolicyChange, type ReplayBudget, type ReplayClassify, type ReplayPullRequest, type ReplayReport } from './replay.js';
 
 /**
  * Change proposals of the approval policy (#46).
@@ -33,6 +33,7 @@ export type ProposalFailureCategory =
   | 'draft_unavailable'
   | 'draft_invalid'
   | 'replay_incomplete'
+  | 'replay_no_sample'
   | 'stale_base_revision'
   | 'apply_refused'
   | 'interrupted';
@@ -148,12 +149,19 @@ function notFound(): never {
   return fail(404, 'approval_policy_proposal_not_found');
 }
 
-/** Marks the proposals of a repository whose time ran out. */
-async function expirePending(store: Store, repositoryId: string, now: () => number): Promise<void> {
-  const sql = store.pg.sql;
+/**
+ * Marks the proposals of a repository whose time ran out. An expiry nobody acted on writes no audit: the row's
+ * `expired` state and `decided_at` are the record.
+ */
+async function expirePendingWithin(sql: Queryable, repositoryId: string, now: () => number): Promise<void> {
   await sql`UPDATE approval_policy_change_proposals
     SET state='expired', decided_at=now(), updated_at=now()
     WHERE repository_id=${repositoryId} AND state='pending' AND expires_at <= ${new Date(now()).toISOString()}::timestamptz`;
+}
+
+/** Expires before a proposal is read or listed, outside any transaction. */
+async function expirePending(store: Store, repositoryId: string, now: () => number): Promise<void> {
+  await expirePendingWithin(store.pg.sql, repositoryId, now);
 }
 
 /** Opens a proposal: a `drafting` row that reserves the repository's one open slot while the candidate is drafted. */
@@ -167,6 +175,8 @@ async function openDraft(store: Store, input: {
       SET state='failed', failure_category='interrupted', decided_at=now(), updated_at=now()
       WHERE repository_id=${input.repositoryId} AND state='drafting'
         AND created_at + make_interval(secs => ${PROPOSAL_OPEN_LIMIT_MS / 1000}) < now()`;
+    // A pending proposal whose day ran out no longer holds the repository's one open slot, read or not (#485).
+    await expirePendingWithin(sql, input.repositoryId, input.now);
     const createdAt = new Date(input.now()).toISOString();
     const expiresAt = new Date(input.now() + PROPOSAL_TTL_MS).toISOString();
     const rows = (await sql`
@@ -243,8 +253,9 @@ export interface ProposalGeneration {
   actorId: string;
   instruction: unknown;
   source: ProposalSource;
-  /** The pull requests the replay may draw on. The caller reads them from the delivery metrics and GitHub. */
-  pulls: () => Promise<ReplayPullRequest[]>;
+  /** The pull requests the replay may draw on. The caller reads them from the delivery metrics and GitHub within
+   * `budget`, whose deadline the replay's classification shares. */
+  pulls: (budget: ReplayBudget) => Promise<ReplayPullRequest[]>;
   now?: () => number;
   /** The project's model with the draft's limits; a test passes a fake. */
   draft?: GateClassifierCall;
@@ -295,13 +306,18 @@ export async function generateProposal(input: ProposalGeneration): Promise<Polic
   const drafted = await draftRiskTypes(draft, base.policy, instruction);
   if (!drafted.ok) return failDraft(drafted.category, drafted.errors);
   const candidate: ApprovalPolicyDocument = { ...base.policy, risk_types: drafted.risk_types };
+  // Reading the pull requests and classifying them share the replay's one time limit.
+  const deadline = now() + REPLAY_LIMIT_MS;
   let pulls: ReplayPullRequest[];
   try {
-    pulls = await input.pulls();
-  } catch {
-    return failDraft('replay_incomplete', ['the pull requests to replay could not be read']);
+    pulls = await input.pulls({ deadline, now });
+  } catch (error) {
+    return failDraft('replay_incomplete', [error instanceof ReplayPullRequestsUnread && error.reason === 'timeout'
+      ? 'the replay did not finish in time' : 'the pull requests to replay could not be read']);
   }
-  const replay = await replayPolicyChange({ current: base.policy, candidate, pulls, classify, now });
+  // Nothing to replay is no evidence, so the proposal is not left to be applied.
+  if (!pulls.length) return failDraft('replay_no_sample', ['there is no merged pull request to replay']);
+  const replay = await replayPolicyChange({ current: base.policy, candidate, pulls, classify, now, limitMs: deadline - now() });
   if (!replay.complete) return failDraft('replay_incomplete', ['the replay did not finish in time']);
   return settleDraft(input.store, {
     repositoryId: input.repositoryId,

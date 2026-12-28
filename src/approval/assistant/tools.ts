@@ -2,7 +2,7 @@ import { authorize, type ActorContext } from '../../identity/authorization.js';
 import { fail, type Json } from '../../core/security.js';
 import type { Store } from '../../storage/database.js';
 import { applyPolicyProposal, listProposals, proposePolicyChange, readProposal, rejectPolicyProposal } from './proposal.js';
-import { loadReplayPullRequests, type ReplayClassify, type ReplayPullRequest } from './replay.js';
+import { loadReplayPullRequests, type ReplayBudget, type ReplayClassify, type ReplayPullRequest } from './replay.js';
 import type { GateClassifierCall } from '../gate/model.js';
 
 /**
@@ -18,7 +18,7 @@ export const approvalProposalName = 'approval_policy_proposal';
 export interface ProposalToolDeps {
   draft?: GateClassifierCall;
   classify?: ReplayClassify;
-  pulls?: () => Promise<ReplayPullRequest[]>;
+  pulls?: (budget: ReplayBudget) => Promise<ReplayPullRequest[]>;
 }
 
 /** The message that applies proposal number N: the phrase, and nothing else around it but spaces or a final mark. */
@@ -106,7 +106,7 @@ export async function invokeApprovalProposalTool(
         ...acting,
         instruction: args.instruction,
         source: 'console_assistant',
-        pulls: deps.pulls ?? (() => loadReplayPullRequests(store, repositoryId)),
+        pulls: deps.pulls ?? (budget => loadReplayPullRequests(store, repositoryId, budget)),
         draft: deps.draft,
         classify: deps.classify,
       }) as unknown as Json;

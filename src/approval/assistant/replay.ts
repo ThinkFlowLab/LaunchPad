@@ -2,7 +2,7 @@ import type { ApprovalPolicyDocument } from '../types.js';
 import { evaluateApproval } from '../engine.js';
 import { classifierEnabled, parseClassifierOutput, type GateClassifierChange } from '../gate/classifier.js';
 import type { Store } from '../../storage/database.js';
-import { Redactor } from '../../agent/common.js';
+import { Redactor, TaskError } from '../../agent/common.js';
 import { GitHub } from '../../github/client.js';
 import { readRepository } from '../../tasks/repo/reads.js';
 import { fetchGateChangedFiles } from '../gate/collect.js';
@@ -181,12 +181,84 @@ export async function replayPolicyChange(input: {
   return report;
 }
 
+/** Why the pull requests a replay needs could not be read in full. */
+export class ReplayPullRequestsUnread extends Error {
+  constructor(readonly reason: 'failed' | 'timeout') { super(reason); }
+}
+
+/** The time a replay has left: reading its pull requests and classifying them share one limit. */
+export interface ReplayBudget {
+  deadline: number;
+  now?: () => number;
+}
+
+/** GitHub answers 404 for a pull request it no longer lists; the client reports that as `github_permission_404`. */
+export const isReplayPullNotFound = (error: unknown): boolean => error instanceof TaskError && error.code === 'github_permission_404';
+
+/**
+ * Reads the files of the sampled pull requests, `readFiles` for each, and returns the ones read. A pull request
+ * GitHub no longer lists (`notFound`) is left out. Any other failure, or the deadline passing, stops the reading and
+ * rejects with `ReplayPullRequestsUnread`: the sample is then not complete. A read still running at the deadline is
+ * abandoned here; the GitHub client's own request timeout ends the request.
+ */
+export async function readReplaySample(
+  sample: readonly ReplayPullRequest[],
+  input: {
+    readFiles: (pull: ReplayPullRequest) => Promise<Awaited<ReturnType<typeof fetchGateChangedFiles>>>;
+    deadline: number;
+    now?: () => number;
+    concurrency?: number;
+    notFound?: (error: unknown) => boolean;
+  },
+): Promise<ReplayPullRequest[]> {
+  const now = input.now ?? (() => Date.now());
+  const notFound = input.notFound ?? isReplayPullNotFound;
+  const pulls: ReplayPullRequest[] = [];
+  let next = 0;
+  let unread: ReplayPullRequestsUnread | undefined;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const pull = sample[next++];
+      if (!pull || unread) return;
+      const remaining = input.deadline - now();
+      if (remaining <= 0) {
+        unread = new ReplayPullRequestsUnread('timeout');
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const files = await Promise.race([
+          input.readFiles(pull),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              unread = new ReplayPullRequestsUnread('timeout');
+              reject(unread);
+            }, remaining);
+          }),
+        ]);
+        pulls.push({ ...pull, files: files.map(file => file.filename) });
+      } catch (error) {
+        // A pull request GitHub no longer lists is left out; anything else leaves the sample incomplete.
+        if (!unread && !notFound(error)) unread = new ReplayPullRequestsUnread('failed');
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(input.concurrency ?? REPLAY_CONCURRENCY, sample.length) }, () => worker()));
+  if (unread) throw unread;
+  return pulls;
+}
+
 /**
  * The pull requests a replay may draw on for a repository: its merged pull requests as the delivery metrics record
  * them, reverted ones included, with the files GitHub lists for each of the sampled ones. A pull request GitHub no
- * longer lists is left out. Reading uses the App installation's read access only.
+ * longer lists is left out; any other read failure, or the deadline of `budget` passing, rejects with
+ * `ReplayPullRequestsUnread`. Reading uses the App installation's read access only.
  */
-export async function loadReplayPullRequests(store: Store, repositoryId: string): Promise<ReplayPullRequest[]> {
+export async function loadReplayPullRequests(store: Store, repositoryId: string, budget?: ReplayBudget): Promise<ReplayPullRequest[]> {
+  const now = budget?.now ?? (() => Date.now());
+  const deadline = budget?.deadline ?? now() + REPLAY_LIMIT_MS;
   const repository = await readRepository(store, repositoryId);
   if (!repository) return [];
   const sql = store.pg.sql;
@@ -207,20 +279,5 @@ export async function loadReplayPullRequests(store: Store, repositoryId: string)
   if (!sample.length) return [];
   const github = new GitHub(store, repository, new Redactor(), async () => {});
   github.purpose = 'approval_policy_replay';
-  const pulls: ReplayPullRequest[] = [];
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const pull = sample[next++];
-      if (!pull) return;
-      try {
-        const files = await fetchGateChangedFiles(github, pull.pr_number);
-        pulls.push({ ...pull, files: files.map(file => file.filename) });
-      } catch {
-        // Left out: a pull request whose files cannot be read cannot be classified.
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(REPLAY_CONCURRENCY, sample.length) }, () => worker()));
-  return pulls;
+  return readReplaySample(sample, { readFiles: pull => fetchGateChangedFiles(github, pull.pr_number), deadline, now });
 }
