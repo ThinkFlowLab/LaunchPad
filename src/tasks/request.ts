@@ -2066,7 +2066,7 @@ export async function runRequest(
             ...(hasScriptFallback ? [automationScriptAssistTool] : []),
             ...versionTools,
             ...(readScopes().length ? readTools : []),
-            ...(scheduledIssueWrite(task) === 'allow' || (scheduledIssueWrite(task) !== 'deny' && legacyGithubWrite) ? withMergePolicy([githubWriteTool], mergePolicyNow) : []),
+            ...(legacyGithubWrite && scheduledIssueWrite(task) !== 'deny' ? withMergePolicy([githubWriteTool], mergePolicyNow) : []),
             relatedArtifactTool,
             ...(writable ? [write] : []),
             ...taskTools,

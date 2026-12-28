@@ -770,3 +770,107 @@ test('M3 Option A: whitelisted flat single-role routing executes reviewer/dev di
   assert.equal(devEntry.execution_mode, 'team_coordination');
   assert.equal(devEntry.route_reason, 'development_requires_team_coordination');
 });
+
+test('runTeam avoids duplicating supplemental tools in flat and delegated specs while still surfacing upstream duplicate spec.tools as agent_tools_invalid (#471)', async t => {
+  // 1. Flat single-role route: pre-existing read_task_record / workspace tool in spec.tools must not be duplicated.
+  const flatSeenTools = [];
+  const fFlat = await teamFixture(t, body => {
+    flatSeenTools.push((body.tools || []).map(x => x.function.name));
+    return call('submit_report', { summary: 'Flat dedup ok.', artifacts: [] });
+  }, { writes: ['github'], ceiling: 'issue' });
+  await seed(
+    fFlat.s,
+    "UPDATE tasks SET input=? WHERE id='t'",
+    JSON.stringify({ generic: true, event_trigger_id: 'etr_flat_dedup' }),
+  );
+  fFlat.task = copyGet(fFlat.s, "SELECT * FROM tasks WHERE id='t'");
+  const flatRes = await runTeam({
+    store: fFlat.s,
+    task: fFlat.task,
+    redactor: new Redactor(),
+    guard: async () => {},
+    system: 'Flat dedup',
+    prompt: JSON.stringify({ request: 'Check flat supplemental tools' }),
+    tools: [tool('read_file'), tool('read_task_record'), tool('list_workspaces'), tool('submit_report')],
+    finish: { name: 'submit_report', names: ['submit_report'], validate: v => ({ ...v, delivery: 'report' }) },
+    execute: async () => ({ ok: true }),
+  }, {
+    entry: 'request',
+    prepare: async () => {},
+    workspace: { plannedWorktree: async () => ({ state: 'planned', head_sha: 'a'.repeat(40), mode: 'read' }) },
+  });
+  assert.equal(flatRes.summary, 'Flat dedup ok.');
+  assert.equal(flatSeenTools[0].filter(n => n === 'read_task_record').length, 1);
+  assert.equal(flatSeenTools[0].filter(n => n === 'list_workspaces').length, 1);
+  assert.equal(flatSeenTools[0].filter(n => n === 'use_workspace').length, 1);
+
+  // 2. Delegated dev & observer (reviewer): pre-existing read_task_record / submit_role_result must not be duplicated.
+  const delegatedSeen = { dev: [], reviewer: [] };
+  const fDel = await teamFixture(t, body => {
+    const names = (body.tools || []).map(x => x.function.name);
+    if (names.includes('delegate_role')) {
+      const results = body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
+      const refs = results.filter(r => typeof r?.result_ref === 'string').map(r => r.result_ref);
+      if (refs.length === 0) return call('delegate_role', { role: 'dev', purpose: 'Run dev with pre-existing read_task_record', refs: [] });
+      if (refs.length === 1) return call('delegate_role', { role: 'reviewer', purpose: 'Run observer with pre-existing supplemental tools', refs: [refs[0]] });
+      return call('nominate_delivery', { result_ref: refs[0] });
+    }
+    if (names.includes('submit_role_result')) {
+      delegatedSeen.reviewer.push(names);
+      return call('submit_role_result', { summary: 'Observer ok.', findings: [], inspected_scope: ['demo'], unknowns: [] });
+    }
+    delegatedSeen.dev.push(names);
+    return call('submit_report', { summary: 'Delegated dev ok.', artifacts: [] });
+  }, { writes: [], ceiling: 'develop' });
+  const delRes = await runTeam({
+    store: fDel.s,
+    task: fDel.task,
+    redactor: new Redactor(),
+    guard: async () => {},
+    system: 'Delegation dedup',
+    prompt: JSON.stringify({ request: 'Check delegated supplemental tools' }),
+    tools: [tool('read_file'), tool('read_task_record'), tool('submit_report')],
+    finish: { name: 'submit_report', names: ['submit_report'], validate: v => ({ ...v, delivery: 'report' }) },
+    execute: async () => ({ ok: true }),
+  }, {
+    entry: 'request',
+    prepare: async () => {},
+    observerTools: [tool('read_file'), tool('read_task_record'), tool('submit_role_result')],
+  });
+  assert.equal(delRes.summary, 'Delegated dev ok.');
+  assert.equal(delegatedSeen.dev[0].filter(n => n === 'read_task_record').length, 1);
+  assert.equal(delegatedSeen.reviewer[0].filter(n => n === 'read_task_record').length, 1);
+  assert.equal(delegatedSeen.reviewer[0].filter(n => n === 'submit_role_result').length, 1);
+
+  // 3. Upstream duplicate tools in spec.tools must NOT be masked in either flat mode or Manager team mode.
+  for (const [label, extraInput] of [
+    ['flat_single_role', { event_trigger_id: 'etr_dup_check' }],
+    ['team_coordination', { flat_routing: false }],
+  ]) {
+    const fDup = await teamFixture(t, () => {
+      throw new Error(`model should never be called when upstream spec.tools has duplicates (${label})`);
+    }, { writes: ['github'], ceiling: 'issue' });
+    await seed(
+      fDup.s,
+      "UPDATE tasks SET input=? WHERE id='t'",
+      JSON.stringify({ generic: true, ...extraInput }),
+    );
+    fDup.task = copyGet(fDup.s, "SELECT * FROM tasks WHERE id='t'");
+    await assert.rejects(
+      runTeam({
+        store: fDup.s,
+        task: fDup.task,
+        redactor: new Redactor(),
+        guard: async () => {},
+        system: 'Duplicate upstream tool test',
+        prompt: JSON.stringify({ request: 'Should reject duplicate github_write' }),
+        tools: [tool('read_file'), tool('github_write'), tool('github_write'), tool('submit_report')],
+        grants: name => (name === 'github_write' || name === 'submit_report' ? true : undefined),
+        finish: { name: 'submit_report', names: ['submit_report'], validate: v => ({ ...v, delivery: 'report' }) },
+        execute: async () => ({ ok: true }),
+      }, { entry: 'request', prepare: async () => {} }),
+      err => err?.code === 'agent_tools_invalid' && err?.state === 'waiting_configuration',
+      `expected agent_tools_invalid for ${label}`,
+    );
+  }
+});

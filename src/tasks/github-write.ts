@@ -9,7 +9,7 @@ import { githubWrite, type WriteCheck } from '../github/write.js';
 import { taskActingRole } from './management.js';
 import { effectiveTaskGithubWriteTier, effectiveWrites, grantedWrites, heldWriteRefusal, waitForPermission, waitsForPermission } from './grants.js';
 import { assertRequestPullRequest, pullRequestRefusal, softwareRequest } from './pull-request.js';
-import { scheduledIssueOperationAllowed } from './schedule-write.js';
+import { scheduledIssueOperationAllowed, scheduledIssueWrite } from './schedule-write.js';
 import { publicationScope } from '../github/publisher.js';
 import { covers, projectCeiling, ceilingMessage, type WriteTier } from '../projects/ceiling.js';
 import type { PublicBoards } from '../public-board/service.js';
@@ -290,8 +290,9 @@ export function grantedTaskWrite(
           return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck && /\/assignees$/.test(String(args?.path ?? '').trim()) ? assigneeCheck.detail : scopedCheck.detail };
         }
       }
+      const scheduledIssueAllow = hasFullGithub && scheduledIssueWrite(task) === 'allow';
       const tier = await effectiveTaskGithubWriteTier(store, task), roleHasGithubWrite = covers(tier, 'comment');
-      if (!roleHasGithubWrite && !(hasScopedPrWrite && scopedCheck.allowed && !await pullRequestRefusal(store, task))) {
+      if (!roleHasGithubWrite && !scheduledIssueAllow && !(hasScopedPrWrite && scopedCheck.allowed && !await pullRequestRefusal(store, task))) {
         return { error: 'write_not_allowed', tool: 'github_write', detail: 'The active role or task permission grant does not allow GitHub writes for this route.' };
       }
       const context = {

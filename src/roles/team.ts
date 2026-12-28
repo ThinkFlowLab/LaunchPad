@@ -35,6 +35,18 @@ import { controllerWorkspaceInstructions,workspaceContext,workspaceInstructions,
 import { humanDecisionSchema, validateHumanDecision } from '../board/decision.js';
 const tool=(name:string,description:string,properties:any,required:string[]=[])=>({type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}});
 const readRecord=tool('read_task_record','Read a durable record from THIS task by offered reference; use offset to page its JSON.',{ref:{type:'string'},offset:{type:'integer'}},['ref']);
+// Append supplemental team tools only when absent from `base`, keeping `base` intact so upstream duplicate tools are never masked.
+const appendMissingTools=<T extends {function:{name:string}}>(base:readonly T[],extras:readonly T[]):T[]=>{
+ const existing=new Set(base.map(t=>t.function.name));
+ const appended:T[]=[];
+ for(const extra of extras){
+  const name=extra.function.name;
+  if(existing.has(name))continue;
+  existing.add(name);
+  appended.push(extra);
+ }
+ return [...base,...appended];
+};
 const reviewPayloadKeys=new Set(['target','pull_number','issue_number','body','summary','comments','findings','resolved_comments','labels','remove_labels','assignees','media','recommendation','conclusion','human_decision','overlapping_work','skipped_files','key']);
 function toReviewDeliveryPayload(nominated:any):Record<string,any>{
  const out:Record<string,any>={};
@@ -187,9 +199,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
    : spec.prompt;
   const flatRun=async():Promise<T>=>{
    try{
-    const baseFlatTools=[...(spec.tools??[]),...(spec.tools?.some(t=>t.function.name==='read_task_record')?[]:[readRecord])];
-    const seenFlatTools=new Set(baseFlatTools.map(t=>t.function.name));
-    const flatTools=[...baseFlatTools,...(choosing?workspaceTools.filter(t=>!seenFlatTools.has(t.function.name)):[])];
+    const flatTools=appendMissingTools(spec.tools??[],[readRecord,...(choosing?workspaceTools:[])]);
     const flatSpec:AgentSpec<T>={
      ...spec,
      prompt:flatPrompt,
@@ -267,13 +277,8 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  // publication; the defer decision records the disposition it came from once, after runRole returns.
  let dispositionTrace:string[]=[];
  const coordTools=[...children,disposition,priority,relation,delegate,...(environment.withRole?[parallel]:[]),nominate,readRecord,...taskTools.filter(t=>!coordinationTools.some(c=>c.function.name===t.function.name)),...coordinationTools,...(choosing?workspaceTools:[])];
- const seenManagerTools=new Set(coordTools.map(t=>t.function.name));
- const inheritedEntryTools=(spec.tools??[]).filter(t=>{
-  const name=t.function.name;
-  if(seenManagerTools.has(name))return false;
-  seenManagerTools.add(name);
-  return true;
- });
+ const coordToolNames=new Set(coordTools.map(t=>t.function.name));
+ const inheritedEntryTools=(spec.tools??[]).filter(t=>!coordToolNames.has(t.function.name));
  const managerTools=[...coordTools,...inheritedEntryTools];
  const entryFinishNames=spec.finish?(spec.finish.names??[spec.finish.name]):[];
  const managerFinishNames=[...new Set(['nominate_delivery','finish_coordination',...entryFinishNames])];
@@ -450,7 +455,8 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
    const devExclusive=new Set(['submit_delivery','submit_report','push_bot_branch','post_review','create_pull_request','report_development_milestone','rerun_failed_run','dispatch_workflow','write_board_data','automation_script_assist','subscribe_event','cancel_event_subscription',...(generic||softwareRequest(task)?['github_write']:[])]);
    const narrow=dev?spec.tools??[]:(environment.observerTools??spec.tools??[]).filter(t=>!devExclusive.has(t.function.name)&&!t.function.name.startsWith('finish_'));
    const current=await records.get(task.id),taskFacts=await records.facts(task.id);
-   const roleSpec:AgentSpec<any>={...spec,candidateSnapshot:dev?(environment.writerSnapshot??environment.snapshot??spec.candidateSnapshot):undefined,onRun:async id=>{environment.bindRun?.(id);await spec.onRun?.(id);},adapter:undefined,pi:undefined,tools:[...narrow,readRecord,...(dev?[]:[findings])],system:dev?spec.system:'Inspect the candidate in the shared task workspace (reusing existing dependencies, build caches and test artifacts when present). Do not modify tracked source files or claim unexecuted checks.',prompt:JSON.stringify({task_id:task.id,contract:current.contract,bot_identity:botIdentity,delivery_context:deliveryContext,task_facts:taskFacts,...(parsedSpecPrompt.event_work?{event_work:parsedSpecPrompt.event_work}:{}),...(parsedSpecPrompt.trusted_participants?{trusted_participants:parsedSpecPrompt.trusted_participants}:{}),...(observerChanges?{candidate_changes:observerChanges}:{}),purpose:args.purpose,refs:args.refs,handoff_ref:handoff,previous_acceptance:current.acceptance,source_context:dev?spec.prompt:undefined}),execute:commonExecute,finish:dev?spec.finish:{name:'submit_role_result',validate:validateFindings},finalizationTools:dev?spec.finalizationTools:['submit_role_result'],validate:dev?spec.validate:content=>validateFindings(JSON.parse(content))};
+   const roleTools=appendMissingTools(narrow,[readRecord,...(dev?[]:[findings])]);
+   const roleSpec:AgentSpec<any>={...spec,candidateSnapshot:dev?(environment.writerSnapshot??environment.snapshot??spec.candidateSnapshot):undefined,onRun:async id=>{environment.bindRun?.(id);await spec.onRun?.(id);},adapter:undefined,pi:undefined,tools:roleTools,system:dev?spec.system:'Inspect the candidate in the shared task workspace (reusing existing dependencies, build caches and test artifacts when present). Do not modify tracked source files or claim unexecuted checks.',prompt:JSON.stringify({task_id:task.id,contract:current.contract,bot_identity:botIdentity,delivery_context:deliveryContext,task_facts:taskFacts,...(parsedSpecPrompt.event_work?{event_work:parsedSpecPrompt.event_work}:{}),...(parsedSpecPrompt.trusted_participants?{trusted_participants:parsedSpecPrompt.trusted_participants}:{}),...(observerChanges?{candidate_changes:observerChanges}:{}),purpose:args.purpose,refs:args.refs,handoff_ref:handoff,previous_acceptance:current.acceptance,source_context:dev?spec.prompt:undefined}),execute:commonExecute,finish:dev?spec.finish:{name:'submit_role_result',validate:validateFindings},finalizationTools:dev?spec.finalizationTools:['submit_role_result'],validate:dev?spec.validate:content=>validateFindings(JSON.parse(content))};
    const result=await runRole({...roleSpec,task:dev?task:{...task},prompt:JSON.stringify({...JSON.parse(roleSpec.prompt),candidate_version:version})},role,assignment,executor?.harness,{entryExecutor:!!executor,prepare:executor?.prepare??environment.worker,...(dev?{snapshot:environment.snapshot}:{})});
    if(executor)executed=result.reference;
    if(dev)await refreshCandidateChanges();
