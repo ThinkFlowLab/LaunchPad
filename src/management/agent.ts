@@ -35,6 +35,7 @@ import { staySilent, staySilentName, staySilentTool } from '../service-roles/sta
 import type { TurnMessages } from '../channels/turn-messages.js';
 import { conversationScheduleName, conversationScheduleTool, groupScheduleName, groupScheduleTool } from '../channels/schedules.js';
 import { conversationSubscriptionName, eventFilterScriptAssistName, eventFilterScriptAssistTool, managementConversationSubscriptionTool } from '../channels/event-catalog.js';
+import { approvalProposalName, approvalProposalTool, invokeApprovalProposalTool } from '../approval/assistant/tools.js';
 import { RepositoryOnboarding, onboardingRepositoryOf, startRepositoryName, startRepositoryTool } from './onboarding.js';
 import { startRequestsName, startRequestsTool } from './onboarding-requests.js';
 import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
@@ -928,7 +929,9 @@ export class ManagementAgent {
     // Web page reading whenever the deployment has a reader, on the same terms as search.
     const readService=webReadService();
     const webRead=!readOnly&&readService?new WebReadTurn({service:readService,owner:'person:'+actor.principal_id,signal,redact:value=>publicContent(value,configuredRedactor(this.store))}):null;
-    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...(readOnly&&eventScriptAssist?[eventFilterScriptAssistTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(artifactOffered?[attachmentArtifactTool]:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
+    // Change proposals of the approval policy are offered in a console conversation only: a chat never decides them (#46).
+    const approvalProposalTurn=actor.channel==='web'&&!readOnly&&!backgroundTurn&&!timer;
+    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(approvalProposalTurn?[approvalProposalTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...(readOnly&&eventScriptAssist?[eventFilterScriptAssistTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(artifactOffered?[attachmentArtifactTool]:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
     const tools=readOnly?rawTools.filter(t=>READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(t.function.name)):rawTools;
     // Only a timer or event subscription turn may end silently, and only through stay_silent (#489); own tasks never get the tool.
     const turnTools=backgroundTurn?[...tools,staySilentTool]:tools;let silence:string|undefined;
@@ -1083,6 +1086,10 @@ export class ManagementAgent {
           // The assistant's own independent task: same tools and the user's own permissions, only the conclusion returns.
           if(!ownHost)fail(403,'tool_not_allowed');
           result=await this.own.invoke(name,args,ownHost!);
+        }else if(name===approvalProposalName){
+          // The assistant's own tasks never decide a policy change; the tool checks the administrator's grant itself.
+          if(!approvalProposalTurn||ownTaskId)fail(403,'tool_not_allowed');
+          result=await invokeApprovalProposalTool(this.store,actor,args,String(input.source_message??''));
         }else if(name==='management_query'){
           if(!permitsManagement(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions),String(args?.operation)))fail(403,'operation_not_allowed');
           result=await this.service.query(actor,args);

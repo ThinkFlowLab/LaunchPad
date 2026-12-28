@@ -389,3 +389,57 @@ export async function rejectProposal(store: Store, input: {
   if (!current) return notFound();
   return fail(409, 'approval_policy_proposal_not_pending', undefined, { proposal_id: input.id, state: String(current.state) });
 }
+
+/** The proposal a refusal names, when it names one. */
+const refusedProposal = (error: unknown): { proposal_number?: number; refusal?: string } | undefined =>
+  error instanceof HttpError ? (error.detail ?? undefined) as { proposal_number?: number; refusal?: string } | undefined : undefined;
+
+/**
+ * Generates a proposal for `actorId` and records the outcome against them: `created` once it is `pending`, `failed`
+ * when drafting or replaying went wrong after the proposal was opened. Nothing of the policy is written.
+ */
+export async function proposePolicyChange(store: Store, input: ProposalGeneration): Promise<PolicyChangeProposal> {
+  try {
+    const proposal = await generateProposal(input);
+    store.audit(input.actorId, 'repository.approval_policy.proposal.created', `${input.repositoryId}#${proposal.proposal_number}`, input.repositoryId);
+    return proposal;
+  } catch (error) {
+    const refused = refusedProposal(error);
+    if (refused?.proposal_number !== undefined) {
+      store.audit(input.actorId, 'repository.approval_policy.proposal.failed', `${input.repositoryId}#${refused.proposal_number}`, input.repositoryId);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Applies a pending proposal for `actorId` and records it against them: the application, or the refusal when the
+ * proposal failed or turned out to be out of time.
+ */
+export async function applyPolicyProposal(store: Store, input: {
+  repositoryId: string; id: string; actorId: string; now?: () => number;
+}): Promise<PolicyChangeProposal> {
+  try {
+    const proposal = await applyProposal(store, input);
+    store.audit(input.actorId, 'repository.approval_policy.proposal.applied', `${input.repositoryId}#${proposal.proposal_number}->${proposal.applied_revision}`, input.repositoryId);
+    // The revision an application appends is a saved revision like any other.
+    store.audit(input.actorId, 'repository.approval_policy.updated', `${input.repositoryId}#${proposal.applied_revision}`, input.repositoryId);
+    return proposal;
+  } catch (error) {
+    const refused = refusedProposal(error);
+    if (refused?.proposal_number !== undefined) {
+      const outcome = refused.refusal === 'expired' ? 'expired' : 'failed';
+      store.audit(input.actorId, `repository.approval_policy.proposal.${outcome}`, `${input.repositoryId}#${refused.proposal_number}`, input.repositoryId);
+    }
+    throw error;
+  }
+}
+
+/** Rejects a pending proposal for `actorId`, without changing the policy, and records the decision against them. */
+export async function rejectPolicyProposal(store: Store, input: {
+  repositoryId: string; id: string; actorId: string; now?: () => number;
+}): Promise<PolicyChangeProposal> {
+  const proposal = await rejectProposal(store, input);
+  store.audit(input.actorId, 'repository.approval_policy.proposal.rejected', `${input.repositoryId}#${proposal.proposal_number}`, input.repositoryId);
+  return proposal;
+}
