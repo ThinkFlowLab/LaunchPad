@@ -72,6 +72,37 @@ test('two consumers on one queue claim its head one at a time in order; another 
   assert.deepEqual(order, [two.seq, three.seq]);
 });
 
+test('a stale queue snapshot cannot override a live lease, completion or retry delay', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const other = await secondConnection(t, h), now = Date.now();
+  for (const [state, lease, leaseUntil, retryAt] of [
+    ['processing', 'winner', now + 60_000, 0],
+    ['completed', null, 0, 0],
+    ['pending', null, 0, now + 60_000],
+  ]) {
+    const [item] = await enqueue(h, state, [state]);
+    // Hold a competing write open until the other connection has seen the old, due head
+    // and is waiting to update it. Only the UPDATE target can see the new version then.
+    const claim = Promise.withResolvers();
+    const writer = h.store.pg.transaction(async sql => {
+      await sql`UPDATE webhook_inbox SET state = ${state}, lease = ${lease}, lease_until = ${leaseUntil},
+        next_attempt_at = ${retryAt} WHERE seq = ${item.seq}`;
+      claimWebhookHead(other, item.queue_key, now).then(claim.resolve, claim.reject);
+      for (let i = 0; i < 500; i++) {
+        const [waiter] = await sql`SELECT 1 FROM pg_locks WHERE locktype = 'transactionid'
+          AND transactionid = pg_current_xact_id()::xid AND NOT granted`;
+        if (waiter) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail('the peer never waited for the inbox row');
+    }, { retries: 0 });
+    const [, result] = await Promise.all([writer, claim.promise]);
+    assert.equal(result, null, state);
+    const row = await readWebhookInbox(h.store.pg.sql, item.delivery_record_id);
+    assert.deepEqual([row.state, row.lease, row.lease_until, row.next_attempt_at], [state, lease, leaseUntil, retryAt]);
+  }
+});
+
 test('an expired lease is taken over, and the first holder can no longer complete the delivery', async t => {
   const h = await harness(t, undefined, { webhooks: { automatic: false } });
   const other = await secondConnection(t, h), now = Date.now();

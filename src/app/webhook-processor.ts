@@ -213,7 +213,7 @@ export async function claimWebhookHead(store: Store, queueKey: string, now: numb
       SELECT pg_try_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0)) AS locked
     ),
     head AS MATERIALIZED (
-      SELECT seq, state, next_attempt_at, lease_until
+      SELECT seq
       FROM webhook_inbox
       WHERE (SELECT locked FROM lock)
         AND queue_key = ${queueKey}
@@ -228,7 +228,10 @@ export async function claimWebhookHead(store: Store, queueKey: string, now: numb
            updated_at = ${now}
       FROM head
      WHERE w.seq = head.seq
-       AND (CASE WHEN head.state = 'pending' THEN head.next_attempt_at ELSE head.lease_until END) <= ${now}
+       -- The statement snapshot can predate the advisory lock. PostgreSQL rechecks
+       -- predicates on the UPDATE target after a concurrent write, not the materialized head.
+       AND ((w.state = 'pending' AND w.next_attempt_at <= ${now})
+         OR (w.state = 'processing' AND w.lease_until <= ${now}))
     RETURNING ${sql.unsafe(prefixedInboxColumns)}`;
   return claimed ? inboxRow(claimed) : null;
 }
