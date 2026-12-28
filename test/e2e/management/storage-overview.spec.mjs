@@ -246,4 +246,114 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     } finally { await context.close(); }
     expect(errors).toEqual([]);
   });
+
+  test('storage page renders runtime health overview in normal and alerting states across desktop and mobile viewports', async ({ page }) => {
+    const mib = 1024 * 1024;
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+
+    // 1. Normal state directly from real control-plane /api/storage (live V8 memory, multi-queue status, O(1) internal gauges).
+    await loginStorage(page, shared);
+    const panel = page.locator('#settings-panel');
+    const healthCard = panel.getByTestId('runtime-health-card');
+    await expect(healthCard).toBeVisible();
+    await expect(healthCard).toContainText('运行时健康与内存水位');
+    await expect(healthCard).toContainText('正常（无活跃告警）');
+    await expect(healthCard).toContainText('进程内存与 V8 堆水位');
+    await expect(healthCard).toContainText('多队列健康状态');
+    await expect(healthCard).toContainText('Webhook 收件');
+    await expect(healthCard).toContainText('webhook_inbox');
+    await expect(healthCard).toContainText('Issue 进度结算');
+    await expect(healthCard).toContainText('issue_development_progress');
+    await expect(healthCard).toContainText('进程内队列与缓存水位');
+    await expect(healthCard).toContainText('待刷新检查套件');
+    await expect(healthCard).toContainText('公开看板内存缓存');
+    await expect(panel.getByTestId('runtime-health-alerts')).toHaveCount(0);
+
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await nextFrames(page, 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `normal health ${width}px`).toBe(true);
+    }
+
+    // 2. Alerting state: active memory + webhook_inbox alerts, 24h peak trend chart/table, and queue diagnostics.
+    await page.route(/\/api\/storage(\?|$)/, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (json.runtime) {
+        json.runtime.memory = {
+          ...json.runtime.memory,
+          current: {
+            ...json.runtime.memory.current,
+            rss_bytes: 980 * mib,
+            heap_used_bytes: 820 * mib,
+            heap_total_bytes: 900 * mib,
+            heap_size_limit_bytes: 1024 * mib,
+            heap_used_ratio: 0.8008,
+            rss_anon_bytes: 850 * mib,
+            rss_anon_threshold_bytes: 1280 * mib,
+            vm_hwm_bytes: 1050 * mib,
+            threads: 14,
+            open_fds: 64,
+          },
+          hours: [
+            { hour: '2026-12-28T08:00:00.000Z', samples: 60, rss_peak_bytes: 620 * mib, rss_avg_bytes: 580 * mib, rss_latest_bytes: 600 * mib, heap_used_peak_bytes: 480 * mib, heap_used_avg_bytes: 450 * mib, heap_used_latest_bytes: 460 * mib, heap_used_ratio_peak: 0.4688, rss_anon_peak_bytes: 510 * mib, open_fds_peak: 52 },
+            { hour: '2026-12-28T09:00:00.000Z', samples: 60, rss_peak_bytes: 790 * mib, rss_avg_bytes: 720 * mib, rss_latest_bytes: 770 * mib, heap_used_peak_bytes: 680 * mib, heap_used_avg_bytes: 630 * mib, heap_used_latest_bytes: 670 * mib, heap_used_ratio_peak: 0.6641, rss_anon_peak_bytes: 700 * mib, open_fds_peak: 58 },
+            { hour: '2026-12-28T10:00:00.000Z', samples: 12, rss_peak_bytes: 980 * mib, rss_avg_bytes: 910 * mib, rss_latest_bytes: 980 * mib, heap_used_peak_bytes: 820 * mib, heap_used_avg_bytes: 790 * mib, heap_used_latest_bytes: 820 * mib, heap_used_ratio_peak: 0.8008, rss_anon_peak_bytes: 850 * mib, open_fds_peak: 64 },
+          ],
+          alerts: { high_water: { alerting: true, reasons: ['heap_ratio'] }, leak_trend: { alerting: false, reasons: [] } },
+        };
+        json.runtime.queues.webhook_inbox = {
+          ...json.runtime.queues.webhook_inbox,
+          alerting: true,
+          reasons: ['pending_count'],
+          snapshot: {
+            checked_at: '2026-12-28T10:05:00.000Z',
+            pending_count: 620,
+            due_pending_count: 610,
+            backoff_pending_count: 10,
+            processing_count: 4,
+            expired_lease_count: 0,
+            ready_head_count: 3,
+            backoff_head_count: 1,
+            oldest_ready_head_age_ms: 6.5 * 60_000,
+            top_repositories: [{ repository_id: '101', repository_name: 'fixture/project-101', pending_count: 580 }],
+            top_events: [{ event: 'workflow_run', action: 'completed', pending_count: 540 }],
+          },
+        };
+        json.runtime.alerts = {
+          active_count: 2,
+          recent_recovered_at: '2026-12-28T07:30:00.000Z',
+          active: [
+            { alert_key: 'runtime_memory_high_water', category: 'memory', title: '进程内存高水位告警', alerting: true, started_at: '2026-12-28T10:02:00.000Z', alert_count: 2, summary: 'V8 堆 820.0 MiB / 1024.0 MiB（80.1%）' },
+            { alert_key: 'webhook_inbox_backlog', category: 'queue', title: 'Webhook 收件队列积压告警', alerting: true, started_at: '2026-12-28T10:03:00.000Z', alert_count: 1, summary: '待处理 620 条（就绪队头最老滞留 6.5 分钟）' },
+          ],
+          items: [],
+        };
+      }
+      await route.fulfill({ response, json });
+    });
+
+    await page.reload();
+    const alertBanner = panel.getByTestId('runtime-health-alerts');
+    await expect(alertBanner).toBeVisible();
+    await expect(alertBanner).toContainText('运行时健康告警（2 项活跃）');
+    await expect(alertBanner).toContainText('进程内存高水位告警');
+    await expect(alertBanner).toContainText('Webhook 收件队列积压告警');
+    await expect(healthCard).toContainText('80.1%');
+    await expect(healthCard).toContainText('24 小时内存峰值趋势');
+    await expect(healthCard.locator('.storage-memory-trend-svg')).toBeVisible();
+    await expect(healthCard).toContainText('workflow_run.completed（540）');
+
+    for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await nextFrames(page, 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `alerting health ${width}px`).toBe(true);
+      const overflowing = await page.evaluate(() => [...document.querySelectorAll('#settings-panel .side-card')]
+        .filter(card => card.scrollWidth > card.clientWidth + 1)
+        .map(card => card.querySelector('h2, h3')?.textContent?.trim()));
+      expect(overflowing, `no card overflow at ${width}px`).toEqual([]);
+    }
+    expect(errors).toEqual([]);
+  });
 });

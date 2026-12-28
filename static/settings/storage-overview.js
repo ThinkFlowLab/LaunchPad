@@ -98,6 +98,291 @@ function storageDuration(ms) {
   if (ms >= 1000) return (ms / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' 秒';
   return Math.round(ms).toLocaleString('zh-CN') + ' ms';
 }
+function storagePercent(ratio) {
+  if (!Number.isFinite(ratio)) return '—';
+  return (ratio * 100).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + '%';
+}
+function storageStatusBadge(alerting, sampled = true) {
+  if (!sampled) return element('span', '尚未采样', 'status');
+  return element('span', alerting ? '告警中' : '正常', alerting ? 'status status-danger' : 'status status-success');
+}
+function storageRuntimeAlertsCard(runtime, count, time) {
+  const active = Array.isArray(runtime?.alerts?.active) ? runtime.alerts.active : [];
+  if (active.length) {
+    const card = settingsCard(`运行时健康告警（${count(active.length)} 项活跃）`, 'h2');
+    card.setAttribute('role', 'alert');
+    card.dataset.testid = 'runtime-health-alerts';
+    card.classList.add('storage-health-alerts-card');
+    const list = element('ul', '', 'storage-health-alert-list');
+    for (const item of active) {
+      const li = element('li', '', 'storage-health-alert-item');
+      const head = element('div', '', 'storage-health-alert-head');
+      head.append(
+        element('span', '告警中', 'status status-danger'),
+        element('strong', item.title || item.alert_key || '运行时告警'),
+      );
+      if (item.alert_count > 1) head.append(element('span', `已提醒 ${count(item.alert_count)} 次`, 'muted'));
+      li.append(head);
+      const detailParts = [];
+      if (item.summary) detailParts.push(item.summary);
+      if (item.started_at) detailParts.push(`告警自 ${time(item.started_at)} 持续至今`);
+      if (detailParts.length) li.append(element('p', detailParts.join('。') + '。', 'view-error'));
+      list.append(li);
+    }
+    card.append(list);
+    return card;
+  }
+  // Backward-compatible fallback when a minimal payload provides only runtime.dispatch_backlog without runtime.alerts.
+  if (runtime?.dispatch_backlog?.alerting) {
+    const backlog = runtime.dispatch_backlog, snap = backlog.snapshot;
+    const alert = settingsCard('分派队列积压告警', 'h2');
+    alert.setAttribute('role', 'alert');
+    const ageMin = ((snap?.oldest_pending_age_ms ?? 0) / 60_000).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+    const repos = Array.isArray(snap?.top_repositories) && snap.top_repositories.length
+      ? `；积压最多的仓库：${snap.top_repositories.map(r => `${r.repository_name || r.repository_id}（${count(r.pending_count)} 条）`).join('、')}`
+      : '';
+    alert.append(element('p', `当前待处理分派事件 ${count(snap?.pending_count ?? 0)} 条（已到期 ${count(snap?.due_pending_count ?? 0)} 条），最老事件已滞留 ${ageMin} 分钟${repos}。`
+      + (backlog.started_at ? `告警自 ${time(backlog.started_at)} 持续至今。` : ''), 'view-error'));
+    return alert;
+  }
+  return null;
+}
+function storageMemoryTrendChart(hours, thresholdRatio) {
+  const ordered = [...hours].sort((a, b) => String(a.hour).localeCompare(String(b.hour)));
+  if (!ordered.length) return null;
+  const width = 600, height = 76, padX = 8, padY = 8;
+  const innerW = width - padX * 2, innerH = height - padY * 2;
+  const svg = storageSvg('svg', {
+    viewBox: `0 0 ${width} ${height}`,
+    preserveAspectRatio: 'none',
+    class: 'storage-memory-trend-svg',
+    role: 'img',
+    'aria-label': `最近 ${ordered.length} 小时 V8 堆内存占比峰值趋势`,
+  });
+  const threshold = Number.isFinite(thresholdRatio) && thresholdRatio > 0 && thresholdRatio < 1 ? thresholdRatio : 0.75;
+  const thresholdY = padY + innerH * (1 - threshold);
+  svg.append(storageSvg('line', {
+    x1: padX, y1: thresholdY.toFixed(1), x2: width - padX, y2: thresholdY.toFixed(1),
+    stroke: '#ad3039', 'stroke-width': 1, 'stroke-dasharray': '4 3', opacity: 0.7,
+  }));
+  const slotW = innerW / Math.max(ordered.length, 1);
+  const barW = Math.max(4, Math.min(20, slotW - 4));
+  for (const [i, item] of ordered.entries()) {
+    const ratio = Math.max(0, Math.min(1, Number(item.heap_used_ratio_peak) || 0));
+    const barH = Math.max(2, ratio * innerH);
+    const x = padX + i * slotW + (slotW - barW) / 2;
+    const y = padY + innerH - barH;
+    const fill = ratio >= threshold ? '#ad3039' : ratio >= 0.6 ? '#d08524' : '#245de0';
+    svg.append(storageSvg('rect', { x: x.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: barH.toFixed(1), rx: 2, fill }));
+  }
+  return svg;
+}
+function storageRuntimeHealthCard(runtime, count, time) {
+  const section = settingsCard('运行时健康与内存水位', 'h2');
+  section.classList.add('storage-health-card');
+  section.dataset.testid = 'runtime-health-card';
+
+  const alerts = runtime?.alerts ?? null;
+  const memory = runtime?.memory ?? null;
+  const queues = runtime?.queues ?? null;
+  const gauges = runtime?.gauges ?? null;
+
+  const activeCount = Number(alerts?.active_count ?? (Array.isArray(alerts?.active) ? alerts.active.length : 0));
+  const healthSummary = activeCount > 0
+    ? `告警中（${count(activeCount)} 项活跃：${(alerts?.active ?? []).map(a => a.title || a.alert_key).join('、')}）`
+    : '正常（无活跃告警）';
+  const sampleCadence = memory
+    ? (memory.enabled === false ? '已关闭后台采样' : `每 ${Math.round((memory.interval_ms || 60_000) / 1000)} 秒（保留 ${count(memory.window_hours || 24)} 小时）`)
+    : '未接入';
+  section.append(facts([
+    ['当前健康态', healthSummary],
+    ['最近恢复', alerts?.recent_recovered_at ? time(alerts.recent_recovered_at) : '—'],
+    ['采样周期', sampleCadence],
+  ]));
+
+  // 1. Process & V8 memory snapshot + 24h hourly trend
+  const cur = memory?.current ?? null;
+  if (cur) {
+    const memSection = element('div', '', 'storage-runtime-section');
+    memSection.append(element('h3', '进程内存与 V8 堆水位'));
+    const ratio = Number(cur.heap_used_ratio) || 0;
+    const heapThreshold = Number(memory?.thresholds?.heap_ratio) || 0.75;
+    const heapColor = ratio >= heapThreshold ? '#ad3039' : ratio >= 0.6 ? '#d08524' : '#245de0';
+    const headline = element('p', '', 'storage-number');
+    headline.append(
+      element('strong', storagePercent(ratio)),
+      element('span', `V8 堆 ${storageSize(cur.heap_used_bytes)} / ${storageSize(cur.heap_size_limit_bytes)} · 进程 RSS ${storageSize(cur.rss_bytes)}`),
+    );
+    memSection.append(headline);
+    const remainingHeap = Math.max(0, (cur.heap_size_limit_bytes || 0) - (cur.heap_used_bytes || 0));
+    storageBar(memSection, [
+      { name: 'V8 堆已用', bytes: cur.heap_used_bytes, color: heapColor },
+      { name: 'V8 堆剩余上限', bytes: remainingHeap, color: '#dce3ec' },
+    ]);
+
+    const statsGrid = element('div', '', 'storage-health-stats');
+    const statBox = (label, value, sub) => {
+      const box = element('div', '', 'storage-health-stat');
+      box.append(element('span', label, 'muted'), element('strong', value), element('small', sub, 'muted'));
+      return box;
+    };
+    const rssAnonLabel = cur.rss_anon_bytes != null
+      ? `匿名 RSS ${storageSize(cur.rss_anon_bytes)}` + (cur.rss_anon_threshold_bytes ? `（阈值 ${storageSize(cur.rss_anon_threshold_bytes)}）` : '')
+      : '尚无 /proc 采样（非 Linux 自动降级）';
+    const linuxSub = cur.vm_hwm_bytes != null ? `历史峰值 VmHWM ${storageSize(cur.vm_hwm_bytes)}` : rssAnonLabel;
+    const fdValue = cur.threads != null || cur.open_fds != null
+      ? `${cur.threads != null ? count(cur.threads) : '—'} 线程 / ${cur.open_fds != null ? count(cur.open_fds) : '—'} FD`
+      : '—';
+    statsGrid.append(
+      statBox('V8 堆已用 / 上限', `${storageSize(cur.heap_used_bytes)} / ${storageSize(cur.heap_size_limit_bytes)}`, `已分配堆 ${storageSize(cur.heap_total_bytes)}`),
+      statBox('进程 RSS', storageSize(cur.rss_bytes), cur.rss_anon_bytes != null ? `${rssAnonLabel}；${linuxSub}` : linuxSub),
+      statBox('线程 / 打开句柄', fdValue, cur.cgroup_memory_limit_bytes != null ? `容器内存上限 ${storageSize(cur.cgroup_memory_limit_bytes)}` : (cur.threads != null ? 'Linux /proc 实时采集' : '待首次采样 / 非 Linux 降级')),
+      statBox('堆外 / 原生分配', storageSize(cur.external_bytes), `ArrayBuffers ${storageSize(cur.array_buffers_bytes)} · Malloced ${storageSize(cur.malloced_memory_bytes)}`),
+    );
+    memSection.append(statsGrid);
+
+    if (Array.isArray(cur.heap_spaces) && cur.heap_spaces.length) {
+      const topSpaces = cur.heap_spaces.slice(0, 4).map(s => `${s.name} ${storageSize(s.used_bytes)}`).join(' · ');
+      memSection.append(note(`主要 V8 堆空间：${topSpaces}。采样时间 ${time(cur.sampled_at)}。`));
+    }
+
+    const memHours = Array.isArray(memory?.hours) ? memory.hours : [];
+    if (memHours.length) {
+      const trendTitle = element('h4', '24 小时内存峰值趋势', 'storage-health-sub');
+      const chart = storageMemoryTrendChart(memHours, heapThreshold);
+      memSection.append(trendTitle);
+      if (chart) memSection.append(chart);
+      const memTable = costTable(['时段', 'V8 堆峰值', '堆占比峰值', 'RSS 峰值', '匿名 RSS 峰值', '采样数']);
+      memTable.wrap.classList.add('storage-runtime-table');
+      for (const h of memHours.slice(0, 24)) {
+        const tr = document.createElement('tr');
+        for (const cell of [
+          time(h.hour),
+          storageSize(h.heap_used_peak_bytes),
+          storagePercent(h.heap_used_ratio_peak),
+          storageSize(h.rss_peak_bytes),
+          h.rss_anon_peak_bytes != null ? storageSize(h.rss_anon_peak_bytes) : '—',
+          `${count(h.samples)} 次`,
+        ]) tr.append(element('td', cell));
+        memTable.body.append(tr);
+      }
+      memSection.append(memTable.wrap);
+    }
+    section.append(memSection);
+  }
+
+  // 2. Multi-queue health overview
+  if (queues) {
+    const queueSection = element('div', '', 'storage-runtime-section');
+    queueSection.append(element('h3', '多队列健康状态'));
+    const qTable = costTable(['队列', '状态', '待处理 / 到期', '滞留 / 活跃', '诊断摘要']);
+    qTable.wrap.classList.add('storage-queue-table');
+
+    const appendQueueRow = (title, tableName, alerting, sampled, countsText, lagText, detailText) => {
+      const tr = document.createElement('tr');
+      const nameTd = document.createElement('td');
+      const nameBox = element('div', '', 'storage-queue-name');
+      nameBox.append(element('strong', title), element('small', `(${tableName})`, 'muted'));
+      nameTd.append(nameBox);
+      const statusTd = document.createElement('td');
+      statusTd.append(storageStatusBadge(alerting, sampled));
+      tr.append(
+        nameTd,
+        statusTd,
+        element('td', countsText),
+        element('td', lagText),
+        element('td', detailText),
+      );
+      qTable.body.append(tr);
+    };
+
+    const wh = queues.webhook_inbox;
+    if (wh) {
+      const s = wh.snapshot;
+      if (!s) {
+        appendQueueRow('Webhook 收件', 'webhook_inbox', wh.alerting, false, '—', '—', '尚未完成首次巡检');
+      } else {
+        const readyMin = (Math.max(0, s.oldest_ready_head_age_ms || 0) / 60_000).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+        const countsText = `待处理 ${count(s.pending_count)}（就绪 ${count(s.due_pending_count)} / 退避 ${count(s.backoff_pending_count)}）· 处理中 ${count(s.processing_count)}`
+          + (s.expired_lease_count > 0 ? ` · 租约过期 ${count(s.expired_lease_count)}` : '');
+        const lagText = s.ready_head_count > 0 ? `就绪队头 ${readyMin} 分钟` : (s.backoff_head_count > 0 ? `${count(s.backoff_head_count)} 车道退避中` : '空闲');
+        const details = [];
+        if (Array.isArray(s.top_repositories) && s.top_repositories.length) {
+          details.push('仓库：' + s.top_repositories.map(r => `${r.repository_name}（${count(r.pending_count)}）`).join('、'));
+        }
+        if (Array.isArray(s.top_events) && s.top_events.length) {
+          details.push('事件：' + s.top_events.slice(0, 3).map(e => `${e.event}${e.action ? '.' + e.action : ''}（${count(e.pending_count)}）`).join('、'));
+        }
+        appendQueueRow('Webhook 收件', 'webhook_inbox', wh.alerting, true, countsText, lagText, details.join('；') || '无积压');
+      }
+    }
+
+    const db = queues.dispatch_events ?? runtime?.dispatch_backlog;
+    if (db) {
+      const s = db.snapshot;
+      if (!s) {
+        appendQueueRow('事件分派', 'dispatch_events', db.alerting, false, '—', '—', '尚未完成首次巡检');
+      } else {
+        const ageMin = (Math.max(0, s.oldest_pending_age_ms || 0) / 60_000).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+        const countsText = `待处理 ${count(s.pending_count)}（已到期 ${count(s.due_pending_count ?? 0)}）· 处理中 ${count(s.dispatching_count)}`;
+        const lagText = s.pending_count > 0 ? `最老 ${ageMin} 分钟` : '空闲';
+        const detail = Array.isArray(s.top_repositories) && s.top_repositories.length
+          ? '仓库：' + s.top_repositories.map(r => `${r.repository_name || r.repository_id}（${count(r.pending_count)}）`).join('、')
+          : '无积压';
+        appendQueueRow('事件分派', 'dispatch_events', db.alerting, true, countsText, lagText, detail);
+      }
+    }
+
+    const prog = queues.issue_development_progress;
+    if (prog) {
+      const s = prog.snapshot;
+      if (!s) {
+        appendQueueRow('Issue 进度结算', 'issue_development_progress', prog.alerting, false, '—', '—', '尚未完成首次巡检');
+      } else {
+        const staleMin = (Math.max(0, s.stale_duration_ms || 0) / 60_000).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+        const countsText = `到期未结算 ${count(s.due_count)}（pending ${count(s.pending_due_count)} / 滞后 ${count(s.unsettled_due_count)} / 多轮 ${count(s.multi_round_due_count)}）`;
+        const lagText = s.stale_duration_ms > 0
+          ? `超阈持续 ${staleMin} 分钟`
+          : `近 1 分尝试 ${count(s.attempts_last_minute)}（空转 ${count(s.no_progress_attempts_last_minute)}）`;
+        const detail = Array.isArray(s.top_repositories) && s.top_repositories.length
+          ? '仓库：' + s.top_repositories.map(r => `${r.repository_name}（${count(r.due_count)}）`).join('、')
+          : '无异常滞留';
+        appendQueueRow('Issue 进度结算', 'issue_development_progress', prog.alerting, true, countsText, lagText, detail);
+      }
+    }
+
+    queueSection.append(qTable.wrap);
+    section.append(queueSection);
+  }
+
+  // 3. Internal queues & caches gauges
+  const gaugeItems = Array.isArray(gauges?.items) ? gauges.items : [];
+  if (gaugeItems.length) {
+    const gaugeSection = element('div', '', 'storage-runtime-section');
+    gaugeSection.append(element('h3', '进程内队列与缓存水位'));
+    const gTable = costTable(['指标', '当前水位', '上限 / 占用', '说明']);
+    gTable.wrap.classList.add('storage-gauge-table');
+    for (const item of gaugeItems) {
+      const tr = document.createElement('tr');
+      const valText = item.unit === 'bytes' ? storageSize(item.value) : count(item.value);
+      const capParts = [];
+      if (item.bytes != null) capParts.push(storageSize(item.bytes));
+      if (item.limit != null) capParts.push(`上限 ${item.bytes != null || item.unit === 'bytes' ? storageSize(item.limit) : count(item.limit)}`);
+      tr.append(
+        element('td', item.label || item.key),
+        element('td', valText),
+        element('td', capParts.join(' / ') || '—'),
+        element('td', item.detail || '—'),
+      );
+      gTable.body.append(tr);
+    }
+    gaugeSection.append(gTable.wrap);
+    section.append(gaugeSection);
+  }
+
+  section.append(note('上述进程内存、多队列健康与内部数据结构水位均由后台周期采样，读取本页不增加额外扫描或数据库负担。告警去重、冷却提醒与恢复通知自动推送给绑定平台飞书私聊的超级管理员。'));
+  return section;
+}
 function storageRuntimeCard(runtime, count, time) {
   const section = settingsCard('运行阻塞与慢查询', 'h2');
   section.classList.add('storage-runtime-card');
@@ -124,6 +409,10 @@ function storageRuntimeCard(runtime, count, time) {
         ? `告警中：待处理 ${count(snap.pending_count)} 条（已到期 ${count(snap.due_pending_count ?? 0)} 条），最老滞留 ${ageMin} 分钟`
         : `正常：待处理 ${count(snap.pending_count)} 条，处理中 ${count(snap.dispatching_count)} 条` + (snap.pending_count > 0 ? `（最老滞留 ${ageMin} 分钟）` : '');
     backlogRows.push(['分派队列状态', backlogText]);
+  }
+  const stormAlerts = (runtime?.alerts?.active ?? []).filter(item => item.category === 'stall' || item.category === 'slow_sql');
+  if (stormAlerts.length) {
+    backlogRows.push(['风暴告警', stormAlerts.map(item => `${item.title}：${item.summary || '触发阈值'}`).join('；')]);
   }
   section.append(facts([
     ['24h 事件循环阻塞', stallText],

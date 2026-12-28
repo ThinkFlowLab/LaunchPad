@@ -886,8 +886,8 @@ export async function configureBoardRedactionWorkerPoolForTest(
   configuredBoardMaxReuses = overrides?.maxReuses !== undefined ? Math.max(1, Math.floor(overrides.maxReuses)) : DEFAULT_MAX_BOARD_WORKER_REUSES;
 }
 
-/** Diagnostic snapshot of the public-board worker pool, for tests. */
-export function getBoardRedactionWorkerPoolStatsForTest() {
+/** O(1) runtime snapshot of the public-board redaction worker pool for runtime health gauges and tests. */
+export function getBoardRedactionWorkerPoolStats() {
   return sharedBoardWorkerPool?.stats() ?? {
     workers: 0,
     busy: 0,
@@ -898,6 +898,11 @@ export function getBoardRedactionWorkerPoolStatsForTest() {
     terminatedTotal: 0,
     rejectedOverflow: 0,
   };
+}
+
+/** Diagnostic snapshot of the public-board worker pool, for tests. */
+export function getBoardRedactionWorkerPoolStatsForTest() {
+  return getBoardRedactionWorkerPoolStats();
 }
 
 export function runFinalizeBoardStagingWorker(input: FinalizeBoardStagingInput): Promise<FinalizeBoardStagingResult> {

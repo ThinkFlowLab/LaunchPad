@@ -82,6 +82,67 @@ const taskHasOpenPrSql = (sql: Queryable) =>
           AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id
             AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL))))`;
 
+/** Shared predicate for `issue_development_progress` rows that are currently due and unsettled. */
+export function dueProgressWhereSql(sql: Queryable, now: number) {
+  return sql`p.final=0 AND p.next_at<=${now}
+    AND (
+      p.pending=1
+      OR (CASE WHEN ${multiRoundTaskSql(sql)}
+        THEN (p.settled_status='pr_opened' OR ((p.settled_status IS NULL OR p.settled_status<>t.status) AND ${taskHasOpenPrSql(sql)}))
+        ELSE (p.settled_status IS NULL OR p.settled_status<>t.status)
+      END)
+    )`;
+}
+
+export interface ProgressSettleAttemptEvent {
+  at: number;
+  taskId: string;
+  repositoryId: string;
+  progressed: boolean;
+}
+
+export interface ProgressSettleWindowStats {
+  attempts: number;
+  no_progress_attempts: number;
+  progressed: number;
+}
+
+const PROGRESS_SETTLE_HISTORY_MAX = 1024;
+const PROGRESS_SETTLE_RETENTION_MS = 5 * 60_000;
+const progressSettleHistory = new WeakMap<Store, ProgressSettleAttemptEvent[]>();
+
+export function recordProgressSettleAttempt(store: Store, event: ProgressSettleAttemptEvent): void {
+  let list = progressSettleHistory.get(store);
+  if (!list) {
+    list = [];
+    progressSettleHistory.set(store, list);
+  }
+  list.push(event);
+  const cutoff = event.at - PROGRESS_SETTLE_RETENTION_MS;
+  while (list.length > 0 && (list.length > PROGRESS_SETTLE_HISTORY_MAX || list[0]!.at < cutoff)) {
+    list.shift();
+  }
+}
+
+export function progressSettleMetrics(store: Store, nowMs = Date.now(), windowMs = 60_000): ProgressSettleWindowStats {
+  const list = progressSettleHistory.get(store);
+  if (!list?.length) return { attempts: 0, no_progress_attempts: 0, progressed: 0 };
+  const cutoff = nowMs - Math.max(1000, windowMs);
+  let attempts = 0, noProgress = 0, progressed = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const entry = list[i]!;
+    if (entry.at < cutoff) break;
+    attempts++;
+    if (entry.progressed) progressed++;
+    else noProgress++;
+  }
+  return { attempts, no_progress_attempts: noProgress, progressed };
+}
+
+export function clearProgressSettleMetricsForTest(store: Store): void {
+  progressSettleHistory.delete(store);
+}
+
 /**
  * Checks and keeps a milestone the agent reported. Returns what the agent is told: the recorded milestone, or what to correct.
  * The comment itself is written by settleProgress.
@@ -343,7 +404,7 @@ function holdsProgressClaim(sql: Queryable, claim: ProgressClaim) {
 
 /** Settles the comment and labels while this worker owns the project/Issue pair. */
 export async function settleProgress(store: Store, taskId: string, github: GitHub | (() => Promise<GitHub>), options: { now?: number } = {}): Promise<boolean> {
-  const sql = store.pg.sql, token = randomId(), now = progressClock(sql);
+  const sql = store.pg.sql, token = randomId(), now = progressClock(sql), attemptAt = options.now ?? Date.now();
   const [target] = await sql`SELECT repository_id,number FROM issue_development_progress WHERE task_id=${taskId}`;
   if (!target) return true;
   const repository = String(target.repository_id), number = Number(target.number);
@@ -351,15 +412,22 @@ export async function settleProgress(store: Store, taskId: string, github: GitHu
     VALUES (${repository},${number},${token},${now}+${progressLeaseMs})
     ON CONFLICT (repository_id,number) DO UPDATE SET token=excluded.token,lease_until=excluded.lease_until
     WHERE issue_progress_claims.lease_until<=${now} RETURNING token`;
-  if (!claim) return false;
+  if (!claim) {
+    recordProgressSettleAttempt(store, { at: attemptAt, taskId, repositoryId: repository, progressed: false });
+    return false;
+  }
   const renew = async () => {
     const rows = await sql`UPDATE issue_progress_claims SET lease_until=${now}+${progressLeaseMs}
       WHERE repository_id=${repository} AND number=${number} AND token=${token} AND lease_until>${now} RETURNING token`;
     if (!rows.length) throw new Error('issue_progress_claim_lost');
   };
+  let progressed = false;
   try {
-    return await settle(store, taskId, github, { repository, number, token }, renew, options);
+    const result = await settle(store, taskId, github, { repository, number, token }, renew, options, () => { progressed = true; });
+    recordProgressSettleAttempt(store, { at: attemptAt, taskId, repositoryId: repository, progressed: result && progressed });
+    return result;
   } catch (error) {
+    recordProgressSettleAttempt(store, { at: attemptAt, taskId, repositoryId: repository, progressed: false });
     // The final renewal while deferring a failed write can also lose the claim.
     if (error instanceof Error && error.message === 'issue_progress_claim_lost') return false;
     throw error;
@@ -374,7 +442,7 @@ async function hasNewerIssueProgress(store: Store, row: Row): Promise<boolean> {
   return !!newer;
 }
 
-async function settle(store: Store, taskId: string, client: GitHub | (() => Promise<GitHub>), claim: ProgressClaim, renew: () => Promise<void>, options: { now?: number } = {}): Promise<boolean> {
+async function settle(store: Store, taskId: string, client: GitHub | (() => Promise<GitHub>), claim: ProgressClaim, renew: () => Promise<void>, options: { now?: number } = {}, markProgressed?: () => void): Promise<boolean> {
   const sql = store.pg.sql, nowMs = options.now ?? Date.now();
   const [row] = await sql<Row[]>`SELECT * FROM issue_development_progress WHERE task_id=${taskId}`;
   const [saved] = await sql`SELECT * FROM tasks WHERE id=${taskId}`;
@@ -395,6 +463,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   if (inputRound > 1 && row.settled_status === 'pr_opened') {
     if (Number(row.pending) !== 0 || Number(row.final) !== 1 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
       await update({ pending: 0, final: 1, failures: 0, next_at: 0, error: null });
+      markProgressed?.();
     }
     return true;
   }
@@ -403,6 +472,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   if (inputRound > 1 && !now.pr) {
     if (Number(row.pending) !== 0 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
       await update({ pending: 0, failures: 0, next_at: 0, error: null });
+      markProgressed?.();
     }
     return true;
   }
@@ -430,10 +500,12 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const settled = async () => {
     await renew();
     // A milestone reported while this worker was writing still needs a later pass.
-    await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
+    const rows = await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
       failures=0,next_at=0,error=NULL,updated_at=${new Date().toISOString()}
       WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
-        AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})`;
+        AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})
+      RETURNING task_id`;
+    if (rows.length > 0) markProgressed?.();
   };
   try {
     if (typeof client === 'function' && !changeDeveloping && !changeNeedsHuman && !markDeveloped && !handoffNeeded) {
@@ -623,25 +695,67 @@ export async function settleStuckMultiRoundProgress(store: Store): Promise<numbe
 
 /** The developments whose Issue is behind their state: a write to retry, or a state the sweep has not settled yet. */
 export async function dueProgress(store: Store, now = Date.now()): Promise<{ task_id: string; repository_id: string }[]> {
-  return store.pg.sql<{ task_id: string; repository_id: string }[]>`SELECT p.task_id,p.repository_id
+  const sql = store.pg.sql;
+  return sql<{ task_id: string; repository_id: string }[]>`SELECT p.task_id,p.repository_id
     FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
-    WHERE p.final=0 AND p.next_at<=${now}
-      AND (
-        p.pending=1
-        OR (CASE WHEN coalesce(t.input->>'round','') ~ '^[0-9]+(\\.[0-9]+)?$' AND (t.input->>'round')::numeric > 1
-          THEN (p.settled_status='pr_opened' OR ((p.settled_status IS NULL OR p.settled_status<>t.status) AND (
-            (t.status IN ('pr_opened','completed') AND coalesce(t.result->>'pr_url','')<>'')
-            OR (t.status IN ('pr_opened','completed','succeeded')
-              AND NOT (t.status='completed' AND coalesce(t.result->>'status','')='no_changes')
-              AND EXISTS (SELECT 1 FROM bot_pull_requests b
-                LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-                WHERE b.repository_id=t.repository_id AND b.source_task_id=t.id
-                  AND coalesce(lower(s.state),'open')='open'
-                  AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id
-                    AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL)))
-          )))
-          ELSE (p.settled_status IS NULL OR p.settled_status<>t.status)
-        END)
-      )
+    WHERE ${dueProgressWhereSql(sql, now)}
     ORDER BY p.repository_id,p.updated_at LIMIT 50`;
+}
+
+export interface DueProgressBacklogSummary {
+  due_count: number;
+  pending_due_count: number;
+  unsettled_due_count: number;
+  multi_round_due_count: number;
+  oldest_due_updated_at: string | null;
+  top_repositories: { repository_id: string; repository_name: string; due_count: number }[];
+}
+
+/**
+ * Inspects due/unsettled `issue_development_progress` rows using the exact same predicate as `dueProgress()`.
+ * Used by runtime health monitoring to detect stuck progress settlement or multi-round spin loops.
+ */
+export async function inspectDueProgressBacklog(store: Store, now = Date.now()): Promise<DueProgressBacklogSummary> {
+  const sql = store.pg.sql;
+  const [summary] = await sql<{
+    due_count: number;
+    pending_due_count: number;
+    unsettled_due_count: number;
+    multi_round_due_count: number;
+    oldest_due_updated_at: string | null;
+  }[]>`SELECT
+      count(*)::int AS due_count,
+      count(*) FILTER (WHERE p.pending = 1)::int AS pending_due_count,
+      count(*) FILTER (WHERE p.pending = 0)::int AS unsettled_due_count,
+      count(*) FILTER (WHERE ${multiRoundTaskSql(sql)})::int AS multi_round_due_count,
+      min(p.updated_at) AS oldest_due_updated_at
+    FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
+    WHERE ${dueProgressWhereSql(sql, now)}`;
+  const dueCount = Number(summary?.due_count ?? 0);
+  let topRepositories: { repository_id: string; repository_name: string; due_count: number }[] = [];
+  if (dueCount > 0) {
+    const rows = await sql<{ repository_id: string; due_count: number }[]>`SELECT
+        p.repository_id, count(*)::int AS due_count
+      FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
+      WHERE ${dueProgressWhereSql(sql, now)}
+      GROUP BY p.repository_id
+      ORDER BY due_count DESC, p.repository_id ASC
+      LIMIT 3`;
+    topRepositories = rows.map(row => {
+      const repoId = String(row.repository_id);
+      return {
+        repository_id: repoId,
+        repository_name: store.directory.project(repoId)?.full_name ?? repoId,
+        due_count: Number(row.due_count ?? 0),
+      };
+    });
+  }
+  return {
+    due_count: dueCount,
+    pending_due_count: Number(summary?.pending_due_count ?? 0),
+    unsettled_due_count: Number(summary?.unsettled_due_count ?? 0),
+    multi_round_due_count: Number(summary?.multi_round_due_count ?? 0),
+    oldest_due_updated_at: summary?.oldest_due_updated_at ? String(summary.oldest_due_updated_at) : null,
+    top_repositories: topRepositories,
+  };
 }

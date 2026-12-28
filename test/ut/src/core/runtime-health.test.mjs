@@ -1,0 +1,460 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseCgroupMemoryLimit,
+  parseProcSelfStatus,
+  readLinuxProcMetrics,
+  registerDefaultRuntimeGauges,
+  RuntimeHealthMonitor,
+  runtimeHealthConfigFromEnv,
+} from '../../../../dist/core/runtime-health.js';
+import { StallMonitor } from '../../../../dist/core/stalls.js';
+import { SlowStatements } from '../../../../dist/storage/sql-telemetry.js';
+
+const MIB = 1024 * 1024;
+
+function fakeMemory({
+  rssMib = 300,
+  heapUsedMib = 200,
+  heapTotalMib = 256,
+  heapLimitMib = 1024,
+  externalMib = 16,
+  arrayBuffersMib = 8,
+  mallocedMib = 12,
+} = {}) {
+  return {
+    rss: rssMib * MIB,
+    heapUsed: heapUsedMib * MIB,
+    heapTotal: heapTotalMib * MIB,
+    external: externalMib * MIB,
+    arrayBuffers: arrayBuffersMib * MIB,
+    heapSizeLimit: heapLimitMib * MIB,
+    usedHeapSize: heapUsedMib * MIB,
+    totalHeapSize: heapTotalMib * MIB,
+    mallocedMemory: mallocedMib * MIB,
+    peakMallocedMemory: mallocedMib * MIB,
+    heapSpaces: [
+      { name: 'old_space', size_bytes: heapTotalMib * MIB, used_bytes: Math.round(heapUsedMib * 0.85 * MIB), available_bytes: 16 * MIB, physical_bytes: heapTotalMib * MIB },
+      { name: 'new_space', size_bytes: 32 * MIB, used_bytes: Math.round(heapUsedMib * 0.1 * MIB), available_bytes: 16 * MIB, physical_bytes: 32 * MIB },
+      { name: 'code_space', size_bytes: 16 * MIB, used_bytes: Math.round(heapUsedMib * 0.05 * MIB), available_bytes: 4 * MIB, physical_bytes: 16 * MIB },
+    ],
+  };
+}
+
+function fakeProc({ available = true, rssAnonMib = 220, vmHwmMib = 360, threads = 11, openFds = 48, cgroupLimitMib = null } = {}) {
+  return {
+    available,
+    rss_anon_bytes: available && rssAnonMib !== null ? rssAnonMib * MIB : null,
+    vm_hwm_bytes: available && vmHwmMib !== null ? vmHwmMib * MIB : null,
+    threads: available ? threads : null,
+    open_fds: available ? openFds : null,
+    cgroup_memory_limit_bytes: available && cgroupLimitMib !== null ? cgroupLimitMib * MIB : null,
+  };
+}
+
+test('parseProcSelfStatus and parseCgroupMemoryLimit handle Linux proc, cgroup v1/v2, and unlimited sentinels', () => {
+  const sampleStatus = [
+    'Name:\tnode',
+    'State:\tS (sleeping)',
+    'VmHWM:\t  524288 kB',
+    'RssAnon:\t  262144 kB',
+    'RssFile:\t   32768 kB',
+    'Threads:\t14',
+  ].join('\n');
+  assert.deepEqual(parseProcSelfStatus(sampleStatus), {
+    rss_anon_bytes: 262144 * 1024,
+    vm_hwm_bytes: 524288 * 1024,
+    threads: 14,
+  });
+  assert.deepEqual(parseProcSelfStatus('Name:\tnode\n'), {
+    rss_anon_bytes: null,
+    vm_hwm_bytes: null,
+    threads: null,
+  });
+
+  assert.equal(parseCgroupMemoryLimit('max\n'), null);
+  assert.equal(parseCgroupMemoryLimit('9223372036854771712\n'), null); // cgroup v1 unlimited sentinel
+  assert.equal(parseCgroupMemoryLimit('4294967296\n'), 4294967296);
+  assert.equal(parseCgroupMemoryLimit('not-a-number'), null);
+  assert.equal(parseCgroupMemoryLimit('0'), null);
+});
+
+test('readLinuxProcMetrics reads /proc and cgroup on Linux and degrades gracefully to null on non-Linux or read failure', async () => {
+  const nonLinux = await readLinuxProcMetrics('darwin', {
+    readFile: async () => { throw new Error('should not read on darwin'); },
+    readdir: async () => { throw new Error('should not readdir on darwin'); },
+  });
+  assert.deepEqual(nonLinux, {
+    available: false,
+    rss_anon_bytes: null,
+    vm_hwm_bytes: null,
+    threads: null,
+    open_fds: null,
+    cgroup_memory_limit_bytes: null,
+  });
+
+  const files = new Map([
+    ['/proc/self/status', 'VmHWM:\t102400 kB\nRssAnon:\t51200 kB\nThreads:\t9\n'],
+    ['/sys/fs/cgroup/memory.max', '2147483648\n'],
+  ]);
+  const linux = await readLinuxProcMetrics('linux', {
+    readFile: async p => {
+      if (!files.has(p)) throw new Error('ENOENT');
+      return files.get(p);
+    },
+    readdir: async p => {
+      assert.equal(p, '/proc/self/fd');
+      return ['0', '1', '2', '3', '4'];
+    },
+  });
+  assert.deepEqual(linux, {
+    available: true,
+    rss_anon_bytes: 51200 * 1024,
+    vm_hwm_bytes: 102400 * 1024,
+    threads: 9,
+    open_fds: 5,
+    cgroup_memory_limit_bytes: 2147483648,
+  });
+
+  const unavailable = await readLinuxProcMetrics('linux', {
+    readFile: async () => { throw new Error('EACCES'); },
+    readdir: async () => { throw new Error('EACCES'); },
+  });
+  assert.equal(unavailable.available, false);
+  assert.equal(unavailable.rss_anon_bytes, null);
+  assert.equal(unavailable.open_fds, null);
+});
+
+test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', () => {
+  const defaults = runtimeHealthConfigFromEnv({});
+  assert.equal(defaults.enabled, true);
+  assert.equal(defaults.intervalMs, 60_000);
+  assert.equal(defaults.heapRatioThreshold, 0.75);
+  assert.equal(defaults.heapConsecutiveSamples, 3);
+  assert.equal(defaults.rssAnonThresholdBytes, null);
+
+  const custom = runtimeHealthConfigFromEnv({
+    BOT_RUNTIME_HEALTH_ENABLED: 'false',
+    BOT_RUNTIME_HEALTH_INTERVAL_MS: '15000',
+    BOT_RUNTIME_HEALTH_HEAP_RATIO_PCT: '80',
+    BOT_RUNTIME_HEALTH_HEAP_CONSECUTIVE: '5',
+    BOT_RUNTIME_HEALTH_RSS_ANON_MIB: '3072',
+    BOT_WEBHOOK_INBOX_PENDING_THRESHOLD: '250',
+    BOT_STALL_ALERT_SINGLE_MS: '8000',
+    BOT_SLOW_SQL_ALERT_WINDOW_COUNT: '15',
+  });
+  assert.equal(custom.enabled, false);
+  assert.equal(custom.intervalMs, 15_000);
+  assert.equal(custom.heapRatioThreshold, 0.8);
+  assert.equal(custom.heapConsecutiveSamples, 5);
+  assert.equal(custom.rssAnonThresholdBytes, 3072 * MIB);
+  assert.equal(custom.webhookInboxPendingThreshold, 250);
+  assert.equal(custom.stallSingleMs, 8000);
+  assert.equal(custom.slowSqlWindowCount, 15);
+
+  assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_ENABLED: 'maybe' }));
+  assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_HEAP_RATIO_PCT: '100' }));
+  assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_INTERVAL_MS: '500' }));
+});
+
+test('memory high-water requires 3 consecutive samples, deduplicates in cooldown, reminds with incremented sequence, and recovers', async () => {
+  const baseMs = Date.parse('2026-12-28T10:00:00.000Z');
+  let clock = baseMs;
+  let mem = fakeMemory({ heapUsedMib: 800, heapLimitMib: 1024, rssMib: 950 });
+  let proc = fakeProc({ rssAnonMib: 820, cgroupLimitMib: 1024 }); // cgroup threshold = 768 MiB
+  const notices = [];
+  const monitor = new RuntimeHealthMonitor({
+    now: () => clock,
+    config: { cooldownMs: 30 * 60_000, heapRatioThreshold: 0.75, heapConsecutiveSamples: 3 },
+    log: () => {},
+    notifier: payload => { notices.push(payload); },
+    readMemory: () => mem,
+    readProc: async () => proc,
+  });
+  monitor.registerGauge('custom_queue', () => ({ key: 'custom_queue', label: '测试队列', value: 42, unit: 'count', limit: 100 }));
+
+  // Sample 1 and 2: below consecutive requirement -> ok, zero alerts.
+  assert.equal((await monitor.sampleMemory(clock)).highWaterAction, 'ok');
+  clock += 60_000;
+  assert.equal((await monitor.sampleMemory(clock)).highWaterAction, 'ok');
+  assert.equal(notices.length, 0);
+
+  // Sample 3: consecutive >= 3 -> alerts with both heap_ratio and rss_anon reasons.
+  clock += 60_000;
+  const third = await monitor.sampleMemory(clock);
+  assert.equal(third.highWaterAction, 'alerted');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].alertKey, 'runtime_memory_high_water');
+  assert.equal(notices[0].kind, 'alert');
+  assert.equal(notices[0].sequence, 1);
+  assert.match(notices[0].text, /进程内存达到高水位/);
+  assert.match(notices[0].text, /old_space/);
+  assert.match(notices[0].text, /测试队列 42/);
+  const statusAlerting = monitor.status(clock);
+  assert.equal(statusAlerting.memory.current.rss_anon_threshold_source, 'cgroup');
+  assert.equal(statusAlerting.memory.current.rss_anon_threshold_bytes, Math.round(1024 * MIB * 0.75));
+  assert.deepEqual(statusAlerting.memory.alerts.high_water.reasons.sort(), ['heap_ratio', 'rss_anon']);
+  assert.equal(statusAlerting.alerts.active_count, 1);
+
+  // Sample 4 inside cooldown -> suppressed.
+  clock += 5 * 60_000;
+  assert.equal((await monitor.sampleMemory(clock)).highWaterAction, 'suppressed');
+  assert.equal(notices.length, 1);
+
+  // After cooldown -> reminder #2 with sequence === 2 (critical for outbox idempotency).
+  clock += 25 * 60_000;
+  assert.equal((await monitor.sampleMemory(clock)).highWaterAction, 'reminded');
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].kind, 'alert');
+  assert.equal(notices[1].sequence, 2);
+  assert.match(notices[1].text, /持续中 #2/);
+
+  // Memory drops back -> recovers cleanly.
+  clock += 60_000;
+  mem = fakeMemory({ heapUsedMib: 300, heapLimitMib: 1024, rssMib: 420 });
+  proc = fakeProc({ rssAnonMib: 320, cgroupLimitMib: 1024 });
+  assert.equal((await monitor.sampleMemory(clock)).highWaterAction, 'recovered');
+  assert.equal(notices.length, 3);
+  assert.equal(notices[2].kind, 'recovered');
+  assert.match(notices[2].text, /进程内存水位已恢复正常/);
+  assert.equal(monitor.status(clock).alerts.active_count, 0);
+  assert.ok(monitor.status(clock).alerts.recent_recovered_at);
+});
+
+test('memory hourly buckets track peak/avg/latest and evict hours older than 24h', async () => {
+  const hour0 = Date.parse('2026-12-28T00:00:00.000Z');
+  const hourMs = 3_600_000;
+  let heapMib = 100;
+  let rssMib = 200;
+  const monitor = new RuntimeHealthMonitor({
+    config: { windowHours: 24 },
+    log: () => {},
+    readMemory: () => fakeMemory({ heapUsedMib: heapMib, rssMib, heapLimitMib: 2048 }),
+    readProc: async () => fakeProc({ rssAnonMib: rssMib - 50, openFds: 50 }),
+  });
+
+  await monitor.sampleMemory(hour0 + 60_000);
+  heapMib = 200; rssMib = 300;
+  await monitor.sampleMemory(hour0 + hourMs + 60_000);
+  heapMib = 400; rssMib = 500;
+  await monitor.sampleMemory(hour0 + hourMs + 120_000);
+
+  // At hour 24, hour 0 is outside rolling 24h (hours 1..24) and evicted.
+  const hours = monitor.memoryHours(hour0 + 24 * hourMs + 1000);
+  assert.equal(hours.length, 1);
+  assert.equal(hours[0].hour, new Date(hour0 + hourMs).toISOString());
+  assert.equal(hours[0].samples, 2);
+  assert.equal(hours[0].heap_used_peak_bytes, 400 * MIB);
+  assert.equal(hours[0].heap_used_avg_bytes, 300 * MIB);
+  assert.equal(hours[0].heap_used_latest_bytes, 400 * MIB);
+  assert.equal(hours[0].rss_peak_bytes, 500 * MIB);
+  assert.equal(hours[0].rss_anon_peak_bytes, 450 * MIB);
+  assert.equal(hours[0].open_fds_peak, 50);
+});
+
+test('memory leak trend detection ignores GC sawtooth spikes and alerts on true monotonic floor growth with top growing gauge', async () => {
+  const baseMs = Date.parse('2026-12-28T08:00:00.000Z');
+  let clock = baseMs;
+  let heapMib = 200;
+  let cacheEntries = 10;
+  const notices = [];
+  const monitor = new RuntimeHealthMonitor({
+    now: () => clock,
+    config: {
+      leakWindowMs: 60 * 60_000,
+      leakGrowthBytes: 512 * MIB,
+      heapRatioThreshold: 0.95,
+      cooldownMs: 30 * 60_000,
+    },
+    log: () => {},
+    notifier: payload => { notices.push(payload); },
+    readMemory: () => fakeMemory({ heapUsedMib: heapMib, heapLimitMib: 4096, rssMib: heapMib + 100 }),
+    readProc: async () => fakeProc({ available: false }),
+  });
+  monitor.registerGauge('leaking_cache', () => ({ key: 'leaking_cache', label: '疑似增长缓存', value: cacheEntries, unit: 'count' }));
+
+  // Phase 1: GC sawtooth over 60 minutes (peaks up to 1000 MiB, always drops back to ~200 MiB) -> ZERO leak alerts.
+  for (let i = 0; i <= 60; i += 5) {
+    clock = baseMs + i * 60_000;
+    heapMib = i % 10 === 0 ? 200 : 950;
+    const res = await monitor.sampleMemory(clock);
+    assert.equal(res.leakAction, 'ok', `GC sawtooth at minute ${i} must not false-alarm`);
+  }
+  assert.equal(notices.length, 0);
+
+  // Phase 2: Sustained monotonic floor growth from 200 MiB -> 1000 MiB over next 60 minutes while gauge grows.
+  const phase2Start = baseMs + 120 * 60_000;
+  for (let i = 0; i <= 60; i += 5) {
+    clock = phase2Start + i * 60_000;
+    heapMib = 200 + Math.round((800 * i) / 60);
+    cacheEntries = 10 + i * 10;
+    await monitor.sampleMemory(clock);
+  }
+  const leakAlert = notices.find(n => n.alertKey === 'runtime_memory_leak_trend' && n.kind === 'alert');
+  assert.ok(leakAlert, 'sustained monotonic heap floor growth should trigger leak alert');
+  assert.match(leakAlert.text, /堆内存持续爬升/);
+  assert.match(leakAlert.text, /疑似增长缓存/);
+  assert.equal(monitor.status(clock).memory.alerts.leak_trend.alerting, true);
+
+  // Phase 3: Heap drops back to baseline -> recovers cleanly.
+  clock += 5 * 60_000;
+  heapMib = 210;
+  const recovered = await monitor.sampleMemory(clock);
+  assert.equal(recovered.leakAction, 'recovered');
+  assert.equal(monitor.status(clock).memory.alerts.leak_trend.alerting, false);
+});
+
+test('internal gauge registry collects built-in default gauges and isolates throwing custom providers', () => {
+  const monitor = new RuntimeHealthMonitor({ log: () => {} });
+  registerDefaultRuntimeGauges(monitor, {
+    activeTasks: () => 3,
+    webhookProcessor: () => ({ activeItems: 2, activeQueues: 2, concurrency: 4 }),
+  });
+  monitor.registerGauge('broken_gauge', () => { throw new Error('boom'); });
+
+  const gauges = monitor.collectGauges();
+  const keys = new Set(gauges.map(g => g.key));
+  for (const expected of [
+    'pending_suite_flushes',
+    'approval_gate_inflight',
+    'event_filter_sandbox_queue',
+    'action_script_sandbox_queue',
+    'board_redaction_worker_queue',
+    'public_board_caches',
+    'active_tasks',
+    'model_gateway_sessions',
+    'open_trajectories',
+    'webhook_processor_active',
+  ]) {
+    assert.ok(keys.has(expected), `expected gauge ${expected} to be registered`);
+  }
+  assert.equal(gauges.find(g => g.key === 'active_tasks').value, 3);
+  assert.equal(gauges.find(g => g.key === 'webhook_processor_active').value, 2);
+});
+
+test('StallMonitor storm linkage alerts on single >=10s block or >=3 blocks in 5m, reminds after cooldown, and recovers', async t => {
+  const baseMs = Date.parse('2026-12-28T12:00:00.000Z');
+  let clock = baseMs;
+  const notices = [];
+  const stalls = new StallMonitor({ stallMs: 2000, now: () => clock, log: () => {} });
+  const monitor = new RuntimeHealthMonitor({
+    stalls,
+    now: () => clock,
+    config: {
+      cooldownMs: 30 * 60_000,
+      stallSingleMs: 10_000,
+      stallWindowMs: 5 * 60_000,
+      stallWindowCount: 3,
+    },
+    log: () => {},
+    notifier: payload => { notices.push(payload); },
+  });
+  monitor.attachEventListeners();
+  t.after(() => monitor.stop());
+
+  const emitStall = async lateMs => {
+    stalls.start(1000);
+    stalls.stop();
+    clock += 1000 + lateMs;
+    stalls.check(clock);
+    await monitor.flushEvents();
+  };
+
+  // In-flight request carries query string secret; alert must never leak query params.
+  const doneReq = stalls.request('GET', '/api/tasks/t1?token=super-secret-query');
+
+  // 2 stalls of 3s each -> below storm threshold (3) and below single threshold (10s).
+  await emitStall(3000);
+  clock += 30_000;
+  await emitStall(3000);
+  assert.equal(notices.length, 0);
+
+  // 3rd stall of 3s within 5 minutes -> triggers stall_storm alert.
+  clock += 30_000;
+  await emitStall(3000);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].alertKey, 'event_loop_stall');
+  assert.equal(notices[0].kind, 'alert');
+  assert.equal(notices[0].sequence, 1);
+  assert.match(notices[0].text, /事件循环出现严重阻塞或卡顿风暴/);
+  assert.match(notices[0].text, /\/api\/tasks\/t1/);
+  assert.ok(!notices[0].text.includes('super-secret-query'), 'alert text must never leak query string');
+  doneReq();
+
+  // After 5+ minutes with no new stalls -> recovery notice.
+  clock += 6 * 60_000;
+  assert.equal(await monitor.evaluateStallAlerts(clock), 'recovered');
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].kind, 'recovered');
+
+  // Single severe stall (>= 10s) triggers immediately.
+  clock += 60_000;
+  await emitStall(12_000);
+  assert.equal(notices.length, 3);
+  assert.equal(notices[2].kind, 'alert');
+  assert.match(notices[2].text, /单次主线程阻塞 >= 10\.0s/);
+  assert.equal(monitor.status(clock).alerts.active.some(a => a.alert_key === 'event_loop_stall'), true);
+
+  // Still stalling past cooldown -> reminder #2 with incremented sequence.
+  clock += 30 * 60_000;
+  await emitStall(11_000);
+  assert.equal(notices.length, 4);
+  assert.equal(notices[3].sequence, 2);
+  assert.match(notices[3].text, /持续中 #2/);
+});
+
+test('SlowStatements storm linkage alerts on single >=10s SQL or >=20 slow SQL in 5m with sanitized fingerprints only', async t => {
+  const baseMs = Date.parse('2026-12-28T13:00:00.000Z');
+  let clock = baseMs;
+  const notices = [];
+  const slow = new SlowStatements({ thresholdMs: 100, logMs: 1000, wallClock: () => clock, log: () => {} });
+  const monitor = new RuntimeHealthMonitor({
+    slowStatements: slow,
+    now: () => clock,
+    config: {
+      cooldownMs: 30 * 60_000,
+      slowSqlSingleMs: 10_000,
+      slowSqlWindowMs: 5 * 60_000,
+      slowSqlWindowCount: 20,
+    },
+    log: () => {},
+    notifier: payload => { notices.push(payload); },
+  });
+  monitor.attachEventListeners();
+  t.after(() => monitor.stop());
+
+  // 19 slow statements (>= 1s, < 10s) -> no alert yet.
+  for (let i = 0; i < 19; i++) {
+    clock = baseMs + i * 5000;
+    slow.observe({ query: `SELECT * FROM tasks WHERE summary = 'secret-param-${i}' AND id = $1`, sent: 0, complete: 1500, command: 'SELECT' });
+  }
+  await monitor.flushEvents();
+  assert.equal(notices.length, 0);
+
+  // 20th slow statement within 5m -> triggers slow_sql_storm with sanitized fingerprint.
+  clock = baseMs + 19 * 5000;
+  slow.observe({ query: "SELECT * FROM tasks WHERE summary = 'secret-param-19' AND id = $1", sent: 0, complete: 1500, command: 'SELECT' });
+  await monitor.flushEvents();
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].alertKey, 'slow_sql_storm');
+  assert.equal(notices[0].kind, 'alert');
+  assert.equal(notices[0].sequence, 1);
+  assert.match(notices[0].text, /SELECT \* FROM tasks WHERE summary = \? AND id = \?/);
+  assert.ok(!notices[0].text.includes('secret-param-'), 'slow SQL alert must never leak literal values');
+
+  // After 5+ minutes with no slow SQL -> recovers cleanly.
+  clock += 6 * 60_000;
+  assert.equal(await monitor.evaluateSlowSqlAlerts(clock), 'recovered');
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].kind, 'recovered');
+
+  // Single >= 10s SQL triggers immediately.
+  clock += 60_000;
+  slow.observe({ query: "UPDATE deliveries SET response = 'top-secret-token' WHERE id = $1", sent: 0, complete: 11_500, command: 'UPDATE' });
+  await monitor.flushEvents();
+  assert.equal(notices.length, 3);
+  assert.equal(notices[2].kind, 'alert');
+  assert.match(notices[2].text, /单条 SQL >= 10\.0s/);
+  assert.match(notices[2].text, /UPDATE deliveries SET response = \? WHERE id = \?/);
+  assert.ok(!notices[2].text.includes('top-secret-token'));
+});

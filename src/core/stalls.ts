@@ -10,6 +10,13 @@ import { hourFloor, percentile } from '../storage/sql-telemetry.js';
 interface InFlight { method: string; path: string; started: number }
 interface Finished extends InFlight { finished: number }
 
+export interface StallEvent {
+  lateMs: number;
+  at: number;
+  during: string;
+  inFlight: string;
+}
+
 export interface StallHourSummary {
   hour: string;
   stall_count: number;
@@ -51,14 +58,28 @@ export class StallMonitor {
   private readonly active = new Map<number, InFlight>();
   private readonly recent: Finished[] = [];
   private readonly buckets = new Map<number, StallBucket>();
+  private readonly listeners = new Set<(event: StallEvent) => void>();
   private sequence = 0;
   private timer?: ReturnType<typeof setInterval>;
   private lastTick = 0;
   private intervalMs = 1000;
   readonly windowHours: number;
 
-  constructor(private readonly options: { stallMs?: number; slowMs?: number; windowHours?: number; log?: (line: string) => void; now?: () => number } = {}) {
+  constructor(private readonly options: {
+    stallMs?: number;
+    slowMs?: number;
+    windowHours?: number;
+    log?: (line: string) => void;
+    now?: () => number;
+    onStall?: (event: StallEvent) => void;
+  } = {}) {
     this.windowHours = Math.max(1, Math.min(168, options.windowHours ?? 24));
+    if (options.onStall) this.listeners.add(options.onStall);
+  }
+
+  subscribeStall(listener: (event: StallEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
   }
 
   private get now() { return this.options.now ?? Date.now; }
@@ -81,7 +102,15 @@ export class StallMonitor {
     if (late >= this.stallMs) {
       this.recordStall(late, now);
       const during = this.recent.filter(row => row.finished >= now - late - this.intervalMs);
-      this.log(`[stall] event loop blocked ~${(late / 1000).toFixed(1)} s; requests finished while blocked: ${during.length ? this.list(during, row => row.finished) : 'none'}; requests in flight: ${this.describe(now)}`);
+      const duringText = during.length ? this.list(during, row => row.finished) : 'none';
+      const inFlightText = this.describe(now);
+      this.log(`[stall] event loop blocked ~${(late / 1000).toFixed(1)} s; requests finished while blocked: ${duringText}; requests in flight: ${inFlightText}`);
+      if (this.listeners.size > 0) {
+        const event: StallEvent = { lateMs: late, at: now, during: duringText, inFlight: inFlightText };
+        for (const listener of [...this.listeners]) {
+          try { listener(event); } catch {}
+        }
+      }
     }
   }
 

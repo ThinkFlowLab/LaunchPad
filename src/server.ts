@@ -104,6 +104,8 @@ import { registerScheduledChecks } from './dispatch/schedule.js';
 import { migrateDailyReports, migrateNotificationSubscriptions } from './schedules/migration.js';
 import type { StallMonitor } from './core/stalls.js';
 import { DispatchBacklogMonitor } from './dispatch/backlog.js';
+import { registerDefaultRuntimeGauges, RuntimeHealthMonitor } from './core/runtime-health.js';
+import { slowStatements } from './storage/sql-telemetry.js';
 import { loginBucket } from './core/client-address.js';
 import { invokesHostedMedia, serveHostedMedia } from './github/hosted-pr-media.js';
 import { AssistantComputerService, assistantComputersApi } from './service-roles/assistant-computers.js';
@@ -149,6 +151,9 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   /** Periodically monitors dispatch_events pending backlog and sends deduplicated super-admin operational alerts. */
   dispatchBacklog?: DispatchBacklogMonitor;
   onDispatchBacklog?: (monitor: DispatchBacklogMonitor) => void;
+  /** Unified control-plane runtime health monitor (memory, multi-queue backlog, stall/slow-SQL storms, gauges). */
+  runtimeHealth?: RuntimeHealthMonitor;
+  onRuntimeHealth?: (monitor: RuntimeHealthMonitor) => void;
   /** Orphaned notes volumes `/readyz` tolerates before it reports the deployment unhealthy (#771). */
   notesOrphanThreshold?: number;
   /** Age at which an unreclaimed notes volume fails readiness, and the warning tier below it, in milliseconds. */
@@ -338,7 +343,21 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const dispatchBacklog = options.dispatchBacklog ?? new DispatchBacklogMonitor(store);
   dispatchBacklog.setNotifier(payload => channels.notifyPlatformAlert(payload));
   options.onDispatchBacklog?.(dispatchBacklog);
-  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls, dispatchBacklog);
+  const ownedRuntimeHealth = !options.runtimeHealth;
+  const runtimeHealth = options.runtimeHealth ?? new RuntimeHealthMonitor({
+    store,
+    stalls: options.stalls,
+    slowStatements,
+    dispatchBacklog,
+  });
+  registerDefaultRuntimeGauges(runtimeHealth, {
+    store,
+    activeTasks: () => options.engine?.active.size ?? 0,
+    webhookProcessor: () => webhooks.stats(),
+  });
+  runtimeHealth.setNotifier(payload => channels.notifyPlatformAlert(payload));
+  options.onRuntimeHealth?.(runtimeHealth);
+  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls, dispatchBacklog, runtimeHealth);
   const releases = options.releases || new ReleaseService(store, options.githubUrl);
   const loginAttempts = new Map<string, { n: number; until: number }>();
   const requestOrigin = (req: IncomingMessage) => `${options.secureCookies ? 'https' : 'http'}://${req.headers.host}`;
@@ -1108,7 +1127,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     channelConnections.close();
     githubLogin.identity?.close();
     drained = Promise.allSettled([cluster.close(), webhooks.close(), personalDelegates.close(), agentEventsConsumer.close(), agentEventsBroker.close('maintenance'), channelsStarted.then(() => channels.drain()),
-      assistants.close(), projectTools.stop(), scheduler.close(), consolidation.stop(), managementApi.agent.close(), githubLogin.identity?.drain()]);
+      assistants.close(), projectTools.stop(), scheduler.close(), consolidation.stop(), managementApi.agent.close(), githubLogin.identity?.drain(), ...(ownedRuntimeHealth ? [runtimeHealth.stop()] : [])]);
   });
   const close=server.close.bind(server);
   // Close active cluster/agent WebSocket and SSE streams before net.Server.close(), because http.Server.closeAllConnections()

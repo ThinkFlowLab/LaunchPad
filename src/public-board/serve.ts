@@ -339,15 +339,33 @@ export function getPublicBoardServeCacheStats() {
   };
 }
 
-/** Diagnostic snapshot of per-store delivery-health and report cache entries/bytes, for tests. */
-export function getPublicBoardStoreCacheUsageForTest(store: Store) {
+/** O(1) runtime snapshot of public-board serve cache entries and estimated bytes for runtime health gauges. */
+export function getPublicBoardCacheUsage(store?: Store) {
+  const delivery = store ? deliveryHealthCache.get(store) : undefined;
+  const report = store ? boardReportCache.get(store) : undefined;
   return {
-    deliveryEntries: deliveryHealthCache.get(store)?.size ?? 0,
-    deliveryBytes: deliveryHealthCache.get(store)?.bytes ?? 0,
-    reportEntries: boardReportCache.get(store)?.size ?? 0,
-    reportBytes: boardReportCache.get(store)?.bytes ?? 0,
+    deliveryEntries: delivery?.size ?? 0,
+    deliveryBytes: delivery?.bytes ?? 0,
+    reportEntries: report?.size ?? 0,
+    reportBytes: report?.bytes ?? 0,
     metaEntries: assetMetaCache.size,
     metaBytes: assetMetaCache.bytes,
+    totalEntries: assetMetaCache.size + (delivery?.size ?? 0) + (report?.size ?? 0),
+    totalBytes: assetMetaCache.bytes + (delivery?.bytes ?? 0) + (report?.bytes ?? 0),
+    maxBytes: cacheLimits.maxAssetMetaBytes + cacheLimits.maxDeliveryBytes + cacheLimits.maxReportBytes,
+  };
+}
+
+/** Diagnostic snapshot of per-store delivery-health and report cache entries/bytes, for tests. */
+export function getPublicBoardStoreCacheUsageForTest(store: Store) {
+  const usage = getPublicBoardCacheUsage(store);
+  return {
+    deliveryEntries: usage.deliveryEntries,
+    deliveryBytes: usage.deliveryBytes,
+    reportEntries: usage.reportEntries,
+    reportBytes: usage.reportBytes,
+    metaEntries: usage.metaEntries,
+    metaBytes: usage.metaBytes,
   };
 }
 

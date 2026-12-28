@@ -210,6 +210,11 @@ export class Trajectories {
     this.timer.unref?.();
   }
 
+  /** O(1) runtime count of open trajectory files, active handles, and pending index writes. */
+  stats(): { openFiles: number; trackedHandles: number; pendingWrites: number } {
+    return { openFiles: this.open.size, trackedHandles: this.handles.size, pendingWrites: this.writes.size };
+  }
+
   /** The file a task's records belong to: a conversation turn, an explicit scope, or the task's current run. */
   scopeOf(task: Record<string, any>): TrajectoryScope | null {
     if (task.trajectory) return task.trajectory as TrajectoryScope;

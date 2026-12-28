@@ -1417,6 +1417,12 @@ export class ModelGatewayHub {
     };
   }
 
+  stats(): { sessions: number; activeRequests: number } {
+    let activeRequests = 0;
+    for (const session of this.sessions.values()) activeRequests += session.activeCount();
+    return { sessions: this.sessions.size, activeRequests };
+  }
+
   async closeAll(): Promise<void> {
     const active = [...this.sessions.values()];
     this.sessions.clear();
@@ -1462,4 +1468,8 @@ export function registerModelGatewaySession(
   options: ModelGatewaySessionOptions,
 ): Promise<ModelGatewaySessionHandle> {
   return defaultModelGateway.registerSession(options);
+}
+
+export function getModelGatewayStats(): { sessions: number; activeRequests: number } {
+  return defaultModelGateway.stats();
 }

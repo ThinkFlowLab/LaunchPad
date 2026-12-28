@@ -96,6 +96,13 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_REVIEW_COOLDOWN_MS` / `BOT_REVIEW_MAX_ROUNDS_PER_HOUR` / `BOT_REVIEW_BURST_COOLDOWN_MS` | `300000` / `4` / `900000` | 单 Issue/PR 检视轮次最小冷却（5 分钟）与单小时满额（4 轮）后高频保护冷却（15 分钟；显式 `@bot` 绕过） |
 | `BOT_GITHUB_OAUTH_CLIENT_ID` / `_SECRET_FILE` | 空 | 未在向导保存 GitHub 登录配置时的部署级 OAuth 默认值 |
 | `BOT_NOTES_RECLAIM_*` / `BOT_NOTES_ORPHAN_*` | 见源码默认 | 删除项目后孤儿笔记卷重试回收与 `/readyz` 告警阈值 |
+| `BOT_RUNTIME_HEALTH_ENABLED` / `_INTERVAL_MS` / `_COOLDOWN_MS` | `1` / `60000` / `1800000` | 控制面运行时健康后台采样与主动告警开关（`0`/`false` 关闭）、采样间隔（毫秒，≥ `1000`）与重复告警提醒冷却期（毫秒，默认 30 分钟，≥ `1000`） |
+| `BOT_RUNTIME_HEALTH_HEAP_RATIO_PCT` / `_HEAP_CONSECUTIVE` / `_RSS_ANON_MIB` | `75` / `3` / `0`（自动） | V8 堆高水位告警占比阈值（`1`–`99`%）与连续命中采样次数（≥ `1`）；进程匿名 RSS（`RssAnon`）告警阈值（MiB，`0` 时在 Linux 容器自动取 cgroup 内存上限的 75%，无 cgroup 限制时取 V8 堆上限的 1.25 倍） |
+| `BOT_RUNTIME_HEALTH_LEAK_WINDOW_MS` / `_LEAK_GROWTH_MIB` | `3600000` / `512` | 堆内存持续单调爬升（潜在泄漏）滚动窗口（毫秒，≥ `60000`）与四分位基线净增长阈值（MiB，≥ `1`） |
+| `BOT_WEBHOOK_INBOX_PENDING_THRESHOLD` / `_AGE_MS` | `500` / `300000` | `webhook_inbox` 积压告警的待处理总数上限（≥ `1`）与就绪队头最长滞留时长（毫秒，默认 5 分钟，≥ `1000`；合法退避中的队头不误报，处理中租约过期超过 60 秒亦自动告警） |
+| `BOT_PROGRESS_STALE_THRESHOLD` / `_DURATION_MS` / `_LOOP_ATTEMPTS_PER_MIN` | `20` / `600000` / `60` | `issue_development_progress` 到期未结算行超阈数量（≥ `1`）、持续时长（毫秒，默认 10 分钟，≥ `1000`）与单分钟无进展结算空转次数告警阈值（≥ `1`） |
+| `BOT_STALL_ALERT_SINGLE_MS` / `_WINDOW_MS` / `_WINDOW_COUNT` | `10000` / `300000` / `3` | 事件循环卡顿风暴告警的单次阻塞阈值（毫秒，默认 10 秒）、滑动窗口（毫秒，默认 5 分钟）与窗口内阻塞次数阈值 |
+| `BOT_SLOW_SQL_ALERT_SINGLE_MS` / `_WINDOW_MS` / `_WINDOW_COUNT` | `10000` / `300000` / `20` | PostgreSQL 慢查询风暴告警的单条 SQL 阈值（毫秒，默认 10 秒）、滑动窗口（毫秒，默认 5 分钟）与窗口内慢 SQL（≥ 1 秒）条数阈值 |
 
 > 若从早期双端口（`8791` + `8792`）部署升级，将 `BOT_WEBHOOK_PORT` 改为 `BOT_PORT`、`BOT_ADMIN_ORIGIN` 改为 `BOT_PUBLIC_ORIGIN` 并删除 `BOT_ADMIN_PORT`，反向代理统一转发到 `8791`，并在 OAuth App 与仓库 GitHub App 同步更新回调地址。
 
@@ -383,6 +390,7 @@ node scripts/install-acp-product.mjs select --product workswarm --version 0.2.9
   - 大型任务历史与检视更新的正文随 `bot-data` 内的 `blobs/` 持久化。
   - 验收预检自动按真实字节数跳过 >256 KiB 文件与二进制文件，`workspace_read` 对 >1 MiB 文件返回首尾预览与容器内可读路径（同时保留 manager 对 Docker API 的默认 4 MiB 响应上限保护）。
 - **孤儿笔记卷与 `/readyz` 自愈**：删除仓库后若遗留仍挂载 `-notes` 卷的本部署已停止孤儿容器，manager 会在 `reclaimNotes`、`reclaimStaleNotes`（重连/读笔记/重启前）及项目删除流程中按容器实际挂载自动清理这些已停止容器与对应代次网络/资源后再删除笔记卷，使 `/readyz` 自动恢复 200；若仍有运行中容器挂载该卷，会拒绝误删并返回 `409 notes_volume_in_use`（`/readyz` 保持告警直到人为处理或容器停止）。
+- **运行时健康观测与主动飞书告警**：控制面每 60 秒采样 Node/V8 内存、Linux `/proc/self/status`（`RssAnon`/`VmHWM`/`Threads`）与 `/proc/self/fd` 打开句柄数（非 Linux 自动降级为 `null`）、进程内关键队列/缓存水位，并巡检 `webhook_inbox`、`dispatch_events` 与 `issue_development_progress` 积压/死循环，同时联动事件循环卡顿风暴与严重慢 SQL（仅附脱敏 SQL 指纹）。任一指标触发阈值时自动向已绑定平台范围飞书私聊的活跃超级管理员推送去重告警、冷却期持续提醒与恢复通知，并可在控制台「系统设置 → 存储与清理」查看 24 小时峰值趋势与实时活跃告警。上述采样开关与阈值均由上表环境变量覆盖默认值，无需在控制台单独维护。
 - **服务日志与健康检查**：
   ```sh
   docker compose -p bot logs --since 1h bot       # 控制面：事件循环卡顿 [stall]、慢 SQL [slow-sql]、对账与任务异常

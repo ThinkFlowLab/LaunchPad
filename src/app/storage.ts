@@ -11,6 +11,7 @@ import { RetentionCleanup, retentionBounds, retentionDefaults, retentionSettings
 import { fail, HttpError, type Json } from '../core/security.js';
 import type { StallMonitor } from '../core/stalls.js';
 import type { DispatchBacklogMonitor } from '../dispatch/backlog.js';
+import type { RuntimeHealthMonitor } from '../core/runtime-health.js';
 import { diskState, noteTaskUsage } from '../storage/disk.js';
 import { storageFootprint, type Footprint, type Category } from '../../manager/storage-footprint.mjs';
 import {
@@ -89,7 +90,7 @@ export class StorageReport {
   constructor(private readonly store: Store, private readonly manager?: Manager, paths: { git_cache?: string; public_boards?: string; homes?: string; tools?: string; project_tools?: string; skill_store?: string; machine?: string } = {},
     // The approval gate's sweep is the retention cleanup's second daily task; the two never affect each other.
     retention = new RetentionCleanup(store, manager, { daily: () => runApprovalStickinessSweep({ store }) }), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> },
-    private readonly stalls?: StallMonitor, private readonly dispatchBacklog?: DispatchBacklogMonitor) {
+    private readonly stalls?: StallMonitor, private readonly dispatchBacklog?: DispatchBacklogMonitor, private readonly runtimeHealth?: RuntimeHealthMonitor) {
     this.machineDirectory = paths.machine;
     this.extra = [paths.homes, paths.tools].filter((path): path is string => Boolean(path));
     this.reclaim = new ManualReclaim(store, retention, manager, workspaces, async () => {
@@ -440,6 +441,7 @@ export class StorageReport {
         // Statements per guard check and per model request in this process (design/postgresql W2 §4.3).
         database_queries: queryStats(),
         dispatch_backlog: this.dispatchBacklog?.status() ?? null,
+        ...(this.runtimeHealth ? this.runtimeHealth.status() : {}),
       },
       totals: { control, manager: manager ? { database: manager.database ?? null, disk: manager.disk ?? null, expiry: manager.expiry ?? null, docker: manager.docker ?? null,
         precompiled_images: manager.precompiled_images ?? null } : null } };

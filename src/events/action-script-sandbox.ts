@@ -394,8 +394,8 @@ export async function configureActionScriptSandboxForTest(
   configuredActionMaxReuses = overrides?.maxReuses !== undefined ? Math.max(1, Math.floor(overrides.maxReuses)) : DEFAULT_MAX_ACTION_WORKER_REUSES;
 }
 
-/** Diagnostic snapshot of the action-script worker pool, for tests. */
-export function getActionScriptSandboxStatsForTest() {
+/** O(1) runtime snapshot of the action-script worker pool for runtime health gauges and tests. */
+export function getActionScriptSandboxStats() {
   return sharedActionPool?.stats() ?? {
     workers: 0,
     busy: 0,
@@ -406,6 +406,11 @@ export function getActionScriptSandboxStatsForTest() {
     terminatedTotal: 0,
     rejectedOverflow: 0,
   };
+}
+
+/** Diagnostic snapshot of the action-script worker pool, for tests. */
+export function getActionScriptSandboxStatsForTest() {
+  return getActionScriptSandboxStats();
 }
 
 /**

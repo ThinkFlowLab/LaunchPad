@@ -205,6 +205,19 @@ export function setBotWakeLimitsForTest(
   maxRecheckQueue = overrides?.maxRecheckQueue ?? DEFAULT_MAX_RECHECK_QUEUE;
 }
 
+/** O(1) runtime snapshot of in-memory pending suite flushes and recheck concurrency for runtime health gauges. */
+export function getBotWakeQueueMetrics() {
+  return {
+    pendingSuiteFlushes: pendingSuiteFlushes.size,
+    maxPendingSuiteFlushes,
+    pendingRechecks: pendingRechecks.size,
+    activeRecheckSlots,
+    maxConcurrentRechecks,
+    queuedRecheckWaiters: recheckSlotWaiters.length,
+    maxRecheckQueue,
+  };
+}
+
 /** Diagnostic snapshot of in-memory pending suite flushes and recheck concurrency, for tests. */
 export function getBotWakePendingCountsForTest() {
   prunePendingSuiteFlushes();

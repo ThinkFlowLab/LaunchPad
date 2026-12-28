@@ -107,18 +107,32 @@ const byCost = (a: SlowStatementSummary, b: SlowStatementSummary) =>
  */
 export class SlowStatements {
   private readonly buckets = new Map<number, StatementBucket>();
+  private readonly slowListeners = new Set<(sample: SlowStatementSample) => void>();
   readonly windowHours: number;
   readonly thresholdMs: number;
   readonly logMs: number;
   private readonly log: (line: string) => void;
   private readonly wallClock: () => number;
 
-  constructor(options: { windowHours?: number; thresholdMs?: number; logMs?: number; log?: (line: string) => void; wallClock?: () => number } = {}) {
+  constructor(options: {
+    windowHours?: number;
+    thresholdMs?: number;
+    logMs?: number;
+    log?: (line: string) => void;
+    wallClock?: () => number;
+    onSlow?: (sample: SlowStatementSample) => void;
+  } = {}) {
     this.windowHours = Math.max(1, Math.min(168, options.windowHours ?? 24));
     this.thresholdMs = Math.max(0, options.thresholdMs ?? 100);
     this.logMs = Math.max(this.thresholdMs, options.logMs ?? 1000);
     this.log = options.log ?? (line => console.warn(line));
     this.wallClock = options.wallClock ?? Date.now;
+    if (options.onSlow) this.slowListeners.add(options.onSlow);
+  }
+
+  subscribeSlow(listener: (sample: SlowStatementSample) => void): () => void {
+    this.slowListeners.add(listener);
+    return () => { this.slowListeners.delete(listener); };
   }
 
   /** Records a finished statement from the driver's trace; one never sent (no connection) took no database time. */
@@ -156,6 +170,11 @@ export class SlowStatements {
       bucket.statements.set(key, statement = { ...emptyLane(), fingerprint: sample.fingerprint, command: sample.command });
     }
     addSample(statement, ms);
+    if (ms >= this.logMs && this.slowListeners.size > 0) {
+      for (const listener of [...this.slowListeners]) {
+        try { listener(sample); } catch {}
+      }
+    }
   }
 
   private prune(nowMs: number): void {

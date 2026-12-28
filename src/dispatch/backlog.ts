@@ -1,10 +1,21 @@
 import type { Store } from '../storage/database.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
+import {
+  DEFAULT_PLATFORM_ALERT_COOLDOWN_MS,
+  formatAlertMinutes,
+  PlatformAlertTracker,
+  type PlatformAlertAction,
+  type PlatformAlertEntry,
+  type PlatformAlertNotification,
+  type PlatformAlertNotifier,
+} from '../core/platform-alerts.js';
+
+export type { PlatformAlertNotification, PlatformAlertNotifier };
 
 export const DEFAULT_DISPATCH_BACKLOG_PENDING_THRESHOLD = 500;
 export const DEFAULT_DISPATCH_BACKLOG_AGE_MS = 10 * 60_000;
 export const DEFAULT_DISPATCH_BACKLOG_CHECK_INTERVAL_MS = 60_000;
-export const DEFAULT_DISPATCH_BACKLOG_COOLDOWN_MS = 30 * 60_000;
+export const DEFAULT_DISPATCH_BACKLOG_COOLDOWN_MS = DEFAULT_PLATFORM_ALERT_COOLDOWN_MS;
 
 export type DispatchBacklogReason = 'pending_count' | 'oldest_pending_age';
 
@@ -41,17 +52,6 @@ export interface DispatchBacklogStatus {
   snapshot: DispatchBacklogSnapshot | null;
 }
 
-export interface PlatformAlertNotification {
-  alertKey: string;
-  incidentId: string;
-  kind: 'alert' | 'recovered';
-  sequence?: number;
-  text: string;
-  consolePath?: string;
-}
-
-export type PlatformAlertNotifier = (payload: PlatformAlertNotification) => Promise<unknown> | unknown;
-
 export interface DispatchBacklogMonitorOptions {
   pendingThreshold?: number;
   ageThresholdMs?: number;
@@ -64,11 +64,9 @@ export interface DispatchBacklogMonitorOptions {
   respectSafeShutdown?: boolean;
 }
 
-export type DispatchBacklogCheckAction = 'skipped' | 'ok' | 'alerted' | 'suppressed' | 'reminded' | 'recovered';
+export type DispatchBacklogCheckAction = PlatformAlertAction;
 
-function formatMinutes(ms: number): string {
-  return (Math.max(0, ms) / 60_000).toFixed(1);
-}
+const formatMinutes = formatAlertMinutes;
 
 function describeReasons(reasons: DispatchBacklogReason[], pendingThreshold: number, ageThresholdMs: number): string {
   const parts: string[] = [];
@@ -126,21 +124,13 @@ export class DispatchBacklogMonitor {
   private readonly firstDelayMs: number;
   private readonly cooldownMs: number;
   private readonly now: () => number;
-  private readonly log: (level: 'warn' | 'info', line: string) => void;
   private readonly respectSafeShutdown: boolean;
-  private notifier?: PlatformAlertNotifier;
+  private readonly tracker: PlatformAlertTracker<DispatchBacklogReason>;
   private firstTimer?: ReturnType<typeof setTimeout>;
   private timer?: ReturnType<typeof setInterval>;
   private checking: Promise<{ status: DispatchBacklogStatus; action: DispatchBacklogCheckAction }> | null = null;
   private stopped = false;
 
-  private active = false;
-  private reasons: DispatchBacklogReason[] = [];
-  private incidentId: string | null = null;
-  private startedAtMs: number | null = null;
-  private lastAlertAtMs = 0;
-  private recoveredAtMs: number | null = null;
-  private alertCount = 0;
   private latestSnapshot: DispatchBacklogSnapshot | null = null;
 
   constructor(private readonly store: Store, options: DispatchBacklogMonitorOptions = {}) {
@@ -150,13 +140,28 @@ export class DispatchBacklogMonitor {
     this.firstDelayMs = Math.max(0, Math.floor(options.firstDelayMs ?? this.checkIntervalMs));
     this.cooldownMs = Math.max(1000, Math.floor(options.cooldownMs ?? DEFAULT_DISPATCH_BACKLOG_COOLDOWN_MS));
     this.now = options.now ?? (() => Date.now());
-    this.log = options.log ?? ((level, line) => (level === 'warn' ? console.warn(line) : console.log(line)));
-    this.notifier = options.notifier;
     this.respectSafeShutdown = options.respectSafeShutdown ?? true;
+    this.tracker = new PlatformAlertTracker<DispatchBacklogReason>({
+      alertKey: 'dispatch_backlog',
+      category: 'queue',
+      title: '分派队列积压告警',
+      incidentPrefix: 'dispatch-backlog',
+      cooldownMs: this.cooldownMs,
+      consolePath: '/#/settings/storage',
+      store: this.store,
+      auditAlertAction: 'dispatch.backlog.alert',
+      auditRecoveredAction: 'dispatch.backlog.recovered',
+      log: options.log,
+      notifier: options.notifier,
+    });
   }
 
   setNotifier(notifier: PlatformAlertNotifier | undefined): void {
-    this.notifier = notifier;
+    this.tracker.setNotifier(notifier);
+  }
+
+  alertEntry(): PlatformAlertEntry {
+    return this.tracker.entry();
   }
 
   start(): void {
@@ -183,19 +188,20 @@ export class DispatchBacklogMonitor {
 
   /** Pure in-memory view of the latest backlog check for console diagnostics (`GET /api/storage`). */
   status(): DispatchBacklogStatus {
+    const state = this.tracker.state();
     return {
-      alerting: this.active,
-      reasons: [...this.reasons],
+      alerting: state.alerting,
+      reasons: state.reasons,
       thresholds: {
         pending_count: this.pendingThreshold,
         oldest_pending_age_ms: this.ageThresholdMs,
         cooldown_ms: this.cooldownMs,
       },
-      incident_id: this.incidentId,
-      started_at: this.startedAtMs !== null ? new Date(this.startedAtMs).toISOString() : null,
-      last_alert_at: this.lastAlertAtMs > 0 ? new Date(this.lastAlertAtMs).toISOString() : null,
-      recovered_at: this.recoveredAtMs !== null ? new Date(this.recoveredAtMs).toISOString() : null,
-      alert_count: this.alertCount,
+      incident_id: state.incident_id,
+      started_at: state.started_at,
+      last_alert_at: state.last_alert_at,
+      recovered_at: state.recovered_at,
+      alert_count: state.alert_count,
       snapshot: this.latestSnapshot ? {
         ...this.latestSnapshot,
         top_repositories: this.latestSnapshot.top_repositories.map(repo => ({ ...repo })),
@@ -277,85 +283,27 @@ export class DispatchBacklogMonitor {
     };
     this.latestSnapshot = snapshot;
 
-    if (breached && !this.active) {
-      this.active = true;
-      this.reasons = reasons;
-      this.incidentId = `dispatch-backlog:${nowMs}`;
-      this.startedAtMs = nowMs;
-      this.lastAlertAtMs = nowMs;
-      this.recoveredAtMs = null;
-      this.alertCount = 1;
-      this.log(
-        'warn',
-        `[dispatch-backlog] alert (${this.incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`,
-      );
-      try { this.store.audit('system', 'dispatch.backlog.alert', `${this.incidentId}:${reasons.join(',')}`); } catch {}
-      await this.emit({
-        alertKey: 'dispatch_backlog',
-        incidentId: this.incidentId,
-        kind: 'alert',
-        sequence: this.alertCount,
-        text: formatAlertText(snapshot, reasons, this.pendingThreshold, this.ageThresholdMs, this.alertCount),
-        consolePath: '/#/settings/storage',
-      });
-      return { status: this.status(), action: 'alerted' };
-    }
+    const reposSummary = topRepositories.length
+      ? `；主要仓库：${topRepositories.map(r => `${r.repository_name}（${r.pending_count} 条）`).join('、')}`
+      : '';
+    const summaryText = breached
+      ? `待处理 ${pendingCount} 条（已到期 ${duePendingCount} 条），最老滞留 ${formatMinutes(oldestPendingAgeMs)} 分钟${reposSummary}`
+      : null;
 
-    if (breached && this.active) {
-      this.reasons = reasons;
-      if (nowMs - this.lastAlertAtMs >= this.cooldownMs) {
-        this.lastAlertAtMs = nowMs;
-        this.alertCount += 1;
-        this.log(
-          'warn',
-          `[dispatch-backlog] reminder #${this.alertCount} (${this.incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`,
-        );
-        try { this.store.audit('system', 'dispatch.backlog.alert', `${this.incidentId}:reminder-${this.alertCount}`); } catch {}
-        await this.emit({
-          alertKey: 'dispatch_backlog',
-          incidentId: this.incidentId!,
-          kind: 'alert',
-          sequence: this.alertCount,
-          text: formatAlertText(snapshot, reasons, this.pendingThreshold, this.ageThresholdMs, this.alertCount),
-          consolePath: '/#/settings/storage',
-        });
-        return { status: this.status(), action: 'reminded' };
-      }
-      return { status: this.status(), action: 'suppressed' };
-    }
-
-    if (!breached && this.active) {
-      const incidentId = this.incidentId!;
-      const durationMs = Math.max(0, nowMs - (this.startedAtMs ?? nowMs));
-      this.active = false;
-      this.reasons = [];
-      this.recoveredAtMs = nowMs;
-      this.lastAlertAtMs = 0;
-      this.log(
-        'info',
+    const action = await this.tracker.evaluate({
+      nowMs,
+      breached,
+      reasons,
+      summary: summaryText,
+      formatAlert: alertCount => formatAlertText(snapshot, reasons, this.pendingThreshold, this.ageThresholdMs, alertCount),
+      formatRecovered: durationMs => formatRecoveredText(snapshot, durationMs),
+      formatAlertLog: (alertCount, incidentId) => alertCount > 1
+        ? `[dispatch-backlog] reminder #${alertCount} (${incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`
+        : `[dispatch-backlog] alert (${incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`,
+      formatRecoveredLog: (durationMs, incidentId) =>
         `[dispatch-backlog] recovered (${incidentId}): pending=${pendingCount} dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)} duration_min=${formatMinutes(durationMs)}`,
-      );
-      try { this.store.audit('system', 'dispatch.backlog.recovered', incidentId); } catch {}
-      await this.emit({
-        alertKey: 'dispatch_backlog',
-        incidentId,
-        kind: 'recovered',
-        sequence: this.alertCount,
-        text: formatRecoveredText(snapshot, durationMs),
-        consolePath: '/#/settings/storage',
-      });
-      return { status: this.status(), action: 'recovered' };
-    }
+    });
 
-    return { status: this.status(), action: 'ok' };
-  }
-
-  private async emit(payload: PlatformAlertNotification): Promise<void> {
-    if (!this.notifier) return;
-    try {
-      await this.notifier(payload);
-    } catch (error) {
-      console.error('[dispatch-backlog] notification failed:', error instanceof Error ? error.message : String(error));
-    }
+    return { status: this.status(), action };
   }
 }

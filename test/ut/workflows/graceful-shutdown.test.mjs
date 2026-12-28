@@ -101,6 +101,7 @@ test('compose.yaml enables init for all long-running services and keeps stop_gra
     assert.match(source, /server\.closeAllConnections\?\.\(\)/, `${label} force-closes lingering connections after drain timeout`);
   }
   assert.match(botSource, /stalls\.stop\(\)/, 'src/main.ts stops StallMonitor on shutdown');
+  assert.match(botSource, /runtimeHealth\.stop\(\)/, 'src/main.ts stops RuntimeHealthMonitor on shutdown');
   assert.match(botSource, /Promise\.allSettled\(/, 'src/main.ts runs store.close() even if a shutdown hook rejects');
 });
 

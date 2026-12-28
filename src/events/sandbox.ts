@@ -301,8 +301,8 @@ export async function configureEventFilterSandboxForTest(
   configuredMaxQueueSize = overrides?.maxQueueSize !== undefined ? Math.max(1, Math.floor(overrides.maxQueueSize)) : DEFAULT_MAX_QUEUE_SIZE;
 }
 
-/** Diagnostic snapshot of the event-filter sandbox pool, for tests. */
-export function getEventFilterSandboxStatsForTest() {
+/** O(1) runtime snapshot of the event-filter sandbox worker pool for runtime health gauges and tests. */
+export function getEventFilterSandboxStats() {
   return sharedPool?.stats() ?? {
     workers: 0,
     busy: 0,
@@ -311,6 +311,11 @@ export function getEventFilterSandboxStatsForTest() {
     maxQueueSize: configuredMaxQueueSize,
     rejectedOverflow: 0,
   };
+}
+
+/** Diagnostic snapshot of the event-filter sandbox pool, for tests. */
+export function getEventFilterSandboxStatsForTest() {
+  return getEventFilterSandboxStats();
 }
 
 function clampTimeout(ms?: number): number {

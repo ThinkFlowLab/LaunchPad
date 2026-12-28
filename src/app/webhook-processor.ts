@@ -403,6 +403,15 @@ export class WebhookProcessor {
     this.log = options.log ?? (line => console.warn('[webhook-inbox] ' + line));
   }
 
+  /** O(1) runtime count of currently processing webhook deliveries and active queue lanes. */
+  stats(): { activeItems: number; activeQueues: number; concurrency: number } {
+    return {
+      activeItems: this.activeItems.size,
+      activeQueues: this.activeRepos.size,
+      concurrency: this.concurrency,
+    };
+  }
+
   async start(): Promise<void> {
     if (this.started || this.stopped) return;
     this.started = true;

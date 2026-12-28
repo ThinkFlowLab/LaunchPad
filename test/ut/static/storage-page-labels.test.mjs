@@ -432,4 +432,141 @@ describe('storage-retention-labels', () => {
     await flush();
     assert.equal(summaryEl.hidden, true);
   });
+
+  test('storage page renders runtime health panel (memory, 24h trend, multi-queue health, gauges, active alerts) for super_admin only', async () => {
+    const mib = 1024 * 1024;
+    const runtimePayload = {
+      sampled_at: '2026-12-28T10:05:00.000Z',
+      stalls: {
+        window_hours: 24, stall_threshold_ms: 2000, slow_request_threshold_ms: 5000,
+        totals: { stall_count: 4, blocked_ms: 19_000, blocked_seconds: 19, max_ms: 11_000, p95_ms: 11_000, slow_request_count: 1 },
+        hours: [],
+      },
+      slow_sql: {
+        window_hours: 24, threshold_ms: 100,
+        totals: { count: 0, total_ms: 0, max_ms: 0, p95_ms: 0 },
+        hours: [], top_statements: [],
+      },
+      dispatch_backlog: {
+        alerting: false,
+        snapshot: { pending_count: 2, due_pending_count: 1, dispatching_count: 1, oldest_pending_age_ms: 30_000, top_repositories: [] },
+      },
+      memory: {
+        enabled: true,
+        interval_ms: 60_000,
+        window_hours: 24,
+        thresholds: { heap_ratio: 0.75, heap_consecutive_samples: 3, rss_anon_bytes: 3072 * mib, leak_window_ms: 3600_000, leak_growth_bytes: 512 * mib, cooldown_ms: 1800_000 },
+        current: {
+          sampled_at: '2026-12-28T10:05:00.000Z',
+          rss_bytes: 960 * mib,
+          heap_used_bytes: 820 * mib,
+          heap_total_bytes: 900 * mib,
+          external_bytes: 24 * mib,
+          array_buffers_bytes: 12 * mib,
+          heap_size_limit_bytes: 1024 * mib,
+          used_heap_size_bytes: 820 * mib,
+          total_heap_size_bytes: 900 * mib,
+          malloced_memory_bytes: 18 * mib,
+          peak_malloced_memory_bytes: 24 * mib,
+          heap_used_ratio: 0.8008,
+          rss_anon_bytes: 840 * mib,
+          rss_anon_ratio: 0.2734,
+          rss_anon_threshold_bytes: 3072 * mib,
+          rss_anon_threshold_source: 'env',
+          vm_hwm_bytes: 1100 * mib,
+          threads: 14,
+          open_fds: 68,
+          cgroup_memory_limit_bytes: 4096 * mib,
+          heap_spaces: [{ name: 'old_space', size_bytes: 900 * mib, used_bytes: 760 * mib, available_bytes: 10 * mib, physical_bytes: 900 * mib }],
+        },
+        hours: [
+          { hour: '2026-12-28T10:00:00.000Z', samples: 5, rss_peak_bytes: 960 * mib, rss_avg_bytes: 900 * mib, rss_latest_bytes: 960 * mib, heap_used_peak_bytes: 820 * mib, heap_used_avg_bytes: 780 * mib, heap_used_latest_bytes: 820 * mib, heap_used_ratio_peak: 0.8008, rss_anon_peak_bytes: 840 * mib, open_fds_peak: 68 },
+        ],
+        alerts: { high_water: { alerting: true, reasons: ['heap_ratio'] }, leak_trend: { alerting: false, reasons: [] } },
+      },
+      queues: {
+        dispatch_events: { alerting: false, snapshot: { pending_count: 2, due_pending_count: 1, dispatching_count: 1, oldest_pending_age_ms: 30_000, top_repositories: [] } },
+        webhook_inbox: {
+          alerting: true,
+          reasons: ['oldest_ready_age'],
+          snapshot: {
+            checked_at: '2026-12-28T10:05:00.000Z',
+            pending_count: 58, due_pending_count: 50, backoff_pending_count: 8, processing_count: 2, expired_lease_count: 1,
+            ready_head_count: 2, backoff_head_count: 1, oldest_ready_head_age_ms: 8.5 * 60_000,
+            top_repositories: [{ repository_id: '101', repository_name: 'org/alpha', pending_count: 50 }],
+            top_events: [{ event: 'workflow_run', action: 'completed', pending_count: 45 }],
+          },
+        },
+        issue_development_progress: {
+          alerting: false,
+          reasons: [],
+          snapshot: {
+            checked_at: '2026-12-28T10:05:00.000Z',
+            due_count: 0, pending_due_count: 0, unsettled_due_count: 0, multi_round_due_count: 0,
+            stale_duration_ms: 0, attempts_last_minute: 2, no_progress_attempts_last_minute: 0, progressed_last_minute: 2,
+            top_repositories: [],
+          },
+        },
+      },
+      gauges: {
+        sampled_at: '2026-12-28T10:05:00.000Z',
+        items: [
+          { key: 'pending_suite_flushes', label: '待刷新检查套件', value: 7, unit: 'count', limit: 512, detail: '复检排队 1 / 进行中 2' },
+          { key: 'public_board_caches', label: '公开看板内存缓存', value: 18, unit: 'count', bytes: 4 * mib, limit: 80 * mib, detail: '资源元信息 10，交付健康 4，报表 4' },
+        ],
+      },
+      alerts: {
+        active_count: 2,
+        recent_recovered_at: '2026-12-28T09:15:00.000Z',
+        active: [
+          { alert_key: 'runtime_memory_high_water', category: 'memory', title: '进程内存高水位告警', alerting: true, started_at: '2026-12-28T10:02:00.000Z', alert_count: 2, summary: 'V8 堆 820.0 MiB / 1024.0 MiB（80.1%）' },
+          { alert_key: 'webhook_inbox_backlog', category: 'queue', title: 'Webhook 收件队列积压告警', alerting: true, started_at: '2026-12-28T10:03:00.000Z', alert_count: 1, summary: '待处理 58 条（就绪队头最老滞留 8.5 分钟）' },
+        ],
+        items: [],
+      },
+    };
+
+    const page = loadConsole(scripts, (method, path) => {
+      if (method === 'GET' && path === '/api/storage') return [200, {
+        refreshed_at: '2026-12-28T10:05:00.000Z',
+        alerts: [],
+        projects: [],
+        runtime: runtimePayload,
+      }];
+      throw new Error('Unexpected request: ' + method + ' ' + path);
+    });
+    page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+    await page.run('renderSettings(renderVersion)');
+    const shown = textOf(page.$('settings-panel'));
+    assert.match(shown, /运行时健康告警（2 项活跃）/);
+    assert.match(shown, /进程内存高水位告警/);
+    assert.match(shown, /已提醒 2 次/);
+    assert.match(shown, /Webhook 收件队列积压告警/);
+    assert.match(shown, /运行时健康与内存水位/);
+    assert.match(shown, /80\.1%/);
+    assert.match(shown, /14 线程 \/ 68 FD/);
+    assert.match(shown, /24 小时内存峰值趋势/);
+    assert.match(shown, /多队列健康状态/);
+    assert.match(shown, /Webhook 收件 \(webhook_inbox\)/);
+    assert.match(shown, /workflow_run\.completed（45）/);
+    assert.match(shown, /Issue 进度结算 \(issue_development_progress\)/);
+    assert.match(shown, /进程内队列与缓存水位/);
+    assert.match(shown, /待刷新检查套件/);
+    assert.match(shown, /公开看板内存缓存/);
+
+    // Non-super-admin never renders runtime health panel or alerts.
+    const memberPage = loadConsole(scripts, (method, path) => {
+      if (method === 'GET' && path === '/api/storage') return [200, {
+        refreshed_at: '2026-12-28T10:05:00.000Z',
+        alerts: [],
+        projects: [{ repository_id: '101', name: 'org/alpha', files: { count: 0, bytes: 0 }, records: {}, blobs: { count: 0, bytes: 0 }, open: { count: 0, bytes: 0 }, manager: null, computer: null }],
+        runtime: runtimePayload,
+      }];
+      throw new Error('Unexpected request: ' + method + ' ' + path);
+    });
+    memberPage.run("me = { role: 'project_admin', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+    await memberPage.run('renderSettings(renderVersion)');
+    const memberShown = textOf(memberPage.$('settings-panel'));
+    assert.doesNotMatch(memberShown, /运行时健康告警|运行时健康与内存水位|进程内队列与缓存水位/);
+  });
 });
