@@ -76,6 +76,14 @@ import {
   createBoardExtensionFromTemplate,
 } from './editor-templates.js';
 import { applyBoardExtensionPreview } from './editor-change.js';
+import {
+  BOARD_REPORT_LIMITS,
+  deleteBoardReportPeriod,
+  readBoardReportBundle,
+  rolloverBoardReportPeriod,
+  saveBoardReportPeriod,
+  saveBoardReportRoadmap,
+} from './reports.js';
 
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
   try {
@@ -483,6 +491,68 @@ export async function publicBoardApi(
     const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
     const taskId = url.searchParams.get('task_id') || undefined;
     return await listBoardTaskDataWrites(store, repoId, { offset, limit, taskId }) as unknown as Json;
+  }
+
+  // 2g. Project management board reports: /api/repositories/:id/board/reports[/roadmap|/:periodKey[/rollover]]
+  const reportBaseMatch = /^\/api\/repositories\/([^/]+)\/board\/reports(?:\/([^/]+)(?:\/(rollover))?)?$/.exec(url.pathname);
+  if (reportBaseMatch) {
+    const repoId = reportBaseMatch[1]!;
+    const rawSegment = reportBaseMatch[2];
+    const subAction = reportBaseMatch[3];
+    repository(store, user, repoId);
+
+    if (!rawSegment) {
+      if (method !== 'GET') return fail(405, 'method_not_allowed');
+      const periodParam = url.searchParams.get('period') || undefined;
+      const [bundle, live] = await Promise.all([
+        readBoardReportBundle(store, repoId, periodParam),
+        boardStatus(store, repoId),
+      ]);
+      return {
+        settings: bundle.settings as unknown as Json,
+        periods: bundle.periods as unknown as Json,
+        selected_period_key: bundle.selected_period_key,
+        ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
+        report: bundle.report as unknown as Json,
+        board_url: live.url ? `${live.url}#management` : null,
+        board_enabled: live.enabled,
+        can_configure: canConfigureRepository(user, repoId),
+        limits: BOARD_REPORT_LIMITS as unknown as Json,
+      };
+    }
+
+    let segment: string;
+    try { segment = decodeURIComponent(rawSegment).trim(); } catch { return fail(400, 'invalid_board_report_period_key'); }
+
+    if (segment === 'roadmap' && !subAction) {
+      if (method !== 'PUT') return fail(405, 'method_not_allowed');
+      await assertBoardScriptsAccess(store, user, repoId);
+      const settings = await saveBoardReportRoadmap(store, repoId, input, user.id, { requireExpectedRevision: true });
+      return { settings: settings as unknown as Json };
+    }
+
+    if (subAction === 'rollover') {
+      if (method !== 'POST') return fail(405, 'method_not_allowed');
+      await assertBoardScriptsAccess(store, user, repoId);
+      const rolled = await rolloverBoardReportPeriod(store, repoId, segment, input, user.id);
+      return rolled as unknown as Json;
+    }
+
+    if (!subAction) {
+      if (method === 'PUT') {
+        await assertBoardScriptsAccess(store, user, repoId);
+        const saved = await saveBoardReportPeriod(store, repoId, segment, input, user.id);
+        return saved as unknown as Json;
+      }
+      if (method === 'DELETE') {
+        await assertBoardScriptsAccess(store, user, repoId);
+        fields(input, []);
+        return await deleteBoardReportPeriod(store, repoId, segment, user.id) as unknown as Json;
+      }
+      return fail(405, 'method_not_allowed');
+    }
+
+    return fail(404, 'not_found');
   }
 
   // 3. Project custom static-site tabs: /api/repositories/:id/board/extensions[/...]

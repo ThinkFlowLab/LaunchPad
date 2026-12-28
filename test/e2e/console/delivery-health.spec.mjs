@@ -293,7 +293,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(page.locator('[data-testid="cross-repo-delivery-table"] tr[data-repository-id="101"] a')).toHaveAttribute('target', '_blank');
 
     await page.goto(`${boardOrigin}/boards/fixture/project-101/#overview`);
-    await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
+    await expect(page.locator('#tabs a')).toHaveText(['总览', '项目管理', 'Issue', 'PR', 'CI']);
 
     // #overview: efficiency headline + core health summary + 12-week speed/quality SVG chart + notes fold (no bulky full dump).
     const overviewDelivery = page.getByTestId('public-board-overview-delivery');

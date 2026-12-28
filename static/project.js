@@ -6,6 +6,7 @@
  * project/page.js
  * project/basic.js
  * project/board.js
+ * project/board-report.js
  * project/board-extensions.js
  * project/board-data-oidc.js
  * project/board-editor-assistant.js

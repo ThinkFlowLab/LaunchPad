@@ -190,6 +190,7 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await expect(tabBar).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('board-editor-tab-select')).toHaveCount(0);
     await expect(page.getByTestId('board-tab-builtin-overview')).toBeVisible();
+    await expect(page.getByTestId('board-tab-builtin-management')).toBeVisible();
     await expect(page.getByTestId('board-tab-builtin-issues')).toBeVisible();
     await expect(page.getByTestId('board-tab-builtin-prs')).toBeVisible();
     await expect(page.getByTestId('board-tab-builtin-ci')).toBeVisible();
@@ -202,7 +203,25 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
     await expect(previewFrame.locator('#tab-overview.active')).toBeVisible({ timeout: 20000 });
     await expect(previewFrame.locator('header.topbar')).toBeHidden();
-    // Instant tab switch between built-in tabs via postMessage.
+    // Instant tab switch between built-in tabs via postMessage, including built-in Management tab + structured report editor!
+    await page.getByTestId('board-tab-builtin-management').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=management/, { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-management.active')).toBeVisible({ timeout: 15000 });
+    const reportPanel = page.getByTestId('board-editor-report-panel');
+    await expect(reportPanel).toBeVisible({ timeout: 15000 });
+    await reportPanel.getByTestId('board-report-period-key').fill('2026-W52');
+    await reportPanel.getByTestId('board-report-period-label').fill('12/21 – 12/27');
+    await reportPanel.getByTestId('board-report-exec-summary').fill('本周完成可视化汇报直出闭环。');
+    await reportPanel.getByTestId('board-report-add-section').click();
+    await reportPanel.getByTestId('board-report-section-title-0').fill('生态建设');
+    await reportPanel.locator('input[name="cs_0_it_title_0"]').fill('开源文档');
+    await reportPanel.locator('input[name="cs_0_it_detail_0"]').fill('同步最新架构文档');
+    await reportPanel.getByTestId('board-report-save-period').click();
+    await expect(reportPanel).toContainText('已保存 2026-W52 周期汇报', { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-management')).toContainText('本周完成可视化汇报直出闭环。', { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-management')).toContainText('生态建设');
+    await expect(previewFrame.locator('#tab-management')).not.toContainText('自定义');
+
     await page.getByTestId('board-tab-builtin-ci').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=ci/, { timeout: 15000 });
     await expect(previewFrame.locator('#tab-ci.active')).toBeVisible({ timeout: 15000 });

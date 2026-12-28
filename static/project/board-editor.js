@@ -10,6 +10,7 @@
 
 const BOARD_BUILTIN_TABS = [
   { id: 'overview', label: '总览' },
+  { id: 'management', label: '项目管理' },
   { id: 'issues', label: 'Issue' },
   { id: 'prs', label: 'PR' },
   { id: 'ci', label: 'CI' },
@@ -27,6 +28,17 @@ function boardEditorVisibleBuiltinTabs(config) {
       if (!meta || seen.has(meta.id)) continue;
       seen.add(meta.id);
       if (entry.enabled !== false) builtins.push(meta);
+    }
+    for (const meta of BOARD_BUILTIN_TABS) {
+      if (seen.has(meta.id)) continue;
+      if (meta.id === 'management') {
+        const ovIdx = builtins.findIndex(t => t.id === 'overview');
+        if (ovIdx >= 0) {
+          builtins.splice(ovIdx + 1, 0, meta);
+          continue;
+        }
+      }
+      builtins.push(meta);
     }
   }
   return builtins.length ? builtins : BOARD_BUILTIN_TABS.slice();
@@ -204,12 +216,18 @@ function boardEditorSection() {
     runningCollect: false,
     flash: null,
     assistant: null,
+    managementSideMode: 'form', // 'form' | 'assistant' when builtin management tab is selected
   };
 
   let previewIframeEl = null;
   let viewportFrameEl = null;
   let liveChromeSlotEl = null;
   let viewportContentSlotEl = null;
+  let splitEl = null;
+  let sidePaneEl = null;
+  let sideSwitchSlotEl = null;
+  let reportPanelSlotEl = null;
+  let reportPanelMounted = false;
   let sessionSeq = 0;
   let flashTimer = null;
 
@@ -287,6 +305,7 @@ function boardEditorSection() {
       boardEditorSyncUrlTab(projectId, msg.tab);
       renderLiveTabBar();
       renderToolbar();
+      renderSidePane();
       state.assistant?.syncSelection();
     }
   };
@@ -583,6 +602,7 @@ function boardEditorSection() {
     boardEditorSyncUrlTab(projectId, tabId);
     renderLiveTabBar();
     renderToolbar();
+    renderSidePane();
     state.assistant?.syncSelection();
     if (wasBuiltin) {
       postToPreviewFrame({ type: 'launchpad:board-picker:set-tab', tab: tabId });
@@ -608,6 +628,7 @@ function boardEditorSection() {
     state.viewMode = pickDefaultViewForExt(ext);
     renderLiveTabBar();
     renderToolbar();
+    renderSidePane();
     state.assistant?.syncSelection();
     await ensurePreviewSession(true);
   }
@@ -840,7 +861,7 @@ function boardEditorSection() {
       errEl.textContent = '';
       const slug = slugInp.value.trim().toLowerCase();
       const title = titleInp.value.trim();
-      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || ['overview', 'issues', 'prs', 'ci'].includes(slug)) {
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || ['overview', 'management', 'issues', 'prs', 'ci'].includes(slug)) {
         errEl.textContent = 'Slug 格式无效：仅允许小写字母、数字和连字符，且不能与内置页签重名。';
         slugInp.focus();
         return;
@@ -1632,14 +1653,14 @@ function boardEditorSection() {
       emptyCard.dataset.testid = 'board-editor-empty-state';
       emptyCard.append(
         element('h2', '当前项目尚未创建自定义静态标签页'),
-        note('上方标签栏已列出本项目线上的原生内置页签（总览 / Issue / PR / CI）：可直接点击任意内置页签实时预览线上真实看板，或点「+ 新建标签」/ 下方模板一键创建新的自定义静态标签页（零假数据）。'),
+        note('上方标签栏已列出本项目线上的原生内置页签（总览 / 项目管理 / Issue / PR / CI）：可直接点击任意内置页签实时预览线上真实看板，或点「+ 新建标签」/ 下方模板一键创建新的自定义静态标签页（零假数据）。'),
       );
       const quickActs = element('div', '', 'actions');
       const previewBuiltinBtn = button('预览内置「总览」页', () => { void selectBuiltinTab('overview'); }, 'btn-secondary');
       previewBuiltinBtn.dataset.testid = 'board-editor-empty-preview-builtin';
       quickActs.append(previewBuiltinBtn);
       if (boardEnabled && state.data.board?.url) {
-        const liveLink = link(state.data.board.url, '打开托管公开看板（内置 4 页签）↗', 'button-link quiet');
+        const liveLink = link(state.data.board.url, '打开托管公开看板（内置 5 页签）↗', 'button-link quiet');
         liveLink.dataset.testid = 'board-editor-empty-open-builtin';
         quickActs.append(liveLink);
       }
@@ -1660,7 +1681,7 @@ function boardEditorSection() {
           }),
         );
       } else {
-        emptyCard.append(note('请联系项目管理员创建自定义静态标签页，或直接点击上方「总览 / Issue / PR / CI」预览内置页签。'));
+        emptyCard.append(note('请联系项目管理员创建自定义静态标签页，或直接点击上方「总览 / 项目管理 / Issue / PR / CI」预览内置页签。'));
       }
       emptyWrap.append(emptyCard);
       viewportContentSlotEl.append(emptyWrap);
@@ -1694,7 +1715,7 @@ function boardEditorSection() {
         const isNotCollected = code === 'board_builtin_not_collected';
         const title = isNotCollected ? `内置「${builtinMeta.label}」页签尚无已采集快照` : '无法加载内置页签预览';
         const desc = isNotCollected
-          ? '请先在「看板设置」开启本项目公开看板并执行一次快照采集；采集完成后即可在此直接预览「总览 / Issue / PR / CI」真实页面。'
+          ? '请先在「看板设置」开启本项目公开看板并执行一次快照采集；采集完成后即可在此直接预览「总览 / 项目管理 / Issue / PR / CI」真实页面。'
           : boardEditorErrorText(state.previewError);
         box.append(consoleState(title, desc, { tone: isNotCollected ? 'neutral' : 'error' }));
         const actRow = element('div', '', 'actions');
@@ -1789,6 +1810,59 @@ function boardEditorSection() {
     viewportFrameEl.dataset.viewport = state.selectedTabKind === 'empty' ? 'auto' : state.viewport;
     renderLiveTabBar();
     renderViewportContent();
+  }
+
+  function renderSidePane() {
+    if (!sidePaneEl || !sideSwitchSlotEl || !reportPanelSlotEl || !state.assistant || !state.data) return;
+    const isMgmt = state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === 'management';
+    const showReportForm = isMgmt && state.managementSideMode === 'form' && typeof projectBoardReportSection === 'function';
+
+    if (splitEl) splitEl.classList.toggle('is-report-editor', showReportForm);
+
+    if (isMgmt && typeof projectBoardReportSection === 'function') {
+      const seg = element('div', '', 'board-editor-seg board-editor-side-switch');
+      seg.setAttribute('role', 'tablist');
+      seg.setAttribute('aria-label', '项目管理编辑面板切换');
+      for (const [mode, label] of [['form', '结构化汇报编辑'], ['assistant', '看板编辑助手']]) {
+        const active = state.managementSideMode === mode;
+        const b = button(label, () => {
+          state.managementSideMode = mode;
+          renderSidePane();
+        }, active ? 'quiet is-active' : 'quiet');
+        b.setAttribute('role', 'tab');
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+        b.dataset.testid = `board-editor-mgmt-side-${mode}`;
+        seg.append(b);
+      }
+      sideSwitchSlotEl.replaceChildren(seg);
+      sideSwitchSlotEl.hidden = false;
+    } else {
+      sideSwitchSlotEl.replaceChildren();
+      sideSwitchSlotEl.hidden = true;
+    }
+
+    if (showReportForm) {
+      if (!reportPanelMounted) {
+        reportPanelSlotEl.replaceChildren(projectBoardReportSection({
+          repoId: projectId,
+          board: state.data.board,
+          canConfigure: state.data.can_configure === true,
+          live,
+          compact: true,
+          onSaved: () => {
+            if (state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === 'management') {
+              void ensurePreviewSession(true);
+            }
+          },
+        }));
+        reportPanelMounted = true;
+      }
+      reportPanelSlotEl.hidden = false;
+      state.assistant.element.hidden = true;
+    } else {
+      reportPanelSlotEl.hidden = true;
+      state.assistant.element.hidden = false;
+    }
   }
 
   function renderShell() {
@@ -1910,11 +1984,19 @@ function boardEditorSection() {
           });
         },
       });
-      split.append(canvasPaneEl, state.assistant.element);
+      splitEl = split;
+      sidePaneEl = element('div', '', 'board-editor-side-pane');
+      sideSwitchSlotEl = element('div', '', 'board-editor-side-switch-bar');
+      sideSwitchSlotEl.hidden = true;
+      reportPanelSlotEl = element('div', '', 'board-editor-report-slot');
+      reportPanelSlotEl.hidden = true;
+      sidePaneEl.append(sideSwitchSlotEl, reportPanelSlotEl, state.assistant.element);
+      split.append(canvasPaneEl, sidePaneEl);
       bodySlot.replaceChildren(split);
     }
 
     renderCanvasPane();
+    renderSidePane();
   }
 
   renderShell();

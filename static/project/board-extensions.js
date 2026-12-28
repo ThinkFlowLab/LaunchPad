@@ -24,7 +24,7 @@ const boardExtensionErrorHints = {
   board_github_read_requires_github_app: '签发单仓只读 GitHub 令牌仅支持 GitHub App 接入的仓库。',
   board_extension_secret_in_source: '检测到构建命令包含疑似密钥、私钥或预签名 URL，已拦截保存；请改用项目密钥环境并通过 bot-secret 读取。',
   board_extension_output_limit_super_admin_only: '项目管理员的输出体积上限为 50 MiB；如需提高至 200 MiB 请联系超级管理员调整。',
-  invalid_board_extension_slug: 'Slug 格式无效：仅允许小写字母、数字和连字符，须以字母或数字开头，最长 32 字符，且不能与内置页签（overview/issues/prs/ci）重名。',
+  invalid_board_extension_slug: 'Slug 格式无效：仅允许小写字母、数字和连字符，须以字母或数字开头，最长 32 字符，且不能与内置页签（overview/management/issues/prs/ci）重名。',
   invalid_board_extension_title: '标签标题无效：须为 1–64 个字符，不能包含控制字符。',
   invalid_board_extension_command: '构建命令无效：须为 1–500 个字符，不能包含换行或控制字符。',
   invalid_board_extension_output_dir: '产物目录无效：须为默认分支仓库内的相对 POSIX 路径（如 dist），不能包含 .. 或以 / 开头。',
@@ -1002,7 +1002,7 @@ function projectBoardStaticTabsSection(ctx) {
 
     const buildPayload = () => {
       const slug = state.slug.trim().toLowerCase();
-      if (!isEdit && (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || ['overview', 'issues', 'prs', 'ci'].includes(slug))) {
+      if (!isEdit && (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || ['overview', 'management', 'issues', 'prs', 'ci'].includes(slug))) {
         return { ok: false, error: boardExtensionErrorHints.invalid_board_extension_slug };
       }
       const title = state.title.trim();

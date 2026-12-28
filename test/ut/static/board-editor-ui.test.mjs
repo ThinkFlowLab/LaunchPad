@@ -54,10 +54,10 @@ test('unified board editor route parsing, query tab, unified diff DOM renderer, 
   assert.equal(page.run(`boardEditorQueryTab('#/projects/101/board-editor?tab=Overview')`), 'overview');
   assert.equal(page.run(`boardEditorQueryTab('#/projects/101/board-editor')`), null);
 
-  // Built-in tab resolution matches live public board order, enabled flags, and fallback.
+  // Built-in tab resolution matches live public board order, enabled flags, legacy 4-tab backfill, and fallback.
   assert.deepEqual(
     JSON.parse(JSON.stringify(page.run(`boardEditorVisibleBuiltinTabs(null).map(t => t.id)`))),
-    ['overview', 'issues', 'prs', 'ci'],
+    ['overview', 'management', 'issues', 'prs', 'ci'],
   );
   assert.deepEqual(
     JSON.parse(JSON.stringify(page.run(`boardEditorVisibleBuiltinTabs({
@@ -68,18 +68,19 @@ test('unified board editor route parsing, query tab, unified diff DOM renderer, 
         { id: 'prs', enabled: true },
       ],
     }).map(t => t.id)`))),
-    ['ci', 'overview', 'prs'],
+    ['ci', 'overview', 'management', 'prs'],
   );
   assert.deepEqual(
     JSON.parse(JSON.stringify(page.run(`boardEditorVisibleBuiltinTabs({
       builtin_tabs: [
         { id: 'overview', enabled: false },
+        { id: 'management', enabled: false },
         { id: 'issues', enabled: false },
         { id: 'prs', enabled: false },
         { id: 'ci', enabled: false },
       ],
     }).map(t => t.id)`))),
-    ['overview', 'issues', 'prs', 'ci'],
+    ['overview', 'management', 'issues', 'prs', 'ci'],
   );
 
   // Unified diff renderer safely renders config diff & file diffs with textContent (no raw HTML injection).

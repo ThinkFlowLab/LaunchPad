@@ -21,6 +21,7 @@ import {
   parseDeliveryWindow,
   sanitizeDeliverySnapshotForPublicBoard,
 } from '../pr-metrics/snapshot.js';
+import { buildPublicBoardReportPayload } from './reports.js';
 
 export type EditorPreviewSource = 'published' | 'dry_run' | 'builtin';
 export type EditorBuiltinTabId = BuiltinBoardTabId;
@@ -710,7 +711,7 @@ export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string):
   window.addEventListener('resize', syncSelectedOverlay);
   window.addEventListener('hashchange', () => {
     const h = String(location.hash || '').replace(/^#/, '').split('/')[0].toLowerCase();
-    if (/^(?:overview|issues|prs|ci)$/.test(h)) {
+    if (/^(?:overview|management|issues|prs|ci)$/.test(h)) {
       post({ type: 'launchpad:board-picker:tab-changed', tab: h });
     }
   });
@@ -721,7 +722,7 @@ export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string):
     if (!msg || typeof msg !== 'object' || msg.nonce !== NONCE) return;
     if (msg.type === 'launchpad:board-picker:set-mode') {
       setActive(Boolean(msg.active));
-    } else if (msg.type === 'launchpad:board-picker:set-tab' && typeof msg.tab === 'string' && /^(?:overview|issues|prs|ci)$/.test(msg.tab)) {
+    } else if (msg.type === 'launchpad:board-picker:set-tab' && typeof msg.tab === 'string' && /^(?:overview|management|issues|prs|ci)$/.test(msg.tab)) {
       if (location.hash !== '#' + msg.tab) location.hash = '#' + msg.tab;
     } else if (msg.type === 'launchpad:board-picker:clear-highlight') {
       selectedEl = null;
@@ -873,6 +874,31 @@ export async function serveEditorPreviewAsset(
 
   if (session.source === 'builtin') {
     const asset = cleanSub || 'index.html';
+    if (asset === 'data/report.json') {
+      const requestedPeriod = url.searchParams.get('period')?.trim() || null;
+      const payload = await buildPublicBoardReportPayload(
+        store,
+        session.repositoryId,
+        session.fullName,
+        session.activePath,
+        requestedPeriod,
+      );
+      const redactor = opts.boardRedactorForRepo(store, session.repositoryId);
+      const safe = publicContent(payload, redactor);
+      const outBuf = Buffer.from(JSON.stringify(safe), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Security-Policy': csp,
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Robots-Tag': 'noindex, nofollow',
+        'Content-Length': String(outBuf.length),
+        ...(opts.kind === 'sandbox_degraded' ? { 'Access-Control-Allow-Origin': '*' } : {}),
+      });
+      res.end(req.method === 'HEAD' ? undefined : outBuf);
+      return true;
+    }
     if (asset === 'data/delivery-health.json') {
       const window = parseDeliveryWindow(url.searchParams.get('window'), '7d');
       const [snapshot, weeklyTrend] = await Promise.all([

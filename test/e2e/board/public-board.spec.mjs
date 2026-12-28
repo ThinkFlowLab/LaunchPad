@@ -69,7 +69,7 @@ test('public dashboard and repository board show generic data without console lo
     await expect(page).toHaveURL(f.boardOrigin + '/boards/');
     await page.locator('a.card').click();
     await expect(page.locator('#repo-link')).toHaveText('octo/hello');
-    await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
+    await expect(page.locator('#tabs a')).toHaveText(['总览', '项目管理', 'Issue', 'PR', 'CI']);
     await expect(page.locator('#meta')).not.toContainText('载入中');
     await expect(page.locator('#tab-overview')).toContainText('流水线');
     await expect(page.locator('#tab-overview')).toContainText('CI');
@@ -230,7 +230,7 @@ test('independent public board origin redirects console board routes and isolate
     await page.goto(f.h.admin + '/boards/octo/hello/?tab=ci');
     await expect(page).toHaveURL(new RegExp(`^http://localhost:${port}/boards/octo/hello/\\?tab=ci`));
     await expect(page.locator('#repo-link')).toHaveText('octo/hello');
-    await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
+    await expect(page.locator('#tabs a')).toHaveText(['总览', '项目管理', 'Issue', 'PR', 'CI']);
 
     // Independent board origin carries zero console cookies and rejects all console/API routes with 404.
     expect(await page.context().cookies(boardOrigin)).toEqual([]);
@@ -1003,6 +1003,160 @@ test('embedded custom static-site Issue iframe aligns drawer and settings dialog
       await page.setViewportSize({ width, height });
       await nextFrames(page, 2);
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), { message: `embedded-drawer-${width}` }).toBe(true);
+    }
+
+    expect(errors).toEqual([]);
+  } finally {
+    for (const fn of cleanup.reverse()) await fn();
+  }
+});
+
+test('public board Management (#management) tab renders one-page report, extension summary.json, period switcher, instant updates, and zero admin labels at 1440px & 390px', async ({ page }) => {
+  const cleanup = [], f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+  try {
+    const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
+    expect(activated.status).toBe(201);
+    scheduledNightly(f.state);
+    await f.hook('mgmt-tab-init');
+    await f.boards.drain();
+
+    // Seed an enabled custom static tab with summary.json in the active published snapshot.
+    const now = new Date().toISOString();
+    await f.h.store.pg.sql`INSERT INTO public_board_extensions(id,repository_id,slug,title,sort_order,enabled,command,created_by,updated_by,created_at,updated_at)
+      VALUES('ext-nightly','101','nightly','Nightly',10,1,'echo ok','u1','u1',${now},${now})`;
+    const [jobRow] = await f.h.store.pg.sql`SELECT active_path FROM public_board_jobs WHERE repository_id='101' LIMIT 1`;
+    const nightlyDir = join(String(jobRow.active_path), 'board/apps/nightly');
+    await mkdir(nightlyDir, { recursive: true });
+    await writeFile(join(nightlyDir, 'index.html'), '<!doctype html><html><body><h1>Nightly Report</h1></body></html>');
+    await writeFile(join(nightlyDir, 'summary.json'), JSON.stringify({
+      title: 'Nightly 回归',
+      status: 'good',
+      headline: { value: '98.2%', label: 'Nightly 通过 (164/167)' },
+      badges: [{ text: '3 用例失败待查', tone: 'warn' }],
+      notes: ['12/27 04:00 完成 · 3 项 GPU 边缘用例失败'],
+      updated_at: '2026-12-27T04:00:00Z',
+    }));
+
+    // Persist Roadmap and two weekly reports via console REST API (instant, zero container rebuild).
+    const rmSave = await f.admin('/api/repositories/101/board/reports/roadmap', 'PUT', {
+      expected_revision: 1,
+      roadmap: [
+        { id: 'm1', title: 'M1 · 统一调度引擎重构', target_date: '2026-12', status: 'done', progress: 100, summary: '完成 72h 压测' },
+        { id: 'm2', title: 'M2 · v2.4 稳定版发布', target_date: '2027-01', status: 'on_track', progress: 75, summary: 'RC1 已发版' },
+      ],
+    });
+    expect(rmSave.status).toBe(200);
+
+    const w51Save = await f.admin('/api/repositories/101/board/reports/2026-W51', 'PUT', {
+      expected_revision: 0,
+      period_label: '12/14 – 12/20',
+      health_status: 'at_risk',
+      executive_summary: '上周 W51 存在跨机房压测抖动，正在定位根因。',
+      weekly_plan: [{ title: '压测环境搭建', status: 'done', progress: 100, note: '就绪', refs: [] }],
+      next_week_plan: [{ title: '完成多节点调度核心重构', target: 'P99 下降 20%', owner: '内核组' }],
+      custom_sections: [],
+    });
+    expect(w51Save.status).toBe(200);
+
+    const w52Save = await f.admin('/api/repositories/101/board/reports/2026-W52', 'PUT', {
+      expected_revision: 0,
+      period_label: '12/21 – 12/27',
+      health_status: 'on_track',
+      executive_summary: '本周完成多节点调度核心重构与 v2.4.0-rc1 回归，聚焦正式版发版。',
+      weekly_plan: [
+        { title: '完成多节点调度核心重构并上线压测', status: 'done', progress: 100, note: 'P99 延迟下降 28%', refs: ['#412'] },
+        { title: 'SDK Python 3.12 全平台兼容适配', status: 'in_progress', progress: 65, note: 'Windows 依赖收尾中', refs: ['#395'] },
+      ],
+      next_week_plan: [
+        { title: '完成 v2.4.0 正式版发布与灰度观测', target: '0 阻塞回归', owner: '发版组' },
+      ],
+      custom_sections: [
+        {
+          id: 'sec_eco',
+          title: '生态建设',
+          enabled: true,
+          layout: 'items',
+          badges: [{ text: '外部贡献者 +2', tone: 'neutral' }],
+          items: [{ title: '开源社区与文档体系', status_label: '进展良好', tone: 'good', detail: '新增 2 位外部贡献者提交 PR', owner: '生态组', url: null }],
+        },
+        {
+          id: 'sec_cust',
+          title: '客户情况介绍',
+          enabled: true,
+          layout: 'markdown',
+          badges: [{ text: '试点终验 1', tone: 'good' }],
+          markdown: '| 客户 / 场景 | 当前阶段 | 本周进展 |\n| --- | --- | --- |\n| **试点客户 A** | 终验阶段 | 稳定运行 10 天 <script>window.__xss=1</script> |',
+        },
+        {
+          id: 'sec_hidden',
+          title: '隐藏板块草稿',
+          enabled: false,
+          layout: 'markdown',
+          markdown: '不应出现在公开看板',
+        },
+      ],
+    });
+    expect(w52Save.status).toBe(200);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.boardOrigin + '/boards/octo/hello/#management');
+
+    const mgmtPanel = page.locator('#tab-management');
+    await expect(mgmtPanel).toBeVisible();
+    await expect(page.locator('#tabs a[data-tab="management"]')).toHaveAttribute('aria-current', 'page');
+    await expect(mgmtPanel).toContainText('本周完成多节点调度核心重构与 v2.4.0-rc1 回归');
+    await expect(mgmtPanel.getByTestId('mgmt-pulse-tests')).toContainText('98.2%');
+    await expect(mgmtPanel.getByTestId('mgmt-pulse-tests')).toContainText('3 用例失败待查');
+    await expect(mgmtPanel).toContainText('M1 · 统一调度引擎重构');
+    await expect(mgmtPanel).toContainText('完成多节点调度核心重构并上线压测');
+    await expect(mgmtPanel).toContainText('完成 v2.4.0 正式版发布与灰度观测');
+    await expect(mgmtPanel).toContainText('生态建设');
+    await expect(mgmtPanel).toContainText('客户情况介绍');
+    await expect(mgmtPanel).toContainText('试点客户 A');
+    await expect(mgmtPanel).not.toContainText('隐藏板块草稿');
+
+    // Public board must NEVER expose internal management/admin tags and must neutralize raw script tags.
+    for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
+      await expect(mgmtPanel).not.toContainText(forbidden);
+    }
+    expect(await page.evaluate(() => Boolean(window.__xss))).toBe(false);
+
+    // TOC jump button keeps #management hash intact.
+    await mgmtPanel.locator('[data-mgmt-jump="mgmt-sec-block-1"]').click();
+    await expect(page).toHaveURL(/#management$/);
+
+    // Period switcher loads archived 2026-W51 seamlessly.
+    await mgmtPanel.locator('[data-mgmt-period]').selectOption('2026-W51');
+    await expect(mgmtPanel).toContainText('上周 W51 存在跨机房压测抖动');
+    await expect(mgmtPanel).toContainText('存在风险');
+
+    // Switch back to 2026-W52 and toggle 30d window.
+    await mgmtPanel.locator('[data-mgmt-period]').selectOption('2026-W52');
+    await expect(mgmtPanel).toContainText('本周完成多节点调度核心重构与 v2.4.0-rc1 回归');
+    await mgmtPanel.locator('[data-mgmt-window="30d"]').click();
+    await expect(mgmtPanel).toContainText('汇总近 30 天代码交付');
+
+    // Instant cache invalidation: updating via REST API reflects immediately on refresh (<1s, zero rebuild).
+    const w52Update = await f.admin('/api/repositories/101/board/reports/2026-W52', 'PUT', {
+      expected_revision: 1,
+      period_label: '12/21 – 12/27',
+      health_status: 'on_track',
+      executive_summary: '秒级热更新验证通过。',
+      weekly_plan: [],
+      next_week_plan: [],
+      custom_sections: [],
+    });
+    expect(w52Update.status).toBe(200);
+    await page.locator('#refresh-btn').click();
+    await expect(mgmtPanel).toContainText('秒级热更新验证通过。');
+
+    // Responsive zero horizontal overflow check at 1440px and 390px.
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await nextFrames(page, 2);
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), { message: `management-tab-${width}` }).toBe(true);
     }
 
     expect(errors).toEqual([]);

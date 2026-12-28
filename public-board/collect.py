@@ -11,7 +11,7 @@ from gsb.sync import Sync
 from gsb.incremental_project import build_snapshot_bundle
 from gsb.history import encode, read_json
 
-BUILTIN_TAB_IDS = ("overview", "issues", "prs", "ci")
+BUILTIN_TAB_IDS = ("overview", "management", "issues", "prs", "ci")
 
 
 def write_atomic(path: Path, content: str) -> None:
@@ -53,8 +53,14 @@ def normalize_builtin_tabs(raw) -> list[dict]:
                 seen.add(tab_id)
                 out.append({"id": tab_id, "enabled": entry.get("enabled") is not False})
     for tab_id in BUILTIN_TAB_IDS:
-        if tab_id not in seen:
-            out.append({"id": tab_id, "enabled": True})
+        if tab_id in seen:
+            continue
+        if tab_id == "management":
+            overview_idx = next((idx for idx, item in enumerate(out) if item["id"] == "overview"), -1)
+            if overview_idx >= 0:
+                out.insert(overview_idx + 1, {"id": tab_id, "enabled": True})
+                continue
+        out.append({"id": tab_id, "enabled": True})
     if not any(item["enabled"] for item in out):
         out[0]["enabled"] = True
     return out

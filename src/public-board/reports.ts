@@ -1,0 +1,1349 @@
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Row, Store } from '../storage/database.js';
+import { configuredRedactor } from '../core/redaction.js';
+import { fail, fields, object, randomId, type Json } from '../core/security.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
+import { listBoardExtensions, RESERVED_SLUGS } from './extensions.js';
+import { hasPresignedUrlParameter, scanPublicBoardBuffer } from './security-scan.js';
+
+export const BOARD_REPORT_HEALTH_STATUSES = ['on_track', 'at_risk', 'attention'] as const;
+export type BoardReportHealthStatus = (typeof BOARD_REPORT_HEALTH_STATUSES)[number];
+
+export const BOARD_REPORT_ROADMAP_STATUSES = ['done', 'on_track', 'at_risk', 'delayed', 'not_started'] as const;
+export type BoardReportRoadmapStatus = (typeof BOARD_REPORT_ROADMAP_STATUSES)[number];
+
+export const BOARD_REPORT_WEEKLY_STATUSES = ['done', 'in_progress', 'at_risk', 'blocked', 'not_started'] as const;
+export type BoardReportWeeklyStatus = (typeof BOARD_REPORT_WEEKLY_STATUSES)[number];
+
+export const BOARD_REPORT_BADGE_TONES = ['good', 'info', 'warn', 'bad', 'neutral'] as const;
+export type BoardReportBadgeTone = (typeof BOARD_REPORT_BADGE_TONES)[number];
+
+export const BOARD_REPORT_SECTION_LAYOUTS = ['items', 'markdown'] as const;
+export type BoardReportSectionLayout = (typeof BOARD_REPORT_SECTION_LAYOUTS)[number];
+
+export const BOARD_REPORT_LIMITS = {
+  max_periods_per_repo: 104,
+  max_payload_bytes: 256 * 1024,
+  max_roadmap_items: 50,
+  max_weekly_plan_items: 50,
+  max_next_week_plan_items: 50,
+  max_custom_sections: 20,
+  max_custom_section_items: 50,
+  max_custom_section_badges: 8,
+  max_refs_per_item: 10,
+  max_highlights_per_kind: 10,
+  max_extension_summary_bytes: 32 * 1024,
+  max_period_key_length: 24,
+  max_period_label_length: 64,
+  max_executive_summary_length: 2000,
+  max_title_length: 160,
+  max_subtitle_length: 240,
+  max_note_length: 1000,
+  max_owner_length: 64,
+  max_url_length: 500,
+  max_markdown_length: 64_000,
+} as const;
+
+export const ISO_WEEK_PERIOD_RE = /^[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
+export const BOARD_REPORT_PERIOD_KEY_RE = /^(?:[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])|[A-Za-z0-9][A-Za-z0-9._-]{1,23})$/;
+
+const HEALTH_SET = new Set<string>(BOARD_REPORT_HEALTH_STATUSES);
+const ROADMAP_STATUS_SET = new Set<string>(BOARD_REPORT_ROADMAP_STATUSES);
+const WEEKLY_STATUS_SET = new Set<string>(BOARD_REPORT_WEEKLY_STATUSES);
+const TONE_SET = new Set<string>(BOARD_REPORT_BADGE_TONES);
+const LAYOUT_SET = new Set<string>(BOARD_REPORT_SECTION_LAYOUTS);
+const REF_TOKEN_RE = /^(?:#[1-9]\d{0,7}|[A-Za-z0-9][A-Za-z0-9._/@-]{0,63})$/;
+const ITEM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export interface BoardReportRoadmapItem {
+  id: string;
+  title: string;
+  target_date: string;
+  status: BoardReportRoadmapStatus;
+  progress: number;
+  summary: string;
+}
+
+export interface BoardReportDefaults {
+  show_roadmap?: boolean;
+  default_window?: '7d' | '30d';
+}
+
+export interface BoardReportSettingsView {
+  repository_id: string;
+  roadmap: BoardReportRoadmapItem[];
+  defaults: BoardReportDefaults;
+  revision: number;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+export interface BoardReportHighlights {
+  prs: number[];
+  issues: number[];
+}
+
+export interface BoardReportWeeklyItem {
+  id: string;
+  title: string;
+  status: BoardReportWeeklyStatus;
+  progress: number;
+  note: string;
+  refs: string[];
+}
+
+export interface BoardReportNextWeekItem {
+  id: string;
+  title: string;
+  target: string;
+  owner: string;
+}
+
+export interface BoardReportBadge {
+  text: string;
+  tone: BoardReportBadgeTone;
+}
+
+export interface BoardReportCustomItem {
+  id: string;
+  title: string;
+  status_label: string;
+  tone: BoardReportBadgeTone;
+  detail: string;
+  owner: string;
+  url: string | null;
+}
+
+export interface BoardReportCustomSection {
+  id: string;
+  title: string;
+  subtitle: string;
+  enabled: boolean;
+  layout: BoardReportSectionLayout;
+  badges: BoardReportBadge[];
+  items: BoardReportCustomItem[];
+  markdown: string;
+}
+
+export interface BoardReportPeriodSummary {
+  period_key: string;
+  period_label: string;
+  health_status: BoardReportHealthStatus;
+  revision: number;
+  updated_at: string;
+}
+
+export interface BoardReportPeriodView {
+  repository_id: string;
+  period_key: string;
+  period_label: string;
+  health_status: BoardReportHealthStatus;
+  executive_summary: string;
+  highlights: BoardReportHighlights;
+  weekly_plan: BoardReportWeeklyItem[];
+  next_week_plan: BoardReportNextWeekItem[];
+  custom_sections: BoardReportCustomSection[];
+  roadmap_snapshot: BoardReportRoadmapItem[] | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+  updated_by: string | null;
+}
+
+export interface BoardExtensionSummaryItem {
+  slug: string;
+  tab_title: string;
+  title: string;
+  status: BoardReportBadgeTone;
+  headline: { value: string; label: string } | null;
+  badges: BoardReportBadge[];
+  notes: string[];
+  updated_at: string | null;
+  href: string;
+}
+
+export interface PublicBoardReportPayload {
+  schema: 'launchpad.board-report/v1';
+  repository: string;
+  generated_at: string;
+  roadmap: BoardReportRoadmapItem[];
+  roadmap_updated_at: string | null;
+  defaults: BoardReportDefaults;
+  periods: BoardReportPeriodSummary[];
+  selected_period_key: string | null;
+  requested_period_missing?: boolean;
+  report: Omit<BoardReportPeriodView, 'repository_id' | 'updated_by'> | null;
+  extension_summaries: BoardExtensionSummaryItem[];
+}
+
+type CacheInvalidator = (store: Store, repositoryId?: string) => void;
+const cacheInvalidators = new Set<CacheInvalidator>();
+
+/** Registers a process-local cache invalidation hook (used by serve.ts to avoid circular imports). */
+export function registerBoardReportCacheInvalidator(fn: CacheInvalidator): void {
+  cacheInvalidators.add(fn);
+}
+
+/** Immediately invalidates cached dynamic `data/report.json` responses for a repository (or all). */
+export function invalidateBoardReportCache(store: Store, repositoryId?: string): void {
+  for (const fn of cacheInvalidators) {
+    try { fn(store, repositoryId); } catch { /* ignore */ }
+  }
+}
+
+function collectRedactorValues(store: Store, repositoryId: string): string[] {
+  const values = new Set<string>();
+  for (const v of configuredRedactor(store).values) values.add(v);
+  for (const v of configuredRedactor(store, repositoryId).values) values.add(v);
+  return [...values];
+}
+
+function assertCleanPayload(store: Store, repositoryId: string, payload: unknown): void {
+  const serialized = JSON.stringify(payload);
+  const bytes = Buffer.from(serialized, 'utf8');
+  if (bytes.length > BOARD_REPORT_LIMITS.max_payload_bytes) {
+    fail(400, 'board_report_too_large', undefined, {
+      bytes: bytes.length,
+      limit: BOARD_REPORT_LIMITS.max_payload_bytes,
+    });
+  }
+  const violation = scanPublicBoardBuffer(bytes, 'board-report.json', collectRedactorValues(store, repositoryId));
+  if (violation) {
+    fail(400, 'board_report_secret_blocked', undefined, {
+      reason: violation.reason,
+      violation_code: violation.code,
+    });
+  }
+}
+
+function hasDisallowedControlChars(value: string, allowNewlines: boolean): boolean {
+  return allowNewlines ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value) : /[\x00-\x1f\x7f]/.test(value);
+}
+
+function parseTextField(
+  raw: unknown,
+  field: string,
+  options: { required?: boolean; maxLength: number; allowNewlines?: boolean; fallback?: string },
+): string {
+  if (raw === undefined || raw === null) {
+    if (options.required) return fail(400, 'invalid_board_report_field', field);
+    return options.fallback ?? '';
+  }
+  if (typeof raw !== 'string') return fail(400, 'invalid_board_report_field', field);
+  const trimmed = raw.trim();
+  if (options.required && !trimmed) return fail(400, 'invalid_board_report_field', field);
+  if (trimmed.length > options.maxLength || hasDisallowedControlChars(trimmed, Boolean(options.allowNewlines))) {
+    return fail(400, 'invalid_board_report_field', field);
+  }
+  return trimmed;
+}
+
+function parseItemId(raw: unknown, prefix: string, field: string): string {
+  if (raw === undefined || raw === null || raw === '') {
+    return `${prefix}_${randomId().slice(0, 12)}`;
+  }
+  if (typeof raw !== 'string') return fail(400, 'invalid_board_report_field', field);
+  const trimmed = raw.trim();
+  if (!ITEM_ID_RE.test(trimmed)) return fail(400, 'invalid_board_report_field', field);
+  return trimmed;
+}
+
+function parseProgress(raw: unknown, field: string, fallback = 0): number {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 100) {
+    return fail(400, 'invalid_board_report_field', field);
+  }
+  return Math.round(raw);
+}
+
+function parseSafePublicUrl(raw: unknown, field: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') return fail(400, 'invalid_board_report_url', field);
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > BOARD_REPORT_LIMITS.max_url_length || hasDisallowedControlChars(trimmed, false)) {
+    return fail(400, 'invalid_board_report_url', field);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return fail(400, 'invalid_board_report_url', field);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return fail(400, 'invalid_board_report_url', field);
+  }
+  if (parsed.username || parsed.password) {
+    return fail(400, 'invalid_board_report_url', field);
+  }
+  if (hasPresignedUrlParameter(trimmed)) {
+    return fail(400, 'board_report_secret_blocked', field, { reason: 'presigned_url_parameter' });
+  }
+  return trimmed;
+}
+
+export function validatePeriodKey(raw: unknown, field = 'period_key'): string {
+  if (typeof raw !== 'string') return fail(400, 'invalid_board_report_period_key', field);
+  const key = raw.trim();
+  if (!key || key.length > BOARD_REPORT_LIMITS.max_period_key_length || !BOARD_REPORT_PERIOD_KEY_RE.test(key)) {
+    return fail(400, 'invalid_board_report_period_key', field);
+  }
+  if (key === 'roadmap' || key === '.' || key === '..') {
+    return fail(400, 'invalid_board_report_period_key', field);
+  }
+  return key;
+}
+
+export function parseRoadmapInput(raw: unknown, field = 'roadmap'): BoardReportRoadmapItem[] {
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_roadmap_items) {
+    return fail(400, 'invalid_board_report_roadmap', field, { limit: BOARD_REPORT_LIMITS.max_roadmap_items });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'title', 'target_date', 'status', 'progress', 'summary']);
+    let id = parseItemId(item.id, 'rm', `${field}[${idx}].id`);
+    while (seen.has(id)) id = `rm_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const title = parseTextField(item.title, `${field}[${idx}].title`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const target_date = parseTextField(item.target_date, `${field}[${idx}].target_date`, {
+      maxLength: 40,
+    });
+    const statusRaw = item.status === undefined ? 'on_track' : item.status;
+    if (typeof statusRaw !== 'string' || !ROADMAP_STATUS_SET.has(statusRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].status`);
+    }
+    const status = statusRaw as BoardReportRoadmapStatus;
+    const defaultProgress = status === 'done' ? 100 : 0;
+    const progress = parseProgress(item.progress, `${field}[${idx}].progress`, defaultProgress);
+    const summary = parseTextField(item.summary, `${field}[${idx}].summary`, {
+      maxLength: BOARD_REPORT_LIMITS.max_note_length,
+      allowNewlines: true,
+    });
+    return { id, title, target_date, status, progress, summary };
+  });
+}
+
+export function parseDefaultsInput(raw: unknown, current: BoardReportDefaults = {}, field = 'defaults'): BoardReportDefaults {
+  if (raw === undefined) return current;
+  const item = object(raw);
+  fields(item, ['show_roadmap', 'default_window']);
+  const out: BoardReportDefaults = { ...current };
+  if (item.show_roadmap !== undefined) {
+    if (typeof item.show_roadmap !== 'boolean') return fail(400, 'invalid_board_report_field', `${field}.show_roadmap`);
+    out.show_roadmap = item.show_roadmap;
+  }
+  if (item.default_window !== undefined) {
+    if (item.default_window !== '7d' && item.default_window !== '30d') {
+      return fail(400, 'invalid_board_report_field', `${field}.default_window`);
+    }
+    out.default_window = item.default_window;
+  }
+  return out;
+}
+
+export function parseHighlightsInput(raw: unknown, field = 'highlights'): BoardReportHighlights {
+  if (raw === undefined || raw === null) return { prs: [], issues: [] };
+  const item = object(raw);
+  fields(item, ['prs', 'issues']);
+  const parseNums = (val: unknown, sub: string): number[] => {
+    if (val === undefined || val === null) return [];
+    if (!Array.isArray(val) || val.length > BOARD_REPORT_LIMITS.max_highlights_per_kind) {
+      return fail(400, 'invalid_board_report_field', sub);
+    }
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const num of val) {
+      if (typeof num !== 'number' || !Number.isSafeInteger(num) || num < 1 || num > 99_999_999) {
+        return fail(400, 'invalid_board_report_field', sub);
+      }
+      if (!seen.has(num)) {
+        seen.add(num);
+        out.push(num);
+      }
+    }
+    return out;
+  };
+  return {
+    prs: parseNums(item.prs, `${field}.prs`),
+    issues: parseNums(item.issues, `${field}.issues`),
+  };
+}
+
+export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan'): BoardReportWeeklyItem[] {
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_weekly_plan_items) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_weekly_plan_items });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'title', 'status', 'progress', 'note', 'refs']);
+    let id = parseItemId(item.id, 'wp', `${field}[${idx}].id`);
+    while (seen.has(id)) id = `wp_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const title = parseTextField(item.title, `${field}[${idx}].title`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const statusRaw = item.status === undefined ? 'in_progress' : item.status;
+    if (typeof statusRaw !== 'string' || !WEEKLY_STATUS_SET.has(statusRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].status`);
+    }
+    const status = statusRaw as BoardReportWeeklyStatus;
+    const defaultProgress = status === 'done' ? 100 : 0;
+    const progress = parseProgress(item.progress, `${field}[${idx}].progress`, defaultProgress);
+    const note = parseTextField(item.note, `${field}[${idx}].note`, {
+      maxLength: BOARD_REPORT_LIMITS.max_note_length,
+      allowNewlines: true,
+    });
+    const refs: string[] = [];
+    if (item.refs !== undefined && item.refs !== null) {
+      if (!Array.isArray(item.refs) || item.refs.length > BOARD_REPORT_LIMITS.max_refs_per_item) {
+        return fail(400, 'invalid_board_report_field', `${field}[${idx}].refs`);
+      }
+      const seenRef = new Set<string>();
+      for (const r of item.refs) {
+        if (typeof r !== 'string') return fail(400, 'invalid_board_report_field', `${field}[${idx}].refs`);
+        const clean = r.trim();
+        if (!clean) continue;
+        if (!REF_TOKEN_RE.test(clean)) return fail(400, 'invalid_board_report_field', `${field}[${idx}].refs`);
+        if (!seenRef.has(clean)) {
+          seenRef.add(clean);
+          refs.push(clean);
+        }
+      }
+    }
+    return { id, title, status, progress, note, refs };
+  });
+}
+
+export function parseNextWeekPlanInput(raw: unknown, field = 'next_week_plan'): BoardReportNextWeekItem[] {
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_next_week_plan_items) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_next_week_plan_items });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'title', 'target', 'owner']);
+    let id = parseItemId(item.id, 'nw', `${field}[${idx}].id`);
+    while (seen.has(id)) id = `nw_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const title = parseTextField(item.title, `${field}[${idx}].title`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const target = parseTextField(item.target, `${field}[${idx}].target`, {
+      maxLength: BOARD_REPORT_LIMITS.max_note_length,
+    });
+    const owner = parseTextField(item.owner, `${field}[${idx}].owner`, {
+      maxLength: BOARD_REPORT_LIMITS.max_owner_length,
+    });
+    return { id, title, target, owner };
+  });
+}
+
+function parseBadgesInput(raw: unknown, field: string): BoardReportBadge[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_custom_section_badges) {
+    return fail(400, 'invalid_board_report_field', field);
+  }
+  return raw.map((entry, idx) => {
+    const b = object(entry);
+    fields(b, ['text', 'tone']);
+    const text = parseTextField(b.text, `${field}[${idx}].text`, { required: true, maxLength: 48 });
+    const toneRaw = b.tone === undefined ? 'neutral' : b.tone;
+    if (typeof toneRaw !== 'string' || !TONE_SET.has(toneRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].tone`);
+    }
+    return { text, tone: toneRaw as BoardReportBadgeTone };
+  });
+}
+
+function parseCustomItemsInput(raw: unknown, field: string): BoardReportCustomItem[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_custom_section_items) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_custom_section_items });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'title', 'status_label', 'tone', 'detail', 'owner', 'url']);
+    let id = parseItemId(item.id, 'ci', `${field}[${idx}].id`);
+    while (seen.has(id)) id = `ci_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const title = parseTextField(item.title, `${field}[${idx}].title`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const status_label = parseTextField(item.status_label, `${field}[${idx}].status_label`, { maxLength: 40 });
+    const toneRaw = item.tone === undefined ? 'neutral' : item.tone;
+    if (typeof toneRaw !== 'string' || !TONE_SET.has(toneRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].tone`);
+    }
+    const detail = parseTextField(item.detail, `${field}[${idx}].detail`, {
+      maxLength: BOARD_REPORT_LIMITS.max_note_length,
+      allowNewlines: true,
+    });
+    const owner = parseTextField(item.owner, `${field}[${idx}].owner`, {
+      maxLength: BOARD_REPORT_LIMITS.max_owner_length,
+    });
+    const url = parseSafePublicUrl(item.url, `${field}[${idx}].url`);
+    return { id, title, status_label, tone: toneRaw as BoardReportBadgeTone, detail, owner, url };
+  });
+}
+
+export function parseCustomSectionsInput(raw: unknown, field = 'custom_sections'): BoardReportCustomSection[] {
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_custom_sections) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_custom_sections });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const sec = object(entry);
+    fields(sec, ['id', 'title', 'subtitle', 'enabled', 'layout', 'badges', 'items', 'markdown']);
+    let id = parseItemId(sec.id, 'sec', `${field}[${idx}].id`);
+    while (seen.has(id)) id = `sec_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const title = parseTextField(sec.title, `${field}[${idx}].title`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const subtitle = parseTextField(sec.subtitle, `${field}[${idx}].subtitle`, {
+      maxLength: BOARD_REPORT_LIMITS.max_subtitle_length,
+    });
+    const enabled = sec.enabled === undefined
+      ? true
+      : (typeof sec.enabled === 'boolean' ? sec.enabled : fail(400, 'invalid_board_report_field', `${field}[${idx}].enabled`));
+    const layoutRaw = sec.layout === undefined ? 'items' : sec.layout;
+    if (typeof layoutRaw !== 'string' || !LAYOUT_SET.has(layoutRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].layout`);
+    }
+    const layout = layoutRaw as BoardReportSectionLayout;
+    const badges = parseBadgesInput(sec.badges, `${field}[${idx}].badges`);
+    const items = parseCustomItemsInput(sec.items, `${field}[${idx}].items`);
+    const markdown = parseTextField(sec.markdown, `${field}[${idx}].markdown`, {
+      maxLength: BOARD_REPORT_LIMITS.max_markdown_length,
+      allowNewlines: true,
+    });
+    return { id, title, subtitle, enabled, layout, badges, items, markdown };
+  });
+}
+
+// ---------------------------------------------------------------- safe persisted row readers
+
+function safeJsonParse(raw: unknown): unknown {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+function safeStr(raw: unknown, maxLength: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().slice(0, maxLength);
+}
+
+function safeTone(raw: unknown): BoardReportBadgeTone {
+  return typeof raw === 'string' && TONE_SET.has(raw) ? (raw as BoardReportBadgeTone) : 'neutral';
+}
+
+function safeProgress(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+function normalizeRoadmapSafe(raw: unknown): BoardReportRoadmapItem[] {
+  const list = Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!Array.isArray(list)) return [];
+  const out: BoardReportRoadmapItem[] = [];
+  for (const entry of list) {
+    if (out.length >= BOARD_REPORT_LIMITS.max_roadmap_items) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const title = safeStr(o.title, BOARD_REPORT_LIMITS.max_title_length);
+    if (!title) continue;
+    const status: BoardReportRoadmapStatus = typeof o.status === 'string' && ROADMAP_STATUS_SET.has(o.status)
+      ? (o.status as BoardReportRoadmapStatus)
+      : 'on_track';
+    out.push({
+      id: safeStr(o.id, 64) || `rm_${out.length + 1}`,
+      title,
+      target_date: safeStr(o.target_date, 40),
+      status,
+      progress: safeProgress(o.progress),
+      summary: safeStr(o.summary, BOARD_REPORT_LIMITS.max_note_length),
+    });
+  }
+  return out;
+}
+
+function normalizeDefaultsSafe(raw: unknown): BoardReportDefaults {
+  const objVal = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!objVal || typeof objVal !== 'object' || Array.isArray(objVal)) return {};
+  const o = objVal as Record<string, unknown>;
+  const out: BoardReportDefaults = {};
+  if (typeof o.show_roadmap === 'boolean') out.show_roadmap = o.show_roadmap;
+  if (o.default_window === '7d' || o.default_window === '30d') out.default_window = o.default_window;
+  return out;
+}
+
+function normalizeHighlightsSafe(raw: unknown): BoardReportHighlights {
+  const objVal = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!objVal || typeof objVal !== 'object' || Array.isArray(objVal)) return { prs: [], issues: [] };
+  const o = objVal as Record<string, unknown>;
+  const pick = (v: unknown) => Array.isArray(v)
+    ? v.filter((x): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x > 0).slice(0, BOARD_REPORT_LIMITS.max_highlights_per_kind)
+    : [];
+  return { prs: pick(o.prs), issues: pick(o.issues) };
+}
+
+function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
+  const list = Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!Array.isArray(list)) return [];
+  const out: BoardReportWeeklyItem[] = [];
+  for (const entry of list) {
+    if (out.length >= BOARD_REPORT_LIMITS.max_weekly_plan_items) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const title = safeStr(o.title, BOARD_REPORT_LIMITS.max_title_length);
+    if (!title) continue;
+    const status: BoardReportWeeklyStatus = typeof o.status === 'string' && WEEKLY_STATUS_SET.has(o.status)
+      ? (o.status as BoardReportWeeklyStatus)
+      : 'in_progress';
+    const refs = Array.isArray(o.refs)
+      ? o.refs.filter((r): r is string => typeof r === 'string' && REF_TOKEN_RE.test(r.trim())).map(r => r.trim()).slice(0, BOARD_REPORT_LIMITS.max_refs_per_item)
+      : [];
+    out.push({
+      id: safeStr(o.id, 64) || `wp_${out.length + 1}`,
+      title,
+      status,
+      progress: safeProgress(o.progress),
+      note: safeStr(o.note, BOARD_REPORT_LIMITS.max_note_length),
+      refs,
+    });
+  }
+  return out;
+}
+
+function normalizeNextWeekPlanSafe(raw: unknown): BoardReportNextWeekItem[] {
+  const list = Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!Array.isArray(list)) return [];
+  const out: BoardReportNextWeekItem[] = [];
+  for (const entry of list) {
+    if (out.length >= BOARD_REPORT_LIMITS.max_next_week_plan_items) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const title = safeStr(o.title, BOARD_REPORT_LIMITS.max_title_length);
+    if (!title) continue;
+    out.push({
+      id: safeStr(o.id, 64) || `nw_${out.length + 1}`,
+      title,
+      target: safeStr(o.target, BOARD_REPORT_LIMITS.max_note_length),
+      owner: safeStr(o.owner, BOARD_REPORT_LIMITS.max_owner_length),
+    });
+  }
+  return out;
+}
+
+function normalizeSafeUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > BOARD_REPORT_LIMITS.max_url_length) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (hasPresignedUrlParameter(trimmed)) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeCustomSectionsSafe(raw: unknown): BoardReportCustomSection[] {
+  const list = Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!Array.isArray(list)) return [];
+  const out: BoardReportCustomSection[] = [];
+  for (const entry of list) {
+    if (out.length >= BOARD_REPORT_LIMITS.max_custom_sections) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const title = safeStr(o.title, BOARD_REPORT_LIMITS.max_title_length);
+    if (!title) continue;
+    const layout: BoardReportSectionLayout = typeof o.layout === 'string' && LAYOUT_SET.has(o.layout)
+      ? (o.layout as BoardReportSectionLayout)
+      : 'items';
+    const badges: BoardReportBadge[] = Array.isArray(o.badges)
+      ? o.badges
+          .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && !Array.isArray(b)))
+          .map(b => ({ text: safeStr(b.text, 48), tone: safeTone(b.tone) }))
+          .filter(b => b.text.length > 0)
+          .slice(0, BOARD_REPORT_LIMITS.max_custom_section_badges)
+      : [];
+    const items: BoardReportCustomItem[] = Array.isArray(o.items)
+      ? o.items
+          .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object' && !Array.isArray(it)))
+          .map((it, idx) => ({
+            id: safeStr(it.id, 64) || `ci_${idx + 1}`,
+            title: safeStr(it.title, BOARD_REPORT_LIMITS.max_title_length),
+            status_label: safeStr(it.status_label, 40),
+            tone: safeTone(it.tone),
+            detail: safeStr(it.detail, BOARD_REPORT_LIMITS.max_note_length),
+            owner: safeStr(it.owner, BOARD_REPORT_LIMITS.max_owner_length),
+            url: normalizeSafeUrl(it.url),
+          }))
+          .filter(it => it.title.length > 0)
+          .slice(0, BOARD_REPORT_LIMITS.max_custom_section_items)
+      : [];
+    out.push({
+      id: safeStr(o.id, 64) || `sec_${out.length + 1}`,
+      title,
+      subtitle: safeStr(o.subtitle, BOARD_REPORT_LIMITS.max_subtitle_length),
+      enabled: o.enabled !== false,
+      layout,
+      badges,
+      items,
+      markdown: typeof o.markdown === 'string' ? o.markdown.trim().slice(0, BOARD_REPORT_LIMITS.max_markdown_length) : '',
+    });
+  }
+  return out;
+}
+
+function projectSettingsRow(repositoryId: string, row: Row | undefined): BoardReportSettingsView {
+  if (!row) {
+    return {
+      repository_id: repositoryId,
+      roadmap: [],
+      defaults: {},
+      revision: 1,
+      updated_at: null,
+      updated_by: null,
+    };
+  }
+  return {
+    repository_id: repositoryId,
+    roadmap: normalizeRoadmapSafe(row.roadmap_json),
+    defaults: normalizeDefaultsSafe(row.defaults_json),
+    revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
+    updated_at: typeof row.updated_at === 'string' ? row.updated_at : null,
+    updated_by: typeof row.updated_by === 'string' ? row.updated_by : null,
+  };
+}
+
+function projectReportRow(row: Row): BoardReportPeriodView {
+  const healthRaw = String(row.health_status || 'on_track');
+  const health_status: BoardReportHealthStatus = HEALTH_SET.has(healthRaw) ? (healthRaw as BoardReportHealthStatus) : 'on_track';
+  const snapshotRaw = row.roadmap_snapshot_json;
+  const roadmap_snapshot = typeof snapshotRaw === 'string' && snapshotRaw.trim()
+    ? normalizeRoadmapSafe(snapshotRaw)
+    : null;
+  return {
+    repository_id: String(row.repository_id),
+    period_key: String(row.period_key),
+    period_label: typeof row.period_label === 'string' ? row.period_label : '',
+    health_status,
+    executive_summary: typeof row.executive_summary === 'string' ? row.executive_summary : '',
+    highlights: normalizeHighlightsSafe(row.highlights_json),
+    weekly_plan: normalizeWeeklyPlanSafe(row.weekly_plan_json),
+    next_week_plan: normalizeNextWeekPlanSafe(row.next_week_plan_json),
+    custom_sections: normalizeCustomSectionsSafe(row.custom_sections_json),
+    roadmap_snapshot,
+    revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    updated_by: typeof row.updated_by === 'string' ? row.updated_by : null,
+  };
+}
+
+function projectPeriodSummaryRow(row: Row): BoardReportPeriodSummary {
+  const healthRaw = String(row.health_status || 'on_track');
+  return {
+    period_key: String(row.period_key),
+    period_label: typeof row.period_label === 'string' ? row.period_label : '',
+    health_status: HEALTH_SET.has(healthRaw) ? (healthRaw as BoardReportHealthStatus) : 'on_track',
+    revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
+    updated_at: String(row.updated_at),
+  };
+}
+
+// ---------------------------------------------------------------- PostgreSQL CRUD
+
+export async function readBoardReportSettings(store: Store, repositoryId: string): Promise<BoardReportSettingsView> {
+  const [row] = await store.pg.sql`
+    SELECT repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by
+      FROM public_board_report_settings
+     WHERE repository_id=${repositoryId}`;
+  return projectSettingsRow(repositoryId, row ? (oldRow(row) as Row) : undefined);
+}
+
+export async function listBoardReportPeriods(store: Store, repositoryId: string): Promise<BoardReportPeriodSummary[]> {
+  const rows = oldRows(await store.pg.sql`
+    SELECT period_key, period_label, health_status, revision, updated_at
+      FROM public_board_reports
+     WHERE repository_id=${repositoryId}
+     ORDER BY period_key DESC
+     LIMIT ${BOARD_REPORT_LIMITS.max_periods_per_repo}`) as Row[];
+  return rows.map(projectPeriodSummaryRow);
+}
+
+export async function readBoardReportPeriod(
+  store: Store,
+  repositoryId: string,
+  periodKey: string,
+): Promise<BoardReportPeriodView | null> {
+  const cleanKey = validatePeriodKey(periodKey);
+  const [row] = await store.pg.sql`
+    SELECT * FROM public_board_reports
+     WHERE repository_id=${repositoryId} AND period_key=${cleanKey}`;
+  return row ? projectReportRow(oldRow(row) as Row) : null;
+}
+
+export async function readBoardReportBundle(
+  store: Store,
+  repositoryId: string,
+  requestedPeriodKey?: string | null,
+): Promise<{
+  settings: BoardReportSettingsView;
+  periods: BoardReportPeriodSummary[];
+  selected_period_key: string | null;
+  requested_period_missing: boolean;
+  report: BoardReportPeriodView | null;
+}> {
+  const [settings, periods] = await Promise.all([
+    readBoardReportSettings(store, repositoryId),
+    listBoardReportPeriods(store, repositoryId),
+  ]);
+  const cleanRequested = typeof requestedPeriodKey === 'string' && requestedPeriodKey.trim()
+    ? requestedPeriodKey.trim()
+    : null;
+  if (cleanRequested) {
+    if (!BOARD_REPORT_PERIOD_KEY_RE.test(cleanRequested) || cleanRequested === 'roadmap') {
+      return {
+        settings,
+        periods,
+        selected_period_key: periods[0]?.period_key ?? null,
+        requested_period_missing: true,
+        report: null,
+      };
+    }
+    const found = await readBoardReportPeriod(store, repositoryId, cleanRequested);
+    return {
+      settings,
+      periods,
+      selected_period_key: found ? found.period_key : (periods[0]?.period_key ?? null),
+      requested_period_missing: !found,
+      report: found,
+    };
+  }
+  const latestKey = periods[0]?.period_key ?? null;
+  const report = latestKey ? await readBoardReportPeriod(store, repositoryId, latestKey) : null;
+  return {
+    settings,
+    periods,
+    selected_period_key: latestKey,
+    requested_period_missing: false,
+    report,
+  };
+}
+
+export async function saveBoardReportRoadmap(
+  store: Store,
+  repositoryId: string,
+  rawInput: unknown,
+  actorId: string,
+  options: { requireExpectedRevision?: boolean } = {},
+): Promise<BoardReportSettingsView> {
+  const input = object(rawInput);
+  fields(input, ['expected_revision', 'roadmap', 'defaults']);
+  let expectedRevision: number | undefined;
+  if (input.expected_revision !== undefined) {
+    if (typeof input.expected_revision !== 'number' || !Number.isSafeInteger(input.expected_revision) || input.expected_revision < 1) {
+      return fail(400, 'expected_revision_required', 'expected_revision');
+    }
+    expectedRevision = input.expected_revision;
+  } else if (options.requireExpectedRevision) {
+    return fail(400, 'expected_revision_required', 'expected_revision');
+  }
+
+  const saved = await store.pg.transaction(async sql => {
+    const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
+    if (!repo) return fail(404, 'repository_not_found');
+    const [existingRow] = oldRows(await sql`
+      SELECT repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by
+        FROM public_board_report_settings
+       WHERE repository_id=${repositoryId}
+       FOR UPDATE`) as Row[];
+    const current = projectSettingsRow(repositoryId, existingRow);
+    if (expectedRevision !== undefined && current.revision !== expectedRevision) {
+      return fail(409, 'board_report_revision_conflict', 'expected_revision', {
+        current_revision: current.revision,
+      });
+    }
+    const roadmap = input.roadmap !== undefined ? parseRoadmapInput(input.roadmap, 'roadmap') : current.roadmap;
+    const defaults = parseDefaultsInput(input.defaults, current.defaults, 'defaults');
+    assertCleanPayload(store, repositoryId, { roadmap, defaults });
+
+    const nextRevision = existingRow ? current.revision + 1 : 2;
+    const now = new Date();
+    const [written] = await sql`
+      INSERT INTO public_board_report_settings (repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by)
+      VALUES (${repositoryId}, ${JSON.stringify(roadmap)}, ${JSON.stringify(defaults)}, ${nextRevision}, ${now}, ${actorId})
+      ON CONFLICT (repository_id) DO UPDATE SET
+        roadmap_json = excluded.roadmap_json,
+        defaults_json = excluded.defaults_json,
+        revision = excluded.revision,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by
+      RETURNING repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by`;
+    store.audit(actorId, 'repository.board.report_roadmap_updated', repositoryId, repositoryId);
+    return projectSettingsRow(repositoryId, oldRow(written!) as Row);
+  });
+
+  invalidateBoardReportCache(store, repositoryId);
+  return saved;
+}
+
+export async function saveBoardReportPeriod(
+  store: Store,
+  repositoryId: string,
+  rawPeriodKey: string,
+  rawInput: unknown,
+  actorId: string,
+  options: { partial?: boolean } = {},
+): Promise<{ report: BoardReportPeriodView; created: boolean }> {
+  const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
+  const input = object(rawInput);
+  fields(input, [
+    'expected_revision',
+    'period_label',
+    'health_status',
+    'executive_summary',
+    'highlights',
+    'weekly_plan',
+    'next_week_plan',
+    'custom_sections',
+    'roadmap_snapshot',
+  ]);
+  let expectedRevision: number | undefined;
+  if (input.expected_revision !== undefined) {
+    if (typeof input.expected_revision !== 'number' || !Number.isSafeInteger(input.expected_revision) || input.expected_revision < 0) {
+      return fail(400, 'invalid_board_report_field', 'expected_revision');
+    }
+    expectedRevision = input.expected_revision;
+  }
+
+  const saved = await store.pg.transaction(async sql => {
+    const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
+    if (!repo) return fail(404, 'repository_not_found');
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repositoryId}, 0))`;
+    const [existingRow] = oldRows(await sql`
+      SELECT * FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key=${periodKey}
+       FOR UPDATE`) as Row[];
+    const current = existingRow ? projectReportRow(existingRow) : null;
+
+    if (current) {
+      if (expectedRevision !== undefined && current.revision !== expectedRevision) {
+        return fail(409, 'board_report_revision_conflict', 'expected_revision', {
+          current_revision: current.revision,
+        });
+      }
+    } else {
+      if (expectedRevision !== undefined && expectedRevision !== 0) {
+        return fail(409, 'board_report_revision_conflict', 'expected_revision', {
+          current_revision: 0,
+        });
+      }
+      const [counted] = await sql`SELECT count(*)::int AS count FROM public_board_reports WHERE repository_id=${repositoryId}`;
+      if (Number(counted?.count ?? 0) >= BOARD_REPORT_LIMITS.max_periods_per_repo) {
+        return fail(400, 'board_report_period_limit_reached', 'period_key', {
+          limit: BOARD_REPORT_LIMITS.max_periods_per_repo,
+        });
+      }
+    }
+
+    const keepExisting = Boolean(current && options.partial);
+    const period_label = input.period_label !== undefined
+      ? parseTextField(input.period_label, 'period_label', { maxLength: BOARD_REPORT_LIMITS.max_period_label_length })
+      : (keepExisting ? current!.period_label : '');
+    const healthRaw = input.health_status !== undefined
+      ? input.health_status
+      : (keepExisting ? current!.health_status : 'on_track');
+    if (typeof healthRaw !== 'string' || !HEALTH_SET.has(healthRaw)) {
+      return fail(400, 'invalid_board_report_field', 'health_status');
+    }
+    const health_status = healthRaw as BoardReportHealthStatus;
+    const executive_summary = input.executive_summary !== undefined
+      ? parseTextField(input.executive_summary, 'executive_summary', {
+          maxLength: BOARD_REPORT_LIMITS.max_executive_summary_length,
+          allowNewlines: true,
+        })
+      : (keepExisting ? current!.executive_summary : '');
+    const highlights = input.highlights !== undefined
+      ? parseHighlightsInput(input.highlights, 'highlights')
+      : (keepExisting ? current!.highlights : { prs: [], issues: [] });
+    const weekly_plan = input.weekly_plan !== undefined
+      ? parseWeeklyPlanInput(input.weekly_plan, 'weekly_plan')
+      : (keepExisting ? current!.weekly_plan : []);
+    const next_week_plan = input.next_week_plan !== undefined
+      ? parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan')
+      : (keepExisting ? current!.next_week_plan : []);
+    const custom_sections = input.custom_sections !== undefined
+      ? parseCustomSectionsInput(input.custom_sections, 'custom_sections')
+      : (keepExisting ? current!.custom_sections : []);
+    const roadmap_snapshot = input.roadmap_snapshot === null
+      ? null
+      : input.roadmap_snapshot !== undefined
+        ? parseRoadmapInput(input.roadmap_snapshot, 'roadmap_snapshot')
+        : (current ? current.roadmap_snapshot : null);
+
+    assertCleanPayload(store, repositoryId, {
+      period_key: periodKey,
+      period_label,
+      health_status,
+      executive_summary,
+      highlights,
+      weekly_plan,
+      next_week_plan,
+      custom_sections,
+      roadmap_snapshot,
+    });
+
+    const now = new Date();
+    const nextRevision = current ? current.revision + 1 : 1;
+    const snapshotJson = roadmap_snapshot ? JSON.stringify(roadmap_snapshot) : null;
+    const [written] = await sql`
+      INSERT INTO public_board_reports
+        (repository_id, period_key, period_label, health_status, executive_summary,
+         highlights_json, weekly_plan_json, next_week_plan_json, custom_sections_json,
+         roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+      VALUES
+        (${repositoryId}, ${periodKey}, ${period_label}, ${health_status}, ${executive_summary},
+         ${JSON.stringify(highlights)}, ${JSON.stringify(weekly_plan)}, ${JSON.stringify(next_week_plan)},
+         ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${nextRevision}, ${now}, ${now}, ${actorId})
+      ON CONFLICT (repository_id, period_key) DO UPDATE SET
+        period_label = excluded.period_label,
+        health_status = excluded.health_status,
+        executive_summary = excluded.executive_summary,
+        highlights_json = excluded.highlights_json,
+        weekly_plan_json = excluded.weekly_plan_json,
+        next_week_plan_json = excluded.next_week_plan_json,
+        custom_sections_json = excluded.custom_sections_json,
+        roadmap_snapshot_json = excluded.roadmap_snapshot_json,
+        revision = excluded.revision,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by
+      RETURNING *`;
+    store.audit(actorId, 'repository.board.report_period_saved', `${repositoryId}/${periodKey}`, repositoryId);
+    return { report: projectReportRow(oldRow(written!) as Row), created: !current };
+  });
+
+  invalidateBoardReportCache(store, repositoryId);
+  return saved;
+}
+
+export async function rolloverBoardReportPeriod(
+  store: Store,
+  repositoryId: string,
+  rawTargetPeriodKey: string,
+  rawInput: unknown,
+  actorId: string,
+): Promise<{ report: BoardReportPeriodView; source_period_key: string | null; carried_items: number; carried_sections: number }> {
+  const targetPeriodKey = validatePeriodKey(rawTargetPeriodKey, 'period_key');
+  const input = object(rawInput ?? {});
+  fields(input, ['source_period_key', 'period_label', 'overwrite', 'clear_section_content']);
+  const requestedSource = input.source_period_key === undefined || input.source_period_key === null || input.source_period_key === ''
+    ? null
+    : validatePeriodKey(input.source_period_key, 'source_period_key');
+  const periodLabel = parseTextField(input.period_label, 'period_label', {
+    maxLength: BOARD_REPORT_LIMITS.max_period_label_length,
+  });
+  const overwrite = input.overwrite === true;
+  const clearSectionContent = input.clear_section_content === true;
+
+  if (requestedSource && requestedSource === targetPeriodKey) {
+    return fail(400, 'invalid_board_report_rollover_source', 'source_period_key');
+  }
+
+  const rolled = await store.pg.transaction(async sql => {
+    const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
+    if (!repo) return fail(404, 'repository_not_found');
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repositoryId}, 0))`;
+
+    const [existingTarget] = oldRows(await sql`
+      SELECT * FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key=${targetPeriodKey}
+       FOR UPDATE`) as Row[];
+    if (existingTarget && !overwrite) {
+      return fail(409, 'board_report_period_exists', 'period_key');
+    }
+    if (!existingTarget) {
+      const [counted] = await sql`SELECT count(*)::int AS count FROM public_board_reports WHERE repository_id=${repositoryId}`;
+      if (Number(counted?.count ?? 0) >= BOARD_REPORT_LIMITS.max_periods_per_repo) {
+        return fail(400, 'board_report_period_limit_reached', 'period_key', {
+          limit: BOARD_REPORT_LIMITS.max_periods_per_repo,
+        });
+      }
+    }
+
+    let sourceRow: Row | undefined;
+    if (requestedSource) {
+      const [found] = oldRows(await sql`
+        SELECT * FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND period_key=${requestedSource}`) as Row[];
+      if (!found) return fail(404, 'board_report_source_not_found', 'source_period_key');
+      sourceRow = found;
+    } else {
+      // Pick the newest period strictly earlier than targetPeriodKey when possible, otherwise the newest other period.
+      const [earlier] = oldRows(await sql`
+        SELECT * FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND period_key < ${targetPeriodKey}
+         ORDER BY period_key DESC
+         LIMIT 1`) as Row[];
+      if (earlier) {
+        sourceRow = earlier;
+      } else {
+        const [latestOther] = oldRows(await sql`
+          SELECT * FROM public_board_reports
+           WHERE repository_id=${repositoryId} AND period_key <> ${targetPeriodKey}
+           ORDER BY period_key DESC
+           LIMIT 1`) as Row[];
+        sourceRow = latestOther;
+      }
+    }
+
+    const source = sourceRow ? projectReportRow(sourceRow) : null;
+    const weekly_plan: BoardReportWeeklyItem[] = source
+      ? source.next_week_plan.map(item => {
+          const noteParts: string[] = [];
+          if (item.target) noteParts.push(`目标：${item.target}`);
+          if (item.owner) noteParts.push(`负责：${item.owner}`);
+          return {
+            id: `wp_${randomId().slice(0, 12)}`,
+            title: item.title,
+            status: 'in_progress' as const,
+            progress: 0,
+            note: noteParts.join(' · ').slice(0, BOARD_REPORT_LIMITS.max_note_length),
+            refs: [],
+          };
+        })
+      : [];
+
+    const custom_sections: BoardReportCustomSection[] = source
+      ? source.custom_sections.map(sec => ({
+          id: sec.id,
+          title: sec.title,
+          subtitle: sec.subtitle,
+          enabled: sec.enabled,
+          layout: sec.layout,
+          badges: clearSectionContent ? [] : sec.badges.map(b => ({ ...b })),
+          items: clearSectionContent ? [] : sec.items.map(it => ({ ...it })),
+          markdown: clearSectionContent ? '' : sec.markdown,
+        }))
+      : [];
+
+    assertCleanPayload(store, repositoryId, {
+      period_key: targetPeriodKey,
+      period_label: periodLabel,
+      health_status: 'on_track',
+      executive_summary: '',
+      highlights: { prs: [], issues: [] },
+      weekly_plan,
+      next_week_plan: [],
+      custom_sections,
+    });
+
+    const now = new Date();
+    const nextRevision = existingTarget ? Number(existingTarget.revision || 1) + 1 : 1;
+    const [written] = await sql`
+      INSERT INTO public_board_reports
+        (repository_id, period_key, period_label, health_status, executive_summary,
+         highlights_json, weekly_plan_json, next_week_plan_json, custom_sections_json,
+         roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+      VALUES
+        (${repositoryId}, ${targetPeriodKey}, ${periodLabel}, 'on_track', '',
+         '{"prs":[],"issues":[]}', ${JSON.stringify(weekly_plan)}, '[]',
+         ${JSON.stringify(custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
+      ON CONFLICT (repository_id, period_key) DO UPDATE SET
+        period_label = excluded.period_label,
+        health_status = excluded.health_status,
+        executive_summary = excluded.executive_summary,
+        highlights_json = excluded.highlights_json,
+        weekly_plan_json = excluded.weekly_plan_json,
+        next_week_plan_json = excluded.next_week_plan_json,
+        custom_sections_json = excluded.custom_sections_json,
+        roadmap_snapshot_json = excluded.roadmap_snapshot_json,
+        revision = excluded.revision,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by
+      RETURNING *`;
+    store.audit(actorId, 'repository.board.report_period_rolled_over', `${repositoryId}/${targetPeriodKey}`, repositoryId);
+    return {
+      report: projectReportRow(oldRow(written!) as Row),
+      source_period_key: source?.period_key ?? null,
+      carried_items: weekly_plan.length,
+      carried_sections: custom_sections.length,
+    };
+  });
+
+  invalidateBoardReportCache(store, repositoryId);
+  return rolled;
+}
+
+export async function deleteBoardReportPeriod(
+  store: Store,
+  repositoryId: string,
+  rawPeriodKey: string,
+  actorId: string,
+): Promise<{ deleted: true; period_key: string }> {
+  const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
+  const deleted = await store.pg.transaction(async sql => {
+    const [existing] = await sql`
+      DELETE FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key=${periodKey}
+       RETURNING period_key`;
+    if (!existing) return fail(404, 'board_report_not_found');
+    store.audit(actorId, 'repository.board.report_period_deleted', `${repositoryId}/${periodKey}`, repositoryId);
+    return { deleted: true as const, period_key: String(existing.period_key) };
+  });
+  invalidateBoardReportCache(store, repositoryId);
+  return deleted;
+}
+
+// ---------------------------------------------------------------- extension summary.json aggregation
+
+function normalizeExtensionSummaryJson(
+  slug: string,
+  tabTitle: string,
+  raw: unknown,
+): BoardExtensionSummaryItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const title = safeStr(o.title, 64) || tabTitle || slug;
+  const status = safeTone(o.status);
+  let headline: { value: string; label: string } | null = null;
+  if (o.headline && typeof o.headline === 'object' && !Array.isArray(o.headline)) {
+    const h = o.headline as Record<string, unknown>;
+    const val = safeStr(h.value, 32);
+    const lbl = safeStr(h.label, 80);
+    if (val) headline = { value: val, label: lbl };
+  }
+  const badges: BoardReportBadge[] = Array.isArray(o.badges)
+    ? o.badges
+        .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && !Array.isArray(b)))
+        .map(b => ({ text: safeStr(b.text, 40), tone: safeTone(b.tone) }))
+        .filter(b => b.text.length > 0)
+        .slice(0, 4)
+    : [];
+  const notes: string[] = Array.isArray(o.notes)
+    ? o.notes
+        .filter((n): n is string => typeof n === 'string')
+        .map(n => n.trim().slice(0, 200))
+        .filter(Boolean)
+        .slice(0, 4)
+    : [];
+  let updated_at: string | null = null;
+  if (typeof o.updated_at === 'string' && o.updated_at.trim()) {
+    const ms = Date.parse(o.updated_at.trim());
+    if (Number.isFinite(ms)) updated_at = new Date(ms).toISOString();
+  }
+  if (!headline && !badges.length && !notes.length) return null;
+  return {
+    slug,
+    tab_title: tabTitle || slug,
+    title,
+    status,
+    headline,
+    badges,
+    notes,
+    updated_at,
+    href: `#${slug}`,
+  };
+}
+
+/**
+ * Safely aggregates optional `board/apps/<slug>/summary.json` files from enabled custom static tabs.
+ * Missing, symlinked, oversized (>32 KiB), secret-bearing, or malformed JSON files are silently skipped
+ * so a broken extension never degrades the main management report tab.
+ */
+export async function readPublishedExtensionSummaries(
+  store: Store,
+  repositoryId: string,
+  activePath: string | null | undefined,
+): Promise<BoardExtensionSummaryItem[]> {
+  if (!activePath) return [];
+  const extensions = await listBoardExtensions(store, repositoryId);
+  const enabled = extensions.filter(ext => ext.enabled && !RESERVED_SLUGS.has(ext.slug));
+  if (!enabled.length) return [];
+
+  const redactorValues = collectRedactorValues(store, repositoryId);
+  const results = await Promise.all(enabled.map(async ext => {
+    const summaryPath = join(activePath, 'board/apps', ext.slug, 'summary.json');
+    let fh: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+      fh = await open(summaryPath, flags);
+      const info = await fh.stat();
+      if (!info.isFile()) return null;
+      if (info.size <= 0 || info.size > BOARD_REPORT_LIMITS.max_extension_summary_bytes) return null;
+      const bytes = await fh.readFile();
+      if (bytes.length > BOARD_REPORT_LIMITS.max_extension_summary_bytes) return null;
+      if (scanPublicBoardBuffer(bytes, `apps/${ext.slug}/summary.json`, redactorValues)) return null;
+      const parsed = JSON.parse(bytes.toString('utf8'));
+      return normalizeExtensionSummaryJson(ext.slug, ext.title, parsed);
+    } catch {
+      return null;
+    } finally {
+      await fh?.close().catch(() => {});
+    }
+  }));
+  return results.filter((item): item is BoardExtensionSummaryItem => item !== null);
+}
+
+/** Builds the public `data/report.json` response payload (caller applies live redaction). */
+export async function buildPublicBoardReportPayload(
+  store: Store,
+  repositoryId: string,
+  fullName: string,
+  activePath: string | null | undefined,
+  requestedPeriodKey?: string | null,
+): Promise<PublicBoardReportPayload> {
+  const [bundle, extensionSummaries] = await Promise.all([
+    readBoardReportBundle(store, repositoryId, requestedPeriodKey),
+    readPublishedExtensionSummaries(store, repositoryId, activePath),
+  ]);
+  const publicReport = bundle.report
+    ? {
+        period_key: bundle.report.period_key,
+        period_label: bundle.report.period_label,
+        health_status: bundle.report.health_status,
+        executive_summary: bundle.report.executive_summary,
+        highlights: bundle.report.highlights,
+        weekly_plan: bundle.report.weekly_plan,
+        next_week_plan: bundle.report.next_week_plan,
+        custom_sections: bundle.report.custom_sections.filter(sec => sec.enabled !== false),
+        roadmap_snapshot: bundle.report.roadmap_snapshot,
+        revision: bundle.report.revision,
+        created_at: bundle.report.created_at,
+        updated_at: bundle.report.updated_at,
+      }
+    : null;
+  return {
+    schema: 'launchpad.board-report/v1',
+    repository: fullName,
+    generated_at: new Date().toISOString(),
+    roadmap: bundle.settings.roadmap,
+    roadmap_updated_at: bundle.settings.updated_at,
+    defaults: bundle.settings.defaults,
+    periods: bundle.periods,
+    selected_period_key: bundle.selected_period_key,
+    ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
+    report: publicReport,
+    extension_summaries: extensionSummaries,
+  };
+}
+
+export type BoardReportJson = Json;

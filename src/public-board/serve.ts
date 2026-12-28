@@ -11,9 +11,13 @@ import { configuredRedactor, configuredRedactorFingerprint, publicContent, publi
 import { fail } from '../core/security.js';
 import type { Store, Row } from '../storage/database.js';
 import { normalizeStoredBoardConfig } from './config.js';
-import { getBoardExtensionRow } from './extensions.js';
+import { getBoardExtensionRow, RESERVED_SLUGS } from './extensions.js';
 import { serveEditorPreviewAsset } from './editor-preview.js';
 import { PRECOMPRESS_MIN_BYTES } from './redaction-worker.js';
+import {
+  buildPublicBoardReportPayload,
+  registerBoardReportCacheInvalidator,
+} from './reports.js';
 import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
   ALLOWED_APP_OUTPUT_EXTENSIONS,
@@ -63,15 +67,42 @@ interface DeliveryHealthCacheEntry {
 const assetMetaCache = new Map<string, ExportedAssetMeta>();
 const deliveryHealthCache = new WeakMap<Store, Map<string, DeliveryHealthCacheEntry>>();
 const deliveryHealthInFlight = new WeakMap<Store, Map<string, Promise<DeliveryHealthCacheEntry>>>();
+const boardReportCache = new WeakMap<Store, Map<string, DeliveryHealthCacheEntry>>();
+const boardReportInFlight = new WeakMap<Store, Map<string, Promise<DeliveryHealthCacheEntry>>>();
 
 const cacheStats = {
   metaHits: 0,
   metaMisses: 0,
   deliveryHits: 0,
   deliveryMisses: 0,
+  reportHits: 0,
+  reportMisses: 0,
 };
 
-/** Diagnostic counters for verifying zero-read 304 and delivery-health cache hits in tests. */
+function clearStoreReportCache(store: Store, repositoryId?: string): void {
+  const storeCache = boardReportCache.get(store);
+  const storeInFlight = boardReportInFlight.get(store);
+  if (!repositoryId) {
+    storeCache?.clear();
+    storeInFlight?.clear();
+    return;
+  }
+  const prefix = `${repositoryId}\0`;
+  if (storeCache) {
+    for (const key of storeCache.keys()) {
+      if (key.startsWith(prefix)) storeCache.delete(key);
+    }
+  }
+  if (storeInFlight) {
+    for (const key of storeInFlight.keys()) {
+      if (key.startsWith(prefix)) storeInFlight.delete(key);
+    }
+  }
+}
+
+registerBoardReportCacheInvalidator(clearStoreReportCache);
+
+/** Diagnostic counters for verifying zero-read 304, delivery-health and report cache hits in tests. */
 export function getPublicBoardServeCacheStats() {
   return { ...cacheStats };
 }
@@ -82,11 +113,15 @@ export function clearPublicBoardServeCaches(store?: Store): void {
   if (store) {
     deliveryHealthCache.delete(store);
     deliveryHealthInFlight.delete(store);
+    boardReportCache.delete(store);
+    boardReportInFlight.delete(store);
   }
   cacheStats.metaHits = 0;
   cacheStats.metaMisses = 0;
   cacheStats.deliveryHits = 0;
   cacheStats.deliveryMisses = 0;
+  cacheStats.reportHits = 0;
+  cacheStats.reportMisses = 0;
 }
 
 function computeContentDigest(body: Buffer): string {
@@ -367,6 +402,74 @@ async function loadCachedDeliveryHealth(
   return work;
 }
 
+async function loadCachedBoardReport(
+  store: Store,
+  repositoryId: string,
+  fullName: string,
+  activePath: string | null | undefined,
+  boardRedactorForRepo: (store: Store, repositoryId: string) => Redactor,
+  periodKey: string | null,
+): Promise<DeliveryHealthCacheEntry> {
+  const periodToken = periodKey || '__latest__';
+  const key = `${repositoryId}\0${periodToken}\0${activePath || ''}\0${configuredRedactorFingerprint(store)}\0${configuredRedactorFingerprint(store, repositoryId)}`;
+  let storeCache = boardReportCache.get(store);
+  if (!storeCache) {
+    storeCache = new Map();
+    boardReportCache.set(store, storeCache);
+  }
+  const nowMs = Date.now();
+  const cached = storeCache.get(key);
+  if (cached && nowMs < cached.expiresAt) {
+    storeCache.delete(key);
+    storeCache.set(key, cached);
+    cacheStats.reportHits++;
+    return cached;
+  }
+
+  let storeInFlight = boardReportInFlight.get(store);
+  if (!storeInFlight) {
+    storeInFlight = new Map();
+    boardReportInFlight.set(store, storeInFlight);
+  }
+  const existing = storeInFlight.get(key);
+  if (existing) {
+    cacheStats.reportHits++;
+    return existing;
+  }
+
+  cacheStats.reportMisses++;
+  let work: Promise<DeliveryHealthCacheEntry> | undefined;
+  work = (async (): Promise<DeliveryHealthCacheEntry> => {
+    const payload = await buildPublicBoardReportPayload(store, repositoryId, fullName, activePath, periodKey);
+    const redactor = boardRedactorForRepo(store, repositoryId);
+    const body = Buffer.from(JSON.stringify(publicContent(payload, redactor)), 'utf8');
+    const digest = computeContentDigest(body);
+    const gzipBody = body.length >= PRECOMPRESS_MIN_BYTES ? await gzipAsync(body) : null;
+    const entry: DeliveryHealthCacheEntry = {
+      body,
+      gzipBody,
+      rawEtag: `"${digest}"`,
+      gzipEtag: gzipBody ? `"${digest}-gz"` : null,
+      expiresAt: Date.now() + DELIVERY_HEALTH_CACHE_TTL_MS,
+    };
+    // Only populate the cache if this in-flight promise was not invalidated while executing.
+    if (storeInFlight!.get(key) === work) {
+      storeCache!.delete(key);
+      storeCache!.set(key, entry);
+      if (storeCache!.size > MAX_DELIVERY_HEALTH_CACHE) {
+        const oldest = storeCache!.keys().next().value;
+        if (oldest !== undefined) storeCache!.delete(oldest);
+      }
+    }
+    return entry;
+  })().finally(() => {
+    if (storeInFlight!.get(key) === work) storeInFlight!.delete(key);
+  });
+
+  storeInFlight.set(key, work);
+  return work;
+}
+
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
@@ -519,6 +622,7 @@ export async function servePublishedBoard(
         const appMatch = /^apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(asset);
         if (!appMatch) return fail(404, 'not_found');
         const appSlug = appMatch[1]!;
+        if (RESERVED_SLUGS.has(appSlug)) return fail(404, 'not_found');
         const extRow = await getBoardExtensionRow(store, String(repo.repository_id), appSlug);
         if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
         if (appMatch[2] === undefined) {
@@ -596,6 +700,37 @@ export async function servePublishedBoard(
         ) return fail(404, 'not_found');
         const extLower = extname(asset).toLowerCase();
         if (extLower === '.gz' || ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
+        if (asset === 'data/report.json') {
+          const requestedPeriod = url.searchParams.get('period')?.trim() || null;
+          const entry = await loadCachedBoardReport(
+            store,
+            String(repo.repository_id),
+            String(repo.full_name),
+            typeof repo.active_path === 'string' ? repo.active_path : null,
+            boardRedactorForRepo,
+            requestedPeriod,
+          );
+          const wantGzip = Boolean(entry.gzipBody && entry.gzipEtag && acceptsGzip(req.headers['accept-encoding']));
+          const etag = wantGzip ? entry.gzipEtag! : entry.rawEtag;
+          const varyHeaders: Record<string, string> = entry.gzipBody ? { Vary: 'Accept-Encoding' } : {};
+          if (etagMatches(req.headers['if-none-match'], etag)) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', ...varyHeaders });
+            res.end();
+            return true;
+          }
+          const payload = wantGzip ? entry.gzipBody! : entry.body;
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+            ETag: etag,
+            'Content-Length': String(payload.length),
+            ...(wantGzip ? { 'Content-Encoding': 'gzip' } : {}),
+            ...varyHeaders,
+          });
+          res.end(req.method === 'HEAD' ? undefined : payload);
+          return true;
+        }
         if (asset === 'data/manifest.json') isManifestAsset = true;
         if (!repo.active_path) return fail(503, 'board_collecting');
         if (asset === 'data/delivery-health.json') {

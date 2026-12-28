@@ -5,12 +5,13 @@
 
 const projectBoardTabLabels = {
   overview: '总览',
+  management: '项目管理',
   issues: 'Issue',
   prs: 'PR',
   ci: 'CI',
 };
 
-const projectBoardTabOrderDefault = ['overview', 'issues', 'prs', 'ci'];
+const projectBoardTabOrderDefault = ['overview', 'management', 'issues', 'prs', 'ci'];
 
 const projectBoardErrorHints = {
   board_config_revision_conflict: '看板配置已被其他人更新（版本已变化），请刷新页面读取最新配置后再保存。',
@@ -70,7 +71,15 @@ function normalizeProjectBoardTabs(raw) {
     }
   }
   for (const id of projectBoardTabOrderDefault) {
-    if (!seen.has(id)) out.push({ id, enabled: true });
+    if (seen.has(id)) continue;
+    if (id === 'management') {
+      const ovIdx = out.findIndex(item => item.id === 'overview');
+      if (ovIdx >= 0) {
+        out.splice(ovIdx + 1, 0, { id, enabled: true });
+        continue;
+      }
+    }
+    out.push({ id, enabled: true });
   }
   return out;
 }
@@ -252,7 +261,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
 
     // Card 2: Project-level basic board configuration.
     const configCard = card('基础看板配置', 'h2');
-    configCard.append(note('配置本项目的看板副标题、Issue/PR 阈值、多分支线、内部贡献者口径以及内置 4 个页签的显示与顺序。保存后若看板已公开，系统会立即触发一次重建。'));
+    configCard.append(note('配置本项目的看板副标题、Issue/PR 阈值、多分支线、内部贡献者口径以及内置 5 个页签（总览 / 项目管理 / Issue / PR / CI）的显示与顺序。保存后若看板已公开，系统会立即触发一次重建。'));
 
     const form = element('form', '', 'project-form');
     form.noValidate = true;
@@ -369,7 +378,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
     const tabsSection = element('div', '', 'project-board-subsection');
     tabsSection.append(
       element('h3', '内置页签显示与顺序'),
-      note('控制单仓公开看板顶部 4 个内置页签（总览 / Issue / PR / CI）的显隐和排列顺序；至少需保留 1 个显示中的页签。'),
+      note('控制单仓公开看板顶部 5 个内置页签（总览 / 项目管理 / Issue / PR / CI）的显隐和排列顺序；至少需保留 1 个显示中的页签。'),
     );
     const tabsList = element('ul', '', 'project-board-tabs-list');
 
@@ -438,7 +447,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
       if (!canConfigure) return;
       if (!await askConfirm({
         title: '恢复默认看板配置？',
-        body: ['将重置看板副标题、阈值（30 / 3 / 14 天）、清空额外分支线、恢复内置默认内部贡献者口径，并恢复 4 个内置页签全部显示及默认顺序。', '公开可见性开关保持不变。'],
+        body: ['将重置看板副标题、阈值（30 / 3 / 14 天）、清空额外分支线、恢复内置默认内部贡献者口径，并恢复 5 个内置页签全部显示及默认顺序。', '公开可见性开关保持不变。'],
         action: '恢复并保存',
       })) return;
       submitBtn.disabled = true;
@@ -553,6 +562,14 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
 
     configCard.append(form);
     nodes.push(configCard);
+    if (typeof projectBoardReportSection === 'function') {
+      nodes.push(projectBoardReportSection({
+        repoId: id,
+        board,
+        canConfigure,
+        live,
+      }));
+    }
     if (typeof projectBoardExtensionsSection === 'function') {
       nodes.push(projectBoardExtensionsSection({
         repoId: id,

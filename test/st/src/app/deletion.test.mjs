@@ -122,6 +122,12 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   await seed(h.store, "INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,created_at) VALUES('forward-101','sub-101','101',?,1,?)", delivery, now);
   await seed(h.store, "INSERT INTO external_event_cursors VALUES('client-101',1)");
   await seed(h.store, "INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('101',0,1,'{\"title_label\":\"fixture\"}',2)");
+  for (const repoId of ['101', '202']) {
+    await h.store.pg.sql`INSERT INTO public_board_report_settings(repository_id,roadmap_json,defaults_json,revision,updated_at,updated_by)
+      VALUES(${repoId},'[{"id":"rm_1","title":"M1","target_date":"2026-12","status":"on_track","progress":50,"summary":"ok"}]','{}',2,now(),'u1')`;
+    await h.store.pg.sql`INSERT INTO public_board_reports(repository_id,period_key,period_label,health_status,executive_summary,highlights_json,weekly_plan_json,next_week_plan_json,custom_sections_json,revision,created_at,updated_at,updated_by)
+      VALUES(${repoId},'2026-W52','12/21 – 12/27','on_track','Weekly summary','{}','[]','[]','[]',1,now(),now(),'u1')`;
+  }
   await h.store.settings.set('board_scripts_rev:101', 3);
   await seed(h.store, `INSERT INTO public_board_extensions(id,repository_id,slug,title,command,created_by,updated_by,created_at,updated_at) VALUES('ext-101','101','e2e','E2E','node build.mjs','u1','u1',?,?)`, now, now);
   await seed(h.store, `INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at) VALUES('ext-run-101','ext-101','101','publish','manual','succeeded',?)`, now);
@@ -203,6 +209,8 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   assert.equal(retainedFeedback.value.entry.repository_deleted, true);
   assert.equal(retainedFeedback.value.payload.feedback.title, 'Retained across project deletion');
   for (const table of ['worktrees', 'worktree_bindings', 'bot_pr_states', 'github_repository_member_cache', 'github_repository_collaborators', 'github_repository_assignees', 'event_subscriptions', 'project_secret_environments']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE repository_id='202'`).n, 1, table);
+  assert.equal((await pg`SELECT count(*)::int AS n FROM public_board_report_settings WHERE repository_id='202'`)[0].n, 1);
+  assert.equal((await pg`SELECT count(*)::int AS n FROM public_board_reports WHERE repository_id='202'`)[0].n, 1);
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM project_secret_variables WHERE repository_id='202'").n, 2);
   for (const table of ['task_logs', 'task_tools', 'github_effects', 'development_candidates', 'task_metrics']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE task_id LIKE '%-101'`).n, 0, table);
   for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE client_id='client-101'`).n, 0, table);

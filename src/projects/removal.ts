@@ -28,6 +28,7 @@ import { updateTasks } from '../tasks/repo/tasks.js';
 import { secretAccess } from './secret-access.js';
 import { clusterSql } from '../cluster/repo.js';
 import { serviceRolesChanged } from '../service-roles/view.js';
+import { invalidateBoardReportCache } from '../public-board/reports.js';
 
 // The task engine's running work on a repository's computer; a deletion waits for it before removing task rows.
 export interface RunningTasks { working(repositoryId: string): Promise<unknown>[] }
@@ -104,9 +105,9 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
     await changedModels(store);
     // The file sync's rows of the project's scopes (W9b); its blobs go with the files (`removeProjectRecords`).
     await deleteProjectSyncData(store, id, { files: false });
-    // The retired Kanban's values and the public board's settings, extensions (their runs cascade), consents and jobs.
+    // The retired Kanban's values and the public board's reports, settings, extensions (their runs cascade), consents and jobs.
     await sql`DELETE FROM board_values WHERE repository_id=${id}`;
-    for (const table of ['public_board_extensions', 'public_board_settings', 'public_board_consents', 'public_board_jobs'] as const) {
+    for (const table of ['public_board_reports', 'public_board_report_settings', 'public_board_extensions', 'public_board_settings', 'public_board_consents', 'public_board_jobs'] as const) {
       await sql`DELETE FROM ${sql(table)} WHERE repository_id=${id}`;
     }
     // Schedules and notifications (W7), children and scoped accounting before the plans and subscriptions they name.
@@ -160,6 +161,7 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
     await forgetInstalledRepository(store, id);
     await forgetRepositoryDelegations(store, id);
     await forgetRepositoryMemberCache(store, id);
+    invalidateBoardReportCache(store, id);
     return tasks;
   });
 }

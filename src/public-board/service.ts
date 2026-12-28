@@ -47,6 +47,7 @@ import {
   serveEditorPreviewAsset,
 } from './editor-preview.js';
 import { invalidateBoardExtensionPreviewsForRepo } from './editor-change.js';
+import { invalidateBoardReportCache } from './reports.js';
 import {
   buildManifestExtensions,
   getBoardExtensionRow,
@@ -304,6 +305,7 @@ export class PublicBoards {
   async removeProject(repositoryId: string): Promise<void> {
     revokeEditorPreviewSessionsForRepo(repositoryId);
     invalidateBoardExtensionPreviewsForRepo(repositoryId);
+    invalidateBoardReportCache(this.store, repositoryId);
     await removeProjectBoardScripts(this.directory, repositoryId);
     await removeProjectBoardData(this.directory, repositoryId);
     let entries;
@@ -386,6 +388,7 @@ export class PublicBoards {
           if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {});
         }
       }
+      invalidateBoardReportCache(this.store, repositoryId);
     });
   }
 
@@ -607,6 +610,7 @@ export class PublicBoards {
       // Persist extension private state and published static-site cache for inheritance by future built-in snapshots.
       await replaceDirectoryFromStage(join(boardRoot, 'state/extensions', input.slug), input.stateStageDir);
       await replaceDirectoryFromStage(join(boardRoot, 'state/published-apps', input.slug), input.appStageDir);
+      invalidateBoardReportCache(this.store, input.repositoryId);
     });
   }
 

@@ -274,6 +274,7 @@ test('project board config API enforces RBAC and optimistic locking, preserves v
     builtin_tabs: [
       { id: 'ci', enabled: true },
       { id: 'overview', enabled: true },
+      { id: 'management', enabled: true },
       { id: 'prs', enabled: false },
       { id: 'issues', enabled: true },
     ],
@@ -304,6 +305,7 @@ test('project board config API enforces RBAC and optimistic locking, preserves v
   assert.deepEqual(manifest.builtin_tabs, [
     { id: 'ci', enabled: true },
     { id: 'overview', enabled: true },
+    { id: 'management', enabled: true },
     { id: 'prs', enabled: false },
     { id: 'issues', enabled: true },
   ]);

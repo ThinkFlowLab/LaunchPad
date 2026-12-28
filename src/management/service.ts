@@ -281,6 +281,8 @@ export class ManagementService {
         FROM repository_nightly_health WHERE repository_id=${id}) AS pr_metrics_nightly,
       (SELECT b.revision FROM public_board_settings b WHERE b.repository_id=${id}) AS board_settings,
       (SELECT json_agg(json_build_array(x.slug,x.revision) ORDER BY x.slug) FROM public_board_extensions x WHERE x.repository_id=${id}) AS board_extensions,
+      (SELECT brs.revision FROM public_board_report_settings brs WHERE brs.repository_id=${id}) AS board_report_settings,
+      (SELECT coalesce(json_agg(json_build_array(br.period_key,br.revision) ORDER BY br.period_key),'[]') FROM public_board_reports br WHERE br.repository_id=${id}) AS board_reports,
       (SELECT json_build_array(c.revision,c.goals_revision) FROM project_caretaking_settings c WHERE c.repository_id=${id}) AS caretaking_settings,
       (SELECT json_build_array(r.sha,r.files) FROM repository_rule_sources r WHERE r.repository_id=${id}) AS sources,
       (SELECT json_agg(json_build_array(m.id,m.version,m.model_name,m.api_url,m.api_key) ORDER BY m.id) FROM models m WHERE ${servesProject(sql,id)}) AS models,
@@ -652,7 +654,7 @@ export class ManagementService {
     validate(entry.arguments,submitted.arguments);
     if(submitted.operation==='project_secrets.add'||BOARD_MANAGEMENT_COMMAND_SET.has(submitted.operation))this.assertHumanActor(actor);
     if(!platformComputerOperations.has(submitted.operation))await this.scope(actor,submitted.target.project_id,entry.capability);
-    const usesRawBoardFiles=submitted.operation==='board.script.save'||submitted.operation==='board.data.save'||submitted.operation==='board.extension.save'||(submitted.operation==='board.extension.run'&&submitted.arguments.draft!==undefined);
+    const usesRawBoardFiles=submitted.operation==='board.script.save'||submitted.operation==='board.data.save'||submitted.operation==='board.extension.save'||submitted.operation==='board.report.roadmap.save'||submitted.operation==='board.report.period.save'||(submitted.operation==='board.extension.run'&&submitted.arguments.draft!==undefined);
     const cleanedArgs=configuredRedactor(this.store).clean(submitted.arguments);
     const persistedArgs=submitted.operation==='project_secrets.add'
       ? sanitizeProjectSecretsAddArguments(cleanedArgs)
@@ -731,7 +733,7 @@ export class ManagementService {
           const result=await extension.execute(actor,command,id);await this.sourceGuard?.(row);await this.check(actor,command);await this.finish(id,'succeeded',result);
         }
       }else if(BOARD_MANAGEMENT_COMMAND_SET.has(command.operation)){
-        const needsRaw=(command.operation==='board.script.save'||command.operation==='board.data.save'||command.operation==='board.extension.save'||(command.operation==='board.extension.run'&&command.arguments.draft!==undefined));
+        const needsRaw=(command.operation==='board.script.save'||command.operation==='board.data.save'||command.operation==='board.extension.save'||command.operation==='board.report.roadmap.save'||command.operation==='board.report.period.save'||(command.operation==='board.extension.run'&&command.arguments.draft!==undefined));
         if(needsRaw&&!rawCommand)fail(409,'board_extension_command_not_resumable');
         await this.expectCurrent(command,checked);
         await this.executing(id);

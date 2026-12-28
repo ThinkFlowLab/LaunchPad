@@ -53,7 +53,7 @@ async function memStore(t) {
 test('validateBoardExtensionSlug, command, output_dir, and routing_mode enforce strict static-tab contracts', () => {
   assert.equal(validateBoardExtensionSlug('e2e-nightly'), 'e2e-nightly');
   assert.equal(validateBoardExtensionSlug('  Coverage2  '), 'coverage2');
-  for (const bad of ['overview', 'issues', 'prs', 'ci', '', '-leading', 'has_underscore', 'a/b', 'a'.repeat(33)]) {
+  for (const bad of ['overview', 'management', 'issues', 'prs', 'ci', '', '-leading', 'has_underscore', 'a/b', 'a'.repeat(33)]) {
     assert.throws(() => validateBoardExtensionSlug(bad), err => err?.code === 'invalid_board_extension_slug');
   }
 

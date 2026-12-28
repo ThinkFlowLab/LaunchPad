@@ -111,7 +111,7 @@ export interface BoardManifestExtensionEntry {
 }
 
 export const BOARD_EXTENSION_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const RESERVED_SLUGS = new Set<string>(BUILTIN_BOARD_TABS);
+export const RESERVED_SLUGS = new Set<string>(BUILTIN_BOARD_TABS);
 const VALID_WEBHOOK_EVENTS = new Set(['workflow_run', 'release', 'push']);
 const SSH_ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const VALID_CONCLUSIONS = new Set([
@@ -853,7 +853,7 @@ export async function buildManifestExtensions(
   if (!hasIndependentOrigin) return [];
   const out: BoardManifestExtensionEntry[] = [];
   for (const ext of await listBoardExtensions(store, repositoryId)) {
-    if (!ext.enabled) continue;
+    if (!ext.enabled || RESERVED_SLUGS.has(ext.slug)) continue;
     out.push({
       slug: ext.slug,
       title: ext.title,

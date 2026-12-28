@@ -29,6 +29,7 @@ function sampleBoardPayload(overrides = {}) {
         internal_contributors: ['alice', 'bob'],
         builtin_tabs: [
           { id: 'overview', enabled: true },
+          { id: 'management', enabled: true },
           { id: 'issues', enabled: true },
           { id: 'prs', enabled: false },
           { id: 'ci', enabled: true },
@@ -69,6 +70,16 @@ test('project board UI maps server error codes cleanly and parses contributor li
   assert.deepEqual(
     Array.from(page.run(`parseProjectBoardContributors('alice, bob\\nALICE，charlie  dave')`)),
     ['alice', 'bob', 'charlie', 'dave'],
+  );
+  // Management report editor helpers & error mapping.
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_secret_blocked' })`), /安全扫描/);
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_revision_conflict' })`), /版本冲突/);
+  assert.match(page.run(`projectBoardReportErrorMessage({ code: 'board_report_period_exists' })`), /目标周期已存在/);
+  assert.deepEqual(Array.from(page.run(`parseBoardReportNumberList('#412, 408，412 abc 399')`)), [412, 408, 399]);
+  assert.deepEqual(Array.from(page.run(`parseBoardReportRefs('#412, v2.4.0-rc1 #412')`)), ['#412', 'v2.4.0-rc1']);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run(`defaultIsoWeekPeriod(new Date('2026-12-27T08:00:00Z'))`))),
+    { periodKey: '2026-W52', periodLabel: '12/21 – 12/27' },
   );
 });
 

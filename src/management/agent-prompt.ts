@@ -90,7 +90,7 @@ export function managementSystemPrompt({
         + (nativeServiceSkills
           ? 'consult the natively loaded public-board-customization skill (public-board-customization/SKILL.md) '
           : 'read public-board-customization/SKILL.md via read_skill ')
-        + 'before authoring scripts in the independent board scripts directory or running board.* management commands. Always validate new or changed static-site tabs with board.extension.run (mode "dry_run") before publishing.'
+        + 'before authoring scripts in the independent board scripts directory or running board.* management commands. Always validate new or changed static-site tabs with board.extension.run (mode "dry_run") before publishing. For the built-in Management (#management) reporting tab, use management_query get_board_report and management_command board.report.roadmap.save / board.report.period.save / board.report.period.rollover / board.report.period.delete to maintain project Roadmap milestones, weekly/periodic summaries, weekly/next-week plans, and 0..N generic full-width custom_sections (items or safe Markdown tables/lists) with immediate effect and zero container rebuilds.'
       : '')
     + (skills.some(s => s.slug === 'public-board-design')
       ? '\n\nWhen designing, reviewing, or editing a project\'s custom public board tabs (public_board_extensions, especially when request context includes board_context from the visual board editor), '

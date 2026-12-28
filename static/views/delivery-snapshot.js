@@ -27,7 +27,7 @@ function normalizePublicBoardUrl(rawUrl) {
 function publicBoardTabUrl(boardUrl, tab = 'overview') {
   const base = normalizePublicBoardUrl(boardUrl);
   if (!base) return null;
-  const safeTab = ['overview', 'issues', 'prs', 'ci'].includes(tab) ? tab : 'overview';
+  const safeTab = ['overview', 'management', 'issues', 'prs', 'ci'].includes(tab) ? tab : 'overview';
   return `${base}#${safeTab}`;
 }
 

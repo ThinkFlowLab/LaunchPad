@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Store } from '../storage/database.js';
 import type { Actor } from '../app/auth.js';
 import { authorize, type ActorContext } from '../identity/authorization.js';
-import { configuredRedactor } from '../core/redaction.js';
+import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { fail, type Json } from '../core/security.js';
 import {
   BOARD_CONFIG_LIMITS,
@@ -68,6 +68,14 @@ import {
   listBoardTaskDataWrites,
   updateBoardTaskDataRule,
 } from './task-data.js';
+import {
+  BOARD_REPORT_LIMITS,
+  deleteBoardReportPeriod,
+  readBoardReportBundle,
+  rolloverBoardReportPeriod,
+  saveBoardReportPeriod,
+  saveBoardReportRoadmap,
+} from './reports.js';
 import type { PublicBoards } from './service.js';
 import { channelGet } from '../channels/repo.js';
 
@@ -123,6 +131,17 @@ export function sanitizeBoardExtensionCommandArgs(
       sha256: createHash('sha256').update(bytes).digest('hex'),
     };
   }
+  if (operation === 'board.report.roadmap.save' || operation === 'board.report.period.save') {
+    const redactor = configuredRedactor(store, projectId);
+    const bytes = Buffer.from(JSON.stringify(rawArgs), 'utf8');
+    return publicContent({
+      ...(typeof cleanedArgs.period_key === 'string' ? { period_key: cleanedArgs.period_key } : {}),
+      ...(typeof cleanedArgs.period_label === 'string' ? { period_label: cleanedArgs.period_label } : {}),
+      ...(typeof cleanedArgs.health_status === 'string' ? { health_status: cleanedArgs.health_status } : {}),
+      bytes: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    }, redactor) as Json;
+  }
   return configuredRedactor(store, projectId).clean(compact) as Json;
 }
 
@@ -165,6 +184,31 @@ export async function runBoardManagementQuery(
       can_configure: canConfigureBoard(actor, projectId),
       preview,
       console_path: `#/projects/${projectId}/board-editor?tab=${encodeURIComponent(preview.slug)}`,
+    } as unknown as Json;
+  }
+
+  if (operation === 'get_board_report') {
+    const periodKey = typeof args.period_key === 'string' && args.period_key.trim() ? args.period_key.trim() : undefined;
+    const [bundle, live] = await Promise.all([
+      readBoardReportBundle(store, projectId, periodKey),
+      boardStatus(store, projectId),
+    ]);
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      roadmap_revision: bundle.settings.revision,
+      roadmap: bundle.settings.roadmap,
+      defaults: bundle.settings.defaults,
+      roadmap_updated_at: bundle.settings.updated_at,
+      periods: bundle.periods,
+      selected_period_key: bundle.selected_period_key,
+      ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
+      report: bundle.report,
+      can_configure: canConfigureBoard(actor, projectId),
+      board_url: live.url ? `${live.url}#management` : null,
+      limits: BOARD_REPORT_LIMITS,
+      console_path: `#/projects/${projectId}/board-editor?tab=management`,
     } as unknown as Json;
   }
 
@@ -548,6 +592,60 @@ export async function executeBoardManagementCommand(
     return {
       ...deleted,
       configuration_url: configUrl,
+    };
+  }
+
+  if (operation === 'board.report.roadmap.save') {
+    const settings = await saveBoardReportRoadmap(store, projectId, args, user.id);
+    const live = await boardStatus(store, projectId);
+    return {
+      saved: true,
+      project_id: projectId,
+      settings: settings as unknown as Json,
+      board_url: live.url ? `${live.url}#management` : null,
+      configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
+    };
+  }
+
+  if (operation === 'board.report.period.save') {
+    const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
+    if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
+    const { period_key: _ignoredPeriodKey, ...rest } = args;
+    const saved = await saveBoardReportPeriod(store, projectId, periodKey, rest, user.id, { partial: true });
+    const live = await boardStatus(store, projectId);
+    return {
+      saved: true,
+      created: saved.created,
+      project_id: projectId,
+      report: saved.report as unknown as Json,
+      board_url: live.url ? `${live.url}#management` : null,
+      configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
+    };
+  }
+
+  if (operation === 'board.report.period.rollover') {
+    const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
+    if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
+    const { period_key: _ignoredPeriodKey, ...rest } = args;
+    const rolled = await rolloverBoardReportPeriod(store, projectId, periodKey, rest, user.id);
+    const live = await boardStatus(store, projectId);
+    return {
+      rolled_over: true,
+      project_id: projectId,
+      ...rolled,
+      board_url: live.url ? `${live.url}#management` : null,
+      configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
+    } as unknown as Json;
+  }
+
+  if (operation === 'board.report.period.delete') {
+    const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
+    if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
+    const deleted = await deleteBoardReportPeriod(store, projectId, periodKey, user.id);
+    return {
+      ...deleted,
+      project_id: projectId,
+      configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
     };
   }
 

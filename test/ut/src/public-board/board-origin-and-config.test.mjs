@@ -111,6 +111,7 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
     builtin_tabs: [
       { id: 'ci', enabled: true },
       { id: 'overview', enabled: true },
+      { id: 'management', enabled: true },
       { id: 'prs', enabled: false },
       { id: 'issues', enabled: true },
     ],
@@ -127,6 +128,7 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
   assert.deepEqual(custom.builtin_tabs, [
     { id: 'ci', enabled: true },
     { id: 'overview', enabled: true },
+    { id: 'management', enabled: true },
     { id: 'prs', enabled: false },
     { id: 'issues', enabled: true },
   ]);
@@ -181,6 +183,7 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
     [{ builtin_tabs: [{ id: 'overview', enabled: true }] }, /invalid_builtin_tabs/],
     [{ builtin_tabs: [
       { id: 'overview', enabled: false },
+      { id: 'management', enabled: false },
       { id: 'issues', enabled: false },
       { id: 'prs', enabled: false },
       { id: 'ci', enabled: false },
@@ -189,6 +192,32 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
   for (const [input, pattern] of badCases) {
     assert.throws(() => parseProjectBoardConfigInput(input, base), pattern, JSON.stringify(input));
   }
+
+  // Legacy 4-tab stored configs seamlessly backfill 'management' right after 'overview' while preserving custom order.
+  const legacy4Default = normalizeStoredBoardConfig(JSON.stringify({
+    builtin_tabs: [
+      { id: 'overview', enabled: true },
+      { id: 'issues', enabled: true },
+      { id: 'prs', enabled: false },
+      { id: 'ci', enabled: true },
+    ],
+  }));
+  assert.deepEqual(legacy4Default.config.builtin_tabs, [
+    { id: 'overview', enabled: true },
+    { id: 'management', enabled: true },
+    { id: 'issues', enabled: true },
+    { id: 'prs', enabled: false },
+    { id: 'ci', enabled: true },
+  ]);
+  const legacy4CustomFirst = normalizeStoredBoardConfig(JSON.stringify({
+    builtin_tabs: [
+      { id: 'ci', enabled: true },
+      { id: 'overview', enabled: true },
+      { id: 'issues', enabled: true },
+      { id: 'prs', enabled: true },
+    ],
+  }));
+  assert.deepEqual(legacy4CustomFirst.config.builtin_tabs.map(t => t.id), ['ci', 'overview', 'management', 'issues', 'prs']);
 
   // Corrupt stored config_json degrades safely to defaults instead of throwing.
   const corrupt = normalizeStoredBoardConfig('{not-valid-json');

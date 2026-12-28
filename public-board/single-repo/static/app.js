@@ -48,6 +48,7 @@
 
   const BUILTIN_TABS = [
     { id: 'overview', label: '总览' },
+    { id: 'management', label: '项目管理' },
     { id: 'issues', label: 'Issue' },
     { id: 'prs', label: 'PR' },
     { id: 'ci', label: 'CI' },
@@ -71,6 +72,12 @@
     deliveryPrMetric: 'merge_time',
     deliveryCiMetric: 'pass_rate',
     deliveryHidden: {},
+    report: null,
+    reportPeriod: '',
+    reportLoadedAt: 0,
+    reportLoading: false,
+    reportError: null,
+    reportReqSeq: 0,
     manifestLoaded: false,
     status: null,
     tab: 'overview',
@@ -856,6 +863,18 @@
         seen.add(meta.id);
         if (entry.enabled !== false) builtins.push({ ...meta, extension: null });
       }
+      // Backfill newly introduced built-in tabs (such as management) on pre-recollect legacy 4-tab manifests.
+      for (const meta of BUILTIN_TABS) {
+        if (seen.has(meta.id)) continue;
+        if (meta.id === 'management') {
+          const ovIdx = builtins.findIndex((t) => t.id === 'overview');
+          if (ovIdx >= 0) {
+            builtins.splice(ovIdx + 1, 0, { ...meta, extension: null });
+            continue;
+          }
+        }
+        builtins.push({ ...meta, extension: null });
+      }
     }
     const base = builtins.length ? builtins : BUILTIN_TABS.map((t) => ({ ...t, extension: null }));
     const extTabs = manifestExtensions().map((ext) => ({ id: ext.slug, label: ext.title || ext.slug, extension: ext }));
@@ -1205,6 +1224,70 @@
     }
   }
 
+  function renderManagementTab() {
+    const panel = $('#tab-management');
+    if (!panel) return;
+    const enabledSet = new Set(visibleTabs().map((t) => t.id));
+    if (!enabledSet.has('management')) return;
+    const win = STATE.deliveryWindow === '30d' ? '30d' : '7d';
+    const { data: dh } = currentDelivery(win);
+    try {
+      if (window.GSBManagementView?.render) {
+        panel.innerHTML = window.GSBManagementView.render(STATE.snap, dh, STATE.report, {
+          window: win,
+          enabledTabs: enabledSet,
+          reportLoading: STATE.reportLoading,
+          reportError: STATE.reportError,
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      panel.innerHTML = `<div class="banner error"><span class="icon">⛔</span><div><div class="title">项目管理页签渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请把这行反馈给维护者。</div></div></div>`;
+    }
+  }
+
+  const reportUrlFor = (period) => (period ? `./data/report.json?period=${encodeURIComponent(period)}` : './data/report.json');
+  async function loadBoardReport(period, opts = {}) {
+    const nextPeriod = typeof period === 'string' ? period.trim() : '';
+    const force = Boolean(opts.force);
+    const samePeriod = nextPeriod === STATE.reportPeriod;
+    if (!force && samePeriod && STATE.report && (Date.now() - STATE.reportLoadedAt) < POLL_INTERVAL_MS && !STATE.reportError) {
+      renderManagementTab();
+      return;
+    }
+    STATE.reportPeriod = nextPeriod;
+    const seq = ++STATE.reportReqSeq;
+    STATE.reportLoading = true;
+    STATE.reportError = null;
+    renderManagementTab();
+    try {
+      const doc = await fetchJson(reportUrlFor(nextPeriod), { cache: 'no-cache' });
+      if (seq !== STATE.reportReqSeq) return;
+      if (!doc || typeof doc !== 'object') throw new Error('汇报数据返回格式无效');
+      STATE.report = doc;
+      STATE.reportLoadedAt = Date.now();
+      if (!nextPeriod && typeof doc.selected_period_key === 'string') {
+        STATE.reportPeriod = doc.selected_period_key;
+      }
+      STATE.reportError = null;
+    } catch (err) {
+      if (seq !== STATE.reportReqSeq) return;
+      if (err && err.status === 404) {
+        STATE.report = null;
+        STATE.reportError = null;
+      } else {
+        STATE.reportError = err?.name === 'AbortError'
+          ? `读取汇报数据超时（${FETCH_TIMEOUT_MS / 1000} 秒）`
+          : `${err?.message || err}`;
+      }
+    } finally {
+      if (seq === STATE.reportReqSeq) {
+        STATE.reportLoading = false;
+        renderManagementTab();
+      }
+    }
+  }
+
   function renderTabs() {
     const snap = STATE.snap;
     const enabledSet = new Set(visibleTabs().map((t) => t.id));
@@ -1224,11 +1307,16 @@
         if (!enabledSet.has(id)) return;
         render(id, () => `<div class="skeleton">${STATE.status?.refreshing || loadingBuiltin ? '<span class="spinner"></span>载入快照中…' : '暂无数据'}</div>`);
       });
+      if (enabledSet.has('management')) {
+        if (STATE.report) renderManagementTab();
+        else render('management', () => `<div class="skeleton">${STATE.status?.refreshing || loadingBuiltin ? '<span class="spinner"></span>载入汇报中…' : '暂无数据'}</div>`);
+      }
       return;
     }
     // One tab's render bug must not blank the others: each tab is isolated and shows its own error.
     const safe = (id, fn) => { if (!enabledSet.has(id)) return; try { render(id, fn); } catch (err) { console.error(err); render(id, () => `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请把这行反馈给维护者。</div></div></div>`); } };
     safe('overview', () => renderOverview(snap));
+    renderManagementTab();
     safe('issues', () => renderIssues(snap.sections.issues));
     safe('prs', () => renderPRs(snap.sections.prs));
     renderCiTab();
@@ -1311,14 +1399,17 @@
           || (Date.now() - STATE.deliveryLoadedAt >= POLL_INTERVAL_MS);
         const needActiveWin = activeWin !== '7d'
           && (force || !activeWinCached || Boolean(STATE.deliveryError) || (Date.now() - activeWinCached.loadedAt >= POLL_INTERVAL_MS));
+        const needReport = STATE.tab === 'management'
+          && (force || !STATE.report || Boolean(STATE.reportError) || (Date.now() - STATE.reportLoadedAt >= POLL_INTERVAL_MS));
 
         if (needSnapshot) {
           const snapUrl = snapshotUrlFor(manifest);
           const snapCache = !force && snapUrl.includes('?v=') ? 'default' : 'no-cache';
-          const [doc, delivery, activeWinDelivery] = await Promise.all([
+          const [doc, delivery, activeWinDelivery, reportDoc] = await Promise.all([
             fetchJson(snapUrl, { cache: snapCache }),
             needDelivery ? fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
             needActiveWin ? fetchJson(deliveryUrlFor(activeWin), { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
+            needReport ? fetchJson(reportUrlFor(STATE.reportPeriod), { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
           ]);
           if (!doc || typeof doc !== 'object' || !doc.sections) throw new Error('快照格式尚未更新，请稍后刷新');
           STATE.snap = doc;
@@ -1339,13 +1430,23 @@
             STATE.deliveryCache[activeWin] = { data: activeWinDelivery, loadedAt: nowTs };
             if (STATE.deliveryWindow === activeWin) STATE.deliveryError = null;
           }
+          if (reportDoc && typeof reportDoc === 'object') {
+            STATE.report = reportDoc;
+            STATE.reportLoadedAt = nowTs;
+            STATE.reportError = null;
+            if (!STATE.reportPeriod && typeof reportDoc.selected_period_key === 'string') {
+              STATE.reportPeriod = reportDoc.selected_period_key;
+            }
+          }
           window.GSBLocalBoard?.setSnapshot(doc, manifest);
           window.GSBLocalBoard?.applySyncedToSnapshot?.(doc);
           shouldRenderTabs = true;
-        } else if (needDelivery || needActiveWin) {
-          const [delivery, activeWinDelivery] = await Promise.all([
+        } else if (needDelivery || needActiveWin || needReport) {
+          const prevReportSig = STATE.report ? JSON.stringify(STATE.report) : '';
+          const [delivery, activeWinDelivery, reportDoc] = await Promise.all([
             needDelivery ? fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
             needActiveWin ? fetchJson(deliveryUrlFor(activeWin), { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
+            needReport ? fetchJson(reportUrlFor(STATE.reportPeriod), { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
           ]);
           const nowTs = Date.now();
           if (delivery && typeof delivery === 'object') {
@@ -1366,6 +1467,15 @@
               shouldRenderTabs = true;
             }
             if (JSON.stringify(activeWinDelivery) !== prevWinSig) shouldRenderTabs = true;
+          }
+          if (reportDoc && typeof reportDoc === 'object') {
+            STATE.report = reportDoc;
+            STATE.reportLoadedAt = nowTs;
+            STATE.reportError = null;
+            if (!STATE.reportPeriod && typeof reportDoc.selected_period_key === 'string') {
+              STATE.reportPeriod = reportDoc.selected_period_key;
+            }
+            if (JSON.stringify(reportDoc) !== prevReportSig) shouldRenderTabs = true;
           }
         }
       } else if (STATE.snap) {
@@ -1484,6 +1594,20 @@
     const deliveryWinBtn = ev.target.closest('[data-delivery-window]');
     if (deliveryWinBtn) {
       void loadDeliveryWindow(deliveryWinBtn.dataset.deliveryWindow);
+      return;
+    }
+    const mgmtWinBtn = ev.target.closest('[data-mgmt-window]');
+    if (mgmtWinBtn) {
+      void loadDeliveryWindow(mgmtWinBtn.dataset.mgmtWindow);
+      return;
+    }
+    const mgmtJumpBtn = ev.target.closest('[data-mgmt-jump]');
+    if (mgmtJumpBtn) {
+      const targetId = mgmtJumpBtn.dataset.mgmtJump;
+      const targetEl = targetId ? document.getElementById(targetId) : null;
+      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
       return;
     }
     const deliveryRetryBtn = ev.target.closest('[data-delivery-retry]');
@@ -1633,6 +1757,9 @@
       panoramaScrollOffset = null;
       renderCiTab();
     }
+    if (STATE.tab === 'management') {
+      void loadBoardReport(STATE.reportPeriod, { force: !STATE.report });
+    }
     if (activeExt) {
       renderSingleExtension(activeExt);
     }
@@ -1684,6 +1811,11 @@
   });
   // The scheduled-run metric: the table column follows, so the whole CI tab is drawn again.
   document.addEventListener('change', (ev) => {
+    const periodSel = ev.target.closest('[data-mgmt-period]');
+    if (periodSel) {
+      void loadBoardReport(periodSel.value, { force: true });
+      return;
+    }
     const pick = ev.target.closest('[data-sched-metric]');
     if (!pick) return;
     STATE.schedMetric[pick.dataset.schedMetric] = pick.value;

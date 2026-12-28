@@ -193,6 +193,7 @@ test('ManagementService supports board config, independent scripts, static-site 
       ],
       builtin_tabs: [
         { id: 'overview', enabled: true },
+        { id: 'management', enabled: true },
         { id: 'issues', enabled: true },
         { id: 'prs', enabled: true },
         { id: 'ci', enabled: false },
@@ -480,6 +481,147 @@ test('ManagementService supports board config, independent scripts, static-site 
   assert.equal(delScript.state, 'succeeded');
   assert.equal(delScript.result.deleted, true);
   assert.deepEqual((await service.query(adminActor, { operation: 'list_board_scripts', target: { project_id: '101' }, arguments: {} })).files, []);
+
+  // 5. Management report queries & commands (Roadmap, period save with secret scan, partial patch, rollover, delete, RBAC).
+  const rep0 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
+  assert.equal(rep0.project_id, '101');
+  assert.deepEqual(rep0.roadmap, []);
+  assert.deepEqual(rep0.periods, []);
+  assert.equal(rep0.console_path, '#/projects/101/board-editor?tab=management');
+
+  const rmReceipt = await service.submit(adminActor, {
+    operation: 'board.report.roadmap.save',
+    target: { project_id: '101' },
+    arguments: {
+      roadmap: [
+        { id: 'rm_m1', title: 'M1 · 统一调度引擎', target_date: '2026-12', status: 'done', progress: 100, summary: '已完成压测' },
+      ],
+    },
+    expected_revision: rep0.revision,
+    idempotency_key: 'report-rm-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r1',
+  });
+  assert.equal(rmReceipt.state, 'succeeded');
+  assert.equal(rmReceipt.result.settings.roadmap.length, 1);
+
+  const rep1 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
+  assert.notEqual(rep1.revision, rep0.revision, 'saving roadmap bumps project revision');
+
+  // Secret-bearing report payload is fail-closed blocked and never stored in management_commands arguments/result!
+  const leakedReport = await service.submit(adminActor, {
+    operation: 'board.report.period.save',
+    target: { project_id: '101' },
+    arguments: {
+      period_key: '2026-W52',
+      executive_summary: 'Leak check SUPER_SECRET_OBS_VALUE_987654',
+    },
+    expected_revision: rep1.revision,
+    idempotency_key: 'report-secret-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r2',
+  });
+  assert.equal(leakedReport.state, 'failed');
+  assert.equal(leakedReport.result.error, 'board_report_secret_blocked');
+  const repAuditRow = copyGet(store, 'SELECT arguments, result FROM management_commands WHERE id=?', leakedReport.id);
+  assert.doesNotMatch(String(repAuditRow.arguments), /SUPER_SECRET_OBS_VALUE_987654/);
+  assert.doesNotMatch(String(repAuditRow.result), /SUPER_SECRET_OBS_VALUE_987654/);
+
+  const savedW52 = await service.submit(adminActor, {
+    operation: 'board.report.period.save',
+    target: { project_id: '101' },
+    arguments: {
+      period_key: '2026-W52',
+      period_label: '12/21 – 12/27',
+      health_status: 'on_track',
+      executive_summary: '本周完成核心重构',
+      weekly_plan: [{ title: '完成压测', status: 'done', progress: 100, note: 'P99 下降 28%', refs: ['#412'] }],
+      next_week_plan: [{ title: '发布 v2.4.0', target: '0 阻塞回归', owner: '发版组' }],
+      custom_sections: [{
+        id: 'sec_eco',
+        title: '生态建设',
+        enabled: true,
+        layout: 'items',
+        badges: [{ text: '外部贡献者 +2', tone: 'good' }],
+        items: [{ title: '文档体系', status_label: '进展良好', tone: 'good', detail: '同步 v2.4 配置', owner: '生态组' }],
+      }],
+    },
+    expected_revision: rep1.revision,
+    idempotency_key: 'report-w52-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r3',
+  });
+  assert.equal(savedW52.state, 'succeeded');
+  assert.equal(savedW52.result.created, true);
+
+  // Partial update preserves untouched fields.
+  const rep2 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: { period_key: '2026-W52' } });
+  const patchedW52 = await service.submit(adminActor, {
+    operation: 'board.report.period.save',
+    target: { project_id: '101' },
+    arguments: {
+      period_key: '2026-W52',
+      executive_summary: '本周完成核心重构与灰度准备',
+    },
+    expected_revision: rep2.revision,
+    idempotency_key: 'report-w52-2',
+    source_conversation: 'c-1',
+    source_message: 'm-r4',
+  });
+  assert.equal(patchedW52.state, 'succeeded');
+  assert.equal(patchedW52.result.report.weekly_plan.length, 1);
+  assert.equal(patchedW52.result.report.custom_sections.length, 1);
+
+  // Rollover 2026-W52 -> 2027-W01 carries next_week_plan into weekly_plan & preserves custom_sections.
+  const rep3 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
+  const rolled = await service.submit(adminActor, {
+    operation: 'board.report.period.rollover',
+    target: { project_id: '101' },
+    arguments: { period_key: '2027-W01', period_label: '12/28 – 1/3' },
+    expected_revision: rep3.revision,
+    idempotency_key: 'report-roll-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r5',
+  });
+  assert.equal(rolled.state, 'succeeded');
+  assert.equal(rolled.result.source_period_key, '2026-W52');
+  assert.equal(rolled.result.carried_items, 1);
+  assert.equal(rolled.result.carried_sections, 1);
+  assert.equal(rolled.result.report.weekly_plan[0].title, '发布 v2.4.0');
+
+  // Collaborator without config.write cannot mutate board reports; group service binding cannot query or mutate.
+  const rep4 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
+  for (const forbiddenActor of [collabActor, groupActor, boundActor]) {
+    await assert.rejects(
+      () => service.submit(forbiddenActor, {
+        operation: 'board.report.period.delete',
+        target: { project_id: '101' },
+        arguments: { period_key: '2027-W01' },
+        expected_revision: rep4.revision,
+        idempotency_key: `forbid-rep-${forbiddenActor.principal_id}`,
+        source_conversation: 'c-forbid',
+        source_message: 'm-forbid',
+      }),
+      err => err.status === 403 && err.code === 'capability_forbidden',
+    );
+  }
+  await assert.rejects(
+    () => service.query(groupActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} }),
+    err => err.status === 403 && err.code === 'capability_forbidden',
+  );
+
+  // Admin deletes 2027-W01 cleanly.
+  const delRep = await service.submit(adminActor, {
+    operation: 'board.report.period.delete',
+    target: { project_id: '101' },
+    arguments: { period_key: '2027-W01' },
+    expected_revision: rep4.revision,
+    idempotency_key: 'report-del-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r6',
+  });
+  assert.equal(delRep.state, 'succeeded');
+  assert.equal(delRep.result.deleted, true);
 });
 
 test('built-in public-board-customization and public-board-design skills are bound to management-assistant (not group-assistant)', async t => {

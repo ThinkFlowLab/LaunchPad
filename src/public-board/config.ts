@@ -4,11 +4,12 @@ import type { Row, Store } from '../storage/database.js';
 import { oldSql } from '../db/old-sql.js';
 import { fail, fields, type Json } from '../core/security.js';
 
-export const BUILTIN_BOARD_TABS = ['overview', 'issues', 'prs', 'ci'] as const;
+export const BUILTIN_BOARD_TABS = ['overview', 'management', 'issues', 'prs', 'ci'] as const;
 export type BuiltinBoardTabId = (typeof BUILTIN_BOARD_TABS)[number];
 
 export const BOARD_MANAGEMENT_READ_QUERIES = [
   'preview_board_extension_change',
+  'get_board_report',
 ] as const;
 
 export const BOARD_MANAGEMENT_READ_QUERY_SET = new Set<string>(BOARD_MANAGEMENT_READ_QUERIES);
@@ -42,6 +43,10 @@ export const BOARD_MANAGEMENT_COMMANDS = [
   'board.extension.save',
   'board.extension.run',
   'board.extension.delete',
+  'board.report.roadmap.save',
+  'board.report.period.save',
+  'board.report.period.rollover',
+  'board.report.period.delete',
 ] as const;
 
 export const BOARD_MANAGEMENT_QUERY_SET = new Set<string>(BOARD_MANAGEMENT_QUERIES);
@@ -193,7 +198,15 @@ function normalizeBuiltinTabsSafe(raw: unknown): BuiltinBoardTabConfig[] {
     }
   }
   for (const id of BUILTIN_BOARD_TABS) {
-    if (!seen.has(id)) out.push({ id, enabled: true });
+    if (seen.has(id)) continue;
+    if (id === 'management') {
+      const overviewIdx = out.findIndex(tab => tab.id === 'overview');
+      if (overviewIdx >= 0) {
+        out.splice(overviewIdx + 1, 0, { id, enabled: true });
+        continue;
+      }
+    }
+    out.push({ id, enabled: true });
   }
   if (!out.some(tab => tab.enabled)) out[0]!.enabled = true;
   return out;

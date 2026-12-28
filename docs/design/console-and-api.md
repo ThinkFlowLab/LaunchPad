@@ -118,6 +118,11 @@ Issue 详情的关联 PR（`GET /api/board/issues/:repo/:number` 的 `linked_pul
 - **探测与预览**：`GET /api/models/endpoints` 接受 `interface_type`，按所选协议或仅凭 URL 的推断返回请求地址、协议和来源；`upstream`、`test` 探测把表单所选协议当作保存后的设置，按与任务相同的推断规则（含 `auth_header`）发出请求。地址解析统一在 `src/models/endpoints.ts`。
 - **迁移**：`providerStorage()` 在启动时增加 `provider_name` 列，并为没有名称的模型命名：同一范围内原按 `chat_url` 分组的模型得到同一个名称（主机名，重名加后缀，按地址排序保证结果确定），分组和协议保持不变；同一地址下手动协议不一致的模型按协议拆成不同供应商，使每个供应商只有一个协议。名称和协议都不是模型契约的一部分，修改它们不增加 `models.version`。
 
+## 公开看板「项目管理」汇报 API 与控制台双入口（`src/public-board/api.ts`、`static/project/board-report.js`）
+
+- 控制台 API 挂载在 `/api/repositories/:id/board/reports`：`GET` 返回项目级 `settings`（Roadmap + 默认配置）、归档 `periods[]`、当前选中期 `report` 与权限/配额元信息；`PUT /roadmap`、`PUT /:periodKey`、`POST /:periodKey/rollover`、`DELETE /:periodKey` 均要求登录、项目 `config.write` 与人类操作者检查（`assertHumanBoardAdminActor`），写操作带乐观锁 `expected_revision` 与 fail-closed 凭据扫描，落库后立即失效该仓 `data/report.json` 内存缓存。
+- 前端共享编辑器模块 `static/project/board-report.js` 经 `static/project.js` 的 `@console-modules` 清单打包至 `/project.js`（样式写在 `static/board-settings.css` 与 `static/board-editor.css`，严格引用 `static/shell.css` 令牌），同时复用于两个入口：①「项目设置 → 接入与对外 → 公开看板」（`static/project/board.js`）中基础配置下方的完整卡片；②「可视化看板编辑器」（`#/projects/:id/board-editor?tab=management`，`static/project/board-editor.js`）选中内置「项目管理」页签时右侧的「结构化汇报编辑 / 看板编辑助手」双模式面板，保存或一键结转后立即刷新左侧实时预览 `iframe`。
+
 ## 画像 API 与权限
 
 `GET/PUT/DELETE /api/me/profile` 的主体始终是认证 principal，忽略或拒绝 body 中的 `user_id`；写请求需 JSON 与 revision（缺失/非法/陈旧分别返回 `profile_revision_required`/`profile_invalid`/`profile_revision_conflict` 并在 `detail.current_revision` 携带当前 revision（不泄露旧正文），不泄露旧正文），请求体硬上限 16 KiB（413 `profile_payload_too_large`），所有响应 `Cache-Control: private, no-store`。patch 语义为缺省不变、null 清除、嵌套对象合并、数组整体替换，空 patch 拒绝；仓库焦点只允许当前可见仓库，新增不可见仓库返回 403 `profile_repository_forbidden`，GET 过滤不可见仓库并返回 `unavailable_repository_count`。`GET /api/users/:id/profile-meta` 与用户列表批量元数据仅超级管理员可见且不含正文。观测通过 `node:diagnostics_channel` 输出有限枚举标签的画像指标，不引入新端点或外部依赖。

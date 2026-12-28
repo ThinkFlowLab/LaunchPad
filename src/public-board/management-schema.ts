@@ -9,6 +9,14 @@ import {
   BOARD_TASK_DATA_ALLOWED_EXTENSIONS,
   BOARD_TASK_DATA_LIMITS,
 } from './data.js';
+import {
+  BOARD_REPORT_BADGE_TONES,
+  BOARD_REPORT_HEALTH_STATUSES,
+  BOARD_REPORT_LIMITS,
+  BOARD_REPORT_ROADMAP_STATUSES,
+  BOARD_REPORT_SECTION_LAYOUTS,
+  BOARD_REPORT_WEEKLY_STATUSES,
+} from './reports.js';
 
 const boardExtensionWebhookSchema = obj({
   event: { type: 'string', enum: ['workflow_run', 'release', 'push'] },
@@ -62,9 +70,65 @@ const boardBranchLineSchema = obj({
   },
 }, ['key', 'ref']);
 const boardBuiltinTabSchema = obj({
-  id: { type: 'string', enum: ['overview', 'issues', 'prs', 'ci'] },
+  id: { type: 'string', enum: [...BUILTIN_BOARD_TABS] },
   enabled: bool,
 }, ['id', 'enabled']);
+
+const boardReportRoadmapItemSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  target_date: { type: 'string', maxLength: 40 },
+  status: { type: 'string', enum: [...BOARD_REPORT_ROADMAP_STATUSES] },
+  progress: { type: 'integer', minimum: 0, maximum: 100 },
+  summary: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
+}, ['title']);
+
+const boardReportWeeklyItemSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  status: { type: 'string', enum: [...BOARD_REPORT_WEEKLY_STATUSES] },
+  progress: { type: 'integer', minimum: 0, maximum: 100 },
+  note: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
+  refs: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_refs_per_item, items: { ...str, maxLength: 64 } },
+}, ['title']);
+
+const boardReportNextWeekItemSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  target: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
+  owner: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_owner_length },
+}, ['title']);
+
+const boardReportBadgeSchema = obj({
+  text: { ...str, maxLength: 48 },
+  tone: { type: 'string', enum: [...BOARD_REPORT_BADGE_TONES] },
+}, ['text']);
+
+const boardReportCustomItemSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  status_label: { type: 'string', maxLength: 40 },
+  tone: { type: 'string', enum: [...BOARD_REPORT_BADGE_TONES] },
+  detail: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
+  owner: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_owner_length },
+  url: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_url_length }, { type: 'null' }] },
+}, ['title']);
+
+const boardReportCustomSectionSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  subtitle: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_subtitle_length },
+  enabled: bool,
+  layout: { type: 'string', enum: [...BOARD_REPORT_SECTION_LAYOUTS] },
+  badges: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_badges, items: boardReportBadgeSchema },
+  items: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_items, items: boardReportCustomItemSchema },
+  markdown: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_markdown_length },
+}, ['title']);
+
+const boardReportHighlightsSchema = obj({
+  prs: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_highlights_per_kind, items: { type: 'integer', minimum: 1 } },
+  issues: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_highlights_per_kind, items: { type: 'integer', minimum: 1 } },
+});
 
 export const boardCommands = {
   'board.settings.update': {
@@ -78,7 +142,7 @@ export const boardCommands = {
       internal_contributors: { anyOf: [{ type: 'array', maxItems: 500, items: { ...str, maxLength: 64 } }, { type: 'null' }] },
       builtin_tabs: { type: 'array', minItems: BUILTIN_BOARD_TABS.length, maxItems: BUILTIN_BOARD_TABS.length, items: boardBuiltinTabSchema },
     }),
-    description: '更新项目公开看板的基础配置（副标题、Issue/PR 阈值、多分支线、内部贡献者名单与内置 4 页签显隐顺序）；仅项目管理员与超管个人管理助手可用。',
+    description: '更新项目公开看板的基础配置（副标题、Issue/PR 阈值、多分支线、内部贡献者名单与内置 5 页签显隐顺序）；仅项目管理员与超管个人管理助手可用。',
   },
   'board.script.save': {
     capability: 'config.write',
@@ -193,6 +257,55 @@ export const boardCommands = {
       slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length },
     }, ['slug']),
     description: '删除项目公开看板自定义静态标签及其运行记录、私有增量状态目录与线上静态站产物（不影响项目看板脚本目录；仅个人管理助手可用）。',
+  },
+  'board.report.roadmap.save': {
+    capability: 'config.write',
+    arguments: obj({
+      roadmap: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_roadmap_items, items: boardReportRoadmapItemSchema },
+      defaults: obj({
+        show_roadmap: bool,
+        default_window: { type: 'string', enum: ['7d', '30d'] },
+      }),
+    }),
+    description: 'Save project-level Roadmap milestones and default display preferences for the public board Management (#management) tab. Fails closed on secret/credential detection; takes effect immediately without container rebuilds.',
+  },
+  'board.report.period.save': {
+    capability: 'config.write',
+    arguments: obj({
+      period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
+      period_label: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_label_length },
+      health_status: { type: 'string', enum: [...BOARD_REPORT_HEALTH_STATUSES] },
+      executive_summary: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_executive_summary_length },
+      highlights: boardReportHighlightsSchema,
+      weekly_plan: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_weekly_plan_items, items: boardReportWeeklyItemSchema },
+      next_week_plan: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_next_week_plan_items, items: boardReportNextWeekItemSchema },
+      custom_sections: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_sections, items: boardReportCustomSectionSchema },
+      roadmap_snapshot: {
+        anyOf: [
+          { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_roadmap_items, items: boardReportRoadmapItemSchema },
+          { type: 'null' },
+        ],
+      },
+    }, ['period_key']),
+    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, weekly plan progress, next week plan, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Omitted fields preserve existing values when updating an existing period; fails closed on secret detection and updates data/report.json immediately.',
+  },
+  'board.report.period.rollover': {
+    capability: 'config.write',
+    arguments: obj({
+      period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
+      source_period_key: { anyOf: [{ ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
+      period_label: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_label_length },
+      overwrite: bool,
+      clear_section_content: bool,
+    }, ['period_key']),
+    description: 'Create a new management report period by rolling over an earlier period: carries over previous next_week_plan items into this period\'s weekly_plan and preserves custom_sections ordering and structure.',
+  },
+  'board.report.period.delete': {
+    capability: 'config.write',
+    arguments: obj({
+      period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
+    }, ['period_key']),
+    description: 'Delete an archived management report period from the public board Management (#management) tab.',
   },
 } satisfies Record<(typeof BOARD_MANAGEMENT_COMMANDS)[number], {
   capability: 'config.write';

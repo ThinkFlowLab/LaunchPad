@@ -194,9 +194,9 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.getByLabel('分支名 #1', { exact: true }).fill('release/1.2');
     await page.getByLabel('GitHub 用户名列表', { exact: true }).fill('alice\nbob');
 
-    // Hide Issue tab and move CI tab to the top.
+    // Hide Issue tab and move CI tab to the top (5 built-in tabs: overview, management, issues, prs, ci -> 4 moves).
     await page.locator('[data-board-tab="issues"] input[type="checkbox"]').uncheck();
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       await page.locator('[data-board-tab="ci"] button[data-move="up"]').click();
     }
 
@@ -226,7 +226,7 @@ test('project board settings customize title, branch lines, thresholds and tab v
     }
     await page.goto(localBoardOrigin + '/boards/octo/hello/');
     await expect(page.locator('.brand-title')).toHaveText(`${maxTitle} · GitHub 状态看板`);
-    await expect(page.locator('#tabs a')).toHaveText(['CI', '总览', 'PR']);
+    await expect(page.locator('#tabs a')).toHaveText(['CI', '总览', '项目管理', 'PR']);
     await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
     await expect(page.locator('#tab-ci')).toBeVisible();
     await expect(page.locator('#tab-ci [data-line="main"]')).toBeVisible();
@@ -241,10 +241,10 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
     await expect(page).toHaveURL(/#ci$/);
 
-    // Legacy snapshot fallback: when manifest.json returns 404, all 4 built-in tabs still render cleanly.
+    // Legacy snapshot fallback: when manifest.json returns 404, all 5 built-in tabs still render cleanly.
     await page.route('**/data/manifest.json*', route => route.fulfill({ status: 404, body: 'not found' }), { times: 1 });
     await page.goto(localBoardOrigin + '/boards/octo/hello/');
-    await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
+    await expect(page.locator('#tabs a')).toHaveText(['总览', '项目管理', 'Issue', 'PR', 'CI']);
 
     // 4. project_admin can self-service toggle public board visibility (with confirmation dialog),
     // manage basic config and reset defaults, without seeing any global settings link.
