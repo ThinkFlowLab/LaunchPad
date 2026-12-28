@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { copyAll } from '../../../fixtures/identity-copies.mjs';
 import { approvalProposalApi } from '../../../../dist/approval/assistant/api.js';
+import { generateProposal } from '../../../../dist/approval/assistant/proposal.js';
+import { REPLAY_LIMIT_MS, ReplayPullRequestsUnread } from '../../../../dist/approval/assistant/replay.js';
 import { resolveActor } from '../../../../dist/identity/authorization.js';
 
 const REPO = '201';
@@ -282,4 +284,99 @@ test('proposal API: an instruction drafts and replays a change; applying saves i
   assert.equal(events.filter(event => event.includes('proposal.applied')).length, 1);
   // A proposal that failed while it was drafted and replayed was never created.
   assert.ok(!events.some(event => /^repository\.approval_policy\.proposal\.created 201#[67]$/.test(event)));
+});
+
+/** A project administrator of `REPO` who may change its approval policy, signed in as the console signs them in. */
+async function policyAdministrator(h, admin, username) {
+  const acc = await account(admin);
+  await repository(admin, acc.id, REPO);
+  const password = testPassword();
+  assert.equal((await admin('/api/users', 'POST', { username, password, role: 'project_admin', repository_ids: [REPO] })).status, 201);
+  const client = h.client();
+  assert.equal((await client('/api/auth/login', 'POST', { username, password })).status, 200);
+  return { client, session: client.cookie().split('=')[1] };
+}
+
+test('proposal API: a proposal that ran out of time frees the repository when it is listed, read, or drafted over', async (t) => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const { client, session } = await policyAdministrator(h, admin, 'expiryadmin');
+  const [user] = copyAll(h.store, 'SELECT id, username FROM users WHERE username=?', 'expiryadmin');
+  const administrator = {
+    id: user.id, username: user.username, role: 'project_admin', csrf: client.csrf(), repositories: [REPO],
+    context: resolveActor(h.store, session),
+  };
+  const call = (method, suffix, input = {}) =>
+    approvalProposalApi(h.store, administrator, method, new URL(`http://console.test${path(suffix)}`), input, fakes);
+  const proposals = () => h.store.pg.sql.unsafe(
+    'SELECT id, proposal_number, state, failure_category FROM approval_policy_change_proposals WHERE repository_id=$1 ORDER BY proposal_number', [REPO]);
+  const states = async () => (await proposals()).map(row => `${row.proposal_number} ${row.state}`);
+  // Opens a proposal; the API answers with it, or throws the refusal.
+  const open = () => call('POST', '', { instruction: INSTRUCTION });
+  // A day has passed since the proposal was opened, and nobody has looked at it since.
+  const age = async () => h.store.pg.sql.unsafe(
+    "UPDATE approval_policy_change_proposals SET created_at = now() - interval '2 days', expires_at = now() - interval '1 day' WHERE repository_id=$1 AND state='pending'", [REPO]);
+
+  // Listing marks it expired, and the repository is free for the next one.
+  await open();
+  await age();
+  await call('GET', '');
+  assert.deepEqual(await states(), ['1 expired']);
+  // Reading it on its own does the same.
+  await open();
+  await age();
+  await call('GET', `/${(await proposals()).at(-1).id}`);
+  assert.deepEqual(await states(), ['1 expired', '2 expired']);
+  // Neither read nor listed: a new draft expires it first and is opened, not refused as a second open proposal.
+  await open();
+  await age();
+  await open();
+  assert.deepEqual(await states(), ['1 expired', '2 expired', '3 expired', '4 pending']);
+  // An expiry nobody acted on is recorded by the proposal's state and time, not by an audit entry.
+  await h.store.auditWritten();
+  const expired = await h.store.pg.sql.unsafe(
+    "SELECT action FROM audit WHERE repository_id=$1 AND action LIKE 'repository.approval_policy.proposal.%'", [REPO]);
+  assert.equal(expired.filter(row => row.action.endsWith('.expired')).length, 0);
+});
+
+test('proposal generation: a replay it cannot read, cannot finish, or has nothing to replay fails and changes nothing', async (t) => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  await policyAdministrator(h, admin, 'replayadmin');
+  const [user] = copyAll(h.store, 'SELECT id, username FROM users WHERE username=?', 'replayadmin');
+  const clock = { now: Date.now() };
+  const generation = {
+    store: h.store, repositoryId: REPO, actorId: user.id, instruction: INSTRUCTION, source: 'console_api', now: () => clock.now,
+  };
+  const proposals = () => h.store.pg.sql.unsafe(
+    'SELECT state, failure_category, applied_revision FROM approval_policy_change_proposals WHERE repository_id=$1 ORDER BY proposal_number', [REPO]);
+  let classified = 0;
+  const classifyOnce = async (policy, change) => { classified += 1; return classify(policy, change); };
+  const failed = async (pulls, category, note) => {
+    const before = (await proposals()).length;
+    clock.now = Date.now();
+    await assert.rejects(generateProposal({ ...generation, draft: fakes.draft, classify: classifyOnce, pulls }), (error) => {
+      assert.equal(error.status, 422);
+      assert.equal(error.code, 'approval_policy_proposal_failed');
+      assert.equal(error.detail.failure_category, category);
+      assert.deepEqual(error.detail.errors, [note]);
+      return true;
+    });
+    const rows = await proposals();
+    assert.equal(rows.length, before + 1);
+    assert.deepEqual([rows.at(-1).state, rows.at(-1).failure_category, rows.at(-1).applied_revision], ['failed', category, null]);
+    // Nothing is left to apply, and nothing was applied.
+    assert.ok(!rows.some(row => row.state === 'pending' || row.state === 'applied'));
+  };
+  // A read that failed for any reason other than a pull request GitHub no longer lists.
+  await failed(async () => { throw new ReplayPullRequestsUnread('failed'); }, 'replay_incomplete', 'the pull requests to replay could not be read');
+  await failed(async () => { throw new Error('GitHub is unreachable'); }, 'replay_incomplete', 'the pull requests to replay could not be read');
+  // Reading used up the time limit the classification shares with it: nothing is classified.
+  await failed(async () => { clock.now += REPLAY_LIMIT_MS + 1; return fakes.pulls(); }, 'replay_incomplete', 'the replay did not finish in time');
+  assert.equal(classified, 0);
+  // Nothing to replay is no evidence to apply a change on.
+  await failed(async () => [], 'replay_no_sample', 'there is no merged pull request to replay');
+  // With time left and pull requests to read, the proposal is left open for the administrator.
+  assert.equal((await generateProposal({ ...generation, ...fakes, classify: classifyOnce })).state, 'pending');
+  assert.ok(classified > 0);
 });

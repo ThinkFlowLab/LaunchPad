@@ -5,9 +5,13 @@ import {
   REPLAY_LIMIT_MS,
   REPLAY_MAX_PULL_REQUESTS,
   REPLAY_SAMPLE_SIZE,
+  ReplayPullRequestsUnread,
+  isReplayPullNotFound,
+  readReplaySample,
   replayPolicyChange,
   selectReplaySample,
 } from '../../../../dist/approval/assistant/replay.js';
+import { TaskError } from '../../../../dist/agent/common.js';
 import { diffRiskTypes } from '../../../../dist/approval/assistant/proposal.js';
 import { parseApprovalPolicy } from '../../../../dist/approval/index.js';
 
@@ -145,4 +149,52 @@ test('diff: what a candidate changes to the risk types', () => {
     unchanged: 0,
   });
   assert.deepEqual(diffRiskTypes(base, base), { added: [], removed: [], changed: [], unchanged: 2 });
+});
+
+/** Reads pull requests by number: an error is thrown, `hang` never answers, anything else lists one database file. */
+const sampleReader = (answers) => {
+  const read = [];
+  const readFiles = async (pull) => {
+    read.push(pull.pr_number);
+    const answer = answers[pull.pr_number];
+    if (answer === 'hang') return new Promise(() => {});
+    if (answer instanceof Error) throw answer;
+    return [{ filename: 'db/migrate.sql' }];
+  };
+  return { read, readFiles };
+};
+const readNumbers = (pulls) => pulls.map((pull) => [pull.pr_number, pull.files]);
+
+test('reading a replay sample leaves out a pull request GitHub no longer lists, and fails on any other read failure', async () => {
+  const sample = [pull(1), pull(2), pull(3)];
+  const start = Date.UTC(2026, 11, 28);
+  // GitHub answers 404 for a pull request it no longer lists; the client reports that as github_permission_404.
+  const gone = sampleReader({ 2: new TaskError('github_permission_404', 'waiting_permission') });
+  assert.deepEqual(readNumbers(await readReplaySample(sample, { ...gone, deadline: start + REPLAY_LIMIT_MS, now: () => start })),
+    [[1, ['db/migrate.sql']], [3, ['db/migrate.sql']]]);
+  assert.deepEqual(gone.read, [1, 2, 3]);
+  assert.equal(isReplayPullNotFound(new TaskError('github_permission_404')), true);
+  assert.equal(isReplayPullNotFound(new TaskError('github_http_403')), false);
+  assert.equal(isReplayPullNotFound(new Error('socket hang up')), false);
+  // A server error, a rate limit or a dropped connection leaves the sample incomplete.
+  for (const failure of [new TaskError('github_http_502', 'retry_wait'), new TaskError('github_http_429', 'retry_wait'), new Error('socket hang up')]) {
+    await assert.rejects(readReplaySample(sample, { ...sampleReader({ 2: failure }), deadline: start + REPLAY_LIMIT_MS, now: () => start }),
+      (error) => error instanceof ReplayPullRequestsUnread && error.reason === 'failed');
+  }
+});
+
+test('reading a replay sample stops at the deadline it shares with the classification', async () => {
+  const start = Date.UTC(2026, 11, 28);
+  // Past the deadline nothing is read.
+  const late = sampleReader({});
+  await assert.rejects(readReplaySample([pull(1)], { ...late, deadline: start, now: () => start }),
+    (error) => error instanceof ReplayPullRequestsUnread && error.reason === 'timeout');
+  assert.deepEqual(late.read, []);
+  // A read still running at the deadline is abandoned, and no pull request after it is started.
+  const hanging = sampleReader({ 1: 'hang', 2: 'hang', 3: 'hang' });
+  const began = Date.now();
+  await assert.rejects(readReplaySample([pull(1), pull(2), pull(3)], { ...hanging, deadline: began + 40, concurrency: 2 }),
+    (error) => error instanceof ReplayPullRequestsUnread && error.reason === 'timeout');
+  assert.ok(Date.now() - began < 5_000, 'the deadline ends the wait');
+  assert.deepEqual(hanging.read, [1, 2]);
 });
