@@ -554,3 +554,49 @@ test('classification labels come only from the repository, skip reserved labels 
   assert.deepEqual((await publisher.labels(['bot-reviewed','type/bug','priority/high'])).map(l=>l.name),['bot-reviewed','type/bug','priority/high']);
   await publisher.labels(['bot-reviewed','type/bug','priority/high']);assert.deepEqual(posts,[['bot-reviewed','type/bug','priority/high']]);
 });
+
+test('PR review round-1 and moved-head follow-up deliver runtime-loaded rules, round guidance, and continuation instructions to workspace_agent_config (#491)',async t=>{
+  const headA='a'.repeat(40),headB='b'.repeat(40);
+  const runPrReviewConfig=async(round,head,extraInput={})=>{
+    const config=[];
+    const pr={number:1,state:'open',draft:false,title:'Refactor review flow',body:'Keeps existing behavior.',head:{sha:head},base:{ref:'main',sha:headA}};
+    const h=await emptyRepositoryFixture(t,{
+      taskKind:'task.request',
+      github:(path,send)=>{
+        if(path.endsWith('/pulls/1')){send(pr);return true;}
+        if(/\/pulls\/1\/(files|reviews|comments)$/.test(path)){send([]);return true;}
+        if(path.endsWith('/git/commits/'+head)){send({sha:head,tree:{sha:'b'.repeat(40)}});return true;}
+      },
+      execute:request=>{
+        if(request.type==='workspace_agent_config')config.push(Buffer.from(request.base64,'base64'));
+        if(request.type==='workspace_agent_poll')return {ok:true,result:{state:'failed',error:'pi_execution_failed',detail:'fixture stop'}};
+      },
+    });
+    h.setBranch('ready');
+    await seed(h.store,'UPDATE tasks SET head_sha=?,object_number=1,input=? WHERE id=?',head,JSON.stringify({
+      generic:true,intent:'review',round,target:{type:'pr',number:1,ref:head},request:'Review PR #1',
+      ...extraInput,
+    }),h.taskId);
+    await setGrant(h.store,copyGet(h.store,'SELECT * FROM tasks WHERE id=?',h.taskId),['review'],'role:manager','Allow review');
+    await h.run();
+    assert.ok(config.length,'expected workspace_agent_config to be delivered: '+JSON.stringify(copyAll(h.store,'SELECT content FROM task_logs')));
+    const delivered=JSON.parse(Buffer.concat(config).toString('utf8'));
+    return {system:String(delivered.system||''),prompt:JSON.parse(String(delivered.prompt||'{}'))};
+  };
+
+  const round1=await runPrReviewConfig(1,headA);
+  assert.match(round1.system,/Pull request review \(Manager section `review\.pr`, builtin\)/);
+  assert.match(round1.system,/only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*affected call sites/i);
+  assert.match(round1.system,/official CI has already run and passed standard test suites.*do not blindly re-run entire unrelated suites locally/i);
+  assert.match(String(round1.prompt.review_round_guidance||''),/first review round of this pull request.*official CI for the current head has already run and passed standard test suites/i);
+  assert.doesNotMatch(String(round1.prompt.review_round_guidance||''),/only merge or rebase the base branch/i);
+  assert.equal(round1.prompt.continuation,undefined);
+
+  const round2=await runPrReviewConfig(2,headB,{previous_result:{round:1,reviewed_sha:headA,summary:'One finding.',findings:[],published:[]}});
+  assert.match(round2.system,/Pull request review \(Manager section `review\.pr`, builtin\)/);
+  assert.match(String(round2.prompt.review_round_guidance||''),/follow-up review round 2.*only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*unchanged modules.*official CI for the current head has already run and passed standard test suites/i);
+  assert.equal(round2.prompt.continuation?.round,2);
+  assert.deepEqual(round2.prompt.continuation?.changed_since,{from:headA,to:headB,log:`git log --oneline ${headA}..${headB}`,diff:`git diff ${headA} ${headB}`});
+  assert.match(String(round2.prompt.continuation?.instruction||''),/new commits in changed_since only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*affected call sites.*open prior blockers/i);
+  assert.match(String(round2.prompt.continuation?.instruction||''),/official CI for the current head has already run and passed standard test suites.*avoid blindly re-running entire unrelated suites locally/i);
+});

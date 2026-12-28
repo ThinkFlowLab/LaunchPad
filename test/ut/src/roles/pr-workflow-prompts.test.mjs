@@ -16,6 +16,8 @@ import { nominationSchema } from '../../../../dist/roles/catalog.js';
 import { continuationContext, developmentContinuationContext } from '../../../../dist/review/continuation.js';
 import { milestoneTool } from '../../../../dist/review/progress.js';
 import { workspaceProfile } from '../../../../dist/agent/profiles.js';
+import { resolveRules } from '../../../../dist/rules/service.js';
+import { prReviewRoundNote, updateMessages } from '../../../../dist/tasks/request.js';
 import { consoleTurn, groupTurn } from '../../../fixtures/service-prompt-turns.mjs';
 
 const issueDevPrompt = readFileSync(new URL('../../../../docs/prompts/issue-development.md', import.meta.url), 'utf8');
@@ -485,8 +487,8 @@ test('PR review prompt and reviewer instructions enforce verify-dont-trust rebut
 
 test('PR review prompts, reviewer role, continuation context, and task request enforce first-round full sweep and follow-up convergence without drip-feeding (#430)', async t => {
   const flat = text => text.replace(/\s+/g, ' ');
-  const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
-  const requestSrc = readFileSync(new URL('../../../../src/tasks/request.ts', import.meta.url), 'utf8');
+  const prReviewPrompt = resolveRules({}, {}).files.find(file => file.path === '.bot/rules/pr-review.md')?.effective ?? '';
+  assert.ok(prReviewPrompt.length > 0, 'resolveRules must load docs/prompts/pr-review.md');
   assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
 
   // Keep model-facing prose in pr-review.md consistent English (mermaid node labels are for the console reading view).
@@ -502,7 +504,7 @@ test('PR review prompts, reviewer role, continuation context, and task request e
   const resolvedReviewer = await resolveRole(store, 'r', 'reviewer', 'task.request', { persist: false });
 
   for (const [label, content] of [
-    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['resolveRules(.bot/rules/pr-review.md)', prReviewPrompt],
     ['pool.reviewer', rolePrompts.reviewer],
     ['resolveRole(reviewer).system', resolvedReviewer.system],
   ]) {
@@ -534,10 +536,93 @@ test('PR review prompts, reviewer role, continuation context, and task request e
   const issueContinuation = continuationContext({ round: 2, previous_result: {} }, 'b'.repeat(40), false, false);
   assert.doesNotMatch(issueContinuation.instruction, /untouched older code/i);
 
-  // request.ts carries round-aware PR review guidance and mid-run head-change convergence.
-  const normalizedRequest = flat(requestSrc);
-  assert.match(normalizedRequest, /first review round of this pull request.*complete diff.*linked Issues.*negative\/counterexample.*safe-area\/overlap/i);
-  assert.match(normalizedRequest, /first review round of this pull request.*mixes unrelated features or is too broad.*recommend splitting it with clear boundaries right in round 1/i);
-  assert.match(normalizedRequest, /follow-up review round \$\{currentRound\(\)\}.*prioritize verifying and closing each blocker raised in the prior round first/i);
-  assert.match(normalizedRequest, /verify each earlier blocking finding against the new head first.*without re-litigating untouched older code.*drip-feeding/i);
+  // Runtime request note builders carry round-aware PR review guidance and mid-run head-change convergence.
+  const round1Note = prReviewRoundNote(1);
+  const round2Note = prReviewRoundNote(2);
+  const [headChangedMsg] = updateMessages(
+    [{ reason: 'pull_request_head_changed', previous_head: 'a'.repeat(40), current_head: 'b'.repeat(40) }],
+    { number: 7 },
+    'b'.repeat(40),
+  );
+  const headChangedPayload = JSON.parse(headChangedMsg);
+  assert.match(round1Note, /first review round of this pull request.*complete diff.*linked Issues.*negative\/counterexample.*safe-area\/overlap/i);
+  assert.match(round1Note, /first review round of this pull request.*mixes unrelated features or is too broad.*recommend splitting it with clear boundaries right in round 1/i);
+  assert.match(round2Note, /follow-up review round 2.*prioritize verifying and closing each blocker raised in the prior round first/i);
+  assert.match(headChangedPayload.instruction, /verify each earlier blocking finding against the new head first.*without re-litigating untouched older code.*drip-feeding/i);
+});
+
+test('PR review prompts, reviewer role, continuation context, and task request builders scope base-branch merges and avoid redundant local re-runs of passing CI suites (#491)', async t => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const loadedRule = resolveRules({}, {}).files.find(file => file.path === '.bot/rules/pr-review.md');
+  assert.equal(loadedRule?.source, 'builtin');
+  const prReviewPrompt = loadedRule?.effective ?? '';
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+
+  const prReviewProse = prReviewPrompt.replace(/```mermaid[\s\S]*?```/g, '');
+  assert.equal(/[\u4e00-\u9fff]/.test(prReviewProse), false, 'docs/prompts/pr-review.md model prose must stay consistent English');
+
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+  const resolvedReviewer = await resolveRole(store, 'r', 'reviewer', 'task.request', { persist: false });
+
+  for (const [label, content] of [
+    ['resolveRules(.bot/rules/pr-review.md)', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+    ['resolveRole(reviewer).system', resolvedReviewer.system],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*replayed changes.*affected call sites/i, `${label}: must scope pure base-branch merge/conflict commits to conflict surface and affected call sites`);
+    assert.match(normalized, /do not re-scan unaffected older files or re-run full test suites for unchanged modules/i, `${label}: must forbid re-scanning unaffected older files or re-running full suites for unchanged modules`);
+    assert.match(normalized, /official CI has already run and passed standard test suites.*do not blindly re-run entire unrelated suites locally/i, `${label}: must avoid blindly re-running passing official CI suites locally`);
+    assert.match(normalized, /verifying this round's specific changes.*reproducing suspected defects.*missing negative\/counterexample cases.*CI did not run or failed/i, `${label}: must focus local runs on targeted verification, suspected defects, negative cases, or uncovered/failed CI checks`);
+    assert.match(normalized, /verify disputed claims and UI screenshot authenticity rigorously/i, `${label}: must preserve claim and UI screenshot verification rigor`);
+  }
+
+  // Legacy/workspace PR profile carries the same incremental merge-conflict and CI-aware local testing guidance.
+  const reviewProfile = flat(workspaceProfile('review.pr', {}).system);
+  assert.match(reviewProfile, /only merge or rebase the base branch or resolve merge conflicts.*conflict-resolution files.*affected call sites.*unchanged modules/i);
+  assert.match(reviewProfile, /official CI for the current head has already run and passed standard test suites.*avoid blindly re-running entire unrelated suites locally/i);
+
+  // Moved-head PR continuation includes both changed_since merge/conflict scoping and CI-aware local testing.
+  const movedPrContinuation = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'b'.repeat(40), true, false);
+  assert.ok(movedPrContinuation.changed_since, 'moved PR continuation must include changed_since');
+  assert.match(movedPrContinuation.instruction, /new commits in changed_since only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*affected call sites.*open prior blockers/i);
+  assert.match(movedPrContinuation.instruction, /do not re-scan unaffected older files or re-run full test suites for unchanged modules/i);
+  assert.match(movedPrContinuation.instruction, /official CI for the current head has already run and passed standard test suites.*avoid blindly re-running entire unrelated suites locally/i);
+
+  // Same-head PR continuation omits changed_since wording while keeping CI-aware targeted local testing.
+  const sameHeadPrContinuation = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'a'.repeat(40), true, false);
+  assert.equal(sameHeadPrContinuation.changed_since, undefined);
+  assert.doesNotMatch(sameHeadPrContinuation.instruction, /changed_since/i);
+  assert.match(sameHeadPrContinuation.instruction, /official CI for the current head has already run and passed standard test suites.*avoid blindly re-running entire unrelated suites locally/i);
+
+  // Issue continuation omits PR-only merge-conflict and CI-suite wording.
+  const issueContinuation = continuationContext({ round: 2, previous_result: {} }, 'b'.repeat(40), false, false);
+  assert.doesNotMatch(issueContinuation.instruction, /merge or rebase the base branch/i);
+  assert.doesNotMatch(issueContinuation.instruction, /official CI for the current head/i);
+
+  // Exported runtime builders assemble round-1 CI guidance, round-2+ merge/conflict scoping, and mid-run head-change instructions.
+  const round1Note = prReviewRoundNote(1);
+  assert.match(round1Note, /first review round of this pull request.*official CI for the current head has already run and passed standard test suites.*avoid blindly re-running entire unrelated suites locally/i);
+  assert.doesNotMatch(round1Note, /only merge or rebase the base branch/i);
+
+  const round3Note = prReviewRoundNote(3);
+  assert.match(round3Note, /follow-up review round 3.*only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*unchanged modules.*official CI for the current head has already run and passed standard test suites/i);
+
+  const [headChangedMsg, commentMsg] = updateMessages(
+    [
+      { reason: 'pull_request_head_changed', previous_head: 'a'.repeat(40), current_head: 'b'.repeat(40) },
+      { reason: 'comment', actor: 'alice', body: 'Please re-check' },
+    ],
+    { number: 7 },
+    'b'.repeat(40),
+  );
+  const headChangedPayload = JSON.parse(headChangedMsg);
+  const commentPayload = JSON.parse(commentMsg);
+  assert.match(headChangedPayload.instruction, /verify each earlier blocking finding against the new head first.*only merge or rebase the base branch or resolve merge conflicts.*official CI for the current head has already passed standard test suites/i);
+  assert.doesNotMatch(commentPayload.instruction, /only merge or rebase the base branch/i);
 });

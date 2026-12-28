@@ -79,6 +79,10 @@ export function continuationContext(input: any, head: string, pr: boolean, resum
       + `${moved ? ' against the new head (changed_since shows what changed)' : ' against the current state'}, drop what no longer applies, and finish with the complete revised result.`
       + (pr
         ? ' Prioritize verifying and closing each blocker raised in the prior round first, and do not re-litigate or nitpick untouched older code or evidence across rounds; raise new blocking findings only for defects or regressions introduced by new commits or newly exposed by freshly submitted evidence (if a genuinely missed high-severity must-fix defect on unchanged code is found, briefly acknowledge/apologize for the oversight and surface every remaining missed blocker at once instead of drip-feeding).'
+          + (moved
+            ? ' If the new commits in changed_since only merge or rebase the base branch (e.g., merge/rebase main) or resolve merge conflicts, focus on the conflict-resolution files, interactions with replayed changes, affected call sites, and any open prior blockers—do not re-scan unaffected older files or re-run full test suites for unchanged modules.'
+            : '')
+          + ' When official CI for the current head has already run and passed standard test suites, avoid blindly re-running entire unrelated suites locally; focus local execution on verifying this round\'s specific changes, reproducing suspected defects, checking missing negative/counterexample cases, or running targeted tests that CI did not run or failed.'
         : '')
       + ' Publishing it edits your earlier summary comment; when an earlier open bot inline comment (see bot_inline_comments / review_comments.json) still applies, pass its numeric comment_id to keep that thread untouched instead of reposting a duplicate comment, and list closed ones in resolved_comments.' };
 }
