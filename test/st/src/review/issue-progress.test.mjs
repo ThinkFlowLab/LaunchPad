@@ -7,7 +7,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { GitHub } from '../../../../dist/github/client.js';
 import { Redactor, sha, TaskError } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { dueProgress, renderProgress, reportMilestone, settleProgress, startProgress } from '../../../../dist/review/progress.js';
+import { dueProgress, renderProgress, reportMilestone, settleProgress, settleStuckMultiRoundProgress, startProgress } from '../../../../dist/review/progress.js';
 import { publishReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { recordBasis } from '../../../../dist/dispatch/basis.js';
 import { insertTaskLog } from '../../../../dist/storage/payloads.js';
@@ -686,4 +686,137 @@ test('the development status comment appends delivery_summary and edits it only 
   assert.match(edited, /\*\*Known risks and assumptions\*\*: Needs human confirmation/);
   assert.equal((await f.row(task.id)).body_sha, sha(edited));
   assert.notEqual((await f.row(task.id)).body_sha, row1.body_sha);
+});
+
+test('round > 1 settle short-circuits before task_logs/task_history scans, clears pending/final without mutating settled_status, and avoids tight loops', async t => {
+  const f = await fixture(t), store = f.h.store;
+  const scannedTables = [];
+  const origPool = store.pg.pool;
+  const wrappedPool = new Proxy(origPool, {
+    apply(fn, thisArg, args) {
+      const first = args[0];
+      if (Array.isArray(first) && 'raw' in first) {
+        const sqlText = first.join('?');
+        if (/\btask_logs\b|\btask_history\b/.test(sqlText)) scannedTables.push(sqlText);
+      }
+      return Reflect.apply(fn, thisArg, args);
+    },
+  });
+  Object.defineProperty(store.pg, 'pool', { value: wrappedPool, configurable: true, writable: true });
+  t.after(() => { Object.defineProperty(store.pg, 'pool', { value: origPool, configurable: true, writable: true }); });
+
+  // Case A: round > 1 with settled_status = 'pr_opened' and pending = 1, final = 0 -> finalizes without scanning logs/history or calling GitHub.
+  const tOpened = await f.task('queued', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }),
+  });
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,settled_status,pending,final,failures,next_at,error,created_at,updated_at)
+    VALUES(${tOpened.id},'101',5,'en','{}','pr_opened',1,0,3,0,'progress_write_failed','2026-12-20T00:00:00Z','2026-12-20T00:00:00Z')`;
+  assert.deepEqual((await dueProgress(store)).map(r => r.task_id), [tOpened.id]);
+
+  scannedTables.length = 0;
+  assert.equal(await settleProgress(store, tOpened.id, () => assert.fail('must not connect GitHub for settled round>1')), true);
+  assert.deepEqual(scannedTables, [], 'round>1 early return must not scan task_logs or task_history');
+
+  let rowA = await f.row(tOpened.id);
+  assert.equal(rowA.settled_status, 'pr_opened', 'must preserve settled_status = pr_opened');
+  assert.deepEqual([rowA.pending, rowA.final, rowA.failures, Number(rowA.next_at), rowA.error], [0, 1, 0, 0, null]);
+  assert.equal((await dueProgress(store)).length, 0, 'finalized round>1 row must not re-enter dueProgress');
+
+  // Subsequent round>1 milestone or startProgress calls must never flip final=1 back to pending=1.
+  const msRes = await reportMilestone(store, tOpened.id, { milestone: 'plan', conclusion: 'Round 2 note', changes: ['src/x.ts'] });
+  assert.equal(msRes.error, 'milestone_unavailable');
+  await startProgress(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', tOpened.id), f.issue);
+  rowA = await f.row(tOpened.id);
+  assert.deepEqual([rowA.settled_status, rowA.pending, rowA.final], ['pr_opened', 0, 1]);
+
+  // Case B: round > 1 with settled_status !== 'pr_opened' and !now.pr -> clears pending=0, keeps settled_status & final=0, and does not loop.
+  const tNoPr = await f.task('queued', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }),
+  });
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,label,milestones,settled_status,pending,final,failures,next_at,error,created_at,updated_at)
+    VALUES(${tNoPr.id},'101',5,'en','bot-developing','{}','running',1,0,2,0,'github_http_500','2026-12-20T00:01:00Z','2026-12-20T00:01:00Z')`;
+  assert.deepEqual((await dueProgress(store)).map(r => r.task_id), [tNoPr.id]);
+
+  scannedTables.length = 0;
+  assert.equal(await settleProgress(store, tNoPr.id, () => assert.fail('must not connect GitHub while !now.pr in round>1')), true);
+  assert.deepEqual(scannedTables, [], 'round>1 !now.pr early return must not scan task_logs or task_history');
+
+  const rowB = await f.row(tNoPr.id);
+  assert.equal(rowB.settled_status, 'running', 'must preserve prior settled_status when !now.pr');
+  assert.deepEqual([rowB.pending, rowB.final, rowB.failures, Number(rowB.next_at), rowB.error], [0, 0, 0, 0, null]);
+  assert.equal((await dueProgress(store)).length, 0, 'cleared round>1 !now.pr row must not tight-loop in dueProgress');
+
+  // Even if the round>1 task ends without a PR (no_changes), it stays out of dueProgress.
+  await f.set(tNoPr.id, { status: 'completed', result: JSON.stringify({ status: 'no_changes', summary: 'No edits needed.' }) });
+  assert.equal((await dueProgress(store)).length, 0);
+
+  // Once the round>1 task actually opens a PR, it re-enters dueProgress and settles normally.
+  await f.set(tNoPr.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 77, pr_url: 'https://github.invalid/fixture/project-101/pull/77', summary: 'Opened PR.' }) });
+  assert.deepEqual((await dueProgress(store)).map(r => r.task_id), [tNoPr.id]);
+  assert.equal(await settleProgress(store, tNoPr.id, f.github), true);
+  const settledB = await f.row(tNoPr.id);
+  assert.deepEqual([settledB.settled_status, settledB.pending, settledB.final], ['pr_opened', 0, 1]);
+  assert.ok(f.state.labels.includes('bot-developed'));
+  assert.equal((await dueProgress(store)).length, 0);
+});
+
+test('settleStuckMultiRoundProgress and TaskEngine startup idempotently settle pre-existing stuck round > 1 rows', async t => {
+  const f = await fixture(t), store = f.h.store;
+  const tStuckOpened = await f.task('completed', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }),
+  });
+  const tStuckNoPr = await f.task('queued', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 3, target: { type: 'issue', number: 5 } }),
+  });
+  const tRound1Active = await f.task('running', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 1, target: { type: 'issue', number: 5 } }),
+  });
+  const tRound2WithPr = await f.task('pr_opened', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }),
+    result: JSON.stringify({ pr_number: 88, pr_url: 'https://github.invalid/fixture/project-101/pull/88' }),
+  });
+  const ts = '2026-12-20T00:00:00Z';
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,settled_status,pending,final,failures,next_at,error,created_at,updated_at) VALUES
+    (${tStuckOpened.id},'101',5,'en','{}','pr_opened',1,0,4,10,'err',${ts},${ts}),
+    (${tStuckNoPr.id},'101',5,'en','{}','running',1,0,2,10,'err',${ts},${ts}),
+    (${tRound1Active.id},'101',5,'en','{}',NULL,1,0,0,0,NULL,${ts},${ts}),
+    (${tRound2WithPr.id},'101',5,'en','{}','running',1,0,0,0,NULL,${ts},${ts})`;
+
+  assert.equal(await settleStuckMultiRoundProgress(store), 2);
+  assert.equal(await settleStuckMultiRoundProgress(store), 0, 'startup cleanup must be idempotent');
+
+  const r1 = await f.row(tStuckOpened.id);
+  assert.deepEqual([r1.settled_status, r1.pending, r1.final, r1.failures, Number(r1.next_at), r1.error], ['pr_opened', 0, 1, 0, 0, null]);
+  const r2 = await f.row(tStuckNoPr.id);
+  assert.deepEqual([r2.settled_status, r2.pending, r2.final, r2.failures, Number(r2.next_at), r2.error], ['running', 0, 0, 0, 0, null]);
+  const r3 = await f.row(tRound1Active.id);
+  assert.deepEqual([r3.pending, r3.final], [1, 0]);
+  const r4 = await f.row(tRound2WithPr.id);
+  assert.deepEqual([r4.pending, r4.final], [1, 0]);
+  assert.deepEqual((await dueProgress(store)).map(r => r.task_id).sort(), [tRound1Active.id, tRound2WithPr.id].sort());
+
+  // Also verify TaskEngine.start() runs the startup cleanup before its first tick sweeps progress.
+  await f.set(tStuckNoPr.id, { status: 'cancelled' });
+  await f.set(tRound1Active.id, { status: 'cancelled' });
+  const tEngineStuck = await f.task('completed', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 4, target: { type: 'issue', number: 5 } }),
+  });
+  await store.pg.sql`DELETE FROM issue_development_progress WHERE task_id IN (${tRound1Active.id}, ${tRound2WithPr.id})`;
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,settled_status,pending,final,failures,next_at,error,created_at,updated_at)
+    VALUES(${tEngineStuck.id},'101',5,'en','{}','pr_opened',1,0,5,0,'stale',${ts},${ts})`;
+  const engine = new TaskEngine(store, { call: async () => ({ state: 'ready', generation: 1 }) }, f.url);
+  t.after(() => engine.close());
+  engine.start();
+  await engine.tick();
+  await engine.close();
+  const rEngine = await f.row(tEngineStuck.id);
+  assert.deepEqual([rEngine.settled_status, rEngine.pending, rEngine.final, rEngine.failures, Number(rEngine.next_at), rEngine.error], ['pr_opened', 0, 1, 0, 0, null]);
+  assert.equal((await dueProgress(store)).length, 0);
 });

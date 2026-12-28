@@ -411,9 +411,11 @@ export class WebhookProcessor {
   wake(): void {
     if (this.stopped || this.wakeScheduled) return;
     this.wakeScheduled = true;
-    setImmediate(() => {
-      this.wakeScheduled = false;
-      void this.pump();
+    this.store.pg.outside(() => {
+      setImmediate(() => {
+        this.wakeScheduled = false;
+        void this.pump();
+      });
     });
   }
 
@@ -587,20 +589,22 @@ export class WebhookProcessor {
   private pump(nowOverride?: number): Promise<number> {
     if (this.stopped || safeShutdown.pausing) return Promise.resolve(0);
     if (this.pumping) { this.repump = true; return this.pumping; }
-    const run = async () => {
-      await this.recovery;
-      let started = 0;
-      do {
-        this.repump = false;
-        started += await this.claimReadyHeads(nowOverride);
-      } while (this.repump && !this.stopped && !safeShutdown.pausing);
-      return started;
-    };
-    this.pumping = run().catch(error => {
-      this.log(`pump failed: ${(error as Error)?.message ?? error}`);
-      return 0;
-    }).finally(() => { this.pumping = null; });
-    return this.pumping;
+    return this.store.pg.outside(() => {
+      const run = async () => {
+        await this.recovery;
+        let started = 0;
+        do {
+          this.repump = false;
+          started += await this.claimReadyHeads(nowOverride);
+        } while (this.repump && !this.stopped && !safeShutdown.pausing);
+        return started;
+      };
+      this.pumping = run().catch(error => {
+        this.log(`pump failed: ${(error as Error)?.message ?? error}`);
+        return 0;
+      }).finally(() => { this.pumping = null; });
+      return this.pumping;
+    });
   }
 
   private async claimReadyHeads(nowOverride?: number): Promise<number> {

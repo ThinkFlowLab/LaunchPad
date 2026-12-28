@@ -331,9 +331,11 @@ export class PersonalDelegateEngine {
   wake(): void {
     if (this.stopped || this.wakeScheduled) return;
     this.wakeScheduled = true;
-    setImmediate(() => {
-      this.wakeScheduled = false;
-      void this.pump();
+    this.store.pg.outside(() => {
+      setImmediate(() => {
+        this.wakeScheduled = false;
+        void this.pump();
+      });
     });
   }
 
@@ -357,7 +359,7 @@ export class PersonalDelegateEngine {
       this.repump = true;
       return this.pumping;
     }
-    const work = (async () => {
+    const work = this.store.pg.outside(() => (async () => {
       let claimed = 0;
       while (!this.stopped && this.activeRuns.size < this.concurrency) {
         const row = await this.claimNextQueuedRun();
@@ -375,7 +377,7 @@ export class PersonalDelegateEngine {
         this.activeRuns.set(row.id, { controller, promise });
       }
       return claimed;
-    })();
+    })());
     this.pumping = work;
     try {
       return await work;

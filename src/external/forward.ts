@@ -42,7 +42,7 @@ export class Forwarder{
   /** Starts the oldest due forward of each subscription that has none in flight; one tick at a time. */
   tick():Promise<void>{
     if(this.closing)return Promise.resolve();
-    return this.ticking??=(async()=>{
+    return this.store.pg.outside(()=>(this.ticking??=(async()=>{
       await this.recovered;
       const rows=oldShape(await this.store.pg.sql`SELECT * FROM (SELECT DISTINCT ON (subscription_id) * FROM external_deliveries
         WHERE state IN ('pending','retry') AND next_at<=${Date.now()} ORDER BY subscription_id,created_at,id) d ORDER BY created_at,id LIMIT 100`) as Row[];
@@ -54,7 +54,7 @@ export class Forwarder{
           .finally(()=>this.active.delete(row.subscription_id));
         this.active.set(row.subscription_id,work);
       }
-    })().catch(error=>console.error('[forward] tick failed:',error)).finally(()=>{this.ticking=null;});
+    })().catch(error=>console.error('[forward] tick failed:',error)).finally(()=>{this.ticking=null;})));
   }
   async close(){this.closing=true;if(this.timer)clearInterval(this.timer);if(this.retryTimer)clearTimeout(this.retryTimer);const unlisten=this.unlisten;this.unlisten=undefined;if(unlisten)void unlisten().catch(()=>{});await this.ticking;await Promise.allSettled(this.active.values());}
   async deliver(row:Row){

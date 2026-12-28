@@ -67,8 +67,8 @@ let wakeEngineCallback: (() => void) | null = null;
 export function onEventTriggerTaskCreated(cb: (() => void) | null): void {
   wakeEngineCallback = cb;
 }
-function notifyEngine(): void {
-  if (wakeEngineCallback) queueMicrotask(() => wakeEngineCallback?.());
+function notifyEngine(store: Store): void {
+  if (wakeEngineCallback) store.pg.outside(() => queueMicrotask(() => wakeEngineCallback?.()));
 }
 
 async function pruneTriggerRuns(store: Store, projectId: string): Promise<void> {
@@ -905,7 +905,7 @@ async function fireLocked(
     });
     await sql`UPDATE project_event_triggers SET last_triggered_at=${input.nowMs} WHERE id=${triggerId}`;
     store.audit(`service:${row.actor_id}`, `event_trigger.${runStatus}`, `${triggerId}@v${scriptRevision} -> task:${taskId} (${input.dedupKey})`, projectId);
-    await store.pg.afterCommit(notifyEngine);
+    await store.pg.afterCommit(() => notifyEngine(store));
     return { createdTaskId: taskId, status: runStatus, reason: scriptRes.reason ?? null };
   }
 
@@ -1092,7 +1092,7 @@ async function fireLocked(
   });
   await sql`UPDATE project_event_triggers SET last_triggered_at=${input.nowMs} WHERE id=${triggerId}`;
   store.audit(`service:${row.actor_id}`, 'event_trigger.fired', `${triggerId} -> task:${taskId} (${input.dedupKey})`, projectId);
-  await store.pg.afterCommit(notifyEngine);
+  await store.pg.afterCommit(() => notifyEngine(store));
   return { createdTaskId: taskId, status: 'created', reason: null };
 }
 

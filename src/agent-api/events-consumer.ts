@@ -297,7 +297,7 @@ export class PersonalAgentEventConsumer {
       this.wakeAgain = true;
       return;
     }
-    this.ticking = this.drainLoop().finally(() => {
+    this.ticking = this.store.pg.outside(() => this.drainLoop()).finally(() => {
       this.ticking = undefined;
       if (this.wakeAgain && !this.stopped && !this.store.isClosed) {
         this.wakeAgain = false;

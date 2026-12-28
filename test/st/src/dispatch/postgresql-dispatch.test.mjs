@@ -4,7 +4,8 @@ import { Database } from '../../../../dist/db/database.js';
 import { applyDecision, recordEvent } from '../../../../dist/dispatch/store.js';
 import { claimDispatchEvent } from '../../../../dist/dispatch/repo.js';
 import { Store } from '../../../../dist/storage/database.js';
-import { configureDispatch } from '../../../../dist/dispatch/worker.js';
+import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
+import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { readReviewUpdates, insertReviewUpdate } from '../../../../dist/storage/dispatch-payloads.js';
 import { consumePendingTaskUpdates } from '../../../../dist/review/bot-pr-wake.js';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
@@ -137,4 +138,49 @@ test('a scheduled check event commits with its occurrence: a rollback leaves non
   await h.stop(); await h.start();
   await h.store.pg.transaction(() => recordEvent(h.store, input, true));
   assert.equal((await peer.sql`SELECT count(*) AS n FROM dispatch_events WHERE event_key=${input.key}`)[0].n, 1);
+});
+
+test('background wakes triggered inside pg.transaction detach AsyncLocalStorage and never fail with UNSAFE_TRANSACTION', async t => {
+  const { store } = await fixture(t);
+  const errors = [];
+  const origError = console.error;
+  console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+  t.after(() => { console.error = origError; });
+
+  const deciderSawInTransaction = [];
+  const engine = new TaskEngine(store, { call: async () => null });
+  await engine.rules.imported;
+  t.after(() => engine.close());
+  const dispatcher = new Dispatcher(store, async s => {
+    deciderSawInTransaction.push(s.pg.inTransaction);
+    await s.pg.sql`SELECT 1`;
+    return ignore;
+  }, () => engine.scheduleTick(), 2);
+  dispatcher.start();
+  t.after(() => dispatcher.close());
+
+  // Trigger stored() (queueMicrotask -> wake), dispatcher.scheduleTick(), engine.scheduleTick(), and engine.tick()
+  // from inside a transaction that commits and ends before background callbacks run. Use issue.mention so it reaches
+  // the custom decider rather than short-circuiting on the built-in issue.opened standing rule.
+  let engineTickPromise;
+  await store.pg.transaction(async () => {
+    assert.equal(store.pg.inTransaction, true);
+    await recordEvent(store, { ...offer('in-tx-wake', 42), type: 'issue.mention' });
+    dispatcher.scheduleTick();
+    engine.scheduleTick();
+    engineTickPromise = engine.tick();
+  });
+  assert.equal(store.pg.inTransaction, false);
+
+  await engineTickPromise;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && await eventState(store, 'in-tx-wake') !== 'decided') {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  await dispatcher.idle();
+  await engine.tick();
+
+  assert.equal(await eventState(store, 'in-tx-wake'), 'decided');
+  assert.deepEqual(deciderSawInTransaction, [false], 'background dispatcher must run outside the caller transaction ALS');
+  assert.equal(errors.some(line => /UNSAFE_TRANSACTION|transaction has ended/i.test(line)), false, `unexpected transaction errors: ${errors.join('\n')}`);
 });

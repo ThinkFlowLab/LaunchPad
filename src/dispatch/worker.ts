@@ -42,14 +42,17 @@ export class Dispatcher {
     if (this.closing || this.store.isClosed || safeShutdown.pausing || this.scheduled) return;
     // Yield to timers and I/O between dispatch batches so draining a large synchronous backlog
     // (such as rule-decided events) cannot starve heartbeats or HTTP poll callbacks.
-    this.scheduled = setImmediate(() => {
-      this.scheduled = undefined;
-      void this.tick();
+    // Detach from any caller transaction AsyncLocalStorage so background ticks never inherit an ended tx.
+    this.store.pg.outside(() => {
+      this.scheduled = setImmediate(() => {
+        this.scheduled = undefined;
+        void this.tick();
+      });
+      this.scheduled.unref?.();
     });
-    this.scheduled.unref?.();
   }
   start() {
-    this.recovery = recoverDispatchClaims(this.store);
+    this.recovery = this.store.pg.outside(() => recoverDispatchClaims(this.store));
     this.listener = this.store.notifications.listen('dispatch', () => { void this.tick(); })
       .catch(error => { console.error('[dispatch] could not subscribe to wake-ups:', error); return async () => {}; });
     onDispatchEvent(() => this.scheduleTick());
@@ -80,8 +83,8 @@ export class Dispatcher {
 
   tick(): Promise<void> {
     if (this.closing || this.store.isClosed || safeShutdown.pausing) return Promise.resolve();
-    return this.polling ??= this.poll().catch(error => console.error('[dispatch] poll failed:', error))
-      .finally(() => { this.polling = undefined; });
+    return this.store.pg.outside(() => (this.polling ??= this.poll().catch(error => console.error('[dispatch] poll failed:', error))
+      .finally(() => { this.polling = undefined; })));
   }
 
   private async poll(): Promise<void> {

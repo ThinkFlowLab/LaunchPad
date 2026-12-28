@@ -156,7 +156,7 @@ export class InstallationSync {
   private installationToken(account: Row, installation: Json, access: Json): string {
     return this.keep(String(access.token || ''), installationBucket(account.id, String(installation.id), (installation.account as Json | undefined)?.login ? String((installation.account as Json).login) : null));
   }
-  schedule(accountId: string): void { void this.sync(accountId).catch(() => {}); }
+  schedule(accountId: string): void { void this.store.pg.outside(() => this.sync(accountId)).catch(() => {}); }
   async syncAll(): Promise<Json[]> {
     const results: Json[] = [];
     for (const account of await accountRows(this.store))

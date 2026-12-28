@@ -32,6 +32,7 @@ import { DispatchBacklogMonitor } from './dispatch/backlog.js';
 import { WorkspaceCleanup } from './projects/workspace-cleanup.js';
 import { StorageReport } from './app/storage.js';
 import { RetentionCleanup } from './storage/retention.js';
+import { resolveTrajectoryOrphanSweepMs } from './storage/trajectories.js';
 import { recoverConversationPurges } from './management/purge.js';
 import { sweepExpiredManagementResources } from './management/resources.js';
 import { commandTimeoutLimit } from './agent/command.js';
@@ -135,6 +136,10 @@ const publicBoardReconcileMs = (() => {
   try { return resolveBoardReconcileMs(); }
   catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); }
 })();
+const trajectoryOrphanSweepMs = (() => {
+  try { return resolveTrajectoryOrphanSweepMs(process.env); }
+  catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); }
+})();
 // Tasks in 待处理 that nobody needs to act on any more leave it in small batches (#713).
 engine.obsolete.start();
 engine.botPrWake.start(60_000, { intervalMs: patrolIntervalMs, cooldownMs: patrolCooldownMs });
@@ -203,12 +208,15 @@ const stalls = new StallMonitor(); stalls.start();
 // Cleanup by days (#671): daily, from ten minutes after the start.
 // Entries whose file is gone are swept asynchronously in small batches, so a cleanup interrupted between its rows and
 // its files cannot leave a row the reader reports as a truncated file (#787) without blocking startup or the event loop.
-// Ten minutes is the same cadence as the installation sync.
+// Default cadence is 60 minutes (configurable via BOT_TRAJECTORY_ORPHAN_SWEEP_MS; 0 disables) to avoid frequent full
+// scans of large trajectory_files tables.
 const runTrajectorySweep = (label: string) => {
   void store.trajectories.sweepOrphans().catch(error => console.error(`[trajectories] ${label} failed:`, error));
 };
-const trajectorySweep = setInterval(() => runTrajectorySweep('orphan sweep'), 10 * 60_000);
-trajectorySweep.unref?.();
+const trajectorySweep = trajectoryOrphanSweepMs > 0
+  ? setInterval(() => runTrajectorySweep('orphan sweep'), trajectoryOrphanSweepMs)
+  : undefined;
+trajectorySweep?.unref?.();
 // The approval gate's sweep is the retention cleanup's second daily task; the two never affect each other.
 const retention = new RetentionCleanup(store, manager, { daily: () => runApprovalStickinessSweep({ store }) });
 const projectToolsRoot = process.env.BOT_PROJECT_TOOLS_DIR || DEFAULT_PROJECT_TOOLS_ROOT;
@@ -282,7 +290,7 @@ server.listen(8791, '0.0.0.0', () => {
   const seal = () => store.trajectories.seal().catch(error => console.error('[trajectories] sealing failed:', error));
   void seal(); setInterval(seal, 10 * 60_000).unref();
   store.trajectories.sweepResults();
-  runTrajectorySweep('first orphan sweep');
+  if (trajectoryOrphanSweepMs > 0) runTrajectorySweep('first orphan sweep');
   let migrationAttempts = 0;
   const runLegacyMemoryMigration = () => migrateLegacyProjectMemories(store, manager).then(res => {
     if (res.migrated || res.failed) console.log(`[memory] legacy migration: migrated=${res.migrated} skipped=${res.skipped} failed=${res.failed}`);
@@ -307,7 +315,7 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
 function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   // The last pause status still being written finishes before the database closes.
   const pauseSaved = safeShutdown.close();
-  clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
+  clearInterval(timer); clearInterval(syncTimer); if (trajectorySweep) clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
   const forceConnections = setTimeout(() => server.closeAllConnections?.(), shutdownDrainMs);
   forceConnections.unref?.();
   server.close(async () => {

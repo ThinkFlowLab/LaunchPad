@@ -15,6 +15,10 @@ export class Notifications {
 
   constructor(private readonly db: Database) {}
 
+  private outside<T>(fn: () => T): T {
+    return typeof this.db.outside === 'function' ? this.db.outside(fn) : fn();
+  }
+
   /**
    * Calls `onNotify` for each notification on `channel`, and `onListen` each time the listening connection is
    * (re)established, which is when the consumer must look for work it may have missed. Resolves once listening.
@@ -27,20 +31,24 @@ export class Notifications {
     const group = entries;
     let ready = this.ready.get(channel);
     if (!ready) {
-      ready = Promise.resolve().then(() => this.db.pool.listen(channel,
+      ready = this.outside(() => Promise.resolve().then(() => this.db.pool.listen(channel,
         payload => {
           if (this.listeners.get(channel) !== group) return;
-          for (const listener of group) safely(() => listener.onNotify(payload));
+          this.outside(() => {
+            for (const listener of group) safely(() => listener.onNotify(payload));
+          });
         },
         () => {
           if (this.listeners.get(channel) !== group) return;
           this.listening.add(channel);
-          for (const listener of this.listeners.get(channel) ?? []) if (listener.onListen) safely(listener.onListen);
-        }));
+          this.outside(() => {
+            for (const listener of this.listeners.get(channel) ?? []) if (listener.onListen) safely(listener.onListen);
+          });
+        })));
       this.ready.set(channel, ready);
     } else if (onListen && this.listening.has(channel)) {
       // The connection already listens, so this consumer missed the onlisten call: give it its own.
-      safely(onListen);
+      this.outside(() => safely(onListen));
     }
     try { await ready; }
     catch (error) {

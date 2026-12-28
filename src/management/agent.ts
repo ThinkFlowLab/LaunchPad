@@ -580,13 +580,13 @@ export class ManagementAgent {
     // A process/database shutdown may prevent the terminal event from committing; restart marks that row interrupted.
     // The turn starts once the caller of send has resumed and recorded what the message belongs to (a channel's inbox row,
     // which the turn's incoming messages look up): send is awaited, so its caller continues only after its own microtasks.
-    const work=new Promise<void>(resolve=>setImmediate(resolve)).then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed,eventSubscription,eventScriptAssist)).catch(()=>{}).finally(()=>{
+    const work=this.store.pg.outside(()=>new Promise<void>(resolve=>setImmediate(resolve)).then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed,eventSubscription,eventScriptAssist)).catch(()=>{}).finally(()=>{
       this.active.delete(id);managementTurnStates(this.store).forget(id);
       // A web message kept by a safe shutdown that waited for this one continues now (#1463).
       if(safeShutdown.pausing)return;
       void this.store.pg.sql`SELECT 1 FROM management_messages WHERE conversation_id=${conversationId} AND state IN ('paused','queued') LIMIT 1`
-        .then(rows=>{if(rows.length)queueMicrotask(()=>void this.resumeWeb().catch(()=>{}));},()=>{});
-    });
+        .then(rows=>{if(rows.length)this.store.pg.outside(()=>queueMicrotask(()=>void this.resumeWeb().catch(()=>{})));},()=>{});
+    }));
     this.active.set(id,{controller,work});
   }
   /**
@@ -673,7 +673,7 @@ export class ManagementAgent {
         if(this.incomingRelease)await Promise.resolve(this.incomingRelease(message)).catch(error=>console.error('[management] turn inputs release failed:',error));
         if(!safeShutdown.pausing){
           const hasWaiting=(await sql`SELECT 1 FROM management_messages WHERE conversation_id=${conversation} AND state IN ('paused','queued') LIMIT 1`).length>0;
-          if(hasWaiting)queueMicrotask(()=>void this.resumeWeb().catch(()=>{}));
+          if(hasWaiting)this.store.pg.outside(()=>queueMicrotask(()=>void this.resumeWeb().catch(()=>{})));
         }
       }
     }return {id:message,state:(await sql`SELECT state FROM management_messages WHERE id=${message}`)[0]!.state};

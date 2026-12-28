@@ -66,8 +66,8 @@ let wakeCallback: (() => void) | null = null;
 export const onSubscriptionWake = (callback: (() => void) | null) => {
   wakeCallback = callback;
 };
-const notifyWake = () => {
-  if (wakeCallback) queueMicrotask(() => wakeCallback?.());
+const notifyWake = (store: Store) => {
+  if (wakeCallback) store.pg.outside(() => queueMicrotask(() => wakeCallback?.()));
 };
 
 // The PostgreSQL trigger event_subscriptions_task_ended (db/migrations/control/0016) names the same statuses.
@@ -678,7 +678,7 @@ export async function cancelTaskEventSubscription(
     }
     return { ok: true, cancelled: true, subscription: updated!, task_woken: wokeTask };
   });
-  if (out.task_woken) notifyWake();
+  if (out.task_woken) notifyWake(store);
   return out;
 }
 
@@ -960,7 +960,7 @@ export async function matchWebhookSubscriptions(
     diagnosticsRecorded = Number(updated.count ?? 0);
   }
 
-  if (tasksWoken.size) notifyWake();
+  if (tasksWoken.size) notifyWake(store);
   return { matched, tasksWoken: [...tasksWoken], scriptMatched, diagnosticsRecorded };
 }
 

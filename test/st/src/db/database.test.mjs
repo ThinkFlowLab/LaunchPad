@@ -317,3 +317,48 @@ test('a nested transaction cannot silently weaken serializability or discard its
   });
   assert.deepEqual(events, ['parent']);
 });
+
+test('notification listeners registered or notified from inside a transaction run outside that transaction ALS', async t => {
+  const { db } = await open(t);
+  const notifications = new Notifications(db);
+  t.after(() => notifications.close());
+
+  const listenTxStates = [];
+  const notifyTxStates = [];
+  const notifyDone = Promise.withResolvers();
+  const secondListenDone = Promise.withResolvers();
+  let unlistenFirst, unlistenSecond;
+
+  await db.transaction(async () => {
+    assert.equal(db.inTransaction, true);
+    unlistenFirst = await notifications.listen(
+      'tx_ctx_check',
+      payload => {
+        notifyTxStates.push({ payload, inTx: db.inTransaction });
+        void db.sql`SELECT 1 AS ok`.then(() => notifyDone.resolve(), err => notifyDone.reject(err));
+      },
+      () => {
+        listenTxStates.push({ consumer: 'first', inTx: db.inTransaction });
+      },
+    );
+    // Registering a second consumer while already listening runs onListen immediately; it must still detach from the tx.
+    unlistenSecond = await notifications.listen(
+      'tx_ctx_check',
+      () => {},
+      () => {
+        listenTxStates.push({ consumer: 'second', inTx: db.inTransaction });
+        void db.sql`SELECT 1 AS ok`.then(() => secondListenDone.resolve(), err => secondListenDone.reject(err));
+      },
+    );
+    await notifications.notify('tx_ctx_check', 'after-commit');
+  });
+
+  await Promise.all([notifyDone.promise, secondListenDone.promise]);
+  await unlistenSecond();
+  await unlistenFirst();
+  assert.deepEqual(listenTxStates, [
+    { consumer: 'first', inTx: false },
+    { consumer: 'second', inTx: false },
+  ]);
+  assert.deepEqual(notifyTxStates, [{ payload: 'after-commit', inTx: false }]);
+});

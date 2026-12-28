@@ -28,6 +28,24 @@ import { addUsage, blobHeld, closeFile, conversationsWithFiles, deleteFilesOf, d
 export const recordTypes = ['model_request', 'model_response', 'tool_call', 'tool_result', 'log', 'event'] as const;
 export type RecordType = typeof recordTypes[number];
 
+export const DEFAULT_TRAJECTORY_ORPHAN_SWEEP_MS = 60 * 60_000;
+export const MIN_TRAJECTORY_ORPHAN_SWEEP_MS = 60_000;
+
+/**
+ * Resolves the periodic interval for `Trajectories.sweepOrphans()` from `BOT_TRAJECTORY_ORPHAN_SWEEP_MS`.
+ * Defaults to 60 minutes; accepts `0` (disables orphan sweeping) or an integer >= 60000 ms.
+ */
+export function resolveTrajectoryOrphanSweepMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.BOT_TRAJECTORY_ORPHAN_SWEEP_MS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_TRAJECTORY_ORPHAN_SWEEP_MS;
+  const trimmed = raw.trim();
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (!Number.isSafeInteger(parsed) || (parsed > 0 && parsed < MIN_TRAJECTORY_ORPHAN_SWEEP_MS)) {
+    throw new Error(`BOT_TRAJECTORY_ORPHAN_SWEEP_MS must be 0 or an integer >= ${MIN_TRAJECTORY_ORPHAN_SWEEP_MS}, got ${JSON.stringify(raw)}`);
+  }
+  return parsed;
+}
+
 /** Which file a record goes to. key identifies the open file in this process; path is relative, without ".jsonl". */
 export interface TrajectoryScope {
   key: string; path: string; repository_id: string | null; task_id: string | null; run_id: string | null;

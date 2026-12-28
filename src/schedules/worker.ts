@@ -55,7 +55,10 @@ export class Scheduler {
   tick(): Promise<void> {
     if (this.stopped) return Promise.resolve();
     if (this.active) return this.active;
-    this.active = this.work().finally(() => { this.active = undefined; }); return this.active;
+    return this.store.pg.outside(() => {
+      this.active = this.work().finally(() => { this.active = undefined; });
+      return this.active;
+    });
   }
   private async work(): Promise<void> {
     const now = this.service.clock();

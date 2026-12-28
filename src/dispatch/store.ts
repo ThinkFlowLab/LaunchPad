@@ -312,7 +312,7 @@ async function stored(store: Store, id: string): Promise<number> {
     const event = (await readDispatchEvent(store, id))!;
     return (await applyDecision(store, event, immediate(await dispatchContext(store, event)), null)).created.length;
   }
-  queueMicrotask(() => wake?.());
+  store.pg.outside(() => queueMicrotask(() => wake?.()));
   return 1;
 }
 

@@ -1021,7 +1021,7 @@ export function scheduleBotPrBranchCleanup(
   const existing = inflight.get(key);
   if (existing) return existing;
 
-  const scheduled = new Promise<BotPrBranchCleanupResult>(resolve => {
+  const scheduled = store.pg.outside(() => new Promise<BotPrBranchCleanupResult>(resolve => {
     setImmediate(() => {
       if (options?.isClosing?.() || store.isClosed) {
         resolve({ repositoryId, prNumber, branch: null, status: 'noop', reason: 'closing' });
@@ -1035,7 +1035,7 @@ export function scheduleBotPrBranchCleanup(
         isClosing: options?.isClosing,
       }).then(resolve, () => resolve({ repositoryId, prNumber, branch: null, status: 'noop', reason: 'cleanup_error' }));
     });
-  }).finally(() => {
+  })).finally(() => {
     if (inflight.get(key) === scheduled) inflight.delete(key);
   });
 

@@ -60,6 +60,28 @@ const safe = (text: string, limit: number) => {
 // Mask before truncating: an excerpt may cut a private key before its closing delimiter.
 const excerpt = (value: unknown, limit: number, redactor: PublicationValues) => safe(publicText(String(value ?? ''), redactor), limit);
 
+function taskInputRound(rawInput: unknown): number {
+  try {
+    const parsed = typeof rawInput === 'string' ? (rawInput ? JSON.parse(rawInput) : {}) : rawInput;
+    const round = Number((parsed as { round?: unknown } | null)?.round ?? 1);
+    return Number.isFinite(round) ? round : 1;
+  } catch { return 1; }
+}
+
+const multiRoundTaskSql = (sql: Queryable) =>
+  sql`(coalesce(t.input->>'round','') ~ '^[0-9]+(\\.[0-9]+)?$' AND (t.input->>'round')::numeric > 1)`;
+
+const taskHasOpenPrSql = (sql: Queryable) =>
+  sql`((t.status IN ('pr_opened','completed') AND coalesce(t.result->>'pr_url','')<>'')
+    OR (t.status IN ('pr_opened','completed','succeeded')
+      AND NOT (t.status='completed' AND coalesce(t.result->>'status','')='no_changes')
+      AND EXISTS (SELECT 1 FROM bot_pull_requests b
+        LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+        WHERE b.repository_id=t.repository_id AND b.source_task_id=t.id
+          AND coalesce(lower(s.state),'open')='open'
+          AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id
+            AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL))))`;
+
 /**
  * Checks and keeps a milestone the agent reported. Returns what the agent is told: the recorded milestone, or what to correct.
  * The comment itself is written by settleProgress.
@@ -94,14 +116,19 @@ export async function reportMilestone(store: Store, taskId: string, args: any): 
   // The comment has one language, the one its headings use (the Issue's, unless the project sets one): a milestone in the
   // other is sent back once, so the comment does not mix them. Chinese is told by its characters, as for review comments.
   return store.pg.transaction(async sql => {
-    const [row] = await sql`SELECT milestones,language FROM issue_development_progress WHERE task_id=${taskId} FOR UPDATE`;
+    const [row] = await sql`SELECT milestones,language,final,settled_status FROM issue_development_progress WHERE task_id=${taskId} FOR UPDATE`;
     if (!row) return { error: 'milestone_unavailable', message: 'This development has no status comment yet; report the milestone again later.' };
+    const [taskRow] = await sql`SELECT input FROM tasks WHERE id=${taskId}`;
+    if (taskInputRound(taskRow?.input) > 1) {
+      return { error: 'milestone_unavailable', message: 'Issue status milestones are only recorded during the initial development round.' };
+    }
     const chinese = /[㐀-鿿]/.test(JSON.stringify(value));
     if (row.language === 'en' && chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in English: report the milestone again in English.' };
     if (row.language === 'zh' && !chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in Simplified Chinese: report the milestone again in Simplified Chinese.' };
     const milestones = JSON.parse(row.milestones);
     milestones[kind] = { ...value, at: new Date().toISOString() };
-    await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=1,next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
+    const nextPending = Number(row.final) === 1 ? 0 : 1;
+    await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=${nextPending},next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
     return { recorded: true, milestone: kind };
   });
 }
@@ -112,6 +139,7 @@ export async function reportMilestone(store: Store, taskId: string, args: any): 
  * label added again) drops how it stopped, so the label goes back on and the comment says it is working again.
  */
 export async function startProgress(store: Store, task: Row, issue: any, options?: { baseBranch?: string; defaultBranch?: string }) {
+  if (taskInputRound(task.input) > 1) return;
   const now = new Date().toISOString(), id = String(task.id);
   const parsedInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
   const redactor = configuredRedactor(store);
@@ -119,10 +147,11 @@ export async function startProgress(store: Store, task: Row, issue: any, options
   const resolvedDefaultBranch = String(options?.defaultBranch || parsedInput.default_branch || '').trim();
   const nonDefaultBase = resolvedBaseBranch && resolvedDefaultBranch && resolvedBaseBranch !== resolvedDefaultBranch ? excerpt(resolvedBaseBranch, maxItem, redactor) : null;
   await store.pg.transaction(async sql => {
-    const [live] = await sql`SELECT id FROM tasks WHERE id=${id} FOR UPDATE`;
-    if (!live) return;
-    const [existing] = await sql`SELECT milestones FROM issue_development_progress WHERE task_id=${id} FOR UPDATE`;
+    const [live] = await sql`SELECT id,input FROM tasks WHERE id=${id} FOR UPDATE`;
+    if (!live || taskInputRound(live.input) > 1) return;
+    const [existing] = await sql`SELECT milestones,final,settled_status FROM issue_development_progress WHERE task_id=${id} FOR UPDATE`;
     if (existing) {
+      if (Number(existing.final) === 1 && existing.settled_status === 'pr_opened') return;
       const milestones = JSON.parse(existing.milestones);
       delete milestones.stopped;
       if (nonDefaultBase) milestones.start = { ...(milestones.start ?? {}), base_branch: nonDefaultBase };
@@ -351,16 +380,36 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const [saved] = await sql`SELECT * FROM tasks WHERE id=${taskId}`;
   if (!row || !saved) return true;
   const task = oldRow(saved);
+  const update = async (fields: Record<string, unknown>) => {
+    await renew();
+    const patch = { ...fields, updated_at: new Date().toISOString() };
+    const rows = await sql`UPDATE issue_development_progress SET ${sql(patch as never)}
+      WHERE task_id=${taskId} AND ${holdsProgressClaim(sql, claim)} RETURNING task_id`;
+    if (!rows.length) throw new Error('issue_progress_claim_lost');
+  };
+  // Once a continuous multi-round task enters Round 2+ PR revisions, never mutate or regress the
+  // original Issue's labels or status comment once PR opening has been settled (or while non-PR states run).
+  // Evaluate this before readTaskDeliverySummary() / readTaskProgress() so round > 1 tasks never scan
+  // task_logs / task_history, and persist cleared pending/final flags under the held claim so the row never loops.
+  const inputRound = taskInputRound(task.input);
+  if (inputRound > 1 && row.settled_status === 'pr_opened') {
+    if (Number(row.pending) !== 0 || Number(row.final) !== 1 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
+      await update({ pending: 0, final: 1, failures: 0, next_at: 0, error: null });
+    }
+    return true;
+  }
   const owned = ['pr_opened', 'completed', 'succeeded'].includes(String(task.status)) ? await ownedOpenPrForTask(store, task) : null;
   const now = state(task, owned), number = Number(row.number);
+  if (inputRound > 1 && !now.pr) {
+    if (Number(row.pending) !== 0 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
+      await update({ pending: 0, failures: 0, next_at: 0, error: null });
+    }
+    return true;
+  }
   const handedOff = row.handoff_pr != null, handoffPr = handedOff ? Number(row.handoff_pr) : null;
   const handoffNeeded = !handedOff && !!now.pr;
   // The task-only trust fields appended to the same status comment (#49 S5); a read failure leaves the existing body.
   const deliverySummary = await readTaskDeliverySummary(store, taskId, { now: nowMs }).catch(() => null);
-  // Once a continuous multi-round task enters Round 2+ PR revisions, never mutate or regress the
-  // original Issue's labels or status comment once PR opening has been settled (or while non-PR states run).
-  const inputRound = (() => { try { return Number(inputOf(store, task.input).round || 1); } catch { return 1; } })();
-  if (inputRound > 1 && (row.settled_status === 'pr_opened' || !now.pr)) return true;
   const progress = await readTaskProgress(store, taskId, { now: nowMs }).catch(() => null);
   const origin = consoleTaskOrigin(store);
   const milestones = (() => { try { const parsed = JSON.parse(String(row.milestones || '{}')); return parsed && typeof parsed === 'object' ? parsed : {}; } catch { return {}; } })();
@@ -378,13 +427,6 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const wantNeedsHuman = !!nhDef && needsHumanWhenStopped(task, now);
   const changeNeedsHuman = !supersededByNewer && !!nhDef && wantNeedsHuman !== !!row.needs_human_on;
   const markDeveloped = !!now.pr && (row.settled_status !== now.status || !!row.needs_human_on);
-  const update = async (fields: Record<string, unknown>) => {
-    await renew();
-    const patch = { ...fields, updated_at: new Date().toISOString() };
-    const rows = await sql`UPDATE issue_development_progress SET ${sql(patch as never)}
-      WHERE task_id=${taskId} AND ${holdsProgressClaim(sql, claim)} RETURNING task_id`;
-    if (!rows.length) throw new Error('issue_progress_claim_lost');
-  };
   const settled = async () => {
     await renew();
     // A milestone reported while this worker was writing still needs a later pass.
@@ -547,10 +589,59 @@ async function deferProgress(store: Store, taskId: string, code: string, claim: 
     WHERE task_id=${taskId} AND ${holdsProgressClaim(sql, claim)}`;
 }
 
+/**
+ * Idempotent startup cleanup for pre-existing stuck multi-round (`round > 1`) progress rows:
+ * - Rows already settled as `pr_opened` with `final = 0` are finalized (`final = 1, pending = 0, failures = 0,
+ *   next_at = 0, error = NULL`) while strictly preserving `settled_status = 'pr_opened'`.
+ * - Non-`pr_opened` rows with `final = 0` whose round > 1 task currently has no open PR have their pending/retry
+ *   fields cleared (`pending = 0, failures = 0, next_at = 0, error = NULL`) while keeping `settled_status` and
+ *   `final = 0` intact so a later PR opening still settles normally.
+ */
+export async function settleStuckMultiRoundProgress(store: Store): Promise<number> {
+  const sql = store.pg.sql;
+  const now = new Date().toISOString();
+  const finalized = await sql`UPDATE issue_development_progress p
+    SET pending=0,final=1,failures=0,next_at=0,error=NULL,updated_at=${now}
+    FROM tasks t
+    WHERE t.id=p.task_id
+      AND p.final=0
+      AND p.settled_status='pr_opened'
+      AND ${multiRoundTaskSql(sql)}
+    RETURNING p.task_id`;
+  const cleared = await sql`UPDATE issue_development_progress p
+    SET pending=0,failures=0,next_at=0,error=NULL,updated_at=${now}
+    FROM tasks t
+    WHERE t.id=p.task_id
+      AND p.final=0
+      AND coalesce(p.settled_status,'')<>'pr_opened'
+      AND (p.pending=1 OR p.failures>0 OR p.next_at>0 OR p.error IS NOT NULL)
+      AND ${multiRoundTaskSql(sql)}
+      AND NOT ${taskHasOpenPrSql(sql)}
+    RETURNING p.task_id`;
+  return finalized.length + cleared.length;
+}
+
 /** The developments whose Issue is behind their state: a write to retry, or a state the sweep has not settled yet. */
 export async function dueProgress(store: Store, now = Date.now()): Promise<{ task_id: string; repository_id: string }[]> {
   return store.pg.sql<{ task_id: string; repository_id: string }[]>`SELECT p.task_id,p.repository_id
     FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
-    WHERE p.final=0 AND p.next_at<=${now} AND (p.pending=1 OR p.settled_status IS NULL OR p.settled_status<>t.status)
+    WHERE p.final=0 AND p.next_at<=${now}
+      AND (
+        p.pending=1
+        OR (CASE WHEN coalesce(t.input->>'round','') ~ '^[0-9]+(\\.[0-9]+)?$' AND (t.input->>'round')::numeric > 1
+          THEN (p.settled_status='pr_opened' OR ((p.settled_status IS NULL OR p.settled_status<>t.status) AND (
+            (t.status IN ('pr_opened','completed') AND coalesce(t.result->>'pr_url','')<>'')
+            OR (t.status IN ('pr_opened','completed','succeeded')
+              AND NOT (t.status='completed' AND coalesce(t.result->>'status','')='no_changes')
+              AND EXISTS (SELECT 1 FROM bot_pull_requests b
+                LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+                WHERE b.repository_id=t.repository_id AND b.source_task_id=t.id
+                  AND coalesce(lower(s.state),'open')='open'
+                  AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id
+                    AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL)))
+          )))
+          ELSE (p.settled_status IS NULL OR p.settled_status<>t.status)
+        END)
+      )
     ORDER BY p.repository_id,p.updated_at LIMIT 50`;
 }

@@ -13,7 +13,7 @@ import { Database } from '../../../../dist/db/database.js';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { operationId, Redactor } from '../../../../dist/agent/common.js';
-import { runScope, Trajectories, TrajectoryError } from '../../../../dist/storage/trajectories.js';
+import { DEFAULT_TRAJECTORY_ORPHAN_SWEEP_MS, MIN_TRAJECTORY_ORPHAN_SWEEP_MS, resolveTrajectoryOrphanSweepMs, runScope, Trajectories, TrajectoryError } from '../../../../dist/storage/trajectories.js';
 import { blobValue, insertTaskLog, logContent, modelSnapshot, operationResult, storedInput } from '../../../../dist/storage/payloads.js';
 import { beginRun, endRun, taskTrace, traceSource, traceSnapshot } from '../../../../dist/tasks/trace.js';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
@@ -724,4 +724,22 @@ test('a usage batch retried after its answer was lost is added once', async t =>
   assert.equal(await addUsage(store.pg, 'batch-1', rows), true);
   assert.equal(await addUsage(store.pg, 'batch-1', rows), false, 'the same batch id is applied once');
   assert.deepEqual(await total(store, '101', 'files'), { count: 2, bytes: 50 });
+});
+
+test('resolveTrajectoryOrphanSweepMs defaults to 60 minutes and honors BOT_TRAJECTORY_ORPHAN_SWEEP_MS', () => {
+  assert.equal(DEFAULT_TRAJECTORY_ORPHAN_SWEEP_MS, 60 * 60_000);
+  assert.equal(MIN_TRAJECTORY_ORPHAN_SWEEP_MS, 60_000);
+  assert.equal(resolveTrajectoryOrphanSweepMs({}), 3_600_000);
+  assert.equal(resolveTrajectoryOrphanSweepMs({ BOT_TRAJECTORY_ORPHAN_SWEEP_MS: '' }), 3_600_000);
+  assert.equal(resolveTrajectoryOrphanSweepMs({ BOT_TRAJECTORY_ORPHAN_SWEEP_MS: '   ' }), 3_600_000);
+  assert.equal(resolveTrajectoryOrphanSweepMs({ BOT_TRAJECTORY_ORPHAN_SWEEP_MS: '0' }), 0);
+  assert.equal(resolveTrajectoryOrphanSweepMs({ BOT_TRAJECTORY_ORPHAN_SWEEP_MS: '60000' }), 60_000);
+  assert.equal(resolveTrajectoryOrphanSweepMs({ BOT_TRAJECTORY_ORPHAN_SWEEP_MS: ' 900000 ' }), 900_000);
+  for (const bad of ['-1', '1000', '59999', '1.5', 'abc', '99999999999999999999']) {
+    assert.throws(
+      () => resolveTrajectoryOrphanSweepMs({ BOT_TRAJECTORY_ORPHAN_SWEEP_MS: bad }),
+      /BOT_TRAJECTORY_ORPHAN_SWEEP_MS/,
+      `expected invalid value ${bad} to throw`,
+    );
+  }
 });
