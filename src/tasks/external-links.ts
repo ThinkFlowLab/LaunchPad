@@ -20,20 +20,35 @@ const liveSyncSeen = new Map<string, number>();
 // states from: a write upserts one check at a time, and the readers below batch what a page of tasks needs.
 
 /** Bounded retention cleanup for aged `commit_checks` rows so long-running deployments do not grow without bound. */
-export async function pruneCommitChecks(store: Store, maxAgeMs = checkRetentionMs, now = Date.now()): Promise<number> {
+export async function pruneCommitChecks(
+  store: Store,
+  maxAgeMs = checkRetentionMs,
+  now = Date.now(),
+  sql: Queryable = store.pg.sql,
+): Promise<number> {
   const cutoff = new Date(now - maxAgeMs);
-  const removed = await store.pg.sql`DELETE FROM commit_checks WHERE (repository_id,head_sha,check_key) IN
+  const removed = await sql`DELETE FROM commit_checks WHERE (repository_id,head_sha,check_key) IN
     (SELECT repository_id,head_sha,check_key FROM commit_checks WHERE updated_at < ${cutoff} LIMIT 500)`;
   return removed.count;
 }
 
-async function upsertCheck(store: Store, repositoryId: string, headSha: string, key: string, name: string, status: string, conclusion: string | null, detailsUrl: string | null, updatedAt = new Date().toISOString()): Promise<void> {
+async function upsertCheck(
+  sql: Queryable,
+  repositoryId: string,
+  headSha: string,
+  key: string,
+  name: string,
+  status: string,
+  conclusion: string | null,
+  detailsUrl: string | null,
+  updatedAt = new Date().toISOString(),
+): Promise<void> {
   if (!repositoryId || !hexSha.test(headSha) || !key || !name) return;
   const normalizedSha = headSha.toLowerCase();
   const normalizedStatus = status === 'completed' ? 'completed' : status === 'queued' ? 'queued' : 'in_progress';
   const safeUrl = detailsUrl && /^https?:\/\//i.test(detailsUrl) ? detailsUrl.slice(0, 500) : null;
   // A check of a repository that is no longer registered has nowhere to go (the foreign key): nothing is recorded.
-  await store.pg.sql`INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+  await sql`INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
     SELECT ${repositoryId},${normalizedSha},${key.slice(0, 200)},${name.slice(0, 160)},${normalizedStatus},
       ${normalizedStatus === 'completed' ? (conclusion ? String(conclusion).toLowerCase().slice(0, 64) : 'unknown') : null},${safeUrl},${updatedAt}
     WHERE EXISTS (SELECT 1 FROM repositories WHERE id=${repositoryId})
@@ -45,31 +60,38 @@ async function upsertCheck(store: Store, repositoryId: string, headSha: string, 
       updated_at=excluded.updated_at`;
 }
 
-export async function recordCheckWebhook(store: Store, repositoryId: string, event: string, payload: any): Promise<void> {
+export async function recordCheckWebhook(
+  store: Store,
+  repositoryId: string,
+  event: string,
+  payload: any,
+  options: { skipPrune?: boolean; nowMs?: number; sql?: Queryable } = {},
+): Promise<void> {
   if (!repositoryId || !payload || typeof payload !== 'object') return;
-  const nowMs = Date.now();
+  const db = options.sql ?? store.pg.sql;
+  const nowMs = options.nowMs ?? Date.now();
   const now = new Date(nowMs).toISOString();
-  if (nowMs - lastOpportunisticPruneAt >= opportunisticPruneIntervalMs) {
+  if (!options.skipPrune && nowMs - lastOpportunisticPruneAt >= opportunisticPruneIntervalMs) {
     lastOpportunisticPruneAt = nowMs;
-    await pruneCommitChecks(store, checkRetentionMs, nowMs);
+    await pruneCommitChecks(store, checkRetentionMs, nowMs, db);
   }
   if (event === 'check_run' && payload.check_run && typeof payload.check_run === 'object') {
     const run = payload.check_run;
     const sha = String(run.head_sha ?? '');
     const name = String(run.name ?? '').trim();
     const key = 'check:' + (name || String(run.id ?? ''));
-    await upsertCheck(store, repositoryId, sha, key, name || key, String(run.status ?? 'in_progress'),
+    await upsertCheck(db, repositoryId, sha, key, name || key, String(run.status ?? 'in_progress'),
       run.conclusion ? String(run.conclusion) : null, String(run.html_url || run.details_url || ''), now);
   } else if (event === 'workflow_run' && payload.workflow_run && typeof payload.workflow_run === 'object') {
     const wf = payload.workflow_run;
     const sha = String(wf.head_sha ?? '');
     const name = String(wf.name ?? '').trim();
     const key = 'workflow:' + String(wf.workflow_id || name || wf.id || '');
-    await upsertCheck(store, repositoryId, sha, key, name || 'Actions', String(wf.status ?? 'in_progress'),
+    await upsertCheck(db, repositoryId, sha, key, name || 'Actions', String(wf.status ?? 'in_progress'),
       wf.conclusion ? String(wf.conclusion) : null, String(wf.html_url || ''), now);
   } else if (event === 'status' && typeof payload.sha === 'string' && typeof payload.context === 'string') {
     const state = String(payload.state ?? 'pending').toLowerCase();
-    await upsertCheck(store, repositoryId, payload.sha, 'status:' + payload.context, payload.context.trim(),
+    await upsertCheck(db, repositoryId, payload.sha, 'status:' + payload.context, payload.context.trim(),
       state === 'pending' ? 'in_progress' : 'completed',
       state === 'pending' ? null : state === 'success' ? 'success' : 'failure',
       String(payload.target_url || ''), now);
@@ -83,13 +105,13 @@ export async function recordMergeChecks(store: Store, repositoryId: string, head
     if (!run || typeof run !== 'object') continue;
     const name = String(run.name ?? '').trim();
     if (!name) continue;
-    await upsertCheck(store, repositoryId, headSha, 'check:' + name, name, String(run.status ?? 'in_progress'),
+    await upsertCheck(store.pg.sql, repositoryId, headSha, 'check:' + name, name, String(run.status ?? 'in_progress'),
       run.conclusion ? String(run.conclusion) : null, typeof run.html_url === 'string' ? run.html_url : typeof run.details_url === 'string' ? run.details_url : null, now);
   }
   for (const ctx of statusContexts) {
     if (!ctx || typeof ctx !== 'object' || typeof ctx.context !== 'string') continue;
     const state = String(ctx.state ?? 'pending').toLowerCase();
-    await upsertCheck(store, repositoryId, headSha, 'status:' + ctx.context, ctx.context.trim(),
+    await upsertCheck(store.pg.sql, repositoryId, headSha, 'status:' + ctx.context, ctx.context.trim(),
       state === 'pending' ? 'in_progress' : 'completed',
       state === 'pending' ? null : state === 'success' ? 'success' : 'failure',
       typeof ctx.target_url === 'string' ? ctx.target_url : null, now);

@@ -10,6 +10,27 @@ import { sendWebhook } from './target.js';
 // Forwards of accepted deliveries to external subscribers, in PostgreSQL (design/postgresql W5). One delivery per
 // subscription is in flight at a time, oldest first; a row is claimed ('sending') before its request goes out.
 
+/** Pure filter predicate shared between Phase A webhook admission and Phase B external forwarding. */
+export function matchesExternalSubscriptionFilter(rawFilters: unknown, event: string, payload: Json): boolean {
+  let filter: { events?: unknown; actions?: unknown; exclude_drafts?: unknown } | null = null;
+  if (rawFilters && typeof rawFilters === 'object' && !Array.isArray(rawFilters)) {
+    filter = rawFilters as { events?: unknown; actions?: unknown; exclude_drafts?: unknown };
+  } else if (typeof rawFilters === 'string' && rawFilters.trim()) {
+    try {
+      const parsed = JSON.parse(rawFilters);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) filter = parsed;
+    } catch {
+      return false;
+    }
+  }
+  if (!filter || !Array.isArray(filter.events) || !filter.events.includes(event)) return false;
+  const actions = Array.isArray(filter.actions) ? filter.actions : [];
+  if (actions.length && !actions.includes(String(payload.action || ''))) return false;
+  const pull = payload.pull_request as Json | undefined;
+  if (filter.exclude_drafts && event === 'pull_request' && pull?.draft === true) return false;
+  return true;
+}
+
 /** Queues a delivery for every enabled subscription of the repository whose filters it passes, in the caller's transaction. */
 export async function enqueueForwards(store:Store,repositoryId:string,event:string,payload:Json,sourceId:string):Promise<number>{
   const sql=store.pg.sql;
@@ -17,8 +38,7 @@ export async function enqueueForwards(store:Store,repositoryId:string,event:stri
   let count=0;
   for(const sub of await sql`SELECT s.* FROM external_subscriptions s JOIN external_clients c ON c.id=s.client_id
     WHERE s.repository_id=${repositoryId} AND s.enabled=1 AND c.enabled=1 ORDER BY s.created_at,s.id`){
-    const filter=JSON.parse(String(sub.filters)),pull=payload.pull_request as Json|undefined;
-    if(!filter.events.includes(event)||filter.actions.length&&!filter.actions.includes(String(payload.action||''))||filter.exclude_drafts&&event==='pull_request'&&pull?.draft===true)continue;
+    if(!matchesExternalSubscriptionFilter(sub.filters,event,payload))continue;
     count+=(await sql`INSERT INTO external_deliveries (id,subscription_id,repository_id,source_id,version,created_at)
       VALUES (${randomId()},${sub.id},${repositoryId},${sourceId},${sub.version},now()) ON CONFLICT DO NOTHING`).count;
   }

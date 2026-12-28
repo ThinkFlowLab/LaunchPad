@@ -64,10 +64,10 @@ test('classifyRegisteredWebhookConsumption distinguishes always, when_enabled, a
     ['pull_request_review', 'submitted', {}],
     ['push', '', {}],
     ['release', 'published', {}],
-    ['workflow_run', 'requested', {}],
     ['workflow_run', 'completed', {}],
-    ['check_run', 'created', {}],
+    ['workflow_run', '', { workflow_run: { status: 'completed' } }],
     ['check_run', 'completed', {}],
+    ['check_run', '', { check_run: { status: 'completed' } }],
     ['status', '', {}],
     ['check_suite', 'completed', {}],
     ['check_suite', '', { check_suite: { status: 'completed' } }],
@@ -77,9 +77,24 @@ test('classifyRegisteredWebhookConsumption distinguishes always, when_enabled, a
     assert.equal(classifyRegisteredWebhookConsumption(event, action, payload), 'always', `${event}:${action}`);
   }
 
-  assert.equal(classifyRegisteredWebhookConsumption('workflow_job', 'completed', {}), 'when_enabled');
+  for (const [event, action, payload] of [
+    ['workflow_job', 'completed', {}],
+    ['workflow_run', 'requested', { workflow_run: { event: 'schedule' } }],
+    ['workflow_run', 'in_progress', { workflow_run: { event: 'schedule' } }],
+    ['workflow_run', 'requested', { workflow_run: { event: 'workflow_dispatch' } }],
+    ['workflow_run', 'in_progress', { workflow_run: { event: 'workflow_dispatch' } }],
+  ]) {
+    assert.equal(classifyRegisteredWebhookConsumption(event, action, payload), 'when_enabled', `${event}:${action}`);
+  }
 
   for (const [event, action, payload] of [
+    ['workflow_run', 'requested', { workflow_run: { event: 'push' } }],
+    ['workflow_run', 'in_progress', { workflow_run: { event: 'pull_request' } }],
+    ['workflow_run', 'requested', {}],
+    ['check_run', 'created', {}],
+    ['check_run', 'rerequested', {}],
+    ['check_run', 'requested_action', {}],
+    ['check_run', '', { check_run: { status: 'queued' } }],
     ['workflow_job', 'queued', {}],
     ['workflow_job', 'in_progress', {}],
     ['workflow_job', 'waiting', {}],

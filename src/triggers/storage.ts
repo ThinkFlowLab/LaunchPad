@@ -1,4 +1,5 @@
 import type { Store } from '../storage/database.js';
+import type { Queryable } from '../db/database.js';
 import type { Json } from '../core/security.js';
 import { oldSql } from '../db/old-sql.js';
 
@@ -52,6 +53,7 @@ export async function recordWorkflowRunMetadata(
   event: string,
   payload: Json,
   nowMs = Date.now(),
+  options: { skipPrune?: boolean; sql?: Queryable } = {},
 ): Promise<void> {
   if (event !== 'workflow_run') return;
   const p = payload as any;
@@ -69,51 +71,45 @@ export async function recordWorkflowRunMetadata(
   const prNumber = firstPullRequestNumber(run.pull_requests);
   if (!wfPath && !wfName && !displayTitle && !triggerEvent && prNumber === null) return;
 
-  // Each statement stands alone: a retried webhook upserts the same row again, and pruning is housekeeping.
-  const db = oldSql(store.pg);
-  await db.run(
-    `INSERT INTO workflow_run_metadata
+  // Run on the caller's transaction handle when supplied (e.g., Phase A fast-path inside `acceptWebhook`) so
+  // fast-path writes stay atomic and never check out a second pooled connection while an outer transaction is open.
+  const db = options.sql ?? store.pg.sql;
+  await db`
+    INSERT INTO workflow_run_metadata
       (repository_id, run_id, workflow_path, workflow_name, display_title, trigger_event, head_branch, pr_number, updated_at_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(repository_id, run_id) DO UPDATE SET
-       workflow_path = COALESCE(excluded.workflow_path, workflow_run_metadata.workflow_path),
-       workflow_name = COALESCE(excluded.workflow_name, workflow_run_metadata.workflow_name),
-       display_title = COALESCE(excluded.display_title, workflow_run_metadata.display_title),
-       trigger_event = COALESCE(excluded.trigger_event, workflow_run_metadata.trigger_event),
-       head_branch = COALESCE(excluded.head_branch, workflow_run_metadata.head_branch),
-       pr_number = COALESCE(excluded.pr_number, workflow_run_metadata.pr_number),
-       updated_at_ms = excluded.updated_at_ms`,
-    repositoryId,
-    runId,
-    wfPath,
-    wfName,
-    displayTitle,
-    triggerEvent,
-    headBranch,
-    prNumber,
-    nowMs,
-  );
+    VALUES (${repositoryId}, ${runId}, ${wfPath}, ${wfName}, ${displayTitle}, ${triggerEvent}, ${headBranch}, ${prNumber}, ${nowMs})
+    ON CONFLICT (repository_id, run_id) DO UPDATE SET
+      workflow_path = COALESCE(excluded.workflow_path, workflow_run_metadata.workflow_path),
+      workflow_name = COALESCE(excluded.workflow_name, workflow_run_metadata.workflow_name),
+      display_title = COALESCE(excluded.display_title, workflow_run_metadata.display_title),
+      trigger_event = COALESCE(excluded.trigger_event, workflow_run_metadata.trigger_event),
+      head_branch = COALESCE(excluded.head_branch, workflow_run_metadata.head_branch),
+      pr_number = COALESCE(excluded.pr_number, workflow_run_metadata.pr_number),
+      updated_at_ms = excluded.updated_at_ms
+    WHERE workflow_run_metadata.workflow_path IS DISTINCT FROM COALESCE(excluded.workflow_path, workflow_run_metadata.workflow_path)
+       OR workflow_run_metadata.workflow_name IS DISTINCT FROM COALESCE(excluded.workflow_name, workflow_run_metadata.workflow_name)
+       OR workflow_run_metadata.display_title IS DISTINCT FROM COALESCE(excluded.display_title, workflow_run_metadata.display_title)
+       OR workflow_run_metadata.trigger_event IS DISTINCT FROM COALESCE(excluded.trigger_event, workflow_run_metadata.trigger_event)
+       OR workflow_run_metadata.head_branch IS DISTINCT FROM COALESCE(excluded.head_branch, workflow_run_metadata.head_branch)
+       OR workflow_run_metadata.pr_number IS DISTINCT FROM COALESCE(excluded.pr_number, workflow_run_metadata.pr_number)
+       OR excluded.updated_at_ms - workflow_run_metadata.updated_at_ms > 3600000
+  `;
+
+  if (options.skipPrune) return;
 
   // Bounded retention: cheap indexed cutoff on expiry, plus periodic cap at 2,000 rows per repo.
-  await db.run(
-    'DELETE FROM workflow_run_metadata WHERE repository_id=? AND updated_at_ms<?',
-    repositoryId,
-    nowMs - WORKFLOW_RUN_METADATA_MAX_AGE_MS,
-  );
+  await db`DELETE FROM workflow_run_metadata WHERE repository_id = ${repositoryId} AND updated_at_ms < ${nowMs - WORKFLOW_RUN_METADATA_MAX_AGE_MS}`;
   if (runId % 50 === 0) {
-    await db.run(
-      `DELETE FROM workflow_run_metadata
-        WHERE repository_id=?
-          AND run_id NOT IN (
-            SELECT run_id FROM workflow_run_metadata
-             WHERE repository_id=?
-             ORDER BY updated_at_ms DESC, run_id DESC
-             LIMIT ?
-          )`,
-      repositoryId,
-      repositoryId,
-      WORKFLOW_RUN_METADATA_MAX_ROWS_PER_REPO,
-    );
+    await db`
+      DELETE FROM workflow_run_metadata
+       WHERE repository_id = ${repositoryId}
+         AND run_id NOT IN (
+           SELECT run_id FROM workflow_run_metadata
+            WHERE repository_id = ${repositoryId}
+            ORDER BY updated_at_ms DESC, run_id DESC
+            LIMIT ${WORKFLOW_RUN_METADATA_MAX_ROWS_PER_REPO}
+         )
+    `;
   }
 }
 

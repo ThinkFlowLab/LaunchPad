@@ -154,7 +154,12 @@ function inboxRow(row: Record<string, unknown>): WebhookInboxRow {
   };
 }
 
-/** Appends an accepted delivery to its queue, in the caller's transaction (acceptWebhook's), which holds the queue's lock until it commits. */
+/**
+ * Appends an accepted delivery to its queue in a single PostgreSQL statement (no nested savepoint when called inside
+ * `acceptWebhook`'s transaction, and zero extra client round-trips while holding the queue's transaction-level
+ * advisory lock). Acquiring `pg_advisory_xact_lock` in a `MATERIALIZED` CTE before `INSERT` guarantees `seq` order
+ * matches commit order so a claimer never overtakes an uncommitted delivery.
+ */
 export async function enqueueWebhookInbox(
   store: Store,
   entry: {
@@ -167,37 +172,65 @@ export async function enqueueWebhookInbox(
     action: string;
     now?: number;
   },
+  txSql?: Queryable,
 ): Promise<WebhookInboxRow> {
   const now = entry.now ?? Date.now();
   const queueKey = webhookQueueKey(entry.repositoryId, entry.accountId, entry.event);
-  return store.pg.transaction(async sql => {
-    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0))`;
-    const [row] = await sql`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id,
-        event, action, state, created_at, updated_at)
-      VALUES (${entry.deliveryRecordId}, ${queueKey}, ${entry.accountId}, ${entry.endpointId}, ${entry.repositoryId}, ${entry.deliveryId},
-        ${entry.event}, ${entry.action}, 'pending', ${now}, ${now})
-      RETURNING ${sql.unsafe(inboxColumns)}`;
-    await sql`SELECT pg_notify('webhook_inbox', ${queueKey})`;
-    return inboxRow(row!);
-  });
+  const sql = txSql ?? store.pg.sql;
+  const [row] = await sql`
+    WITH locked AS MATERIALIZED (
+      SELECT pg_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0))
+    ),
+    inserted AS (
+      INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id,
+          event, action, state, created_at, updated_at)
+      SELECT ${entry.deliveryRecordId}, ${queueKey}, ${entry.accountId}, ${entry.endpointId}, ${entry.repositoryId}, ${entry.deliveryId},
+             ${entry.event}, ${entry.action}, 'pending', ${now}, ${now}
+      FROM locked
+      RETURNING ${sql.unsafe(inboxColumns)}
+    ),
+    notified AS (
+      SELECT pg_notify('webhook_inbox', ${queueKey})
+      FROM inserted
+    )
+    SELECT inserted.*
+    FROM inserted
+    CROSS JOIN notified`;
+  return inboxRow(row!);
 }
 
 /**
  * Claims the head of one queue when it is due: a pending head whose retry time came, or a processing head whose lease
- * expired. null when the head is not due, or another claimer or acceptance holds the queue right now (it is looked at
- * again on the next pump).
+ * expired. Runs as a single PostgreSQL statement so `pg_try_advisory_xact_lock` is acquired, checked, updated and
+ * released inside the server with zero client round-trips while locked. Returns null when the head is not due or
+ * another claimer/acceptance holds the queue right now (looked at again on the next pump).
  */
 export async function claimWebhookHead(store: Store, queueKey: string, now: number, leaseMs = defaultLeaseMs): Promise<WebhookInboxRow | null> {
-  return store.pg.transaction(async sql => {
-    const [lock] = await sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0)) AS locked`;
-    if (!lock?.locked) return null;
-    const [head] = await sql`SELECT seq, state, next_attempt_at, lease_until FROM webhook_inbox
-      WHERE queue_key = ${queueKey} AND state IN ('pending', 'processing') ORDER BY seq LIMIT 1`;
-    if (!head || (head.state === 'pending' ? Number(head.next_attempt_at) : Number(head.lease_until)) > now) return null;
-    const [claimed] = await sql`UPDATE webhook_inbox SET state = 'processing', lease = ${randomId()}, lease_until = ${now + leaseMs}, updated_at = ${now}
-      WHERE seq = ${head.seq} RETURNING ${sql.unsafe(inboxColumns)}`;
-    return inboxRow(claimed!);
-  });
+  const sql = store.pg.sql;
+  const lease = randomId();
+  const [claimed] = await sql`
+    WITH lock AS MATERIALIZED (
+      SELECT pg_try_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0)) AS locked
+    ),
+    head AS MATERIALIZED (
+      SELECT seq, state, next_attempt_at, lease_until
+      FROM webhook_inbox
+      WHERE (SELECT locked FROM lock)
+        AND queue_key = ${queueKey}
+        AND state IN ('pending', 'processing')
+      ORDER BY seq
+      LIMIT 1
+    )
+    UPDATE webhook_inbox AS w
+       SET state = 'processing',
+           lease = ${lease},
+           lease_until = ${now + leaseMs},
+           updated_at = ${now}
+      FROM head
+     WHERE w.seq = head.seq
+       AND (CASE WHEN head.state = 'pending' THEN head.next_attempt_at ELSE head.lease_until END) <= ${now}
+    RETURNING ${sql.unsafe(prefixedInboxColumns)}`;
+  return claimed ? inboxRow(claimed) : null;
 }
 
 /** The inbox row of a delivery, or undefined. */

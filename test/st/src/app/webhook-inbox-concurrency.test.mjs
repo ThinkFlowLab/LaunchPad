@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { storeDatabaseUrl } from '../../../fixtures/store.mjs';
 import { Database } from '../../../../dist/db/database.js';
+import { acceptWebhook } from '../../../../dist/app/webhook.js';
 import { WebhookProcessor, claimWebhookHead, enqueueWebhookInbox, processWebhookDelivery, readWebhookInbox, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
 import { terminalStatuses } from '../../../../dist/tasks/event-subscriptions.js';
 
@@ -115,4 +117,210 @@ test('a restarting consumer cannot reset another live webhook lease', async t =>
   at += 1_001;
   assert.equal(await restarting.recoverInterrupted(), 1);
   assert.equal((await readWebhookInbox(h.store.pg.sql, 'held')).state, 'pending');
+});
+
+test('#479 single-statement enqueueWebhookInbox and claimWebhookHead preserve commit-order seq and progress cleanly under high concurrency', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const other = await secondConnection(t, h);
+  const queue = webhookQueueKey(null, 'acc-burst', 'check_run');
+
+  // 1. Verify MATERIALIZED advisory lock runs BEFORE seq nextval:
+  //    tx1 acquires the queue lock, tx2 starts enqueueWebhookInbox (must block before assigning seq),
+  //    tx1 then enqueues row-first and commits -> row-first.seq MUST be < row-second.seq!
+  for (const id of ['order-first', 'order-second']) {
+    await h.store.pg.sql`INSERT INTO deliveries (id, account_id, endpoint_id, delivery_id, event, route, status, duplicate, received_at, http_status,
+      request_headers, payload, body_complete, response) VALUES (${id}, 'acc-burst', 'ep', ${id}, 'check_run', 'check_run.completed', 'accepted', 0, now(), 200, '{}',
+      ${Buffer.from('{}')}, 1, '{}')`;
+  }
+  const lockAcquired = Promise.withResolvers();
+  const tx2Started = Promise.withResolvers();
+  const tx1 = h.store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'webhook_inbox:' + queue}, 0))`;
+    lockAcquired.resolve();
+    await tx2Started.promise;
+    // Brief pause so tx2 is waiting on pg_advisory_xact_lock in PostgreSQL before tx1 inserts.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    return enqueueWebhookInbox(h.store, {
+      deliveryRecordId: 'order-first',
+      accountId: 'acc-burst',
+      endpointId: 'ep',
+      repositoryId: null,
+      deliveryId: 'order-first',
+      event: 'check_run',
+      action: 'completed',
+    }, sql);
+  });
+  await lockAcquired.promise;
+  const tx2 = (async () => {
+    tx2Started.resolve();
+    return enqueueWebhookInbox(other, {
+      deliveryRecordId: 'order-second',
+      accountId: 'acc-burst',
+      endpointId: 'ep',
+      repositoryId: null,
+      deliveryId: 'order-second',
+      event: 'check_run',
+      action: 'completed',
+    });
+  })();
+  const [firstRow, secondRow] = await Promise.all([tx1, tx2]);
+  assert.ok(firstRow.seq < secondRow.seq, `commit-order seq invariant violated: first=${firstRow.seq}, second=${secondRow.seq}`);
+
+  // Clear the two rows before the high-concurrency enqueue + claim stress check.
+  await h.store.pg.sql`UPDATE webhook_inbox SET state='completed', lease=NULL, lease_until=0 WHERE queue_key=${queue}`;
+
+  // 2. High-concurrency burst: 20 concurrent enqueues on the same queue while a consumer continuously claims and completes heads.
+  const burstIds = Array.from({ length: 20 }, (_, i) => `burst-${i + 1}`);
+  for (const id of burstIds) {
+    await h.store.pg.sql`INSERT INTO deliveries (id, account_id, endpoint_id, delivery_id, event, route, status, duplicate, received_at, http_status,
+      request_headers, payload, body_complete, response) VALUES (${id}, 'acc-burst', 'ep', ${id}, 'check_run', 'check_run.completed', 'accepted', 0, now(), 200, '{}',
+      ${Buffer.from('{}')}, 1, '{}')`;
+  }
+  const claimedSeqs = [];
+  const claimedIds = [];
+  let enqueuesDone = false;
+  const consumer = (async () => {
+    while (!enqueuesDone || claimedIds.length < burstIds.length) {
+      const head = await claimWebhookHead(other, queue, Date.now());
+      if (head) {
+        claimedSeqs.push(head.seq);
+        claimedIds.push(head.delivery_id);
+        await other.pg.sql`UPDATE webhook_inbox SET state='completed', lease=NULL, lease_until=0 WHERE seq=${head.seq}`;
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    }
+  })();
+
+  await Promise.all(burstIds.map(id =>
+    enqueueWebhookInbox(h.store, {
+      deliveryRecordId: id,
+      accountId: 'acc-burst',
+      endpointId: 'ep',
+      repositoryId: null,
+      deliveryId: id,
+      event: 'check_run',
+      action: 'completed',
+    }),
+  ));
+  enqueuesDone = true;
+  await consumer;
+
+  assert.equal(claimedIds.length, burstIds.length);
+  assert.equal(new Set(claimedIds).size, burstIds.length, 'every delivery claimed exactly once');
+  for (let i = 1; i < claimedSeqs.length; i++) {
+    assert.ok(claimedSeqs[i] > claimedSeqs[i - 1], `strict FIFO seq order violated at index ${i}: ${claimedSeqs.join(',')}`);
+  }
+});
+
+test('#479 Phase A CI fast-path executes on acceptWebhook transaction handle without pool deadlock under tight max=1 / max=2 pools', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  const endpointId = a.endpoints[0].id;
+
+  const signHeaders = (event, delivery, raw) => ({
+    'x-github-delivery': delivery,
+    'x-github-event': event,
+    'x-hub-signature-256': 'sha256=' + createHmac('sha256', a.secret).update(raw).digest('hex'),
+  });
+  const withTimeout = (promise, ms, label) => Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms (${label}) — possible pool self-deadlock`)), ms);
+      timer.unref?.();
+    }),
+  ]);
+  const cloneStoreWithPool = pg => Object.assign(Object.create(Object.getPrototypeOf(h.store)), h.store, { pg });
+
+  // 1. Single-connection pool (`max: 1`): any nested pool checkout inside `acceptWebhook`'s transaction deadlocks 100% deterministically.
+  const poolOne = new Database({ url: storeDatabaseUrl(h.database), applicationName: 'phase-a-pool-1', max: 1, log: () => {} });
+  t.after(() => poolOne.close());
+  const storeOne = cloneStoreWithPool(poolOne);
+  const shaOne = '1'.repeat(40);
+  const wfOneRaw = JSON.stringify({
+    action: 'in_progress',
+    repository: { id: 101, full_name: 'octo/hello', private: false },
+    workflow: { id: 7001, name: 'CI', path: '.github/workflows/ci.yml' },
+    workflow_run: {
+      id: 71001,
+      workflow_id: 7001,
+      name: 'CI',
+      path: '.github/workflows/ci.yml',
+      event: 'pull_request',
+      status: 'in_progress',
+      conclusion: null,
+      head_branch: 'feat/pool-1',
+      head_sha: shaOne,
+      html_url: 'https://github.com/octo/hello/actions/runs/71001',
+    },
+  });
+  const singleRes = await withTimeout(
+    acceptWebhook(storeOne, a.id, endpointId, signHeaders('workflow_run', 'fast-pool-1-wf', wfOneRaw), Buffer.from(wfOneRaw), true),
+    5_000,
+    'max=1 workflow_run.in_progress',
+  );
+  assert.equal(singleRes.status, 200);
+  assert.equal(singleRes.queued, false);
+
+  // 2. Concurrent burst of 8 intermediate CI deliveries (4 workflow_run.in_progress + 4 check_run.created) on a `max: 2` pool.
+  const poolTwo = new Database({ url: storeDatabaseUrl(h.database), applicationName: 'phase-a-pool-2', max: 2, log: () => {} });
+  t.after(() => poolTwo.close());
+  const storeTwo = cloneStoreWithPool(poolTwo);
+
+  const requests = [];
+  for (let i = 1; i <= 4; i++) {
+    const sha = String(i + 1).repeat(40);
+    const wfRaw = JSON.stringify({
+      action: 'in_progress',
+      repository: { id: 101, full_name: 'octo/hello', private: false },
+      workflow: { id: 8000 + i, name: `CI-${i}`, path: `.github/workflows/ci-${i}.yml` },
+      workflow_run: {
+        id: 81000 + i,
+        workflow_id: 8000 + i,
+        name: `CI-${i}`,
+        path: `.github/workflows/ci-${i}.yml`,
+        event: 'push',
+        status: 'in_progress',
+        conclusion: null,
+        head_branch: 'main',
+        head_sha: sha,
+        html_url: `https://github.com/octo/hello/actions/runs/${81000 + i}`,
+      },
+    });
+    const crRaw = JSON.stringify({
+      action: 'created',
+      repository: { id: 101, full_name: 'octo/hello', private: false },
+      check_run: {
+        id: 91000 + i,
+        name: `unit-${i}`,
+        status: 'queued',
+        conclusion: null,
+        head_sha: sha,
+        html_url: `https://github.com/octo/hello/runs/${91000 + i}`,
+      },
+    });
+    requests.push(
+      acceptWebhook(storeTwo, a.id, endpointId, signHeaders('workflow_run', `fast-pool-2-wf-${i}`, wfRaw), Buffer.from(wfRaw), true),
+      acceptWebhook(storeTwo, a.id, endpointId, signHeaders('check_run', `fast-pool-2-cr-${i}`, crRaw), Buffer.from(crRaw), true),
+    );
+  }
+
+  const results = await withTimeout(Promise.all(requests), 10_000, 'max=2 burst of 8 intermediate CI deliveries');
+  assert.equal(results.length, 8);
+  for (const r of results) {
+    assert.equal(r.status, 200);
+    assert.equal(r.queued, false);
+    assert.equal(r.inboxRow, null);
+  }
+
+  // Verify all metadata and commit_checks projections committed atomically while webhook_inbox stayed empty.
+  const [counts] = await h.store.pg.sql`
+    SELECT (SELECT count(*)::int FROM workflow_run_metadata WHERE repository_id = '101' AND run_id IN (71001, 81001, 81002, 81003, 81004)) AS wf_meta,
+           (SELECT count(*)::int FROM commit_checks WHERE repository_id = '101' AND check_key LIKE 'workflow:%') AS wf_checks,
+           (SELECT count(*)::int FROM commit_checks WHERE repository_id = '101' AND check_key LIKE 'check:unit-%') AS cr_checks,
+           (SELECT count(*)::int FROM webhook_inbox WHERE repository_id = '101') AS inbox_rows
+  `;
+  assert.deepEqual({ ...counts }, { wf_meta: 5, wf_checks: 5, cr_checks: 4, inbox_rows: 0 });
 });

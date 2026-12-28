@@ -172,6 +172,36 @@ export function matchExtensionWebhookRule(
 }
 
 /**
+ * Pure check of whether an extension's `triggers_json` contains at least one webhook rule matching `(event, payload)`.
+ * Shared with Phase A webhook admission (`shouldEnqueueWebhook`) so unregistered/registered repositories do not
+ * enqueue intermediate `workflow_run` deliveries (e.g. `requested`/`in_progress`) unless an enabled extension
+ * actually subscribes to that action and filter.
+ */
+export function extensionTriggersMatchWebhook(
+  rawTriggers: unknown,
+  event: string,
+  payload: Record<string, any>,
+): boolean {
+  let parsed: { webhooks?: unknown } | null = null;
+  if (rawTriggers && typeof rawTriggers === 'object' && !Array.isArray(rawTriggers)) {
+    parsed = rawTriggers as { webhooks?: unknown };
+  } else if (typeof rawTriggers === 'string' && rawTriggers.trim()) {
+    try {
+      const value = JSON.parse(rawTriggers);
+      if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value;
+    } catch {
+      return false;
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.webhooks) || !parsed.webhooks.length) return false;
+  for (const rule of parsed.webhooks) {
+    if (!rule || typeof rule !== 'object') continue;
+    if (matchExtensionWebhookRule(rule as BoardExtensionWebhookRule, event, payload) !== null) return true;
+  }
+  return false;
+}
+
+/**
  * Matches a verified GitHub webhook delivery against enabled public-board extensions of the repository,
  * queuing coalesced pending triggers while respecting each extension's cooldown window. A retried delivery
  * coalesces into the same pending trigger.

@@ -833,17 +833,29 @@ test('#364 zero-consumer webhooks skip webhook_inbox while preserving deliveries
   assert.equal(redelivered.value.duplicate, true);
   assert.equal(redelivered.value.queued, false);
 
-  // Completed workflow_job & check_suite and check_run on enabled repo 101 MUST still enqueue into repo:101:ci.
+  // Completed workflow_job, check_suite, check_run, and workflow_run on enabled repo 101 MUST still enqueue into repo:101:ci.
   for (const [deliveryId, event, body] of [
     ['wf-job-done', 'workflow_job', { action: 'completed', repository: { id: 101 }, workflow_job: { id: 1, run_id: 10, status: 'completed', conclusion: 'success' } }],
     ['cs-done', 'check_suite', { action: 'completed', repository: { id: 101 }, check_suite: { id: 2, status: 'completed', conclusion: 'success' } }],
-    ['cr-created', 'check_run', { action: 'created', repository: { id: 101 }, check_run: { id: 3, name: 'unit', head_sha: 'b'.repeat(40), status: 'queued' } }],
+    ['cr-done', 'check_run', { action: 'completed', repository: { id: 101 }, check_run: { id: 3, name: 'unit', head_sha: 'b'.repeat(40), status: 'completed', conclusion: 'success' } }],
   ]) {
     const res = await h.hookAsync(a.path, a.secret, deliveryId, body, { 'X-GitHub-Event': event });
     assert.equal(res.status, 200, deliveryId);
     assert.equal(res.value.queued, true, `${deliveryId} must enqueue`);
     assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_id=?', deliveryId).queue_key, 'repo:101:ci');
   }
+
+  // Intermediate check_run.created without dynamic subscribers skips webhook_inbox via Phase A fast-path while still updating commit_checks.
+  const crCreated = await h.hookAsync(a.path, a.secret, 'cr-created', {
+    action: 'created',
+    repository: { id: 101 },
+    check_run: { id: 4, name: 'lint', head_sha: 'd'.repeat(40), status: 'queued', html_url: 'https://github.com/fixture/project-101/runs/4' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  assert.equal(crCreated.status, 200);
+  assert.equal(crCreated.value.queued, false, 'check_run.created without matching subscriber should take Phase A fast-path');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox WHERE delivery_id=?', 'cr-created').n, 0);
+  const [fastCheck] = await h.store.pg.sql`SELECT name, status FROM commit_checks WHERE repository_id='101' AND head_sha=${'d'.repeat(40)} AND check_key='check:lint'`;
+  assert.deepEqual({ ...fastCheck }, { name: 'lint', status: 'queued' });
 
   // Disabled registered repo (202): workflow_job.completed skips inbox with project_disabled outcome.
   const disabledWfJob = await h.hookAsync(a.path, a.secret, 'wf-job-disabled-202', {
@@ -1126,4 +1138,227 @@ test('#454 private repo webhooks skip installed_repositories FOR UPDATE / UPDATE
   assert.equal(outerTxSql.some(s => /UPDATE\s+installed_repositories\s+SET\s+private\s*=/i.test(s)), true, outerTxSql.join('\n'));
   assert.equal(changedEvents.length, 1);
   assert.equal(h.store.directory.project('101')?.private, true);
+});
+
+test('#479 CI intermediate filtering, Phase A fast-path, unregistered extension action matching, dynamic subscription precision, and zero-savepoint enqueue', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  await admin('/api/repositories/101/policy', 'PATCH', { enabled: true });
+
+  const sha = 'e'.repeat(40);
+  const nowIso = new Date().toISOString();
+
+  // 1. Registered enabled repo: intermediate workflow_run (push) & check_run.created skip webhook_inbox,
+  //    keep workflow_run_metadata + commit_checks up to date, and produce zero channel_event_feed noise.
+  const wfReq = await h.hookAsync(a.path, a.secret, '479-wf-req-push', {
+    action: 'requested',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow: { id: 90, name: 'CI', path: '.github/workflows/ci.yml' },
+    workflow_run: {
+      id: 9001,
+      workflow_id: 90,
+      name: 'CI',
+      path: '.github/workflows/ci.yml',
+      display_title: 'Run CI',
+      event: 'push',
+      head_branch: 'main',
+      head_sha: sha,
+      status: 'queued',
+      html_url: 'https://github.com/fixture/project-101/actions/runs/9001',
+    },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(wfReq.status, 200);
+  assert.equal(wfReq.value.queued, false);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox WHERE delivery_id=?', '479-wf-req-push').n, 0);
+  const [wfMeta] = await h.store.pg.sql`SELECT workflow_path, workflow_name, trigger_event, head_branch FROM workflow_run_metadata WHERE repository_id='101' AND run_id=9001`;
+  assert.deepEqual({ ...wfMeta }, { workflow_path: '.github/workflows/ci.yml', workflow_name: 'CI', trigger_event: 'push', head_branch: 'main' });
+  const [wfCheckQueued] = await h.store.pg.sql`SELECT name, status FROM commit_checks WHERE repository_id='101' AND head_sha=${sha} AND check_key='workflow:90'`;
+  assert.deepEqual({ ...wfCheckQueued }, { name: 'CI', status: 'queued' });
+
+  const wfProg = await h.hookAsync(a.path, a.secret, '479-wf-prog-push', {
+    action: 'in_progress',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow: { id: 90, name: 'CI', path: '.github/workflows/ci.yml' },
+    workflow_run: {
+      id: 9001,
+      workflow_id: 90,
+      name: 'CI',
+      path: '.github/workflows/ci.yml',
+      display_title: 'Run CI',
+      event: 'push',
+      head_branch: 'main',
+      head_sha: sha,
+      status: 'in_progress',
+      html_url: 'https://github.com/fixture/project-101/actions/runs/9001',
+    },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(wfProg.status, 200);
+  assert.equal(wfProg.value.queued, false);
+  const [wfCheckProg] = await h.store.pg.sql`SELECT name, status FROM commit_checks WHERE repository_id='101' AND head_sha=${sha} AND check_key='workflow:90'`;
+  assert.deepEqual({ ...wfCheckProg }, { name: 'CI', status: 'in_progress' });
+  const [feedCount] = await h.store.pg.sql`SELECT count(*)::int AS n FROM channel_event_feed WHERE project_id='101'`;
+  assert.equal(feedCount.n, 0);
+
+  // 2. Schedule / workflow_dispatch intermediate workflow_run MUST still enqueue so actionsScheduleGuard runs,
+  //    and acceptWebhook must enqueue with ZERO nested SAVEPOINT.
+  const { result: wfSched, seen: schedSql } = await pgStatements(h.store, () => h.hookAsync(a.path, a.secret, '479-wf-req-sched', {
+    action: 'requested',
+    repository: { id: 101, full_name: 'fixture/project-101', default_branch: 'main' },
+    workflow: { id: 91, name: 'Nightly', path: '.github/workflows/nightly.yml' },
+    workflow_run: {
+      id: 9002,
+      workflow_id: 91,
+      name: 'Nightly',
+      path: '.github/workflows/nightly.yml',
+      event: 'schedule',
+      head_branch: 'main',
+      head_sha: sha,
+      status: 'queued',
+    },
+  }, { 'X-GitHub-Event': 'workflow_run' }));
+  assert.equal(wfSched.status, 200);
+  assert.equal(wfSched.value.queued, true, 'schedule workflow_run.requested must enqueue for actionsScheduleGuard');
+  assert.equal(schedSql.some(s => /\bSAVEPOINT\b/i.test(s)), false, `acceptWebhook enqueue must not open nested savepoints: ${schedSql.join('\n')}`);
+
+  const wfDispatch = await h.hookAsync(a.path, a.secret, '479-wf-prog-dispatch', {
+    action: 'in_progress',
+    repository: { id: 101, full_name: 'fixture/project-101', default_branch: 'main' },
+    workflow: { id: 91, name: 'Nightly', path: '.github/workflows/nightly.yml' },
+    workflow_run: {
+      id: 9003,
+      workflow_id: 91,
+      name: 'Nightly',
+      path: '.github/workflows/nightly.yml',
+      event: 'workflow_dispatch',
+      head_branch: 'main',
+      head_sha: sha,
+      status: 'in_progress',
+    },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(wfDispatch.value.queued, true, 'workflow_dispatch workflow_run.in_progress must enqueue for actionsScheduleGuard');
+
+  // 3. Dynamic subscription precision: unrelated active event_subscriptions & external_subscriptions MUST NOT pull
+  //    intermediate CI webhooks into webhook_inbox; only matching event+action subscriptions may enqueue them.
+  await seed(
+    h.store,
+    `INSERT INTO tasks(id, repository_id, kind, status, summary, input, created_at, updated_at)
+     VALUES('t-479-pr-wait', '101', 'task.request', 'waiting_event', 'Wait for PR', '{}', ?, ?),
+           ('t-479-wj-done', '101', 'task.request', 'waiting_event', 'Wait for job completion', '{}', ?, ?)`,
+    nowIso, nowIso, nowIso, nowIso,
+  );
+  await executeTaskSubscriptionTool(
+    h.store,
+    { id: 't-479-pr-wait', repository_id: '101', status: 'waiting_event', kind: 'task.request' },
+    'subscribe_event',
+    { events: ['pull_request'], timeout_seconds: 3600, release_slot: false, note: 'PR only' },
+  );
+  await executeTaskSubscriptionTool(
+    h.store,
+    { id: 't-479-wj-done', repository_id: '101', status: 'waiting_event', kind: 'task.request' },
+    'subscribe_event',
+    { events: ['workflow_job'], timeout_seconds: 3600, release_slot: false, note: 'Default completed only' },
+  );
+  // Also add an enabled external subscription watching ONLY `issues`.
+  await h.store.pg.sql`INSERT INTO external_clients(id, repository_id, name, auth_type, trust, enabled, version, created_at, permissions)
+    VALUES ('ec-479', '101', 'ext-479', 'secret', 'read', 1, 1, now(), '{}')`;
+  await h.store.pg.sql`INSERT INTO external_subscriptions(id, client_id, repository_id, name, url, secret, filters, enabled, version, created_at)
+    VALUES ('es-479', 'ec-479', '101', 'issues-only', 'https://example.invalid/hook', 'sealed', ${JSON.stringify({ events: ['issues'], actions: [] })}, 1, 1, now())`;
+
+  for (const [deliveryId, event, body] of [
+    ['479-wj-queued-ignored', 'workflow_job', { action: 'queued', repository: { id: 101 }, workflow_job: { id: 501, run_id: 9001, status: 'queued' } }],
+    ['479-wj-prog-ignored', 'workflow_job', { action: 'in_progress', repository: { id: 101 }, workflow_job: { id: 501, run_id: 9001, status: 'in_progress' } }],
+    ['479-cr-created-ignored', 'check_run', { action: 'created', repository: { id: 101 }, check_run: { id: 601, name: 'build', head_sha: sha, status: 'queued' } }],
+    ['479-wr-prog-ignored', 'workflow_run', { action: 'in_progress', repository: { id: 101 }, workflow_run: { id: 9004, event: 'pull_request', head_sha: sha, status: 'in_progress' } }],
+  ]) {
+    const res = await h.hookAsync(a.path, a.secret, deliveryId, body, { 'X-GitHub-Event': event });
+    assert.equal(res.status, 200, deliveryId);
+    assert.equal(res.value.queued, false, `${deliveryId} must NOT enqueue for unrelated pull_request / default-completed subscriptions`);
+  }
+
+  // Now register an explicit check_run.created wait subscription -> check_run.created MUST enqueue, while workflow_job.in_progress STILL skips!
+  await seed(
+    h.store,
+    `INSERT INTO tasks(id, repository_id, kind, status, summary, input, created_at, updated_at)
+     VALUES('t-479-cr-created', '101', 'task.request', 'waiting_event', 'Wait for check_run.created', '{}', ?, ?)`,
+    nowIso, nowIso,
+  );
+  await executeTaskSubscriptionTool(
+    h.store,
+    { id: 't-479-cr-created', repository_id: '101', status: 'waiting_event', kind: 'task.request' },
+    'subscribe_event',
+    { events: ['check_run'], hints: { action: 'created' }, timeout_seconds: 3600, release_slot: false, note: 'Watch check_run created' },
+  );
+  const crCreatedMatched = await h.hookAsync(a.path, a.secret, '479-cr-created-matched', {
+    action: 'created',
+    repository: { id: 101 },
+    check_run: { id: 602, name: 'build', head_sha: sha, status: 'queued' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  assert.equal(crCreatedMatched.value.queued, true, 'explicit check_run.created subscription must enqueue');
+
+  const wjStillIgnored = await h.hookAsync(a.path, a.secret, '479-wj-still-ignored', {
+    action: 'in_progress',
+    repository: { id: 101 },
+    workflow_job: { id: 502, run_id: 9001, status: 'in_progress' },
+  }, { 'X-GitHub-Event': 'workflow_job' });
+  assert.equal(wjStillIgnored.value.queued, false, 'check_run.created subscription must not pull workflow_job.in_progress into inbox');
+
+  // 4. Unregistered public repo with enabled public-board extension: only matching workflow_run action enqueues.
+  await h.store.settings.set('onboarding.public', { origin: 'https://console.example.test' });
+  await h.store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: nowIso });
+  await seed(
+    h.store,
+    `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+     VALUES(?,?,?,?,?,0,1,?)`,
+    a.id, '888', 'fixture/unreg-ext-888', '10', 'fixture', nowIso,
+  );
+  // Extension #1 watches workflow_run with default action (completed only).
+  await h.store.pg.sql`INSERT INTO public_board_extensions(id, repository_id, slug, title, enabled, triggers_json, created_by, updated_by, created_at, updated_at)
+    VALUES ('ext-888-default', '888', 'bench', 'Bench', 1, ${JSON.stringify({ webhooks: [{ event: 'workflow_run', workflow: 'bench.yml' }], schedule: null, cooldown_ms: 0 })}, 'admin', 'admin', now(), now())`;
+
+  const unregReq = await h.hookAsync(a.path, a.secret, '479-unreg-wf-req', {
+    action: 'requested',
+    repository: { id: 888, full_name: 'fixture/unreg-ext-888', private: false },
+    workflow: { name: 'Bench', path: '.github/workflows/bench.yml' },
+    workflow_run: { id: 8801, name: 'Bench', path: '.github/workflows/bench.yml', head_branch: 'main', status: 'queued' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(unregReq.status, 200);
+  assert.equal(unregReq.value.queued, false, 'unregistered repo with completed-only extension must not enqueue workflow_run.requested');
+
+  const unregProg = await h.hookAsync(a.path, a.secret, '479-unreg-wf-prog', {
+    action: 'in_progress',
+    repository: { id: 888, full_name: 'fixture/unreg-ext-888', private: false },
+    workflow: { name: 'Bench', path: '.github/workflows/bench.yml' },
+    workflow_run: { id: 8801, name: 'Bench', path: '.github/workflows/bench.yml', head_branch: 'main', status: 'in_progress' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(unregProg.value.queued, false, 'unregistered repo with completed-only extension must not enqueue workflow_run.in_progress');
+
+  const unregDone = await h.hookAsync(a.path, a.secret, '479-unreg-wf-done', {
+    action: 'completed',
+    repository: { id: 888, full_name: 'fixture/unreg-ext-888', private: false },
+    workflow: { name: 'Bench', path: '.github/workflows/bench.yml' },
+    workflow_run: { id: 8801, name: 'Bench', path: '.github/workflows/bench.yml', head_branch: 'main', status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(unregDone.value.queued, true, 'unregistered repo workflow_run.completed must still enqueue');
+
+  // Extension #2 explicitly subscribes to workflow_run.in_progress for live-ci.yml -> ONLY matching action+workflow enqueues!
+  await h.store.pg.sql`INSERT INTO public_board_extensions(id, repository_id, slug, title, enabled, triggers_json, created_by, updated_by, created_at, updated_at)
+    VALUES ('ext-888-prog', '888', 'live', 'Live', 1, ${JSON.stringify({ webhooks: [{ event: 'workflow_run', action: 'in_progress', workflow: 'live-ci.yml' }], schedule: null, cooldown_ms: 0 })}, 'admin', 'admin', now(), now())`;
+
+  const unregProgOther = await h.hookAsync(a.path, a.secret, '479-unreg-wf-prog-other', {
+    action: 'in_progress',
+    repository: { id: 888, full_name: 'fixture/unreg-ext-888', private: false },
+    workflow: { name: 'Bench', path: '.github/workflows/bench.yml' },
+    workflow_run: { id: 8802, name: 'Bench', path: '.github/workflows/bench.yml', head_branch: 'main', status: 'in_progress' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(unregProgOther.value.queued, false, 'non-matching workflow must still skip inbox');
+
+  const unregProgMatch = await h.hookAsync(a.path, a.secret, '479-unreg-wf-prog-match', {
+    action: 'in_progress',
+    repository: { id: 888, full_name: 'fixture/unreg-ext-888', private: false },
+    workflow: { name: 'Live CI', path: '.github/workflows/live-ci.yml' },
+    workflow_run: { id: 8803, name: 'Live CI', path: '.github/workflows/live-ci.yml', head_branch: 'main', status: 'in_progress' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(unregProgMatch.value.queued, true, 'explicitly subscribed workflow_run.in_progress extension must enqueue');
 });

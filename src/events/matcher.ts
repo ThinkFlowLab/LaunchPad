@@ -22,6 +22,47 @@ export const TASK_WAIT_SCRIPT_LIMITS = {
 
 const COMPLETION_DEFAULT_EVENTS = new Set(['workflow_run', 'workflow_job', 'check_suite', 'check_run']);
 
+/** Normalizes a raw GitHub webhook event name to the canonical family stored in `event_subscriptions.events`. */
+export function normalizeTaskWaitEventName(raw: string): string {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed === '*') return '*';
+  const base = trimmed.split('.')[0]!;
+  if (!/^[a-z][a-z0-9_]{1,63}$/.test(base)) return trimmed;
+  return base === 'issue' ? 'issues' : base === 'pr' ? 'pull_request' : base;
+}
+
+/**
+ * Pure event + action coarse pre-filter shared between Phase A webhook admission (`shouldEnqueueWebhook`)
+ * and Phase B task-wait matching (`matchTaskWaitFastPath`) so unrelated intermediate CI deliveries never enter
+ * `webhook_inbox` solely because a repository has an active subscription on another event or action.
+ */
+export function matchesTaskWaitEventAndAction(
+  events: readonly string[],
+  hints: Pick<TaskWaitHints, 'action' | 'scheduled'> | null | undefined,
+  normalizedEvent: string,
+  action: string | null | undefined,
+  merged?: boolean | null,
+): boolean {
+  if (!events.length) return false;
+  if (!events.includes('*') && !events.includes(normalizedEvent)) return false;
+
+  const observedAction = typeof action === 'string' && action.trim() ? action.trim().toLowerCase() : null;
+  const expectedAction = typeof hints?.action === 'string' && hints.action.trim()
+    ? hints.action.trim().toLowerCase()
+    : null;
+  if (expectedAction && expectedAction !== '*') {
+    if (expectedAction === 'merged' && normalizedEvent === 'pull_request') {
+      return observedAction === 'merged' || (observedAction === 'closed' && merged === true);
+    }
+    return observedAction === expectedAction;
+  }
+  if (!expectedAction && COMPLETION_DEFAULT_EVENTS.has(normalizedEvent)) {
+    return observedAction === 'completed';
+  }
+  return true;
+}
+
 export interface TaskWaitHints {
   run_id?: number;
   workflow?: string;
@@ -231,21 +272,8 @@ export function matchTaskWaitFastPath(
   ctx: NormalizedWebhookContext,
   nowMs = ctx.nowMs,
 ): boolean {
-  if ((sub.events.length === 0 && sub.hints.scheduled === true) || sub.events.length === 0) return false;
-  const eventMatched = sub.events.includes('*') || sub.events.includes(ctx.normalizedEvent);
-  if (!eventMatched) return false;
-
-  const expectedAction = typeof sub.hints.action === 'string' && sub.hints.action.trim()
-    ? sub.hints.action.trim().toLowerCase()
-    : null;
-  if (expectedAction && expectedAction !== '*') {
-    if (expectedAction === 'merged' && ctx.normalizedEvent === 'pull_request') {
-      if (!(ctx.action === 'merged' || (ctx.action === 'closed' && ctx.merged === true))) return false;
-    } else if (ctx.action !== expectedAction) {
-      return false;
-    }
-  } else if (!expectedAction && COMPLETION_DEFAULT_EVENTS.has(ctx.normalizedEvent)) {
-    if (ctx.action !== 'completed') return false;
+  if (!matchesTaskWaitEventAndAction(sub.events, sub.hints, ctx.normalizedEvent, ctx.action, ctx.merged)) {
+    return false;
   }
 
   const runId = effectiveRunId(ctx);

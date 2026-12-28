@@ -15,6 +15,11 @@ import { invalidateGitHubTeamMembers } from '../identity/codeowners.js';
 import { revokePersonalDelegationsOnAppWebhook } from '../personal-delegates/auth.js';
 import { markInstallationMemberCacheDirty, markRepositoryMemberCacheDirty } from '../identity/storage.js';
 import { classifyBoardWebhook, independentBoardOrigin } from '../public-board/state.js';
+import { extensionTriggersMatchWebhook } from '../public-board/extension-triggers.js';
+import { matchesTaskWaitEventAndAction, normalizeTaskWaitEventName } from '../events/matcher.js';
+import { matchesExternalSubscriptionFilter } from '../external/forward.js';
+import { recordWorkflowRunMetadata } from '../triggers/storage.js';
+import { recordCheckWebhook } from '../tasks/external-links.js';
 import { pruneRejectedArchive, rejectionHeaders, rejectionSummary } from './delivery-audit.js';
 import { deliverySummary, inlineDeliveryBytes, removeDeliveryBody, writeDeliveryBody, type StoredBody } from '../storage/webhook-bodies.js';
 import {
@@ -34,8 +39,6 @@ const ALWAYS_CONSUMED_REGISTERED_EVENTS = new Set([
   'pull_request_review_thread',
   'push',
   'release',
-  'workflow_run',
-  'check_run',
   'status',
   'deployment_status',
   'label',
@@ -48,11 +51,16 @@ const ALWAYS_CONSUMED_REGISTERED_EVENTS = new Set([
 
 /**
  * Pure classification of whether a webhook delivery has a built-in downstream consumer on a registered repository:
- * - `'always'`: built-in consumers run unconditionally (or independently of `policy.enabled`).
- * - `'when_enabled'`: built-in consumers run only when `policy.enabled` is true (`workflow_job.completed`).
- * - `'dynamic_only'`: no built-in consumer acts (e.g. intermediate `workflow_job.queued`/`in_progress`,
- *   `check_suite.requested`/`rerequested`, `ping`, or unconsumed GitHub events); only enqueue if visibility changed
- *   or an active task wait subscription / enabled external forwarder exists on the repository.
+ * - `'always'`: built-in Phase B consumers run unconditionally (or independently of `policy.enabled`).
+ * - `'when_enabled'`: built-in Phase B consumers run only when `policy.enabled` is true
+ *   (`workflow_job.completed`, or intermediate `workflow_run` triggered by `schedule`/`workflow_dispatch` for
+ *   `actionsScheduleGuard`).
+ * - `'dynamic_only'`: no built-in Phase B fan-out acts (e.g. intermediate `workflow_job.queued`/`in_progress`,
+ *   `check_suite.requested`/`rerequested`, non-`schedule`/`workflow_dispatch` `workflow_run.requested`/`in_progress`,
+ *   non-`completed` `check_run` such as `created`/`rerequested`, `ping`, or unconsumed GitHub events); only enqueue
+ *   if visibility changed or an active task wait subscription / enabled external forwarder / matching board extension
+ *   / explicit automation trigger subscribes to this event+action. Lightweight `workflow_run_metadata` and
+ *   `commit_checks` projections for unqueued registered `workflow_run`/`check_run` deliveries run inline in Phase A.
  */
 export function classifyRegisteredWebhookConsumption(
   event: string,
@@ -60,6 +68,18 @@ export function classifyRegisteredWebhookConsumption(
   payload: Json,
 ): 'always' | 'when_enabled' | 'dynamic_only' {
   if (ALWAYS_CONSUMED_REGISTERED_EVENTS.has(event)) return 'always';
+  if (event === 'workflow_run') {
+    const run = payload.workflow_run as Json | undefined;
+    if (action === 'completed' || (!action && run?.status === 'completed')) return 'always';
+    const triggerEvent = typeof run?.event === 'string' ? run.event.trim().toLowerCase() : '';
+    if (triggerEvent === 'schedule' || triggerEvent === 'workflow_dispatch') return 'when_enabled';
+    return 'dynamic_only';
+  }
+  if (event === 'check_run') {
+    const run = payload.check_run as Json | undefined;
+    if (action === 'completed' || (!action && run?.status === 'completed')) return 'always';
+    return 'dynamic_only';
+  }
   if (event === 'check_suite') {
     const suite = payload.check_suite as Json | undefined;
     if (action === 'completed' || (!action && suite?.status === 'completed')) return 'always';
@@ -69,6 +89,33 @@ export function classifyRegisteredWebhookConsumption(
     return action === 'completed' ? 'when_enabled' : 'dynamic_only';
   }
   return 'dynamic_only';
+}
+
+function parseJsonArrayOrObject<T>(raw: unknown, fallback: T): T {
+  if (raw && typeof raw === 'object') return raw as T;
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return (JSON.parse(raw) as T) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function hasMatchingBoardExtension(
+  sql: TransactionSql,
+  repositoryId: string,
+  event: string,
+  payload: Json,
+): Promise<boolean> {
+  const extensions = await sql`
+    SELECT triggers_json FROM public_board_extensions
+    WHERE repository_id=${repositoryId} AND enabled=1`;
+  for (const row of extensions) {
+    if (extensionTriggersMatchWebhook(row.triggers_json, event, payload as Record<string, any>)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function shouldEnqueueWebhook(
@@ -99,28 +146,99 @@ async function shouldEnqueueWebhook(
     if (mode === 'when_enabled' && enabled) return { queue: true, policyDisabled: false };
 
     // A repository privacy transition (e.g. private -> public) must still reach boardVisibility/boardWebhook.
+    let installedLoaded = false;
+    let installedRow: { private: boolean; enabled_explicit: number | null; enabled: number | null } | undefined;
+    const loadInstalled = async () => {
+      if (installedLoaded) return installedRow;
+      installedLoaded = true;
+      const [row] = await sql`SELECT i.private, s.enabled_explicit, s.enabled
+        FROM installed_repositories i
+        LEFT JOIN public_board_settings s ON s.repository_id = i.repository_id
+        WHERE i.account_id=${accountId} AND i.repository_id=${projectId} AND i.installed`;
+      installedRow = row
+        ? {
+            private: Boolean(row.private),
+            enabled_explicit: row.enabled_explicit != null ? Number(row.enabled_explicit) : null,
+            enabled: row.enabled != null ? Number(row.enabled) : null,
+          }
+        : undefined;
+      return installedRow;
+    };
+
     if (event !== 'ping' && candidatePrivate !== null) {
-      const [installed] = await sql`SELECT private FROM installed_repositories
-        WHERE account_id=${accountId} AND repository_id=${projectId} AND installed`;
-      if (installed && Boolean(installed.private) !== candidatePrivate) {
+      const installed = await loadInstalled();
+      if (installed && installed.private !== candidatePrivate) {
         return { queue: true, policyDisabled: false };
+      }
+    }
+
+    // Public-board extensions run independently of project automation enablement.
+    if (event === 'workflow_run' && independentBoardOrigin(store)) {
+      const installed = await loadInstalled();
+      if (installed) {
+        const explicit = Number(installed.enabled_explicit ?? 0) === 1;
+        const boardEligible = explicit ? Number(installed.enabled ?? 0) === 1 : !installed.private;
+        if (boardEligible && await hasMatchingBoardExtension(sql, projectId, event, payload)) {
+          return { queue: true, policyDisabled: false };
+        }
       }
     }
 
     if (!enabled) return { queue: false, policyDisabled: Boolean(policy && !policy.enabled) };
 
-    const [dynamic] = await sql`SELECT (
-      EXISTS (
-        SELECT 1 FROM event_subscriptions
-        WHERE repository_id=${projectId} AND state='active' AND timeout_at>${nowMs} AND events <> '[]'
-      )
-      OR EXISTS (
-        SELECT 1 FROM external_subscriptions s
-        JOIN external_clients c ON c.id=s.client_id
-        WHERE s.repository_id=${projectId} AND s.enabled=1 AND c.enabled=1
-      )
-    ) AS needed`;
-    return { queue: Boolean(dynamic?.needed), policyDisabled: false };
+    const normalizedEvent = normalizeTaskWaitEventName(event);
+    const pr = payload.pull_request as Json | undefined;
+    const prMerged = event === 'pull_request'
+      ? (pr?.merged === true || (typeof pr?.merged_at === 'string' && Number.isFinite(Date.parse(pr.merged_at))))
+      : null;
+
+    // Only enqueue for active task waits whose `events` and `hints.action` actually match this delivery.
+    const activeSubs = await sql`
+      SELECT events, hints FROM event_subscriptions
+      WHERE repository_id=${projectId}
+        AND state='active'
+        AND timeout_at>${nowMs}
+        AND events <> '[]'
+        AND pg_input_is_valid(events, 'jsonb')
+        AND ((events::jsonb) ? ${normalizedEvent} OR (events::jsonb) ? '*')`;
+    for (const row of activeSubs) {
+      const subEvents = parseJsonArrayOrObject<string[]>(row.events, []);
+      const subHints = parseJsonArrayOrObject<{ action?: string; scheduled?: boolean }>(row.hints, {});
+      if (Array.isArray(subEvents) && matchesTaskWaitEventAndAction(subEvents, subHints, normalizedEvent, action, prMerged)) {
+        return { queue: true, policyDisabled: false };
+      }
+    }
+
+    // Only enqueue for external forwarders whose event/action filter matches this delivery.
+    const externalSubs = await sql`
+      SELECT s.filters FROM external_subscriptions s
+      JOIN external_clients c ON c.id=s.client_id
+      WHERE s.repository_id=${projectId} AND s.enabled=1 AND c.enabled=1`;
+    for (const row of externalSubs) {
+      if (matchesExternalSubscriptionFilter(row.filters, event, payload)) {
+        return { queue: true, policyDisabled: false };
+      }
+    }
+
+    // Preserve any active project automation trigger explicitly configured for a non-completed CI action.
+    if (event === 'workflow_run' || event === 'workflow_job' || event === 'check_run') {
+      const normalizedAction = action.trim().toLowerCase();
+      const triggers = await sql`
+        SELECT spec FROM project_event_triggers
+        WHERE project_id=${projectId} AND state='active' AND event_type=${event}`;
+      for (const row of triggers) {
+        const spec = parseJsonArrayOrObject<{ enabled?: boolean; filters?: { action?: string } }>(row.spec, {});
+        if (spec.enabled === false) continue;
+        const wantedAction = typeof spec.filters?.action === 'string' && spec.filters.action.trim()
+          ? spec.filters.action.trim().toLowerCase()
+          : 'completed';
+        if (wantedAction === normalizedAction) {
+          return { queue: true, policyDisabled: false };
+        }
+      }
+    }
+
+    return { queue: false, policyDisabled: false };
   }
 
   // Unregistered repository (`repository_id IS NULL`): Phase B runs only boardVisibility, boardWebhook and
@@ -145,10 +263,10 @@ async function shouldEnqueueWebhook(
     return { queue: true, policyDisabled: false };
   }
   // `boardExtensionWebhook` only consumes `workflow_run`, `release`, `push`; `release`, `push` and
-  // `workflow_run.completed` already matched `classifyBoardWebhook` above.
-  if (event === 'workflow_run') {
-    const [ext] = await sql`SELECT 1 FROM public_board_extensions WHERE repository_id=${repoId} AND enabled=1 LIMIT 1`;
-    if (ext) return { queue: true, policyDisabled: false };
+  // `workflow_run.completed` already matched `classifyBoardWebhook` above. Only enqueue intermediate
+  // `workflow_run` deliveries when an enabled extension actually subscribes to that action and filter.
+  if (event === 'workflow_run' && await hasMatchingBoardExtension(sql, repoId, event, payload)) {
+    return { queue: true, policyDisabled: false };
   }
   return { queue: false, policyDisabled: false };
 }
@@ -362,6 +480,7 @@ export async function acceptWebhook(
         body = staged.get(projectId ?? '') ?? await writeDeliveryBody(store, projectId, id, bytes);
         staged.set(projectId ?? '', body);
       }
+      const nowMs = Date.now();
       const enqueueDecision = accepted && !duplicate && !appControl && !!payload
         ? await shouldEnqueueWebhook(store, sql, {
           accountId,
@@ -370,7 +489,7 @@ export async function acceptWebhook(
           event,
           action,
           payload,
-          nowMs: Date.now(),
+          nowMs,
         })
         : { queue: false, policyDisabled: false };
       const shouldQueue = enqueueDecision.queue;
@@ -387,7 +506,7 @@ export async function acceptWebhook(
         : { ok: false, error: outcome, record_id: id };
 
       // A refused request is archived as a bounded digest; only an accepted one keeps its body for replay and audit.
-      if (!accepted) await pruneRejectedArchive(store, Date.now());
+      if (!accepted) await pruneRejectedArchive(store, nowMs);
       const archivedPayload = !accepted
         ? rejectionSummary(outcome, bytes, !complete)
         : appControl
@@ -403,7 +522,7 @@ export async function acceptWebhook(
         route,
         status: outcome,
         duplicate: Number(duplicate),
-        received_at: new Date(),
+        received_at: new Date(nowMs),
         http_status: status,
         request_headers: JSON.stringify(accepted ? safeHeaders : rejectionHeaders(headers)),
         payload: body ? Buffer.alloc(0) : archivedPayload,
@@ -414,8 +533,14 @@ export async function acceptWebhook(
         payload_bytes: body?.bytes ?? null,
         payload_summary: body ? deliverySummary(bytes) : null,
       })}`;
-      const inboxRow = shouldQueue
-        ? await enqueueWebhookInbox(store, {
+      // A repository that left every installation is no longer checked, so its cached status would stay stale for good.
+      // Execute BEFORE enqueueWebhookInbox so nothing runs after taking the queue's transaction-level advisory lock.
+      if (accepted && (appControl || recorded)) await dropUninstalledIntegrations(sql);
+      let inboxRow: WebhookInboxRow | null = null;
+      if (shouldQueue) {
+        // Tail statement before COMMIT: acquires `pg_advisory_xact_lock('webhook_inbox:<queueKey>')`, inserts with
+        // commit-ordered `seq`, and calls `pg_notify` in one round-trip with no nested savepoint.
+        inboxRow = await enqueueWebhookInbox(store, {
           deliveryRecordId: id,
           accountId,
           endpointId,
@@ -423,10 +548,19 @@ export async function acceptWebhook(
           deliveryId,
           event,
           action,
-        })
-        : null;
-      // A repository that left every installation is no longer checked, so its cached status would stay stale for good.
-      if (accepted && (appControl || recorded)) await dropUninstalledIntegrations(store.pg.sql);
+          now: nowMs,
+        }, sql);
+      } else if (accepted && !duplicate && !appControl && projectId && payload) {
+        // Lightweight Phase A fast-path for unqueued registered intermediate CI deliveries: keep `workflow_run_metadata`
+        // and `commit_checks` up to date on the active transaction handle (`sql`) so writes commit atomically and
+        // never check out a second pooled connection while `acceptWebhook`'s transaction is open.
+        if (event === 'workflow_run') {
+          await recordWorkflowRunMetadata(store, projectId, event, payload, nowMs, { skipPrune: true, sql });
+          await recordCheckWebhook(store, projectId, event, payload, { skipPrune: true, nowMs, sql });
+        } else if (event === 'check_run') {
+          await recordCheckWebhook(store, projectId, event, payload, { skipPrune: true, nowMs, sql });
+        }
+      }
       const sync = accepted && !!payload && (appControl ? archived === 'archived' : recorded);
       return { status, response, sync, duplicate, queued: shouldQueue, inboxRow, body };
     });

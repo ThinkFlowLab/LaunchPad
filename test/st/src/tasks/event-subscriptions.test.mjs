@@ -181,7 +181,7 @@ async function createSubscriptionFixture(t, modelHandler) {
   };
 
   let seq = 0;
-  const sendWebhook = async (event, payload) => {
+  const sendWebhook = async (event, payload, { expectQueued = true } = {}) => {
     const { status, value, inbox } = await h.hook(
       acc.path,
       acc.secret,
@@ -190,7 +190,12 @@ async function createSubscriptionFixture(t, modelHandler) {
       { 'X-GitHub-Event': event },
     );
     assert.equal(status, 200, JSON.stringify(value));
-    assert.equal(inbox?.state, 'completed', JSON.stringify({ inbox, value }));
+    if (expectQueued) {
+      assert.equal(inbox?.state, 'completed', JSON.stringify({ inbox, value }));
+    } else {
+      assert.equal(value.queued, false, JSON.stringify({ inbox, value }));
+      assert.equal(inbox, undefined, JSON.stringify({ inbox, value }));
+    }
     return value;
   };
 
@@ -309,12 +314,13 @@ test('task registers subscribe_event, releases execution slot so another task ca
   await f.waitFor(taskB, 'completed');
   assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', taskA)?.status, 'waiting_event');
 
-  // Non-terminal workflow_run.in_progress does NOT prematurely wake a completion subscription or queue Manager fallback
+  // Non-terminal workflow_run.in_progress takes the Phase A fast-path (skips webhook_inbox) and does NOT prematurely
+  // wake a completion subscription or queue Manager fallback
   const inProgressRes = await f.sendWebhook('workflow_run', {
     action: 'in_progress',
     sender: { id: 9001, login: 'dept-bot[bot]', type: 'Bot' },
     workflow_run: { id: 7001, name: 'CI', path: '.github/workflows/ci.yml', status: 'in_progress', conclusion: null, head_sha: f.headSha, head_branch: 'main' },
-  });
+  }, { expectQueued: false });
   assert.equal(inProgressRes.subscriptions_matched, undefined);
   assert.equal(inProgressRes.subscription_fallback_queued, undefined);
   assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', taskA)?.status, 'waiting_event');
