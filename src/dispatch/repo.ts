@@ -39,6 +39,80 @@ const due = (sql: Queryable, pendingNowMs?: number) => {
     ((e.state='pending' AND e.next_run_at<=${pendingNow}) OR (e.state='dispatching' AND e.lease_until<=${pgNow}))`;
 };
 
+export interface DispatchHeadCandidate {
+  id: string;
+  thread_key: string;
+  repository_id: string;
+  object_type: string | null;
+  object_number: number | null;
+}
+
+async function claimCandidateRow(
+  store: Store,
+  candidate: DispatchHeadCandidate,
+  instanceId: string,
+  pendingNowMs?: number,
+): Promise<Row | undefined> {
+  return store.pg.transaction(async tx => {
+    if (!await lockDispatchKeys(tx, candidate, true)) return;
+    const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx, pendingNowMs)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
+    if (!head) return;
+    const [row] = await tx<Row[]>`UPDATE dispatch_events SET state='dispatching', lease=${randomId()}, lease_owner=${instanceId},
+      lease_until=(extract(epoch FROM clock_timestamp())*1000)::bigint+${dispatchLeaseMs}, attempts=attempts+1
+      WHERE id=${candidate.id} RETURNING *`;
+    return row;
+  });
+}
+
+export async function listDueDispatchHeads(
+  store: Store,
+  excluded: string[] = [],
+  pendingNowMs?: number,
+  limit = 50,
+): Promise<Row[]> {
+  const sql = store.pg.sql;
+  const pgNow = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
+  const pendingNow = pendingNowMs !== undefined ? sql`${pendingNowMs}` : pgNow;
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  return sql<Row[]>`
+    WITH active AS MATERIALIZED (
+      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until
+      FROM dispatch_events
+      WHERE state IN ('pending', 'dispatching')
+    ),
+    ranked AS (
+      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until,
+        min(seq) OVER (PARTITION BY thread_key) AS thread_head_seq,
+        CASE WHEN object_number IS NULL OR object_type IS NULL THEN seq
+             ELSE min(seq) OVER (PARTITION BY repository_id, object_type, object_number) END AS object_head_seq
+      FROM active
+    ),
+    due_heads AS (
+      SELECT id, seq
+      FROM ranked
+      WHERE seq = thread_head_seq
+        AND seq = object_head_seq
+        AND ((state = 'pending' AND next_run_at <= ${pendingNow}) OR (state = 'dispatching' AND lease_until <= ${pgNow}))
+        AND NOT (id = ANY(${excluded}::text[]))
+      ORDER BY seq
+      LIMIT ${safeLimit}
+    )
+    SELECT e.*
+    FROM due_heads h
+    JOIN dispatch_events e ON e.id = h.id
+    ORDER BY h.seq`;
+}
+
+export async function claimDispatchEventById(
+  store: Store,
+  candidate: DispatchHeadCandidate,
+  pendingNowMs?: number,
+): Promise<Row | undefined> {
+  const instance = engineInstance(store);
+  await instance.start(store.pg);
+  return claimCandidateRow(store, candidate, instance.id, pendingNowMs);
+}
+
 export async function claimDispatchEvent(store: Store, excluded: string[] = [], pendingNowMs?: number): Promise<Row | undefined> {
   const instance = engineInstance(store);
   await instance.start(store.pg);
@@ -70,15 +144,7 @@ export async function claimDispatchEvent(store: Store, excluded: string[] = [], 
     ORDER BY seq
     LIMIT 200`;
   for (const candidate of candidates) {
-    const claimed = await store.pg.transaction(async tx => {
-      if (!await lockDispatchKeys(tx, candidate, true)) return;
-      const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx, pendingNowMs)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
-      if (!head) return;
-      const [row] = await tx<Row[]>`UPDATE dispatch_events SET state='dispatching', lease=${randomId()}, lease_owner=${instance.id},
-        lease_until=(extract(epoch FROM clock_timestamp())*1000)::bigint+${dispatchLeaseMs}, attempts=attempts+1
-        WHERE id=${candidate.id} RETURNING *`;
-      return row;
-    });
+    const claimed = await claimCandidateRow(store, candidate as unknown as DispatchHeadCandidate, instance.id, pendingNowMs);
     if (claimed) return claimed;
   }
 }

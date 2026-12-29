@@ -600,6 +600,7 @@ export async function saveAutomationRule(
     if (!options.skipInvalidate) {
       await invalidateProjectRuleSuggestions(store, projectId, 'automation_rule_saved', { sql, nowMs });
     }
+    await store.notifications.notify('dispatch', 'rules');
 
     const row = (await readTrigger(store, projectId, id))!;
     const preflight = await computeEventTriggerWebhookPreflight(store, projectId);
@@ -661,6 +662,7 @@ export async function reorderAutomationRules(
       updatedCount++;
     }
     await invalidateProjectRuleSuggestions(store, projectId, 'automation_rules_reordered', { sql, nowMs });
+    await store.notifications.notify('dispatch', 'rules');
     store.audit(actor.principal_id, 'automation_rule.reordered', `${updatedCount} rule(s)`, projectId);
     const rows = await sql`
       SELECT *
@@ -1032,10 +1034,124 @@ export interface DispatchAiRuleContext {
   reason: string;
 }
 
+export type UnifiedDispatchRuleMode = 'deterministic' | 'dispatch_ai' | 'none';
+
+type UnifiedDispatchRuleContext = Pick<DispatchContext, 'event' | 'facts' | 'continuations'>;
+type CanCreateDispatchTask = (
+  role: string | null,
+  writes: string[],
+  githubWriteTier?: GithubWriteGrantTier | null,
+) => boolean | Promise<boolean>;
+
+async function resolveTaskDispatchRuleDecision(
+  spec: EventTriggerSpec,
+  facts: Record<string, any>,
+  continuations: DispatchContext['continuations'],
+  canCreate: CanCreateDispatchTask,
+): Promise<Omit<Decision, 'reason'> | null> {
+  const dispatchAction: DispatchRuleAction = spec.dispatch_action ?? 'create';
+  const requiredWrites = Array.isArray(spec.writes)
+    ? spec.writes
+    : permissionGrantToWrites(spec.permissions);
+  const create = async (): Promise<Omit<Decision, 'reason'> | null> => {
+    const role = spec.role ?? null;
+    const explicitTier = spec.permissions?.github_write_tier && spec.permissions.github_write_tier !== 'none'
+      ? spec.permissions.github_write_tier
+      : null;
+    if (!await canCreate(role, requiredWrites, explicitTier)) return null;
+    return {
+      decision: 'create',
+      option_ids: [],
+      role,
+      writes: requiredWrites,
+      ...(explicitTier ? { github_write_tier: explicitTier } : {}),
+    };
+  };
+  const continued = (active: boolean): Omit<Decision, 'reason'> | null => {
+    if (active && facts?.trigger?.edited === true) return null;
+    const target = findRuleContinuation(continuations, requiredWrites, active);
+    return target ? { decision: 'continue', option_ids: [target.id] } : null;
+  };
+  return dispatchAction === 'create'
+    ? await create()
+    : dispatchAction === 'continue'
+      ? continued(false)
+      : dispatchAction === 'continue_active'
+        ? continued(true)
+        : continued(false) ?? await create();
+}
+
+/**
+ * Side-effect-free precheck mirroring `evaluateUnifiedDispatchRules` for the Dispatcher's zero-LLM fast lane.
+ * Runs static filters and read-only QuickJS `filter_script` checks only—never executes `action_mode='script'`
+ * action scripts or writes `project_event_trigger_runs` without an active `dispatch_events` lease.
+ */
+export async function inspectUnifiedDispatchRuleMode(
+  store: Store,
+  context: UnifiedDispatchRuleContext,
+  canCreate: CanCreateDispatchTask,
+  options: { nowMs?: number } = {},
+): Promise<UnifiedDispatchRuleMode> {
+  const repositoryId = String(context.event.repository_id);
+  const eventType = String(context.event.type);
+  const eventId = String(context.event.id);
+  const nowMs = options.nowMs ?? Date.now();
+  await ensureBuiltinAutomationRules(store, repositoryId, { nowMs });
+
+  const rows = await store.pg.sql`
+    SELECT *
+      FROM project_event_triggers
+     WHERE project_id = ${repositoryId}
+       AND state = 'active'
+       AND event_type = ${eventType}
+     ORDER BY priority ASC, created_at ASC, id ASC
+  `;
+  if (!rows.length) return 'none';
+
+  const facts = parseJsonObject(context.facts);
+  const repoFullName = String(store.directory.project(repositoryId)?.full_name ?? repositoryId);
+  let cachedEnvelope: CanonicalEventEnvelope | null = null;
+  const getEnvelope = () => {
+    cachedEnvelope ??= buildDispatchRuleEnvelope(store, {
+      projectId: repositoryId,
+      repository: repoFullName,
+      eventType,
+      dispatchEventId: eventId,
+      facts,
+      occurredAtMs: nowMs,
+    });
+    return cachedEnvelope;
+  };
+
+  for (const row of rows) {
+    const spec = normalizeStoredTriggerSpec(row);
+    if (spec.enabled === false || spec.standing_bypass === true) continue;
+    if (!matchesDispatchRuleFilters(spec.filters, eventType, facts)) continue;
+
+    if (spec.filter_script && spec.filter_script.trim()) {
+      const filterRes = await evaluateFilterScript(spec.filter_script, getEnvelope());
+      if (filterRes.decision === 'ignore') continue;
+    }
+
+    if (spec.action_mode === 'dispatch_ai') return 'dispatch_ai';
+    if (spec.action_mode === 'ignore' || spec.dispatch_action === 'ignore') return 'deterministic';
+    if (spec.action_mode === 'script') {
+      const stopOnMatch = row.stop_on_match === undefined || row.stop_on_match === null
+        ? (spec.stop_on_match !== false)
+        : Boolean(row.stop_on_match);
+      return stopOnMatch && Boolean(spec.script?.code) ? 'deterministic' : 'dispatch_ai';
+    }
+
+    const decision = await resolveTaskDispatchRuleDecision(spec, facts, context.continuations, canCreate);
+    if (decision) return 'deterministic';
+  }
+  return 'none';
+}
+
 export async function evaluateUnifiedDispatchRules(
   store: Store,
   context: DispatchContext,
-  canCreate: (role: string | null, writes: string[], githubWriteTier?: GithubWriteGrantTier | null) => boolean | Promise<boolean>,
+  canCreate: CanCreateDispatchTask,
   options: {
     nowMs?: number;
     triggerOptions?: EvaluateTriggersOptions;
@@ -1187,44 +1303,15 @@ export async function evaluateUnifiedDispatchRules(
     }
 
     // Exit 4: deterministic task / continuation (`create` | `continue` | `continue_active` | `continue_or_create`).
-    const dispatchAction: DispatchRuleAction = spec.dispatch_action ?? 'create';
-    const decided = (decision: Omit<Decision, 'reason'>) => ({
-      ...decision,
-      reason: reasonText,
-      model: null,
-      rule: ruleRef,
-    });
-    const requiredWrites = Array.isArray(spec.writes)
-      ? spec.writes
-      : permissionGrantToWrites(spec.permissions);
-    const create = async () => {
-      const role = spec.role ?? null;
-      const writes = requiredWrites;
-      const explicitTier = spec.permissions?.github_write_tier && spec.permissions.github_write_tier !== 'none'
-        ? spec.permissions.github_write_tier
-        : null;
-      if (!await canCreate(role, writes, explicitTier)) return null;
-      return decided({
-        decision: 'create',
-        option_ids: [],
-        role,
-        writes,
-        ...(explicitTier ? { github_write_tier: explicitTier } : {}),
-      });
-    };
-    const continued = (active: boolean) => {
-      if (active && (facts as any)?.trigger?.edited === true) return null;
-      const target = findRuleContinuation(context.continuations, requiredWrites, active);
-      return target ? decided({ decision: 'continue', option_ids: [target.id] }) : null;
-    };
-
-    const decision = dispatchAction === 'create'
-      ? await create()
-      : dispatchAction === 'continue'
-        ? continued(false)
-        : dispatchAction === 'continue_active'
-          ? continued(true)
-          : continued(false) ?? await create();
+    const baseDecision = await resolveTaskDispatchRuleDecision(spec, facts, context.continuations, canCreate);
+    const decision = baseDecision
+      ? {
+          ...baseDecision,
+          reason: reasonText,
+          model: null,
+          rule: ruleRef,
+        }
+      : null;
 
     if (decision) {
       await recordTriggerRun(store, {

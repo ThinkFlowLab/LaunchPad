@@ -142,6 +142,16 @@ export interface Decision {
 }
 
 export interface UnavailableWork { id: string; work: string; title: string; code: string; reason: string }
+export interface DispatchPrecheckContext {
+  event: Row;
+  facts: Json;
+  options: CreateOption[];
+  unavailable: UnavailableWork[];
+  defaultReviewOffered: boolean;
+  continuations: ContinueOption[];
+  configuration: { policy: Row; roles: RoleConfiguration };
+}
+
 export interface DispatchContext {
   event: Row;
   thread: DispatchThread;
@@ -656,6 +666,77 @@ export async function continuations(
   return optionsOut;
 }
 
+function resolveDispatchOptions(
+  store: Store,
+  event: Row,
+  savedOptions: CreateOption[],
+  policy: Row,
+  joinable: ContinueOption[],
+): { options: CreateOption[]; unavailable: UnavailableWork[]; defaultReviewOffered: boolean } {
+  const hasObjectContinuations = joinable.length > 0;
+  const options: CreateOption[] = [];
+  const unavailable: UnavailableWork[] = [];
+  const hasMatchingContinuation = (option: CreateOption) => {
+    if (!hasObjectContinuations) return false;
+    if (option.work.startsWith('review.')) {
+      return joinable.some(c => continuationMatchesRequiredWrites(c, ['review']));
+    }
+    return true;
+  };
+  for (const saved of savedOptions) {
+    // Pending events from earlier versions keep their selection id and use the new task path.
+    const option = event.type === 'actions.run_failed' && saved.work === 'actions.failures'
+      ? { ...saved, work: 'task.request', spec: { type: 'generic' as const } }
+      : saved;
+    if (option.unless_continued && hasMatchingContinuation(option)) continue;
+    const refusal = optionCeilingRefusal(store, event.repository_id, option.work, event.type, policy);
+    if (refusal) unavailable.push({ id: option.id, work: option.work, title: option.title, ...refusal });
+    else options.push(option);
+  }
+  const defaultReviewOffered = savedOptions.some(option =>
+    option.default && option.work.startsWith('review.') && !unavailable.some(work => work.id === option.id),
+  );
+  return { options, unavailable, defaultReviewOffered };
+}
+
+/**
+ * Lightweight read-only context for fast-lane deterministic precheck: shares the exact policy,
+ * role configuration, continuation, option filtering, and same-head PR blocking refresh logic
+ * with `dispatchContext` without loading Manager prompts, thread history, related tasks, or
+ * scanning `dispatch_events` for bot-PR wake history.
+ */
+export async function dispatchPrecheckContext(
+  store: Store,
+  event: Row,
+  payloads = dispatchPayloads(store, event),
+): Promise<DispatchPrecheckContext> {
+  await payloads.load();
+  const repositoryId = String(event.repository_id);
+  const [policy, roles, joinable] = await Promise.all([
+    readPolicy(store, repositoryId),
+    liveRoleConfiguration(store, repositoryId),
+    continuations(store, event),
+  ]);
+  const effectivePolicy = policy ?? {};
+  const { options, unavailable, defaultReviewOffered } = resolveDispatchOptions(
+    store,
+    event,
+    payloads.options(),
+    effectivePolicy,
+    joinable,
+  );
+  const facts = await refreshPrBlockingFacts(store, event, JSON.parse(event.facts));
+  return {
+    event,
+    facts,
+    configuration: { policy: effectivePolicy, roles },
+    options,
+    unavailable,
+    defaultReviewOffered,
+    continuations: joinable,
+  };
+}
+
 export async function dispatchContext(store: Store, event: Row, payloads = dispatchPayloads(store, event)): Promise<DispatchContext> {
   await payloads.load();
   const repositoryId = String(event.repository_id);
@@ -665,25 +746,14 @@ export async function dispatchContext(store: Store, event: Row, payloads = dispa
     readEffectiveManagerPrompt(store, repositoryId),
   ]);
   const configuration = { policy: policy ?? {}, roles, manager };
-  const joinable = await continuations(store, event), hasObjectContinuations = joinable.length > 0, options: CreateOption[] = [], unavailable: UnavailableWork[] = [];
-  const hasMatchingContinuation = (option: CreateOption) => {
-    if (!hasObjectContinuations) return false;
-    if (option.work.startsWith('review.')) {
-      return joinable.some(c => continuationMatchesRequiredWrites(c, ['review']));
-    }
-    return true;
-  };
-  const savedOptions = payloads.options();
-  for (const saved of savedOptions) {
-    // Pending events from earlier versions keep their selection id and use the new task path.
-    const option = event.type === 'actions.run_failed' && saved.work === 'actions.failures'
-      ? { ...saved, work: 'task.request', spec: { type: 'generic' as const } }
-      : saved;
-    if (option.unless_continued && hasMatchingContinuation(option)) continue;
-    const refusal = optionCeilingRefusal(store, event.repository_id, option.work, event.type, configuration.policy);
-    if (refusal) unavailable.push({ id: option.id, work: option.work, title: option.title, ...refusal });
-    else options.push(option);
-  }
+  const joinable = await continuations(store, event);
+  const { options, unavailable, defaultReviewOffered } = resolveDispatchOptions(
+    store,
+    event,
+    payloads.options(),
+    configuration.policy,
+    joinable,
+  );
   const relatedNumbers = event.object_number
     ? [
         ...new Set([
@@ -722,7 +792,7 @@ export async function dispatchContext(store: Store, event: Row, payloads = dispa
     configuration,
     options,
     unavailable,
-    defaultReviewOffered: savedOptions.some(option => option.default && option.work.startsWith('review.') && !unavailable.some(work => work.id === option.id)),
+    defaultReviewOffered,
     continuations: joinable,
     related,
   };
@@ -760,7 +830,7 @@ export async function findActiveObjectDevelopment(
 /** Checks whether creating a generic `task.request` with `(role, writes, target, githubWriteTierOverride)` is currently allowed by ceiling & object state. */
 export async function genericRefusal(
   store: Store,
-  context: DispatchContext,
+  context: Pick<DispatchContext, 'event' | 'facts' | 'continuations'> & { configuration?: { policy?: Row; roles?: RoleConfiguration } },
   role: string | null | undefined,
   writes: string[],
   target: NormalizedTaskTarget | null | undefined,

@@ -404,6 +404,7 @@ export async function syncPolicySwitchesToBuiltinRules(
     `;
   }
   await invalidateProjectRuleSuggestions(store, projectId, 'policy_updated', { sql, nowMs });
+  await store.notifications.notify('dispatch', 'rules');
 }
 
 /**
@@ -564,6 +565,7 @@ export async function syncStandingRulesToUnifiedRules(
 
   if (!options.skipInvalidate) {
     await invalidateProjectRuleSuggestions(store, projectId, 'standing_rules_updated', { sql, nowMs });
+    await store.notifications.notify('dispatch', 'rules');
   }
 }
 

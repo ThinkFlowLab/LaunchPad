@@ -1,4 +1,13 @@
-import { claimDispatchEvent, readDispatchEvent, recoverDispatchClaims, returnDispatchClaim, validDispatchLease } from './repo.js';
+import {
+  claimDispatchEvent,
+  claimDispatchEventById,
+  listDueDispatchHeads,
+  readDispatchEvent,
+  recoverDispatchClaims,
+  returnDispatchClaim,
+  validDispatchLease,
+  type DispatchHeadCandidate,
+} from './repo.js';
 import { enqueueDispatchHandoff } from './handoffs.js';
 import { traceClean } from '../tasks/trace.js';
 import type { Store, Row } from '../storage/database.js';
@@ -9,6 +18,7 @@ import { continuationMatchesRequiredWrites } from './continuation-matching.js';
 import {
   applyDecision,
   dispatchContext,
+  dispatchPrecheckContext,
   decideImmediately,
   onDispatchEvent,
   InvalidDecision,
@@ -19,26 +29,56 @@ import {
   type DispatchContext,
   resumeDispatchHandoffs,
 } from './store.js';
-import { evaluateUnifiedDispatchRules } from '../triggers/automation-rules.js';
+import { evaluateUnifiedDispatchRules, inspectUnifiedDispatchRuleMode } from '../triggers/automation-rules.js';
 import { managerDecision } from './manager.js';
 import { isEmptyApprovedPullRequestReview } from '../review/blocking-state.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 
 export type Decider = (store: Store, context: DispatchContext) => Promise<Decision>;
 const reportEvery = 3;
+const FAST_SCAN_LIMIT = 50;
+const MAX_DEFERRED_LLM_IDS = 2000;
 const backoff = (attempts: number) => Math.min(5000 * 3 ** Math.max(0, attempts - 1), 10 * 60000);
 
 /**
  * Decides pending events in the background, serialized per Object Manager `thread_key` (#1122).
  * Events on the same root Issue (and its bot PR) or standalone PR run one at a time in arrival order.
+ *
+ * Concurrency is split between bounded LLM decision slots (`this.concurrency`) and an independent
+ * zero-LLM deterministic fast lane (`Math.max(this.concurrency * 2, 8)`), so slow LLM dispatches on
+ * some objects never head-of-line-block unrelated objects whose heads settle deterministically.
  */
 export class Dispatcher {
-  private readonly running = new Map<string, Promise<void>>();
+  private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly normalProbing = new Set<string>();
+  private readonly llmRunning = new Set<string>();
+  private readonly fastRunning = new Set<string>();
+  private readonly deferredLlmIds = new Set<string>();
+  private fastPassVersion = 1;
+  private fastPassScannedVersion = 0;
   private timer: ReturnType<typeof setInterval> | undefined;
   private scheduled: ReturnType<typeof setImmediate> | undefined;
   private closing = false;
   private unpause: (() => void)[] = [];
   constructor(readonly store: Store, readonly decide: Decider = managerDecision, readonly onApplied: () => void = () => {}, readonly concurrency = 4, readonly now?: () => number) {}
+
+  private get fastConcurrency(): number {
+    return Math.max(this.concurrency * 2, 8);
+  }
+
+  private llmOccupied(): number {
+    return this.llmRunning.size + this.normalProbing.size;
+  }
+
+  private get isFastPassDirty(): boolean {
+    return this.fastPassVersion !== this.fastPassScannedVersion;
+  }
+
+  private markFastPassDirty(clearDeferred = false): void {
+    if (clearDeferred) this.deferredLlmIds.clear();
+    this.fastPassVersion++;
+  }
+
   scheduleTick() {
     if (this.closing || this.store.isClosed || safeShutdown.pausing || this.scheduled) return;
     // Yield to timers and I/O between dispatch batches so draining a large synchronous backlog
@@ -54,12 +94,35 @@ export class Dispatcher {
   }
   start() {
     this.recovery = this.store.pg.outside(() => recoverDispatchClaims(this.store));
-    this.listener = this.store.notifications.listen('dispatch', () => { void this.tick(); })
-      .catch(error => { console.error('[dispatch] could not subscribe to wake-ups:', error); return async () => {}; });
-    onDispatchEvent(() => this.scheduleTick());
+    let listenedOnce = false;
+    this.listener = this.store.notifications.listen(
+      'dispatch',
+      payload => {
+        this.markFastPassDirty(payload === 'rules' || payload === 'retry');
+        void this.tick();
+      },
+      () => {
+        if (!listenedOnce) {
+          listenedOnce = true;
+          return;
+        }
+        this.markFastPassDirty(true);
+        this.scheduleTick();
+      },
+    ).catch(error => { console.error('[dispatch] could not subscribe to wake-ups:', error); return async () => {}; });
+    onDispatchEvent(() => {
+      this.markFastPassDirty(false);
+      this.scheduleTick();
+    });
     // Safe shutdown (#1463): events stay pending while paused; a decision already running finishes (it changes nothing
     // until it is applied in one transaction) and is what the pause waits for.
-    this.unpause = [safeShutdown.provide('dispatch', () => [...this.running.keys()].map(id => ({ kind: 'dispatch_event', id }))), safeShutdown.onResume(() => this.scheduleTick())];
+    this.unpause = [
+      safeShutdown.provide('dispatch', () => [...this.inFlight.keys()].map(id => ({ kind: 'dispatch_event', id }))),
+      safeShutdown.onResume(() => {
+        this.markFastPassDirty(true);
+        this.scheduleTick();
+      }),
+    ];
     this.timer = setInterval(() => this.tick(), 2000);
     void this.tick();
   }
@@ -71,11 +134,11 @@ export class Dispatcher {
     onDispatchEvent(null);
     if (this.listener) await (await this.listener)();
     await this.polling;
-    await Promise.allSettled([...this.running.values()]);
+    await Promise.allSettled([...this.inFlight.values()]);
   }
   async idle() {
     await this.polling;
-    return Promise.allSettled([...this.running.values()]);
+    return Promise.allSettled([...this.inFlight.values()]);
   }
   private recovery?: Promise<void>;
   private listener?: Promise<() => Promise<void>>;
@@ -102,22 +165,163 @@ export class Dispatcher {
       }
       if (drained) this.pruned = Date.now();
     }
-    while (!this.closing && !safeShutdown.pausing && this.running.size < this.concurrency) {
+    let normalClaimed = 0;
+    while (!this.closing && !safeShutdown.pausing && this.llmOccupied() < this.concurrency && normalClaimed < this.concurrency) {
       const pendingNowMs = this.now?.();
-      const event = await claimDispatchEvent(this.store, [...this.running.keys()], pendingNowMs);
+      const event = await claimDispatchEvent(this.store, [...this.inFlight.keys()], pendingNowMs);
       if (!event) return;
-      const work = this.run(event, String(event.lease))
-        .catch(error => console.error('[dispatch] could not record failure:', error))
-        .finally(() => {
-          this.running.delete(event.id);
-          // Yield to timers and I/O between events, so a large backlog cannot starve heartbeats or HTTP callbacks.
-          this.scheduleTick();
-        });
-      this.running.set(event.id, work);
+      normalClaimed++;
+      this.launch(event, 'normal');
+    }
+    if (!this.closing && !safeShutdown.pausing && this.llmOccupied() >= this.concurrency && this.isFastPassDirty && this.fastRunning.size < this.fastConcurrency) {
+      await this.pollFastLane();
     }
   }
 
-  private async run(event: Row, lease: string) {
+  private async pollFastLane(): Promise<void> {
+    const scanVersion = this.fastPassVersion;
+    const pendingNowMs = this.now?.();
+    const excluded = [...this.inFlight.keys(), ...this.deferredLlmIds];
+    const candidates = await listDueDispatchHeads(this.store, excluded, pendingNowMs, FAST_SCAN_LIMIT);
+    if (!candidates.length) {
+      this.fastPassScannedVersion = scanVersion;
+      if (this.isFastPassDirty) this.scheduleTick();
+      return;
+    }
+
+    let stoppedEarly = false;
+    let fastClaimed = 0;
+    for (const candidate of candidates) {
+      if (this.closing || this.store.isClosed || safeShutdown.pausing) {
+        stoppedEarly = true;
+        break;
+      }
+      if (this.llmOccupied() < this.concurrency) {
+        stoppedEarly = true;
+        break;
+      }
+      if (this.fastRunning.size >= this.fastConcurrency || fastClaimed >= this.fastConcurrency) {
+        stoppedEarly = true;
+        break;
+      }
+      const id = String(candidate.id);
+      if (this.inFlight.has(id) || this.deferredLlmIds.has(id)) continue;
+
+      let deterministic = false;
+      try {
+        deterministic = await this.canSettleDeterministically(candidate);
+      } catch (error) {
+        console.error(`[dispatch] fast-lane precheck failed for ${id}:`, error);
+      }
+      if (!deterministic) {
+        if (this.deferredLlmIds.size < MAX_DEFERRED_LLM_IDS) {
+          this.deferredLlmIds.add(id);
+        } else {
+          // Cap memory on extreme LLM backlogs; pause fast-lane rescans until an LLM slot opens up.
+          this.fastPassScannedVersion = this.fastPassVersion;
+          return;
+        }
+        continue;
+      }
+
+      const headCandidate: DispatchHeadCandidate = {
+        id,
+        thread_key: String(candidate.thread_key),
+        repository_id: String(candidate.repository_id),
+        object_type: candidate.object_type != null ? String(candidate.object_type) : null,
+        object_number: candidate.object_number != null ? Number(candidate.object_number) : null,
+      };
+      const claimed = await claimDispatchEventById(this.store, headCandidate, pendingNowMs);
+      if (!claimed) continue;
+      fastClaimed++;
+      this.launch(claimed, 'fast');
+    }
+
+    if (!stoppedEarly && candidates.length < FAST_SCAN_LIMIT) {
+      this.fastPassScannedVersion = scanVersion;
+      if (this.isFastPassDirty) this.scheduleTick();
+    } else if (!this.closing && !safeShutdown.pausing) {
+      if (this.llmOccupied() < this.concurrency || this.fastRunning.size < this.fastConcurrency) {
+        this.scheduleTick();
+      }
+    }
+  }
+
+  private async canSettleDeterministically(event: Row): Promise<boolean> {
+    if (event.error || Number(event.answer_round)) return false;
+    const context = await dispatchPrecheckContext(this.store, event);
+    if (!context.options.length && !context.continuations.length) return true;
+    const defaultTarget = event.object_type && event.object_number
+      ? { type: event.object_type === 'pr' ? 'pr' as const : 'issue' as const, number: Number(event.object_number) }
+      : null;
+    const ruleMode = await inspectUnifiedDispatchRuleMode(
+      this.store,
+      context,
+      async (role, writes, githubWriteTier) => !await genericRefusal(this.store, context, role, writes, defaultTarget, githubWriteTier),
+      { nowMs: this.now?.() },
+    );
+    if (ruleMode === 'deterministic') return true;
+    if (ruleMode === 'dispatch_ai') return false;
+    return isEmptyApprovedPullRequestReview(event, context.facts as Record<string, any>)
+      && !(context.facts as any)?.bot_review_blocking?.blocking;
+  }
+
+  private launch(event: Row, lane: 'normal' | 'fast'): void {
+    const id = String(event.id);
+    const lease = String(event.lease);
+    if (lane === 'normal') this.normalProbing.add(id);
+    else this.fastRunning.add(id);
+    const work = this.run(event, lease)
+      .catch(error => {
+        console.error('[dispatch] could not record failure:', error);
+        return 'done' as const;
+      })
+      .then(outcome => {
+        const releasedLlm = this.llmRunning.delete(id) || this.normalProbing.delete(id);
+        this.fastRunning.delete(id);
+        this.inFlight.delete(id);
+        if (releasedLlm) {
+          this.markFastPassDirty(true);
+          // Yield to timers and I/O between events, so a large backlog cannot starve heartbeats or HTTP callbacks.
+          this.scheduleTick();
+        } else if (outcome !== 'deferred_llm') {
+          this.markFastPassDirty(false);
+          this.scheduleTick();
+        } else if (this.llmOccupied() < this.concurrency) {
+          // An LLM slot freed up while this event was releasing its claim back to pending.
+          this.deferredLlmIds.delete(id);
+          this.markFastPassDirty(false);
+          this.scheduleTick();
+        }
+      });
+    this.inFlight.set(id, work);
+  }
+
+  private acquireLlmSlot(eventId: string): boolean {
+    if (this.llmRunning.has(eventId)) return true;
+    if (this.normalProbing.delete(eventId)) {
+      if (this.llmRunning.size >= this.concurrency) {
+        this.fastRunning.add(eventId);
+        return false;
+      }
+      this.llmRunning.add(eventId);
+      return true;
+    }
+    if (this.llmOccupied() >= this.concurrency) return false;
+    this.fastRunning.delete(eventId);
+    this.llmRunning.add(eventId);
+    return true;
+  }
+
+  private releaseLlmReservationToFastLane(eventId: string): void {
+    if (!this.normalProbing.delete(eventId)) return;
+    this.fastRunning.add(eventId);
+    this.markFastPassDirty(true);
+    this.scheduleTick();
+  }
+
+  private async run(event: Row, lease: string): Promise<'done' | 'deferred_llm'> {
+    const eventId = String(event.id);
     try {
       const context = await dispatchContext(this.store, event);
       const answering = !!event.error || !!Number(event.answer_round);
@@ -133,7 +337,7 @@ export class Dispatcher {
             this.store,
             context,
             async (role, writes, githubWriteTier) => !await genericRefusal(this.store, context, role, writes, defaultTarget, githubWriteTier),
-            { onDispatchAi: ctx => { dispatchAiHolder.current = ctx; } },
+            { nowMs: this.now?.(), onDispatchAi: ctx => { dispatchAiHolder.current = ctx; } },
           )
         : null;
       const matchedDispatchAi = dispatchAiHolder.current;
@@ -150,24 +354,35 @@ export class Dispatcher {
       const staleUnblockedEmptyApproval = !answering && !ruled && !matchedDispatchAi
         && isEmptyApprovedPullRequestReview(event, context.facts as Record<string, any>)
         && !(context.facts as any)?.bot_review_blocking?.blocking;
-      const decision: Decision = ruled
-        ?? (staleUnblockedEmptyApproval
-          ? {
-              decision: 'ignore',
-              option_ids: [],
-              model: null,
-              reason: '当前 head 的 Bot 阻塞评审已解除，无需再因空正文 APPROVED 触发复检。',
-            }
-          : (answering || (context.options.length || context.continuations.length)
-              ? await this.decide(this.store, decisionContext)
-              : {
-                  decision: 'ignore',
-                  option_ids: [],
-                  model: null,
-                  reason: context.unavailable.length
-                    ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
-                    : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
-                }));
+      const needsLlm = !ruled && !staleUnblockedEmptyApproval
+        && Boolean(answering || context.options.length || context.continuations.length);
+      let decision: Decision;
+      if (needsLlm) {
+        if (!this.acquireLlmSlot(eventId)) {
+          await returnDispatchClaim(this.store, eventId, lease);
+          if (this.deferredLlmIds.size < MAX_DEFERRED_LLM_IDS) this.deferredLlmIds.add(eventId);
+          return 'deferred_llm';
+        }
+        decision = await this.decide(this.store, decisionContext);
+      } else {
+        this.releaseLlmReservationToFastLane(eventId);
+        decision = ruled
+          ?? (staleUnblockedEmptyApproval
+            ? {
+                decision: 'ignore',
+                option_ids: [],
+                model: null,
+                reason: '当前 head 的 Bot 阻塞评审已解除，无需再因空正文 APPROVED 触发复检。',
+              }
+            : {
+                decision: 'ignore',
+                option_ids: [],
+                model: null,
+                reason: context.unavailable.length
+                  ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
+                  : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
+              });
+      }
       const applied = await applyDecision(this.store, event, {
         ...decision,
         seen: decision.seen ?? context.continuations.map(option => option.id),
@@ -178,22 +393,23 @@ export class Dispatcher {
         await this.store.pg.sql`
           UPDATE project_event_trigger_runs
              SET task_id = ${linkedTaskId}
-           WHERE dispatch_event_id = ${String(event.id)}
+           WHERE dispatch_event_id = ${eventId}
              AND task_id IS NULL
         `.catch(() => {});
       }
       if (applied.created.length || applied.continued.length) this.onApplied();
+      return 'done';
     } catch (error) {
-      if (error instanceof InvalidDecision && error.code === 'dispatch_lease_lost') return;
+      if (error instanceof InvalidDecision && error.code === 'dispatch_lease_lost') return 'done';
       if (error instanceof InvalidDecision && error.code === 'dispatch_context_changed') {
-        await returnDispatchClaim(this.store, String(event.id), lease);
-        return;
+        await returnDispatchClaim(this.store, eventId, lease);
+        return 'done';
       }
       const code = error instanceof TaskError || error instanceof InvalidDecision ? error.code : 'dispatch_runtime_failure';
       const detail = error instanceof TaskError ? String(error.detail ?? '') : String((error as Error)?.message ?? '');
       if (!(error instanceof TaskError || error instanceof InvalidDecision)) console.error(`[dispatch] event ${event.id}: ${detail}`);
       await this.store.pg.transaction(async sql => {
-        const current = await readDispatchEvent(this.store, String(event.id), true);
+        const current = await readDispatchEvent(this.store, eventId, true);
         if (!current || !validDispatchLease(current, lease)) return;
         const terminal = error instanceof TaskError && error.state === 'cancelled';
         const attempt = Number(current.attempts), next = Date.now() + backoff(attempt), report = !terminal && attempt % reportEvery === 0;
@@ -213,6 +429,7 @@ export class Dispatcher {
           }
         }
       });
+      return 'done';
     }
   }
 }
@@ -228,7 +445,7 @@ export async function retryEvent(store: Store, repositoryId: string, id: string)
     await sql`INSERT INTO dispatch_retries(id,event_id,requested_at,previous_attempts,previous_error)
       VALUES (${retry},${id},${new Date().toISOString()},${previous.attempts},${previous.error})`;
     await sql`UPDATE dispatch_events SET state='pending',next_run_at=0,error=NULL WHERE id=${id}`;
-    await store.notifications.notify('dispatch');
+    await store.notifications.notify('dispatch', 'retry');
     return true;
   });
 }

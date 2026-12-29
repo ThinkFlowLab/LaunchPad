@@ -2,9 +2,16 @@ import { pgStatements, seed } from '../../../fixtures/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
-import { Dispatcher } from '../../../../dist/dispatch/worker.js';
+import { Dispatcher, configureDispatch } from '../../../../dist/dispatch/worker.js';
 import { claimDispatchEvent } from '../../../../dist/dispatch/repo.js';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
+import { queueWebhook } from '../../../../dist/review/queue.js';
+import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
+import { saveAutomationRule } from '../../../../dist/triggers/automation-rules.js';
+import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
+
+configureDispatch(null);
 
 // The dispatcher claims due events from one bounded scan window. Events of one Issue are decided in order, so a backlog
 // of that Issue cannot run anyway; it must not fill the window and hide the work of other objects and projects.
@@ -195,4 +202,404 @@ test('hourly Dispatcher filtered pruning drains bursts above the 500-row batch c
   await dispatcher.close();
   const [{ n }] = await h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE repository_id='901' AND state='filtered'`;
   assert.equal(n, 5, 'all 620 expired filtered events across multiple 500-row batches must drain while fresh filtered rows stay');
+});
+
+async function waitUntil(check, timeoutMs = 10_000, message = 'condition timed out') {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail(typeof message === 'function' ? message() : message);
+}
+
+function controllableDecider() {
+  const seen = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const gates = new Map();
+  const decide = async (_store, context) => {
+    const id = String(context.event.id);
+    seen.push({ id, type: String(context.event.type), facts: context.facts });
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    let release;
+    const promise = new Promise(resolve => { release = resolve; });
+    gates.set(id, release);
+    try {
+      const decision = await promise;
+      return decision ?? { decision: 'ignore', option_ids: [], model: 'fixture-llm', reason: 'llm done' };
+    } finally {
+      inFlight--;
+      gates.delete(id);
+    }
+  };
+  return {
+    seen,
+    get inFlight() { return inFlight; },
+    get maxInFlight() { return maxInFlight; },
+    decide,
+    release(id, decision) { gates.get(id)?.(decision); },
+    releaseAll(decision) { for (const fn of [...gates.values()]) fn(decision); },
+    reached: count => waitUntil(() => seen.length >= count, 10_000, () => `expected ${count} LLM calls, got ${seen.length}`),
+  };
+}
+
+test('fast lane settles unrelated deterministic events while LLM slots are saturated, keeps same-PR order, enforces dispatch_ai cap, and wakes on new events (#519)', async t => {
+  const { h, admin, a } = await projects(t);
+  await repository(admin, a.id, '1001');
+  await scriptedRoles(h.store, '1001');
+  const policyRes = await admin('/api/repositories/1001/policy', 'PATCH', {
+    enabled: true,
+    capability_ceiling: 'develop',
+    review_pull_requests: true,
+    review_issues: true,
+  });
+  assert.equal(policyRes.status, 200, JSON.stringify(policyRes));
+  const adminUser = copyGet(h.store, "SELECT id FROM users WHERE role='super_admin'");
+  const adminActor = resolvePrincipalActor(h.store, adminUser.id);
+  const managerState = (await admin('/api/repositories/1001/manager')).value.manager;
+  const mgrPutRes = await admin('/api/repositories/1001/manager', 'PUT', {
+    expected_revision: managerState.prompt.revision,
+    events: { 'issue.labels': ['noise-ignore', 'force-ai'] },
+  });
+  assert.equal(mgrPutRes.status, 200, JSON.stringify(mgrPutRes));
+
+  // Standing ignore rule (deterministic 0-LLM).
+  await saveAutomationRule(h.store, adminActor, '1001', {
+    name: 'Ignore noise-ignore label',
+    event: 'issue.labeled',
+    priority: 10,
+    filters: { labels_any: ['noise-ignore'] },
+    action_mode: 'ignore',
+    reason: 'standing ignore rule',
+  });
+  // Explicit dispatch_ai rule (must NEVER bypass LLM concurrency cap).
+  await saveAutomationRule(h.store, adminActor, '1001', {
+    name: 'Force AI for force-ai label',
+    event: 'issue.labeled',
+    priority: 15,
+    filters: { labels_any: ['force-ai'] },
+    action_mode: 'dispatch_ai',
+    dispatch_ai: { instruction: 'Handle force-ai carefully' },
+    reason: 'route force-ai to Manager AI',
+  });
+
+  const alice = { type: 'User', login: 'alice', id: 5 };
+  const headA = 'a'.repeat(40);
+  const headB = 'b'.repeat(40);
+  const base = Date.parse('2026-12-29T00:00:00.000Z');
+  const at = i => new Date(base + i * 1000).toISOString();
+
+  // 1) Seed 2 slow LLM events occupying concurrency = 2:
+  //    - llm-1 on PR #10 (pull_request.mention -> needs LLM)
+  //    - llm-2 on Issue #11 (issue.mention -> needs LLM)
+  await queueWebhook(h.store, '1001', 'pull_request_review', {
+    action: 'submitted',
+    sender: alice,
+    pull_request: { number: 10, state: 'open', draft: false, title: 'PR 10', body: '', user: alice, head: { sha: headA, ref: 'fix-10' }, base: { ref: 'main' } },
+    review: { id: 1001, state: 'commented', body: '@bot please check PR 10', author_association: 'MEMBER', user: alice },
+  }, 'deliv-llm-pr-10');
+  await queueWebhook(h.store, '1001', 'issue_comment', {
+    action: 'created',
+    sender: alice,
+    issue: { number: 11, state: 'open', title: 'Issue 11', body: '', user: alice, labels: [] },
+    comment: { id: 1002, body: '@bot please check Issue 11', author_association: 'MEMBER' },
+  }, 'deliv-llm-issue-11');
+
+  const decider = controllableDecider();
+  let appliedCalls = 0;
+  const dispatcher = new Dispatcher(h.store, decider.decide, () => { appliedCalls++; }, 2);
+  try {
+  dispatcher.start();
+  await decider.reached(2);
+  assert.equal(decider.inFlight, 2);
+  assert.equal(decider.maxInFlight, 2);
+
+  // Let initial fast-lane pass finish scanning so fastPassDirty is clean, then confirm zero dispatch_events queries.
+  await dispatcher.tick();
+  const { seen: quietScan } = await pgStatements(h.store, () => dispatcher.tick());
+  assert.equal(quietScan.filter(s => /FROM dispatch_events\b/.test(s)).length, 0,
+    'repeated tick() while LLM saturated with no fast-lane candidates must execute zero dispatch_events queries');
+
+  // 2) While BOTH LLM slots are held, enqueue:
+  //    a) Same PR #10 deterministic push (MUST wait behind llm-1 on PR #10 — no overtaking!)
+  //    b) Unrelated PR #20 opened (built-in pull-request-opened -> MUST settle immediately in fast lane!)
+  //    c) Unrelated Issue #21 with label 'noise-ignore' (standing ignore -> MUST settle immediately!)
+  //    d) Unrelated empty-options event (MUST settle immediately as ignore!)
+  //    e) Unrelated Issue #22 with stale unblocked empty APPROVED PR review (MUST settle immediately as ignore!)
+  //    f) Unrelated Issue #23 with label 'force-ai' (action_mode='dispatch_ai' -> MUST wait for LLM slot!)
+  await queueWebhook(h.store, '1001', 'pull_request', {
+    action: 'synchronize',
+    before: headA,
+    pull_request: { number: 10, state: 'open', draft: false, title: 'PR 10', body: '', user: alice, head: { sha: headB, ref: 'fix-10' }, base: { ref: 'main' } },
+    sender: alice,
+  }, 'deliv-same-pr-10-push');
+  await queueWebhook(h.store, '1001', 'pull_request', {
+    action: 'opened',
+    pull_request: { number: 20, state: 'open', draft: false, title: 'PR 20', body: '', user: alice, head: { sha: headA, ref: 'feat-20' }, base: { ref: 'main' } },
+    sender: alice,
+  }, 'deliv-pr-20-open');
+  await queueWebhook(h.store, '1001', 'issues', {
+    action: 'labeled',
+    label: { name: 'noise-ignore' },
+    issue: { number: 21, state: 'open', title: 'Noise 21', body: '', user: alice, labels: [{ name: 'noise-ignore' }] },
+    sender: alice,
+  }, 'deliv-noise-21');
+  await seed(h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('empty-opt-22','1001','key-empty-opt-22','issue.updated','github',NULL,NULL,'empty opt','{}','[]','1001:empty:22','pending',0,?)`,
+    at(10),
+  );
+  await seed(h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('stale-approved-24','1001','key-stale-approved-24','pull_request.updated','github','pr',24,'empty approved',?,?, '1001:pr:24','pending',0,?)`,
+    JSON.stringify({
+      object: { number: 24, head: headA },
+      trigger: { reason: 'review_submitted', state: 'approved', body: '' },
+      review: { state: 'approved', body: '' },
+      bot_pull_request: false,
+      bot_review_blocking: { blocking: true, head_sha: headA },
+    }),
+    offered,
+    at(11),
+  );
+  await queueWebhook(h.store, '1001', 'issues', {
+    action: 'labeled',
+    label: { name: 'force-ai' },
+    issue: { number: 23, state: 'open', title: 'AI 23', body: '', user: alice, labels: [{ name: 'force-ai' }] },
+    sender: alice,
+  }, 'deliv-dispatch-ai-23');
+
+  // All 4 unrelated deterministic events must settle immediately while LLM slots remain completely saturated!
+  await waitUntil(async () => {
+    const rows = await h.store.pg.sql`
+      SELECT id, state, decision, rule
+        FROM dispatch_events
+       WHERE (delivery_id IN ('deliv-pr-20-open', 'deliv-noise-21') OR id IN ('empty-opt-22', 'stale-approved-24'))
+         AND state = 'decided'
+    `;
+    return rows.length === 4 && appliedCalls >= 1;
+  }, 10_000, () => `all 4 unrelated deterministic events must settle and invoke onApplied while LLM is saturated (appliedCalls=${appliedCalls})`);
+
+  const pr20Row = (await h.store.pg.sql`SELECT state, decision, model, rule FROM dispatch_events WHERE delivery_id='deliv-pr-20-open'`)[0];
+  assert.equal(pr20Row.state, 'decided');
+  assert.equal(pr20Row.decision, 'create');
+  assert.equal(pr20Row.model, null);
+  assert.equal(JSON.parse(pr20Row.rule).id, 'pull-request-opened');
+  assert.ok(appliedCalls >= 1, 'task-creating fast-lane event must invoke onApplied');
+
+  const noiseRow = (await h.store.pg.sql`SELECT state, decision, model FROM dispatch_events WHERE delivery_id='deliv-noise-21'`)[0];
+  assert.deepEqual([noiseRow.state, noiseRow.decision, noiseRow.model], ['decided', 'ignore', null]);
+
+  const emptyRow = (await h.store.pg.sql`SELECT state, decision, model FROM dispatch_events WHERE id='empty-opt-22'`)[0];
+  assert.deepEqual([emptyRow.state, emptyRow.decision, emptyRow.model], ['decided', 'ignore', null]);
+
+  const staleApprovedRow = (await h.store.pg.sql`SELECT state, decision, model FROM dispatch_events WHERE id='stale-approved-24'`)[0];
+  assert.deepEqual([staleApprovedRow.state, staleApprovedRow.decision, staleApprovedRow.model], ['decided', 'ignore', null]);
+
+  // Same PR #10 deterministic push MUST still be pending behind in-flight llm-1!
+  const samePr10 = (await h.store.pg.sql`SELECT state, attempts FROM dispatch_events WHERE delivery_id='deliv-same-pr-10-push'`)[0];
+  assert.equal(samePr10.state, 'pending', 'same-PR deterministic event must strictly wait behind in-flight LLM event');
+  assert.equal(Number(samePr10.attempts), 0);
+
+  // dispatch_ai event MUST NOT bypass LLM concurrency cap, must remain pending with attempts=0 and 0 trigger runs!
+  const ai23 = (await h.store.pg.sql`SELECT id, state, attempts FROM dispatch_events WHERE delivery_id='deliv-dispatch-ai-23'`)[0];
+  assert.equal(ai23.state, 'pending', 'dispatch_ai rule must wait for an LLM slot');
+  assert.equal(Number(ai23.attempts), 0, 'deferred dispatch_ai event must not bump attempts');
+  const [{ runs: ai23Runs }] = await h.store.pg.sql`SELECT count(*)::int AS runs FROM project_event_trigger_runs WHERE dispatch_event_id=${ai23.id}`;
+  assert.equal(ai23Runs, 0, 'read-only precheck must not record trigger runs for deferred dispatch_ai');
+  assert.equal(decider.maxInFlight, 2, 'LLM concurrency must never exceed configured limit');
+
+  // After fast lane drains and classifies ai23 as deferred, repeated tick() must again execute ZERO dispatch_events queries!
+  await waitUntil(async () => {
+    const { seen } = await pgStatements(h.store, () => dispatcher.tick());
+    return seen.filter(s => /FROM dispatch_events\b/.test(s)).length === 0;
+  }, 5_000, 'once fast lane settles, repeated tick() must return to zero dispatch_events queries');
+  const { seen: quietAfterFast } = await pgStatements(h.store, () => dispatcher.tick());
+  assert.equal(quietAfterFast.filter(s => /FROM dispatch_events\b/.test(s)).length, 0);
+
+  // 3) New fast-lane event arriving AFTER quiet state must immediately wake fast lane via onDispatchEvent/PG notify!
+  await queueWebhook(h.store, '1001', 'pull_request', {
+    action: 'opened',
+    pull_request: { number: 25, state: 'open', draft: false, title: 'PR 25', body: '', user: alice, head: { sha: headA, ref: 'feat-25' }, base: { ref: 'main' } },
+    sender: alice,
+  }, 'deliv-pr-25-wake');
+  await waitUntil(async () => {
+    const [r] = await h.store.pg.sql`SELECT state, decision FROM dispatch_events WHERE delivery_id='deliv-pr-25-wake'`;
+    return r?.state === 'decided' && r?.decision === 'create';
+  }, 10_000, 'new fast-lane event arriving during LLM saturation must immediately wake and settle');
+
+  // 4) Release llm-1 (PR #10): both same-PR #10 push (now head!) AND deferred dispatch_ai (Issue #23) must now settle!
+  const llmPr10Id = decider.seen.find(s => s.facts?.object?.number === 10)?.id;
+  assert.ok(llmPr10Id, 'expected PR #10 LLM event');
+  decider.release(llmPr10Id);
+  await waitUntil(async () => {
+    const [r10] = await h.store.pg.sql`SELECT state, decision FROM dispatch_events WHERE delivery_id='deliv-same-pr-10-push'`;
+    return r10?.state === 'decided' && r10?.decision === 'create';
+  }, 10_000, 'PR #10 push must settle once earlier PR #10 LLM event completes');
+
+  await decider.reached(3);
+  assert.equal(decider.maxInFlight, 2, 'LLM concurrency must remain <= 2 when dispatch_ai enters freed slot');
+  const ai23Call = decider.seen.find(s => s.id === String(ai23.id));
+  assert.ok(ai23Call, 'deferred dispatch_ai event must run once an LLM slot opens');
+  assert.equal(ai23Call.facts?.automation_rule?.instruction, 'Handle force-ai carefully');
+  decider.releaseAll();
+  await waitUntil(async () => {
+    const [{ n }] = await h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE repository_id='1001' AND state IN ('pending','dispatching')`;
+    return n === 0;
+  }, 10_000, 'all events must drain after releasing LLM slots');
+  } finally {
+    decider.releaseAll();
+    await dispatcher.close();
+  }
+});
+
+test('fast lane runs action_mode=script only under a valid lease without duplicate execution, and safely rolls back TOCTOU claims without exceeding LLM concurrency (#519)', async t => {
+  const { h, admin, a } = await projects(t);
+  await repository(admin, a.id, '1002');
+  await scriptedRoles(h.store, '1002');
+  const policyRes = await admin('/api/repositories/1002/policy', 'PATCH', {
+    enabled: true,
+    capability_ceiling: 'develop',
+    review_pull_requests: true,
+    review_issues: true,
+  });
+  assert.equal(policyRes.status, 200, JSON.stringify(policyRes));
+  const adminUser = copyGet(h.store, "SELECT id FROM users WHERE role='super_admin'");
+  const adminActor = resolvePrincipalActor(h.store, adminUser.id);
+  const managerState = (await admin('/api/repositories/1002/manager')).value.manager;
+  const mgrPutRes = await admin('/api/repositories/1002/manager', 'PUT', {
+    expected_revision: managerState.prompt.revision,
+    events: { 'issue.labels': ['run-script', 'toctou-race'] },
+  });
+  assert.equal(mgrPutRes.status, 200, JSON.stringify(mgrPutRes));
+
+  // Deterministic action_mode='script' rule (priority 10): must execute ONCE strictly after lease acquisition!
+  const scriptRule = (await saveAutomationRule(h.store, adminActor, '1002', {
+    name: 'Fast-lane script rule',
+    event: 'issue.labeled',
+    priority: 10,
+    filters: { labels_any: ['run-script'] },
+    action_mode: 'script',
+    permissions: { github_write_tier: 'none', capabilities: [] },
+    script: { code: 'async function run(e, ctx) { return { outcome: "done", summary: "fast-lane script ok #" + e.data.number }; }' },
+  })).rule;
+
+  // TOCTOU race rule: filter_script matches on precheck (clock <= 2000) and ignores on post-claim run() (clock > 2000),
+  // deterministically exercising fast-lane claim -> held-lease re-check needs LLM -> returnDispatchClaim rollback!
+  await saveAutomationRule(h.store, adminActor, '1002', {
+    name: 'TOCTOU race ignore rule',
+    event: 'issue.labeled',
+    priority: 12,
+    filters: { labels_any: ['toctou-race'] },
+    filter_script: 'function filter(event) { return Date.parse(event.occurred_at) < 2000 ? { decision: "match", reason: "precheck" } : { decision: "ignore", reason: "post-claim" }; }',
+    action_mode: 'ignore',
+    reason: 'toctou precheck match',
+  });
+
+  const alice = { type: 'User', login: 'alice', id: 5 };
+  // Saturate concurrency = 1 with a slow LLM mention event.
+  await queueWebhook(h.store, '1002', 'issue_comment', {
+    action: 'created',
+    sender: alice,
+    issue: { number: 50, state: 'open', title: 'Issue 50', body: '', user: alice, labels: [] },
+    comment: { id: 5001, body: '@bot hold slot', author_association: 'MEMBER' },
+  }, 'deliv-hold-slot-50');
+
+  let clockCalls = 0;
+  let toctouMode = false;
+  const now = () => {
+    if (!toctouMode) return 1000;
+    // 1st call in pollFastLane (listDueDispatchHeads -> 1000), 2nd call in canSettleDeterministically (precheck -> 1000 < 2000),
+    // 3rd call in run() evaluateUnifiedDispatchRules (post-claim -> 3000 >= 2000 => TOCTOU!).
+    clockCalls++;
+    return clockCalls <= 2 ? 1000 : 3000;
+  };
+
+  const decider = controllableDecider();
+  const dispatcher = new Dispatcher(h.store, decider.decide, () => {}, 1, now);
+  try {
+  dispatcher.start();
+  await decider.reached(1);
+  assert.equal(decider.inFlight, 1);
+
+  // safeShutdown must report the in-flight dispatch event and resume cleanly on cancel.
+  const holdId = decider.seen[0].id;
+  const pauseStatus = safeShutdown.begin({ by: 'test', waitMs: 5000 });
+  assert.ok(
+    pauseStatus.working.some(w => w.kind === 'dispatch_event' && w.id === holdId),
+    `safeShutdown must track in-flight dispatch event ${holdId}: ${JSON.stringify(pauseStatus.working)}`,
+  );
+  safeShutdown.cancel('test');
+
+  // 1) Enqueue action_mode='script' event while LLM slot is occupied.
+  await queueWebhook(h.store, '1002', 'issues', {
+    action: 'labeled',
+    label: { name: 'run-script' },
+    issue: { number: 51, state: 'open', title: 'Script 51', body: '', user: alice, labels: [{ name: 'run-script' }] },
+    sender: alice,
+  }, 'deliv-script-51');
+
+  await waitUntil(async () => {
+    const [row] = await h.store.pg.sql`SELECT state, decision FROM dispatch_events WHERE delivery_id='deliv-script-51'`;
+    return row?.state === 'decided';
+  }, 10_000, 'action_mode=script event must settle via fast lane while LLM slot is full');
+
+  const [scriptEv] = await h.store.pg.sql`SELECT id, state, decision, attempts, model FROM dispatch_events WHERE delivery_id='deliv-script-51'`;
+  assert.equal(scriptEv.state, 'decided');
+  assert.equal(scriptEv.decision, 'ignore');
+  assert.equal(Number(scriptEv.attempts), 1, 'script event must be claimed under a real lease once');
+  assert.equal(scriptEv.model, null);
+  const scriptRuns = await h.store.pg.sql`
+    SELECT status, script_outcome, dispatch_event_id
+      FROM project_event_trigger_runs
+     WHERE trigger_id = ${scriptRule.id}
+  `;
+  assert.equal(scriptRuns.length, 1, 'script rule must execute exactly once under lease (no precheck side effect)');
+  assert.equal(scriptRuns[0].status, 'script_done');
+  assert.equal(scriptRuns[0].script_outcome, 'done');
+  assert.equal(String(scriptRuns[0].dispatch_event_id), String(scriptEv.id));
+  assert.equal(decider.maxInFlight, 1);
+
+  // Wait until fast lane settles clean before activating deterministic TOCTOU clock.
+  await waitUntil(async () => {
+    const { seen } = await pgStatements(h.store, () => dispatcher.tick());
+    return seen.filter(s => /FROM dispatch_events\b/.test(s)).length === 0;
+  }, 5_000, 'fast lane must become clean before TOCTOU test');
+
+  // 2) Enqueue TOCTOU event: precheck returns deterministic (1000 < 2000), claim succeeds,
+  //    held-lease run() sees 3000 >= 2000 -> needs LLM -> LLM full -> returnDispatchClaim!
+  toctouMode = true;
+  clockCalls = 0;
+  await queueWebhook(h.store, '1002', 'issues', {
+    action: 'labeled',
+    label: { name: 'toctou-race' },
+    issue: { number: 52, state: 'open', title: 'TOCTOU 52', body: '', user: alice, labels: [{ name: 'toctou-race' }] },
+    sender: alice,
+  }, 'deliv-toctou-52');
+
+  await waitUntil(async () => {
+    const [row] = await h.store.pg.sql`SELECT state, attempts FROM dispatch_events WHERE delivery_id='deliv-toctou-52'`;
+    // Wait until clockCalls >= 3 (meaning run() actually ran post-claim and returned the claim back to pending!).
+    return clockCalls >= 3 && row?.state === 'pending' && Number(row.attempts) === 0;
+  }, 10_000, 'TOCTOU fast-lane claim must safely returnDispatchClaim with attempts refunded to 0');
+
+  assert.equal(decider.maxInFlight, 1, 'TOCTOU fallback must never exceed LLM concurrency limit');
+  assert.equal(decider.seen.length, 1, 'TOCTOU event must not call LLM while slot is full');
+
+  // Release the held LLM slot: the returned TOCTOU event must now run in normal LLM lane and settle cleanly!
+  decider.releaseAll();
+  await decider.reached(2);
+  assert.equal(decider.maxInFlight, 1);
+  decider.releaseAll();
+  await waitUntil(async () => {
+    const [{ n }] = await h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE repository_id='1002' AND state IN ('pending','dispatching')`;
+    return n === 0;
+  }, 10_000, 'TOCTOU event must drain once LLM slot frees up');
+  } finally {
+    safeShutdown.reset();
+    decider.releaseAll();
+    await dispatcher.close();
+  }
 });
