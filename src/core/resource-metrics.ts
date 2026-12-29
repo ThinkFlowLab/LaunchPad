@@ -2,6 +2,8 @@ import type { Store } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
 import type { DispatchBacklogMonitor } from '../dispatch/backlog.js';
 import type { RuntimeHealthMonitor } from './runtime-health.js';
+import { activeStatusList, statusIn } from '../app/project-activity.js';
+import { claimableStatuses } from '../tasks/priority.js';
 import { fail, HttpError, type Json } from './security.js';
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
@@ -15,12 +17,12 @@ export const RESOURCE_RANGES: Record<string, { span: number; step: number }> = {
 // After a longer stop than this the next period counts from its own start instead of from where the last one ended.
 const MAX_COUNT_GAP_MS = HOUR;
 
-/** What the manager answers for one node (manager/resource-usage.mjs). */
+/** What the manager answers for one node (manager/resource-usage.mjs); a node that could not be read has only its error. */
 interface NodeUsage {
-  node_id?: string; node_name?: string; sampled_at: string;
-  host: { cpus: number | null; cpu_total: number | null; cpu_idle: number | null; memory_total_bytes: number; memory_available_bytes: number; load: number[] };
+  node_id?: string; node_name?: string; error?: string;
+  host?: { cpus: number | null; cpu_total: number | null; cpu_idle: number | null; memory_total_bytes: number; memory_available_bytes: number; load: number[] };
   containers: ContainerUsage[] | null;
-  projects: string[] | null;
+  stopped_projects: string[] | null;
 }
 interface ContainerUsage {
   id: string; kind: 'project' | 'assistant' | 'service'; repository_id?: string; service?: string; cpu_limit?: number | null;
@@ -28,13 +30,23 @@ interface ContainerUsage {
 }
 
 export interface HostNow {
-  node_id: string; name: string; cpus: number | null; cpu_percent: number | null; memory_used_bytes: number; memory_total_bytes: number; load: number[];
+  cpus: number | null; cpu_percent: number | null; memory_used_bytes: number; memory_total_bytes: number; load: number[];
 }
 /** `key` names the series of this row; `cpu_cores` is null until a second reading of the same container. */
 export interface ContainerNow {
   key: string; node_id: string; kind: ContainerUsage['kind']; repository_id: string | null; name: string; count: number;
   cpu_cores: number | null; cpu_limit: number | null; memory_bytes: number; memory_limit_bytes: number | null; pids: number | null;
 }
+/**
+ * The last readings of one node. A node that cannot be read keeps them, with `error` and the time they were taken;
+ * the containers have a time of their own because Docker can fail while the host still answers.
+ */
+export interface NodeNow {
+  node_id: string; name: string; error: string | null; read_at: string | null; host: HostNow | null;
+  containers_read_at: string | null; containers: ContainerNow[]; stopped_projects: string[];
+}
+/** The CPU counters of a node's host and containers, each with the time it was read. */
+type Counters = Map<string, { value: number; at: number }>;
 export type QueueName = 'webhook_inbox' | 'dispatch_events' | 'channel_inbox' | 'tasks';
 /** The alert thresholds are those of the monitor that watches the queue; null where nothing alerts on that value. */
 export interface QueueNow { length: number; oldest_age_ms: number; alert_length: number | null; alert_age_ms: number | null }
@@ -63,13 +75,13 @@ export interface ResourceMetricsOptions {
 export class ResourceMetrics {
   readonly intervalMs: number;
   private readonly now: () => number;
-  private readonly cpu = new Map<string, { value: number; at: number; idle?: number }>();
+  private nodes = new Map<string, { now: NodeNow; counters: Counters }>();
   private readonly stats = new Map<string, Stat>();
   private period: number | null = null;
   private lastSampleAt = 0;
   private cursor: Cursor | null = null;
-  private current: { sampled_at: string; hosts: HostNow[]; containers: ContainerNow[] | null; idle_projects: string[];
-    queues: Partial<Record<QueueName, QueueNow>>; running_tasks: number | null; manager_error: string | null; manager_read_at: string | null } | null = null;
+  /** `manager_error` is the failure of the whole reading; the failure of one node stands with that node. */
+  private current: { sampled_at: string; nodes: NodeNow[]; queues: Partial<Record<QueueName, QueueNow>>; running_tasks: number | null; manager_error: string | null } | null = null;
   private timers: ReturnType<typeof setTimeout>[] = [];
   private running: Promise<void> | null = null;
   private stopped = false;
@@ -107,56 +119,64 @@ export class ResourceMetrics {
     if (this.period !== null && this.period !== period) await this.flush(now);
     this.period = period;
     this.lastSampleAt = now;
-    const [usage, queues, running] = await Promise.all([this.readNodes(), this.readQueues(now), this.runningTasks()]);
-    const hosts: HostNow[] = [], containers: ContainerNow[] = [], idle: string[] = [], seen = new Set<string>();
-    for (const node of usage.nodes) this.addNode(node, { hosts, containers, idle, seen });
-    // A container that is gone never comes back under the same id. A failed read keeps the readings for the next one.
-    if (!usage.error) for (const key of this.cpu.keys()) if (!seen.has(key)) this.cpu.delete(key);
+    const [usage, queues, running] = await Promise.all([this.readNodes(), this.readQueues(now), this.runningTasks()]), sampled_at = new Date(now).toISOString();
+    this.updateNodes(usage, sampled_at);
     for (const [name, queue] of Object.entries(queues)) {
       this.add(`queue/${name}/length`, queue.length);
       this.add(`queue/${name}/age_ms`, queue.oldest_age_ms);
     }
     if (running !== null) this.add('tasks/running', running);
-    // A failed read keeps what the manager answered last, so the history of the hosts and containers stays on the page.
-    const sampled_at = new Date(now).toISOString(), last = usage.error ? this.current : null;
-    this.current = { sampled_at, queues, running_tasks: running, manager_error: usage.error, manager_read_at: usage.error ? last?.manager_read_at ?? null : sampled_at,
-      hosts: last?.hosts ?? hosts, idle_projects: last?.idle_projects ?? idle,
-      containers: last ? last.containers : usage.nodes.some(node => node.containers) ? containers.sort((a, b) => b.memory_bytes - a.memory_bytes) : null };
+    this.current = { sampled_at, nodes: [...this.nodes.values()].map(node => node.now), queues, running_tasks: running, manager_error: usage.error };
   }
 
   private async readNodes(): Promise<{ nodes: NodeUsage[]; error: string | null }> {
+    // As in StorageReport.refresh(): only the client's own codes leave the server.
+    const codeOf = (code: unknown) => typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : 'manager_unavailable';
     if (!this.options.manager) return { nodes: [], error: 'manager_not_configured' };
     try {
       const answer = await this.options.manager.call('GET', '/v1/metrics', undefined, 20_000);
       // A cluster answers one entry per node; a single manager answers its own reading.
-      return { nodes: (Array.isArray(answer?.nodes) ? answer.nodes : [answer]).filter((node: NodeUsage | null) => node?.host), error: null };
+      const nodes = (Array.isArray(answer?.nodes) ? answer.nodes : [answer ?? {}]) as NodeUsage[];
+      return { nodes: nodes.map(node => node.host ? node : { ...node, error: codeOf(node.error) }), error: null };
     } catch (error) {
-      // As in StorageReport.refresh(): only the client's own codes leave the server.
-      return { nodes: [], error: error instanceof HttpError && /^[a-z][a-z0-9_]{0,63}$/.test(error.code) ? error.code : 'manager_unavailable' };
+      return { nodes: [], error: codeOf(error instanceof HttpError ? error.code : null) };
     }
   }
 
-  /** The increase of a counter per unit of time since its last reading; null for the first one and after a reset. */
-  private rate(key: string, value: number, at: number, seen: Set<string>): number | null {
-    const before = this.cpu.get(key);
-    seen.add(key);
-    this.cpu.set(key, { value, at });
-    return before && at > before.at && value >= before.value ? (value - before.value) / (at - before.at) : null;
+  /** Takes over what was read. What could not be read keeps its last values and counters; a node no longer named was removed. */
+  private updateNodes(usage: { nodes: NodeUsage[]; error: string | null }, at: string): void {
+    const before = this.nodes;
+    if (usage.error) { for (const node of before.values()) node.now = { ...node.now, error: usage.error }; return; }
+    this.nodes = new Map(usage.nodes.map(node => {
+      const id = node.node_id ?? 'local', last = before.get(id), name = node.node_name ?? id;
+      if (node.host) return [id, this.readNode(id, name, node, last, at)];
+      const none: NodeNow = { node_id: id, name, error: null, read_at: null, host: null, containers_read_at: null, containers: [], stopped_projects: [] };
+      return [id, { now: { ...last?.now ?? none, name, error: node.error! }, counters: last?.counters ?? new Map() }];
+    }));
   }
 
-  private addNode(node: NodeUsage, into: { hosts: HostNow[]; containers: ContainerNow[]; idle: string[]; seen: Set<string> }): void {
-    const id = node.node_id ?? 'local', { host } = node, directory = this.options.store.directory;
-    const busy = host.cpu_total !== null && host.cpu_idle !== null ? this.rate(`${id}/host`, host.cpu_total - host.cpu_idle, host.cpu_total, into.seen) : null;
+  private readNode(id: string, name: string, node: NodeUsage, last: { now: NodeNow; counters: Counters } | undefined, read_at: string): { now: NodeNow; counters: Counters } {
+    const host = node.host!, directory = this.options.store.directory;
+    // Without a container list the counters stay for the next one; with it, those of containers that are gone are dropped.
+    const counters: Counters = new Map(node.containers ? [] : last?.counters);
+    // The increase of a counter per unit of time since its last reading; null for the first one and after a reset.
+    const rate = (key: string, value: number, at: number) => {
+      const previous = last?.counters.get(key);
+      counters.set(key, { value, at });
+      return previous && at > previous.at && value >= previous.value ? (value - previous.value) / (at - previous.at) : null;
+    };
+    const busy = host.cpu_total !== null && host.cpu_idle !== null ? rate('host', host.cpu_total - host.cpu_idle, host.cpu_total) : null;
     const used = Math.max(0, host.memory_total_bytes - host.memory_available_bytes);
     if (busy !== null) this.add(`host/${id}/cpu_percent`, busy * 100);
     this.add(`host/${id}/memory_bytes`, used);
     if (Number.isFinite(host.load[0])) this.add(`host/${id}/load`, host.load[0]!);
-    into.hosts.push({ node_id: id, name: node.node_name ?? id, cpus: host.cpus, cpu_percent: busy === null ? null : round(busy * 100),
-      memory_used_bytes: used, memory_total_bytes: host.memory_total_bytes, load: host.load.map(round) });
+    const now: NodeNow = { node_id: id, name, error: null, read_at, containers_read_at: last?.now.containers_read_at ?? null, containers: last?.now.containers ?? [], stopped_projects: last?.now.stopped_projects ?? [],
+      host: { cpus: host.cpus, cpu_percent: busy === null ? null : round(busy * 100), memory_used_bytes: used, memory_total_bytes: host.memory_total_bytes, load: host.load.map(round) } };
+    if (!node.containers) return { now, counters };
     // Docker names the host's whole memory as the limit of a container that has none.
     const limit = (bytes: number | null) => bytes !== null && bytes < host.memory_total_bytes ? bytes : null, rows = new Map<string, ContainerNow>();
-    for (const container of node.containers ?? []) {
-      const cores = this.rate(`${id}/${container.id}`, container.cpu_ns / 1e6, Date.parse(container.read_at), into.seen);
+    for (const container of node.containers) {
+      const cores = rate('container/' + container.id, container.cpu_ns / 1e6, Date.parse(container.read_at));
       const repository = container.kind === 'project' ? String(container.repository_id) : null;
       // Assistant computers belong to a person or a chat and live for minutes: they are shown as one row, never by owner.
       const key = `container/${id}/${container.kind}${repository ? '/' + repository : container.kind === 'service' ? '/' + container.service : ''}`;
@@ -172,12 +192,9 @@ export class ResourceMetrics {
     for (const row of rows.values()) {
       if (row.cpu_cores !== null) this.add(`${row.key}/cpu_cores`, row.cpu_cores = round(row.cpu_cores));
       this.add(`${row.key}/memory_bytes`, row.memory_bytes);
-      into.containers.push(row);
     }
-    if (node.containers) for (const project of node.projects ?? []) {
-      const entry = directory.project(project);
-      if (entry && !rows.has(`container/${id}/project/${project}`)) into.idle.push(String(entry.full_name));
-    }
+    const stopped = (node.stopped_projects ?? []).flatMap(project => directory.project(project)?.full_name ?? []).map(String);
+    return { now: { ...now, containers_read_at: read_at, containers: [...rows.values()], stopped_projects: stopped }, counters };
   }
 
   /** The queues' length and oldest wait. The first two were read within the last minute by the monitors that alert on them. */
@@ -192,10 +209,11 @@ export class ResourceMetrics {
     const age = (oldest: unknown) => oldest === null || oldest === undefined ? 0 : Math.max(0, now - Number(oldest));
     const [[messages], [tasks]] = await Promise.all([
       sql`SELECT count(*)::int AS n, min(created_at) AS oldest FROM channel_inbox WHERE state = 'queued'`,
-      // A task waits since it last entered the queue: a retried or re-prioritised one, not since it was created.
+      // The states the engine starts tasks from, a retry or a missing environment included. A task waits since it last
+      // entered the queue: a retried or re-prioritised one, not since it was created.
       sql`SELECT count(*)::int AS n, extract(epoch FROM min(coalesce(entered.at, t.created_at))) * 1000 AS oldest FROM tasks t
         LEFT JOIN LATERAL (SELECT h.created_at AS at FROM task_history h WHERE h.task_id = t.id AND h.type = 'queue_entered' ORDER BY h.id DESC LIMIT 1) entered ON true
-        WHERE t.status = 'queued'`,
+        WHERE ${statusIn(sql, 't.status', claimableStatuses)}`,
     ]);
     queues.channel_inbox = { length: Number(messages!.n), oldest_age_ms: age(messages!.oldest), alert_length: null, alert_age_ms: null };
     queues.tasks = { length: Number(tasks!.n), oldest_age_ms: age(tasks!.oldest), alert_length: null, alert_age_ms: null };
@@ -203,7 +221,7 @@ export class ResourceMetrics {
   }
 
   private async runningTasks(): Promise<number | null> {
-    const [row] = await this.options.store.pg.sql`SELECT count(*)::int AS n FROM tasks WHERE status = 'running'`;
+    const [row] = await this.options.store.pg.sql`SELECT count(*)::int AS n FROM tasks WHERE ${statusIn(this.options.store.pg.sql, 'status', activeStatusList)}`;
     return row ? Number(row.n) : null;
   }
 

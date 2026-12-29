@@ -39,14 +39,15 @@ test('the reading lists project computers, assistant computers and the services 
     gone: { labels: { ...own, 'department.bot.kind': 'container', 'department.bot.repository': '103' }, stats: null },
   });
   const usage = await collectResourceUsage({ docker, deployment: 'd1', projects: [{ repository_id: 101, state: 'busy', applied: { cpus: 4 } },
-    { repository_id: 102, state: 'stopped' }, { repository_id: 104, state: 'deleted' }] });
+    { repository_id: 102, state: 'stopped' }, { repository_id: 103, state: 'idle' }, { repository_id: 104, state: 'deleted' }] });
   const read = { read_at: '2026-12-28T10:00:00.5Z', memory_limit_bytes: 4096, pids: 7 };
   assert.deepEqual(usage.containers, [
     { id: 'work', kind: 'project', repository_id: '101', cpu_limit: 4, cpu_ns: 5e9, memory_bytes: 600, ...read },
     { id: 'helper', kind: 'assistant', cpu_ns: 1e9, memory_bytes: 500, ...read },
     { id: 'web', kind: 'service', service: 'control-plane', cpu_ns: 2e9, memory_bytes: 800, ...read },
   ]);
-  assert.deepEqual(usage.projects, ['101', '102']);
+  // The container of 103 was running when it was listed; that its use could not be read does not make it a stopped one.
+  assert.deepEqual(usage.stopped_projects, ['102']);
   assert.ok(usage.host.memory_total_bytes >= usage.host.memory_available_bytes && usage.host.load.length === 3);
 });
 
@@ -54,5 +55,5 @@ test('a Docker that cannot list containers still leaves the host reading', async
   const docker = dockerWith({}), logged = [];
   docker.request = async () => { throw new Error('docker_timeout'); };
   const usage = await collectResourceUsage({ docker, deployment: 'd1', projects: [], log: message => logged.push(message) });
-  assert.equal(usage.containers, null); assert.equal(usage.projects, null); assert.ok(usage.host.memory_total_bytes > 0); assert.equal(logged.length, 1);
+  assert.equal(usage.containers, null); assert.equal(usage.stopped_projects, null); assert.ok(usage.host.memory_total_bytes > 0); assert.equal(logged.length, 1);
 });

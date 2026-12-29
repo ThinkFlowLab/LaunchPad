@@ -4,7 +4,7 @@
 const resourceRanges = [['6h', '近 6 小时', 30 * 60_000, '每半小时', 2], ['24h', '近 24 小时', 3_600_000, '每小时', 6], ['7d', '近 7 天', 6 * 3_600_000, '每 6 小时', 24]];
 let resourceRange = '24h';
 const resourceQueues = [['webhook_inbox', 'Webhook 收件', 'GitHub 事件已收下，等待处理'], ['dispatch_events', '事件分派', '处理后的事件，等待决定触发什么任务'],
-  ['channel_inbox', '飞书消息', '群聊和私聊消息，等待助手开始回答'], ['tasks', '等待执行的任务', '已创建，等待空闲名额或环境']];
+  ['channel_inbox', '飞书消息', '群聊和私聊消息，等待助手开始回答'], ['tasks', '等待执行的任务', '等待空闲名额，或等待重试、配置、环境和 PR 更新']];
 const resourceColors = { main: '#245de0', other: '#008975', stopped: '#d08524', failed: '#ad3039' };
 const resourceFlows = [
   ['Webhook 入站', [['webhook_queued', '进入收件队列', 'main'], ['webhook_archived', '仅存档，不处理', 'other']]],
@@ -181,15 +181,18 @@ function resourceMetricsPanel(request) {
     if (!now) { body.replaceChildren(); return; }
 
     const hosts = settingsCard('整机 CPU 与内存', 'h2');
-    if (now.manager_error) hosts.append(element('p', `本次读取 manager 失败（${now.manager_error}），` + (now.manager_read_at ? `整机和容器的当前值是 ${timeText(now.manager_read_at)} 读到的，曲线在此之后断开。` : '还没有读到过整机和容器的数据。'), 'view-error'));
-    for (const host of now.hosts) {
-      const stats = element('div', '', 'storage-health-stats resource-stats'), charts = element('div', '', 'resource-charts'), key = 'host/' + host.node_id;
-      if (now.hosts.length > 1) hosts.append(element('h3', '节点 ' + host.name));
+    if (now.manager_error && !now.nodes.length) hosts.append(element('p', `读取 manager 失败（${now.manager_error}），还没有读到过整机和容器的数据。`, 'view-error'));
+    const several = now.nodes.length > 1;
+    for (const node of now.nodes) {
+      const { host } = node, stats = element('div', '', 'storage-health-stats resource-stats'), charts = element('div', '', 'resource-charts'), key = 'host/' + node.node_id;
+      if (several) hosts.append(element('h3', '节点 ' + node.name));
+      // A node that cannot be read keeps its last values, so each one says from when they are.
+      if (node.error) hosts.append(element('p', (several ? '本次读取这个节点失败' : '本次读取 manager 失败') + `（${node.error}），` + (node.read_at ? `整机和容器的当前值是 ${timeText(node.read_at)} 读到的，曲线在此之后断开。` : '还没有读到过它的整机和容器数据。'), 'view-error'));
+      if (!host) continue;
       const share = host.memory_used_bytes / host.memory_total_bytes * 100;
       stats.append(storageStat('CPU 使用率', host.cpu_percent === null ? '—' : resourcePercent(host.cpu_percent), host.cpus ? `共 ${host.cpus} 核` : '核数未知'),
         storageStat('内存已用', resourcePercent(share), `${storageSize(host.memory_used_bytes)}，共 ${storageSize(host.memory_total_bytes)}`),
-        storageStat('系统负载', host.load.map(value => value.toLocaleString('zh-CN')).join(' / '), '1、5、15 分钟平均'),
-        storageStat('运行中的任务', now.running_tasks === null ? '—' : resourceCount(now.running_tasks), '期间最高 ' + highest('tasks/running', all, resourceCount)));
+        storageStat('系统负载', host.load.map(value => value.toLocaleString('zh-CN')).join(' / '), '1、5、15 分钟平均'));
       charts.append(resourceTrend(data, key + '/cpu_percent', { title: 'CPU 使用率', value: host.cpu_percent === null ? '—' : resourcePercent(host.cpu_percent), format: resourcePercent, top: 100 }),
         resourceTrend(data, key + '/memory_bytes', { title: '内存已用', value: storageSize(host.memory_used_bytes), format: storageSize, top: host.memory_total_bytes }));
       hosts.append(stats, charts, table(key, ['CPU 最高', '内存最高', '1 分钟负载最高'], buckets, points => [highest(key + '/cpu_percent', points, resourcePercent),
@@ -198,8 +201,8 @@ function resourceMetricsPanel(request) {
     hosts.append(note('整机数据包含宿主机上的全部进程。内存已用不含可以随时回收的缓存。'));
     cards.push(hosts);
 
-    const rows = now.containers ?? [], work = settingsCard('工作容器', 'h2'), several = new Set(now.hosts.map(host => host.node_id)).size > 1;
-    const nameOf = row => (row.kind === 'assistant' ? `助手电脑（${row.count} 台）` : row.name) + (several ? ' · ' + (now.hosts.find(host => host.node_id === row.node_id)?.name ?? row.node_id) : '');
+    const rows = now.nodes.flatMap(node => node.containers).sort((a, b) => b.memory_bytes - a.memory_bytes), work = settingsCard('工作容器', 'h2');
+    const nameOf = row => (row.kind === 'assistant' ? `助手电脑（${row.count} 台）` : row.name) + (several ? ' · ' + now.nodes.find(node => node.node_id === row.node_id).name : '');
     const detail = element('div', '', 'resource-charts'), picks = new Map();
     const pick = row => {
       chosen = row.key; for (const [key, node] of picks) node.setAttribute('aria-pressed', String(key === chosen));
@@ -222,12 +225,15 @@ function resourceMetricsPanel(request) {
       return grid.wrap;
     };
     const projects = rows.filter(row => row.kind === 'project'), others = rows.filter(row => row.kind !== 'project');
-    if (!now.containers) work.append(note(now.manager_error ? '还没有读到过容器数据。' : 'Docker 没有返回容器列表，稍后自动重试。'));
-    else {
+    for (const node of now.nodes) if (node.containers_read_at !== now.sampled_at) work.append(element('p', `本次没有读到${several ? '节点 ' + node.name + ' 的' : ''}容器列表，`
+      + (node.containers_read_at ? `下面是 ${timeText(node.containers_read_at)} 读到的。` : '稍后自动重试。'), 'view-error'));
+    if (now.nodes.some(node => node.containers_read_at)) {
       work.append(detail);
       work.append(projects.length ? list('项目工作容器', projects) : note('现在没有运行中的项目工作容器。'));
       if (others.length) work.append(list('平台服务与助手电脑', others));
-      if (now.idle_projects.length) work.append(note(`另有 ${now.idle_projects.length} 个项目的工作容器没有运行：${now.idle_projects.join('、')}。`));
+      // A project that moved to another node is still known, and stopped, on the one it left.
+      const stopped = [...new Set(now.nodes.flatMap(node => node.stopped_projects))].filter(name => !projects.some(row => row.name === name));
+      if (stopped.length) work.append(note(`另有 ${stopped.length} 个项目的工作容器没有运行：${stopped.join('、')}。`));
       const row = rows.find(item => item.key === chosen) ?? projects[0] ?? rows[0];
       if (row) { work.append(note('点击名称，在上面的图中查看该容器。表中走势按各自的最高值缩放，只用来比较变化。')); pick(row); }
     }
@@ -248,7 +254,8 @@ function resourceMetricsPanel(request) {
 
     const flows = settingsCard('消息与任务处理量', 'h2'), totals = element('div', '', 'storage-health-stats resource-stats'), charts = element('div', '', 'resource-charts');
     const sum = key => counts(key, all) ?? 0, done = sum('tasks_succeeded'), ended = done + sum('tasks_failed');
-    totals.append(storageStat('入站消息', resourceCount(sum('webhook_received') + sum('channel_received')), `Webhook ${resourceCount(sum('webhook_received'))}，飞书 ${resourceCount(sum('channel_received'))}`),
+    totals.append(storageStat('运行中的任务', now.running_tasks === null ? '—' : resourceCount(now.running_tasks), '期间最高 ' + highest('tasks/running', all, resourceCount)),
+      storageStat('入站消息', resourceCount(sum('webhook_received') + sum('channel_received')), `Webhook ${resourceCount(sum('webhook_received'))}，飞书 ${resourceCount(sum('channel_received'))}`),
       storageStat('已处理的 Webhook', resourceCount(sum('webhook_completed') + sum('webhook_failed')), `其中失败 ${resourceCount(sum('webhook_failed'))}`),
       storageStat('成功的任务', resourceCount(done), ended ? `失败 ${resourceCount(sum('tasks_failed'))}，成功率 ${resourcePercent(done / ended * 100)}` : '没有结束的任务'),
       storageStat('成功任务平均运行时长', done ? resourceWait(sum('tasks_succeeded_runtime_ms') / done) : '—', '不含排队和等待'));

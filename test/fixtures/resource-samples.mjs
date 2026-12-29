@@ -37,7 +37,7 @@ export async function resourceSamples(store, repositories, monitors = {}, now = 
   let clock = now - MINUTE;
   const manager = { async call() {
     const ticks = clock / 10;
-    return { sampled_at: new Date(clock).toISOString(), host: { cpus: 32, cpu_total: ticks * 32, cpu_idle: ticks * 19, memory_total_bytes: 121 * GIB, memory_available_bytes: 52 * GIB, load: [13.2, 11.8, 9.4] }, projects: repositories,
+    return { sampled_at: new Date(clock).toISOString(), host: { cpus: 32, cpu_total: ticks * 32, cpu_idle: ticks * 19, memory_total_bytes: 121 * GIB, memory_available_bytes: 52 * GIB, load: [13.2, 11.8, 9.4] }, stopped_projects: [],
       containers: containers.map(({ cores, memory, ...row }) => ({ ...row, cpu_ns: clock * 1e6 * cores, read_at: new Date(clock).toISOString(), memory_bytes: memory, pids: 42 })) };
   } };
   const metrics = new ResourceMetrics({ store, manager, ...monitors, now: () => clock });

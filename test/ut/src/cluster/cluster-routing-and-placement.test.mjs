@@ -11,6 +11,7 @@ import { clusterSql } from '../../../../dist/cluster/repo.js';
 import { ProjectService } from '../../../../dist/projects/service.js';
 import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { markRemoving } from '../../../../dist/projects/registry.js';
+import { HttpError } from '../../../../dist/core/security.js';
 import { configuredRedactor, publicText } from '../../../../dist/core/redaction.js';
 import { checkProtocolCompatibility, NODE_AGENT_PROTOCOL_VERSION } from '../../../../runner/node-protocol.mjs';
 import { createComputeDriver } from '../../../../manager/compute-driver.mjs';
@@ -735,4 +736,20 @@ test('ClusterManager assistant release(remove:true) and fence-replacement activa
   assert.equal(rel6bRes.state, 'removed');
   assert.equal(nodeCalls.filter(c => c.path.endsWith('/flush-sync')).length, flushesBefore6bSib + 1, 'removing turn performs exactly one flush-sync');
   assert.equal((await cs.getAssistantPlacement(owner)), null, 'removing turn deletes placement cleanly after sibling normal release');
+});
+
+test('the resource reading lists every node of the cluster, one that is offline or fails with its error', async t => {
+  const store = await tempStore(t), cs = new ClusterStore(store), ids = {};
+  for (const name of ['up', 'old', 'away', 'revoked']) ids[name] = (await cs.createRemoteNode({ name, driver: 'docker', actor: 'admin' })).node.id;
+  for (const [name, status] of [['up', 'online'], ['old', 'online'], ['away', 'offline'], ['revoked', 'revoked']]) await seed(store, 'UPDATE compute_nodes SET status=? WHERE id=?', status, ids[name]);
+  let local = async () => ({ host: { cpus: 4 }, containers: [] });
+  const cm = new ClusterManager({ store, clusterStore: new ClusterStore(store), localManager: { call: (...args) => local(...args) } }); t.after(() => cm.close());
+  const call = cm.hub.callNode.bind(cm.hub);
+  cm.hub.isNodeConnected = id => id === ids.up || id === ids.old;
+  // A node agent from before this route answers 404.
+  cm.hub.callNode = async (id, ...rest) => { if (id === ids.up) return { host: { cpus: 8 }, containers: null }; if (id === ids.old) throw new HttpError(404, 'not_found'); return call(id, ...rest); };
+  const named = async () => Object.fromEntries((await cm.call('GET', '/v1/metrics')).nodes.map(({ node_id, node_name, ...rest }) => [node_id === LOCAL_NODE_ID ? 'local' : node_name, rest]));
+  assert.deepEqual(await named(), { local: { host: { cpus: 4 }, containers: [] }, up: { host: { cpus: 8 }, containers: null }, old: { error: 'not_found' }, away: { error: 'node_offline' } });
+  local = async () => { throw new Error('connect ECONNREFUSED'); };
+  assert.deepEqual((await named()).local, { error: 'manager_unavailable' });
 });

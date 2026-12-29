@@ -408,9 +408,12 @@ test('the administrator follows the host, a work container, the queues and the m
     await page.getByText('保留天数与项目设置', { exact: true }).click(); await page.getByRole('button', { name: '保存清理设置' }).click();
     await expect(page.getByText('已保存，下一次每日清理按新设置执行。')).toBeVisible();
     await expect(range.getByRole('button', { name: '近 7 天' })).toHaveAttribute('aria-pressed', 'true'); await expect(chart('fixture/project-101 的 CPU')).toBeVisible();
+    const table = card('消息队列积压').locator('details'); await table.getByText('查看数据表', { exact: true }).click();
     for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
       await page.setViewportSize({ width, height }); await nextFrames(page, 2);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `monitoring ${width}px`).toBe(true);
+      // The period of a row stays on one line however many columns the table has.
+      expect(await table.locator('tbody tr').first().evaluate(row => row.clientHeight), `table row ${width}px`).toBeLessThan(60);
       expect(await monitor.locator('.side-card').evaluateAll(cards => cards.filter(card => card.scrollWidth > card.clientWidth + 1).length), `card overflow ${width}px`).toBe(0);
     }
     expect(errors).toEqual([]);

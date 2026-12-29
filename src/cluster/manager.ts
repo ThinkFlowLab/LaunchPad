@@ -684,13 +684,17 @@ export class ClusterManager implements Manager {
       };
     }
 
-    // Each node's own reading: hosts and containers of different machines are shown side by side, never added up.
+    // Each node's own reading: hosts and containers of different machines are shown side by side, never added up. A node
+    // that is offline or does not answer is listed with its error, so the caller can tell it from a removed one.
     if (action === 'metrics') {
-      const targets = [...(this.hasLocalManager() ? [LOCAL_NODE_ID] : []), ...this.onlineRemoteNodes().map(n => n.id)];
-      const settled = await Promise.allSettled(targets.map(id => this.callSpecificNode(id, 'GET', path, undefined, timeoutMs)));
-      const nodes = settled.flatMap((entry, index) => entry.status === 'fulfilled' && entry.value
-        ? [{ node_id: targets[index]!, node_name: this.clusterStore.getNode(targets[index]!)?.name ?? targets[index]!, ...entry.value }] : []);
-      if (!nodes.length) fail(503, 'manager_unavailable');
+      const remotes = this.clusterStore.listNodes().filter(n => n.kind === 'remote' && n.driver === 'docker' && !['revoked', 'pending'].includes(n.status));
+      const targets = [...(this.hasLocalManager() ? [LOCAL_NODE_ID] : []), ...remotes.map(n => n.id)];
+      if (!targets.length) fail(503, 'manager_unavailable');
+      const nodes = await Promise.all(targets.map(async id => {
+        const node = { node_id: id, node_name: this.clusterStore.getNode(id)?.name ?? id };
+        try { return { ...node, ...await this.callSpecificNode(id, 'GET', path, undefined, timeoutMs) }; }
+        catch (error) { return { ...node, error: error instanceof HttpError ? error.code : 'manager_unavailable' }; }
+      }));
       return { nodes };
     }
 

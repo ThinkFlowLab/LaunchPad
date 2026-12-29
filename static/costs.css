@@ -108,6 +108,7 @@
 .resource-readout{position:absolute;top:0;z-index:2;margin:0 var(--space-3);padding:var(--space-2) var(--space-3);border-radius:var(--radius-2);background:var(--color-tooltip-bg);color:var(--color-tooltip-text);box-shadow:var(--shadow-popover);font-size:var(--font-size-micro);line-height:1.5;white-space:nowrap;pointer-events:none}
 .resource-readout[hidden],.resource-cursor[hidden]{display:none}.resource-readout p{margin:0;color:inherit}
 .resource-reading{display:flex;align-items:center;gap:var(--space-2)}.resource-reading strong{margin-left:auto;padding-left:var(--space-4);font-variant-numeric:tabular-nums}
+.resource-stats{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.resource-monitor .storage-diagnostics td:first-child{white-space:nowrap}
 .resource-containers{margin-bottom:var(--space-5)}.resource-containers td:first-child{min-width:160px}.resource-containers td>small{display:block}.resource-containers.cost-table-scroll :is(th,td){padding:var(--space-3) var(--space-4)}
 .console-ready .resource-containers td>button{min-height:28px;padding:2px var(--space-3);text-align:left;white-space:normal;overflow-wrap:anywhere}
 .console-ready .resource-containers td>button[aria-pressed="true"]{background:var(--color-brand-weak);border-color:var(--color-brand);color:var(--color-brand)}

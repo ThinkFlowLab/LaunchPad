@@ -8,15 +8,18 @@ import { harness, setup } from '../../../fixtures/helpers.mjs';
 const MINUTE = 60_000, GIB = 1024 ** 3, start = Date.parse('2026-12-28T10:00:00.000Z');
 const iso = ms => new Date(ms).toISOString();
 
-// A manager whose counters move with the clock: the host is busy a quarter of the time, each container uses `cores`.
+// A node whose counters move with the clock: the host is busy a quarter of the time, each container uses `cores`.
+function reading(now, containers, stopped_projects = []) {
+  const ticks = now / 10;
+  return { sampled_at: iso(now), host: { cpus: 8, cpu_total: ticks * 8, cpu_idle: ticks * 6, memory_total_bytes: 64 * GIB, memory_available_bytes: 48 * GIB, load: [1.5, 1, .5] }, stopped_projects,
+    containers: containers && containers.map(({ cores, ...row }) => ({ cpu_ns: now * 1e6 * cores, read_at: iso(now), memory_bytes: GIB, memory_limit_bytes: 64 * GIB, pids: 3, ...row })) };
+}
 function managerAt(clock, containers) {
-  const state = { failure: null, containers };
+  const state = { failure: null, containers, others: () => [] };
   return { state, async call(method, path) {
     assert.equal(method + ' ' + path, 'GET /v1/metrics');
     if (state.failure) throw state.failure;
-    const ticks = clock.now / 10;
-    return { nodes: [{ node_id: 'local', node_name: 'main', sampled_at: iso(clock.now), host: { cpus: 8, cpu_total: ticks * 8, cpu_idle: ticks * 6, memory_total_bytes: 64 * GIB, memory_available_bytes: 48 * GIB, load: [1.5, 1, .5] },
-      containers: state.containers.map(({ cores, ...row }) => ({ cpu_ns: clock.now * 1e6 * cores, read_at: iso(clock.now), memory_bytes: GIB, memory_limit_bytes: 64 * GIB, pids: 3, ...row })), projects: ['101', '102'] }] };
+    return { nodes: [{ node_id: 'local', node_name: 'main', ...reading(clock.now, state.containers, ['102']) }, ...state.others()] };
   } };
 }
 const boxes = [{ id: 'c1', kind: 'project', repository_id: '101', cpu_limit: 4, cores: .5, memory_limit_bytes: 8 * GIB }, { id: 'c2', kind: 'service', service: 'postgres', cores: .25 },
@@ -44,18 +47,18 @@ const total = line => line.reduce((sum, value) => sum + (value ?? 0), 0);
 test('CPU is the use between two readings, assistants share one row, and stopped projects are named', async t => {
   const { metrics, run, clock } = await fixture(t);
   await metrics.sample();
-  const first = (await metrics.view('6h')).current;
-  assert.equal(first.hosts[0].cpu_percent, null); assert.equal(first.containers[0].cpu_cores, null);
+  const first = (await metrics.view('6h')).current.nodes[0];
+  assert.equal(first.host.cpu_percent, null); assert.equal(first.containers[0].cpu_cores, null);
   await run(1);
-  const { current, series, at } = await metrics.view('6h');
-  assert.deepEqual(current.hosts, [{ node_id: 'local', name: 'main', cpus: 8, cpu_percent: 25, memory_used_bytes: 16 * GIB, memory_total_bytes: 64 * GIB, load: [1.5, 1, .5] }]);
-  const row = key => current.containers.find(item => item.key === key);
+  const { current, series, at } = await metrics.view('6h'), [{ containers, ...node }] = current.nodes;
+  assert.deepEqual(node, { node_id: 'local', name: 'main', error: null, read_at: iso(clock.now), containers_read_at: iso(clock.now), stopped_projects: ['org/beta'],
+    host: { cpus: 8, cpu_percent: 25, memory_used_bytes: 16 * GIB, memory_total_bytes: 64 * GIB, load: [1.5, 1, .5] } });
+  const row = key => containers.find(item => item.key === key);
   assert.deepEqual(row('container/local/project/101'), { key: 'container/local/project/101', node_id: 'local', kind: 'project', repository_id: '101', count: 1, cpu_cores: .5, cpu_limit: 4,
     name: 'org/alpha', memory_bytes: GIB, memory_limit_bytes: 8 * GIB, pids: 3 });
   assert.equal(row('container/local/assistant').count, 2); assert.equal(row('container/local/assistant').cpu_cores, .3); assert.equal(row('container/local/assistant').memory_bytes, 2 * GIB);
   // The whole memory of the host is how Docker reports a container without a limit.
   assert.equal(row('container/local/service/postgres').memory_limit_bytes, null);
-  assert.deepEqual(current.idle_projects, ['org/beta']);
   assert.equal(at.length, 72); assert.equal(series['host/local/cpu_percent'].average.at(-1), 25); assert.equal(series['host/local/cpu_percent'].average.at(-2), null);
   assert.equal(at.at(-1), clock.now - MINUTE);
 });
@@ -65,7 +68,7 @@ test('a restarted container starts over instead of reporting a negative or a hug
   await run(2);
   manager.state.containers = [{ ...boxes[0], cpu_ns: 5e6 }];
   await run(1);
-  assert.equal((await metrics.view('6h')).current.containers[0].cpu_cores, null);
+  assert.equal((await metrics.view('6h')).current.nodes[0].containers[0].cpu_cores, null);
 });
 
 test('queues report how many wait and how long the oldest has waited, a retried task since it queued again', async t => {
@@ -78,6 +81,15 @@ test('queues report how many wait and how long the oldest has waited, a retried 
   assert.deepEqual(queues.channel_inbox, { length: 1, oldest_age_ms: 3 * MINUTE, alert_length: null, alert_age_ms: null });
   assert.deepEqual(queues.tasks, { length: 1, oldest_age_ms: 10 * MINUTE, alert_length: null, alert_age_ms: null });
   assert.equal(running_tasks, 1); assert.equal(clock.now, start);
+});
+
+test('a task that waits for its environment is waiting, one that publishes its result is running, a paused one is neither', async t => {
+  const { sql, metrics } = await fixture(t);
+  await task(sql, 'blocked', 'waiting_environment', start - 30 * MINUTE); await task(sql, 'again', 'retry_wait', start - 20 * MINUTE);
+  await task(sql, 'ready', 'result_ready', start - 40 * MINUTE); await task(sql, 'paused', 'paused', start - 90 * MINUTE); await task(sql, 'done', 'succeeded', start - 90 * MINUTE);
+  await metrics.sample();
+  const { queues, running_tasks } = (await metrics.view('24h')).current;
+  assert.equal(queues.tasks.length, 2); assert.equal(queues.tasks.oldest_age_ms, 30 * MINUTE); assert.equal(running_tasks, 1);
 });
 
 test('every arrival and every finish is counted once, across periods and a restart', async t => {
@@ -116,14 +128,36 @@ test('stored periods keep the average and the peak, longer ranges merge them, an
 test('an unreachable manager keeps the last host and container reading, dated, while the queues go on', async t => {
   const { metrics, manager, clock, run } = await fixture(t);
   manager.state.failure = new Error('connect ECONNREFUSED'); await run(1);
-  const never = (await metrics.view('24h')).current; assert.deepEqual(never.hosts, []); assert.equal(never.containers, null); assert.equal(never.manager_read_at, null);
+  const never = (await metrics.view('24h')).current; assert.deepEqual(never.nodes, []); assert.equal(never.manager_error, 'manager_unavailable');
   manager.state.failure = null; await run(2); const read = iso(clock.now);
   manager.state.failure = new Error('connect ECONNREFUSED'); await run(6);
-  const { current, series } = await metrics.view('24h');
-  assert.equal(current.manager_error, 'manager_unavailable'); assert.equal(current.manager_read_at, read); assert.equal(current.sampled_at, iso(clock.now));
-  assert.equal(current.hosts[0].cpu_percent, 25); assert.equal(current.containers.length, 3); assert.equal(current.queues.tasks.length, 0);
+  const { current, series } = await metrics.view('24h'), [node] = current.nodes;
+  assert.equal(node.error, 'manager_unavailable'); assert.equal(node.read_at, read); assert.equal(node.containers_read_at, read); assert.equal(current.sampled_at, iso(clock.now));
+  assert.equal(node.host.cpu_percent, 25); assert.equal(node.containers.length, 3); assert.equal(current.queues.tasks.length, 0);
   // Only what was read is drawn: the last values are not repeated as if they were new.
   assert.equal(series['host/local/cpu_percent'].average.at(-1), null); assert.equal(series['queue/tasks/length'].average.at(-1), 0);
+});
+
+test('one node that cannot be read keeps its own last reading, with its time and error, while the others go on', async t => {
+  const { metrics, manager, clock, run } = await fixture(t), other = { node_id: 'n1', node_name: 'second' };
+  const box = { id: 'r1', kind: 'service', service: 'remote', cores: 2 }; let answer = () => ({ ...other, ...reading(clock.now, [box]) });
+  manager.state.others = () => [answer()];
+  await run(2); const read = iso(clock.now);
+  answer = () => ({ ...other, error: 'node_offline' }); await run(3);
+  let { nodes: [local, remote] } = (await metrics.view('6h')).current;
+  assert.equal(local.error, null); assert.equal(local.read_at, iso(clock.now));
+  assert.equal(remote.error, 'node_offline'); assert.equal(remote.read_at, read); assert.equal(remote.containers_read_at, read); assert.equal(remote.host.cpu_percent, 25); assert.equal(remote.containers[0].cpu_cores, 2);
+  // Its counters are kept as well: the first reading after the failure already has a CPU use.
+  answer = () => ({ ...other, ...reading(clock.now, [box]) }); await run(1);
+  [, remote] = (await metrics.view('6h')).current.nodes; assert.equal(remote.error, null); assert.equal(remote.host.cpu_percent, 25); assert.equal(remote.containers[0].cpu_cores, 2);
+  // Docker alone can fail: the host is current, the containers are the last ones.
+  const listed = iso(clock.now); answer = () => ({ ...other, ...reading(clock.now, null) }); await run(2);
+  [, remote] = (await metrics.view('6h')).current.nodes; assert.equal(remote.error, null); assert.equal(remote.read_at, iso(clock.now)); assert.equal(remote.containers_read_at, listed); assert.equal(remote.containers.length, 1);
+  answer = () => ({ ...other, ...reading(clock.now, [box]) }); await run(1); assert.equal((await metrics.view('6h')).current.nodes[1].containers[0].cpu_cores, 2);
+  // One that never answered is named too, a code of no known form is not passed on, and a removed node goes.
+  answer = () => ({ node_id: 'n2', node_name: 'third', error: 'connect ECONNREFUSED 10.0.0.9' }); await run(1);
+  const { nodes } = (await metrics.view('6h')).current; assert.deepEqual(nodes.map(node => node.name), ['main', 'third']);
+  assert.deepEqual(nodes[1], { node_id: 'n2', name: 'third', error: 'manager_unavailable', read_at: null, host: null, containers_read_at: null, containers: [], stopped_projects: [] });
 });
 
 test('a task carries the time it reached its final state and loses it when it is retried', async t => {

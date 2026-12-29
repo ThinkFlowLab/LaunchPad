@@ -27,5 +27,6 @@ END
 $$;
 CREATE TRIGGER tasks_finish BEFORE INSERT OR UPDATE OF status ON tasks FOR EACH ROW EXECUTE FUNCTION tasks_finish();
 
--- The events decided in a period; without it each count reads the whole table.
+-- The events decided and the chat messages received in a period; without these each count reads the whole table.
 CREATE INDEX dispatch_events_decided_time ON dispatch_events (decided_at) WHERE decided_at IS NOT NULL;
+CREATE INDEX channel_inbox_created ON channel_inbox (created_at);

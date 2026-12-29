@@ -14,9 +14,11 @@ function answer({ series = {}, counts = {}, current = {}, range = '6h' } = {}) {
   return { range, step_ms: STEP, interval_ms: MINUTE, retention_days: 7, first_sample_at: '2026-12-28T09:50:00.000Z', at,
     series: Object.fromEntries(Object.entries(series).map(([key, values]) => [key, { average: line(values), peak: line(values.map(value => value === null ? null : value * 2)) }])),
     counts: Object.fromEntries(Object.entries(counts).map(([key, values]) => [key, line(values)])),
-    current: current && { sampled_at: new Date(last).toISOString(), hosts: [], containers: [], idle_projects: [], queues: {}, running_tasks: 0, manager_error: null, manager_read_at: new Date(last).toISOString(), ...current } };
+    current: current && { sampled_at: sampled, nodes: [node()], queues: {}, running_tasks: 0, manager_error: null, ...current } };
 }
-const host = { node_id: 'local', name: 'main', cpus: 32, cpu_percent: 12.5, memory_used_bytes: 40 * GIB, memory_total_bytes: 120 * GIB, load: [3, 2, 1] };
+const sampled = '2026-12-28T10:00:00.000Z';
+const node = (extra = {}) => ({ node_id: 'local', name: 'main', error: null, read_at: sampled, host, containers_read_at: sampled, containers: [], stopped_projects: [], ...extra });
+const host = { cpus: 32, cpu_percent: 12.5, memory_used_bytes: 40 * GIB, memory_total_bytes: 120 * GIB, load: [3, 2, 1] };
 const box = (id, extra = {}) => ({ key: 'container/local/project/' + id, node_id: 'local', kind: 'project', repository_id: id, name: 'org/' + id, count: 1, cpu_cores: .5, cpu_limit: 4, memory_bytes: GIB, memory_limit_bytes: 8 * GIB, pids: 9, ...extra });
 
 async function panelFor(respond) {
@@ -43,8 +45,8 @@ test('a line breaks where nothing was sampled, and a lone point still shows', ()
 });
 
 test('the page shows the host, each container with its limits, and the charts of the chosen one', async () => {
-  const page = await panelFor(() => [200, answer({ current: { hosts: [host], running_tasks: 3, idle_projects: ['org/quiet'],
-    containers: [box('a'), box('b', { cpu_cores: null }), { ...box('x'), key: 'container/local/assistant', kind: 'assistant', repository_id: null, name: '', count: 2, cpu_limit: null, memory_limit_bytes: null }] },
+  const page = await panelFor(() => [200, answer({ current: { running_tasks: 3, nodes: [node({ stopped_projects: ['org/quiet'],
+    containers: [box('a'), box('b', { cpu_cores: null }), { ...box('x'), key: 'container/local/assistant', kind: 'assistant', repository_id: null, name: '', count: 2, cpu_limit: null, memory_limit_bytes: null }] })] },
   series: { 'host/local/cpu_percent': [10, null, 12.5], 'container/local/project/a/cpu_cores': [.4, .5], 'container/local/project/b/memory_bytes': [GIB, 2 * GIB] } })]);
   const shown = textOf(page.panel);
   for (const text of ['12.5% 共 32 核', '33.3% 40 GiB，共 120 GiB', '运行中的任务 3', '期间最高 25%', '0.5 核 上限 4 核', '1 GiB 上限 8 GiB', '助手电脑（2 台）', '另有 1 个项目的工作容器没有运行：org/quiet', '监控从']) assert.ok(shown.includes(text), text);
@@ -56,7 +58,7 @@ test('the page shows the host, each container with its limits, and the charts of
 });
 
 test('the arrow keys read a chart point by point, and a gap says that nothing was sampled', async () => {
-  const page = await panelFor(() => [200, answer({ current: { hosts: [host] }, series: { 'host/local/cpu_percent': [10, null, 12.5] } })]), chart = page.chart('CPU 使用率');
+  const page = await panelFor(() => [200, answer({ series: { 'host/local/cpu_percent': [10, null, 12.5] } })]), chart = page.chart('CPU 使用率');
   assert.equal(readout(chart).hidden, true);
   press(chart, 'End'); assert.match(textOf(readout(chart)), /平均 12\.5% 最高 25%$/);
   press(chart, 'ArrowLeft'); assert.match(textOf(readout(chart)), /这段时间没有采样$/);
@@ -88,7 +90,7 @@ test('arrivals and finished work add up per bar, with archived deliveries and ra
 
 test('a chosen range is asked for, and a failed read keeps the charts and says so', async () => {
   let failing = false; const asked = [];
-  const page = await panelFor(path => { asked.push(path.split('=')[1]); return failing ? [503, { error: 'internal' }] : [200, answer({ current: { hosts: [host] }, range: path.split('=')[1] })]; });
+  const page = await panelFor(path => { asked.push(path.split('=')[1]); return failing ? [503, { error: 'internal' }] : [200, answer({ range: path.split('=')[1] })]; });
   const [six, day] = page.panel.querySelectorAll('.resource-ranges button'); assert.equal(day.getAttribute('aria-pressed'), 'true');
   six.click(); await settled(); assert.deepEqual(asked, ['24h', '6h']); assert.equal(six.getAttribute('aria-pressed'), 'true');
   failing = true; page.panel.querySelectorAll('.resource-filter button').at(-1).click(); await settled();
@@ -97,8 +99,21 @@ test('a chosen range is asked for, and a failed read keeps the charts and says s
 
 test('without samples, or without a manager, the page says why instead of drawing empty charts', async () => {
   const none = await panelFor(() => [200, answer({ current: null })]); assert.match(textOf(none.panel), /还没有采样/); assert.equal(none.panel.querySelectorAll('.resource-chart').length, 0);
-  const lost = await panelFor(() => [200, answer({ current: { containers: null, manager_error: 'manager_unavailable', manager_read_at: null } })]);
+  const lost = await panelFor(() => [200, answer({ current: { nodes: [], manager_error: 'manager_unavailable' } })]);
   assert.match(textOf(lost.panel), /读取 manager 失败（manager_unavailable），还没有读到过/); assert.equal(lost.panel.querySelectorAll('.resource-containers').length, 0); assert.ok(lost.chart('积压长度'));
-  const stale = await panelFor(() => [200, answer({ current: { hosts: [host], containers: [box('a')], manager_error: 'manager_unavailable', manager_read_at: '2026-12-28T09:30:00.000Z' }, series: { 'host/local/cpu_percent': [10] } })]);
-  assert.match(textOf(stale.panel), /整机和容器的当前值是 .* 读到的/); assert.ok(stale.chart('CPU 使用率')); assert.ok(stale.chart('org/a 的 CPU'));
+  const then = '2026-12-28T09:30:00.000Z', stale = await panelFor(() => [200, answer({ current: { nodes: [node({ error: 'manager_unavailable', read_at: then, containers_read_at: then, containers: [box('a')] })], manager_error: 'manager_unavailable' }, series: { 'host/local/cpu_percent': [10] } })]);
+  assert.match(textOf(stale.panel), /本次读取 manager 失败（manager_unavailable），整机和容器的当前值是 .* 读到的/); assert.ok(stale.chart('CPU 使用率')); assert.ok(stale.chart('org/a 的 CPU'));
+});
+
+test('with several nodes, each failure is named at its node and the containers say which node they run on', async () => {
+  const then = '2026-12-28T09:30:00.000Z', far = box('a', { key: 'container/n1/project/a', node_id: 'n1' });
+  const page = await panelFor(() => [200, answer({ current: { nodes: [node({ stopped_projects: ['org/a', 'org/quiet'], containers: [box('b')] }),
+    node({ node_id: 'n1', name: 'second', error: 'node_offline', read_at: then, containers_read_at: then, containers: [far] }),
+    node({ node_id: 'n2', name: 'third', error: 'node_offline', read_at: null, host: null, containers_read_at: null })] } })]);
+  const shown = textOf(page.panel);
+  assert.match(shown, /节点 main CPU 使用率/); assert.match(shown, /节点 second 本次读取这个节点失败（node_offline），整机和容器的当前值是 .*? 读到的/); assert.match(shown, /节点 third 本次读取这个节点失败（node_offline），还没有读到过/);
+  assert.match(shown, /本次没有读到节点 second 的容器列表，下面是 .*? 读到的/); assert.match(shown, /本次没有读到节点 third 的容器列表，稍后自动重试/); assert.doesNotMatch(shown, /节点 main 的容器列表/);
+  assert.deepEqual(page.panel.querySelectorAll('.resource-containers button').map(textOf), ['org/b · main', 'org/a · second']);
+  // It runs on the second node, so the first one, which it left, does not make it a stopped project.
+  assert.match(shown, /另有 1 个项目的工作容器没有运行：org\/quiet/);
 });

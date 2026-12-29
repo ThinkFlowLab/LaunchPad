@@ -23,6 +23,7 @@ async function hostUsage() {
  * of the same Compose project. CPU is a counter (`cpu_ns` read at `read_at`): the caller keeps the previous reading and
  * gets the average over the whole time between two calls, where Docker's own percentage would cover one second.
  * `containers` is null when Docker could not list them; a container that stops in between is left out.
+ * `stopped_projects` are the projects without a running container.
  */
 export async function collectResourceUsage({ docker, deployment, projects, log = () => {} }) {
   const get = path => docker.request('GET', path, undefined, false, CALL_TIMEOUT_MS);
@@ -32,8 +33,9 @@ export async function collectResourceUsage({ docker, deployment, projects, log =
   try {
     const own = await get(`/containers/${encodeURIComponent(hostname())}/json`), compose = own?.Config?.Labels?.['com.docker.compose.project'];
     listed = (await Promise.all([running(`department.bot.deployment=${deployment}`), compose ? running(`com.docker.compose.project=${compose}`) : []])).flat();
-  } catch (error) { log('listing containers for resource usage failed', error); return { sampled_at: new Date().toISOString(), host, containers: null, projects: null }; }
+  } catch (error) { log('listing containers for resource usage failed', error); return { sampled_at: new Date().toISOString(), host, containers: null, stopped_projects: null }; }
   const applied = new Map(projects.map(project => [String(project.repository_id), project]));
+  const started = new Set(listed.map(row => row.Labels?.['department.bot.repository']));
   const containers = await Promise.all([...new Map(listed.map(row => [row.Id, row])).values()].map(async row => {
     const labels = row.Labels ?? {}, kind = labels['department.bot.kind'], repository = labels['department.bot.repository'], service = labels['com.docker.compose.service'];
     const known = kind === 'container' && repository ? { kind: 'project', repository_id: repository, cpu_limit: applied.get(repository)?.applied?.cpus ?? null }
@@ -43,5 +45,5 @@ export async function collectResourceUsage({ docker, deployment, projects, log =
     return usage && { id: String(row.Id), ...known, ...usage };
   }));
   return { sampled_at: new Date().toISOString(), host, containers: containers.filter(Boolean),
-    projects: projects.filter(project => project.state !== 'deleted').map(project => String(project.repository_id)) };
+    stopped_projects: projects.filter(project => project.state !== 'deleted').map(project => String(project.repository_id)).filter(id => !started.has(id)) };
 }
