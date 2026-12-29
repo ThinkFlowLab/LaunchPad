@@ -5,6 +5,7 @@ import { updateTrigger } from '../../../../dist/review/queue.js';
 import {
   isEmptyApprovedPullRequestReview,
   querySameHeadBotReviewBlocking,
+  querySameHeadBotReviewStatus,
   refreshPrBlockingFacts,
 } from '../../../../dist/review/blocking-state.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
@@ -369,4 +370,165 @@ test('querySameHeadBotReviewBlocking respects human dismissal waivers (#389), po
     staleFacts,
   );
   assert.equal('bot_review_blocking' in refreshed, false);
+  assert.equal('bot_review_passed' in refreshed, false);
+});
+
+test('querySameHeadBotReviewStatus distinguishes unreviewed, passed (review/waiver/check_run), blocking, and head transitions without false positives (#510)', async t => {
+  const store = await createStore(t);
+  const HEAD_C = 'c'.repeat(40);
+  const HEAD_D = 'd'.repeat(40);
+
+  // 1. Unreviewed head -> neither blocking nor passed.
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 20, HEAD_A), { blocking: null, passed: null });
+
+  // 2. Non-review submit_report or failed publication (ok: false) MUST NOT mark head as passed.
+  await seedReviewTask(store, {
+    id: 'rep-20',
+    prNumber: 20,
+    headSha: HEAD_A,
+    status: 'succeeded',
+    result: { delivery: 'report', summary: 'Read-only log analysis completed.' },
+    createdAt: '2026-12-26T04:00:00.000Z',
+  });
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 20, HEAD_A), { blocking: null, passed: null });
+
+  await seedReviewTask(store, {
+    id: 'fail-pub-20',
+    prNumber: 20,
+    headSha: HEAD_A,
+    status: 'succeeded',
+    result: { ok: false, reviewed_sha: HEAD_A, blocking: false },
+    createdAt: '2026-12-26T04:01:00.000Z',
+  });
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 20, HEAD_A), { blocking: null, passed: null });
+
+  // 3. Passing launchpad/approval-gate or unrelated custom launchpad/* checks alone MUST NOT mark code review as passed.
+  await seed(
+    store,
+    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,updated_at)
+     VALUES('101',?,'check:launchpad/approval-gate','launchpad/approval-gate','completed','success','2026-12-26T04:02:00.000Z')`,
+    HEAD_A,
+  );
+  await seed(
+    store,
+    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,updated_at)
+     VALUES('101',?,'check:launchpad/custom-check','launchpad/custom-check','completed','success','2026-12-26T04:02:30.000Z')`,
+    HEAD_A,
+  );
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 20, HEAD_A), { blocking: null, passed: null });
+
+  // 4. Clean non-blocking review delivery on HEAD_A marks passed via 'review' (even when check_run was skipped).
+  const passNoCheck = {
+    ok: true,
+    reviewed_sha: HEAD_A,
+    blocking: false,
+    review_event: 'COMMENT',
+    check_run: { skipped: true },
+    review_delivery: { target: { type: 'pr', number: 20 }, summary: 'Looks solid.', findings: [], verdict: 'pass' },
+  };
+  await seedReviewTask(store, {
+    id: 'rev-20',
+    prNumber: 20,
+    headSha: HEAD_A,
+    status: 'succeeded',
+    result: passNoCheck,
+    createdAt: '2026-12-26T04:05:00.000Z',
+  });
+  await seed(
+    store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES('rev-20','delivery','framework','task_history:20','[]',?,'2026-12-26T04:05:05.000Z')`,
+    JSON.stringify(passNoCheck),
+  );
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 20, HEAD_A), {
+    blocking: null,
+    passed: { passed: true, head_sha: HEAD_A, via: 'review', has_passing_check_run: false },
+  });
+
+  // 5. Same-head passed status stays intact while a follow-up round is running (tasks.result cleared),
+  //    and NEVER leaks onto a newer commit HEAD_B.
+  await seed(store, "UPDATE tasks SET status='running', result=NULL, updated_at='2026-12-26T04:06:00.000Z' WHERE id='rev-20'");
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 20, HEAD_A), {
+    blocking: null,
+    passed: { passed: true, head_sha: HEAD_A, via: 'review', has_passing_check_run: false },
+  });
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 20, HEAD_B), { blocking: null, passed: null });
+
+  // 6. Passing launchpad/code-review check_run in commit_checks alone marks passed via 'check_run'.
+  await seed(
+    store,
+    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,updated_at)
+     VALUES('101',?,'check:launchpad/code-review','launchpad/code-review','completed','success','2026-12-26T04:10:00.000Z')`,
+    HEAD_B,
+  );
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 21, HEAD_B), {
+    blocking: null,
+    passed: { passed: true, head_sha: HEAD_B, via: 'check_run', has_passing_check_run: true },
+  });
+
+  // 7. Human dismissal waiver (#389) clears blocking and marks head as passed via 'waiver'.
+  const block22 = {
+    ok: true,
+    reviewed_sha: HEAD_C,
+    blocking: true,
+    review_event: 'REQUEST_CHANGES',
+    check_run: { id: 322, check_name: 'launchpad/code-review', conclusion: 'action_required' },
+    review_delivery: {
+      target: { type: 'pr', number: 22 },
+      summary: 'Need confirmation.',
+      findings: [{ id: 'F1', title: 'Confirm rollout', actionable: true, severity: 'high', requires_human_decision: true }],
+    },
+  };
+  await seedReviewTask(store, { id: 'rev-22', prNumber: 22, headSha: HEAD_C, result: block22, createdAt: '2026-12-26T05:00:00.000Z' });
+  await seed(
+    store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES('rev-22','delivery','framework','task_history:22','[]',?,'2026-12-26T05:00:00.000Z')`,
+    JSON.stringify(block22),
+  );
+  const blocked22 = await querySameHeadBotReviewStatus(store, '101', 22, HEAD_C);
+  assert.equal(blocked22.blocking?.blocking, true);
+  assert.equal(blocked22.passed, null);
+
+  await store.pg.sql`
+    INSERT INTO pr_review_human_waivers(id,repository_id,pr_number,head_sha,review_id,delivery_id,actor_login,actor_github_id,dismissed_by_author,reason,created_at)
+    VALUES('w-22','101',22,${HEAD_C},622,'del-w22','maintainer','42',false,'Accepted risk','2026-12-26T05:05:00.000Z')
+  `;
+  const waived22 = await querySameHeadBotReviewStatus(store, '101', 22, HEAD_C);
+  assert.equal(waived22.blocking, null);
+  assert.deepEqual(waived22.passed, { passed: true, head_sha: HEAD_C, via: 'waiver', has_passing_check_run: false });
+
+  // 8. refreshPrBlockingFacts transitions cleanly between blocking -> passed -> blocking -> unreviewed.
+  const event22 = { repository_id: '101', type: 'pull_request.updated', object_type: 'pr', object_number: 22 };
+  const refreshedToPassed = await refreshPrBlockingFacts(store, event22, {
+    bot_pull_request: false,
+    object: { number: 22, head: HEAD_C },
+    bot_review_blocking: blocked22.blocking,
+  });
+  assert.equal('bot_review_blocking' in refreshedToPassed, false);
+  assert.deepEqual(refreshedToPassed.bot_review_passed, { passed: true, head_sha: HEAD_C, via: 'waiver', has_passing_check_run: false });
+
+  // A new blocking delivery after waiver flips facts back to bot_review_blocking and strips bot_review_passed.
+  await seed(
+    store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES('rev-22','delivery','framework','task_history:22b','[]',?,'2026-12-26T05:10:00.000Z')`,
+    JSON.stringify(block22),
+  );
+  const refreshedBackToBlocking = await refreshPrBlockingFacts(store, event22, refreshedToPassed);
+  assert.equal('bot_review_passed' in refreshedBackToBlocking, false);
+  assert.equal(refreshedBackToBlocking.bot_review_blocking?.blocking, true);
+
+  // Moving to an unreviewed head HEAD_D strips stale bot_review_passed / bot_review_blocking.
+  const refreshedUnreviewed = await refreshPrBlockingFacts(store, event22, {
+    bot_pull_request: false,
+    object: { number: 22, head: HEAD_D },
+    bot_review_passed: { passed: true, head_sha: HEAD_C, via: 'review', has_passing_check_run: true },
+  });
+  assert.equal('bot_review_passed' in refreshedUnreviewed, false);
+  assert.equal('bot_review_blocking' in refreshedUnreviewed, false);
+
+  // 9. Bot-owned PR never reports bot_review_passed either.
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',21,'1021','999','101','bot/issue-21',?,'src-21',0)", HEAD_B);
+  assert.deepEqual(await querySameHeadBotReviewStatus(store, '101', 21, HEAD_B), { blocking: null, passed: null });
 });

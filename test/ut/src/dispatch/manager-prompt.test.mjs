@@ -143,3 +143,17 @@ test('built-in Manager prompt exercises teammate restraint under same-head block
     assert.ok(flat.includes(phrase), `missing #458 Manager restraint/reflexive-gate phrase: ${phrase}`);
   }
 });
+
+test('built-in Manager prompt stays restrained on already-passed same-head PRs when other reviewers post ordinary comments (#510)', () => {
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 16384, 'manager-dispatch.md must stay <= 16384 bytes');
+  const flat = text.replace(/\s+/g, ' ');
+  for (const phrase of [
+    'when neither `facts.bot_review_blocking.blocking === true` nor `facts.bot_review_passed.passed === true` (current `head_sha` unreviewed)',
+    'when `facts.bot_review_passed.passed === true` on the current `head_sha` (already reviewed cleanly with no active blockers)',
+    'treat other reviewers\' ordinary comments/reviews as human-to-human collaboration and default to `ignore_event`',
+    'unless there is a new commit (`pull_request.synchronize`), an explicit `@bot` mention, or a direct reply/challenge to this bot\'s review',
+    'rather than re-running same-head review or flipping the passed gate on another reviewer\'s behalf',
+  ]) {
+    assert.ok(flat.includes(phrase), `missing #510 passed-same-head restraint phrase: ${phrase}`);
+  }
+});

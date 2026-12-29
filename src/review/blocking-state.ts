@@ -26,6 +26,18 @@ export interface BotReviewBlockingState {
   pending_blockers_total?: number;
 }
 
+export interface BotReviewPassedState {
+  passed: true;
+  head_sha: string;
+  via: 'review' | 'waiver' | 'check_run';
+  has_passing_check_run: boolean;
+}
+
+export interface SameHeadBotReviewStatus {
+  blocking: BotReviewBlockingState | null;
+  passed: BotReviewPassedState | null;
+}
+
 interface ParsedDeliverySnapshot {
   taskId: string;
   historyId: number;
@@ -128,7 +140,17 @@ function extractDeliverySnapshot(
   targetHeadSha: string,
   redact: (text: string) => string,
 ): ParsedDeliverySnapshot | null {
-  if (!data) return null;
+  if (!data || data.ok === false) return null;
+  const hasReviewPayload = Boolean(
+    (data.review_delivery && typeof data.review_delivery === 'object')
+    || typeof data.blocking === 'boolean'
+    || typeof data.reviewed_sha === 'string'
+    || typeof data.verdict === 'string'
+    || typeof data.review_event === 'string'
+    || Array.isArray(data.findings)
+    || (data.check_run && typeof data.check_run === 'object'),
+  );
+  if (!hasReviewPayload) return null;
   const deliveryObj = data.review_delivery && typeof data.review_delivery === 'object'
     ? data.review_delivery as Record<string, any>
     : data;
@@ -255,27 +277,29 @@ function extractDeliverySnapshot(
 }
 
 /**
- * Queries strictly local PostgreSQL state (zero remote GitHub API calls) to determine whether a human PR's
- * current `head_sha` currently has an active, unwaived Bot blocking review (`CHANGES_REQUESTED`, open actionable
- * findings on the same `head_sha`, or a blocking `launchpad/*` code-review Check Run).
+ * Queries strictly local PostgreSQL state (zero remote GitHub API calls) for a human PR's current `head_sha`
+ * Bot review status: either an active unwaived blocking state (`blocking`), a cleanly passed / human-waived
+ * state (`passed`), or neither (`{ blocking: null, passed: null }` when unreviewed or excluded).
  *
- * Returns `null` whenever:
- * - the PR is owned by this bot,
- * - the head SHA does not match the blocked commit (e.g., author pushed a newer commit),
- * - a newer review on the same `head_sha` already passed cleanly, or
- * - a human dismissed/waived the blocking review on this `head_sha` (#389 `pr_review_human_waivers`).
+ * Returns `{ blocking: null, passed: null }` whenever:
+ * - the PR is owned by this bot, or
+ * - the `head_sha` has not yet been reviewed/passed/waived on this exact commit.
  */
-export async function querySameHeadBotReviewBlocking(
+export async function querySameHeadBotReviewStatus(
   store: Store,
   repositoryId: string,
   prNumber: number,
   headSha: string,
   options?: { isBotPr?: boolean },
-): Promise<BotReviewBlockingState | null> {
+): Promise<SameHeadBotReviewStatus> {
   const normalizedSha = normalizeSha(headSha);
-  if (!repositoryId || !Number.isSafeInteger(prNumber) || prNumber < 1 || !normalizedSha) return null;
-  if (options?.isBotPr === true) return null;
-  if (options?.isBotPr === undefined && await ownedBotPr(store, repositoryId, prNumber)) return null;
+  if (!repositoryId || !Number.isSafeInteger(prNumber) || prNumber < 1 || !normalizedSha) {
+    return { blocking: null, passed: null };
+  }
+  if (options?.isBotPr === true) return { blocking: null, passed: null };
+  if (options?.isBotPr === undefined && await ownedBotPr(store, repositoryId, prNumber)) {
+    return { blocking: null, passed: null };
+  }
 
   const redactor = registeredRedactor(store);
   const redact = (text: string) => publicText(text, redactor);
@@ -520,7 +544,45 @@ export async function querySameHeadBotReviewBlocking(
   });
 
   if (!latestDeliveryActiveBlocking && activeFindings.length === 0 && activeBlockingChecks.length === 0 && activeRequestChangesEffects.length === 0) {
-    return null;
+    const latestDeliveryPassed = Boolean(
+      latestDelivery
+      && !latestDelivery.blocking
+      && (latestWaiverMs === null || !Number.isFinite(latestDelivery.atMs) || latestDelivery.atMs >= latestWaiverMs),
+    );
+    if (latestDeliveryPassed) {
+      return {
+        blocking: null,
+        passed: {
+          passed: true,
+          head_sha: normalizedSha,
+          via: 'review',
+          has_passing_check_run: Boolean(latestDelivery?.checkRunSucceeded || passingCodeReviewCheck),
+        },
+      };
+    }
+    if (latestWaiverMs !== null) {
+      return {
+        blocking: null,
+        passed: {
+          passed: true,
+          head_sha: normalizedSha,
+          via: 'waiver',
+          has_passing_check_run: Boolean(passingCodeReviewCheck),
+        },
+      };
+    }
+    if (passingCodeReviewCheck) {
+      return {
+        blocking: null,
+        passed: {
+          passed: true,
+          head_sha: normalizedSha,
+          via: 'check_run',
+          has_passing_check_run: true,
+        },
+      };
+    }
+    return { blocking: null, passed: null };
   }
 
   // Build concise, deduplicated `pending_blockers` list while preserving `needs_human` metadata from delivery findings.
@@ -609,19 +671,35 @@ export async function querySameHeadBotReviewBlocking(
   );
 
   return {
-    blocking: true,
-    head_sha: normalizedSha,
-    has_changes_requested: hasChangesRequested,
-    has_blocking_check_run: hasBlockingCheckRun,
-    pending_blockers: allBlockers.slice(0, MAX_PENDING_BLOCKERS),
-    ...(allBlockers.length > MAX_PENDING_BLOCKERS ? { pending_blockers_total: allBlockers.length } : {}),
+    blocking: {
+      blocking: true,
+      head_sha: normalizedSha,
+      has_changes_requested: hasChangesRequested,
+      has_blocking_check_run: hasBlockingCheckRun,
+      pending_blockers: allBlockers.slice(0, MAX_PENDING_BLOCKERS),
+      ...(allBlockers.length > MAX_PENDING_BLOCKERS ? { pending_blockers_total: allBlockers.length } : {}),
+    },
+    passed: null,
   };
 }
 
 /**
- * Refreshes `facts.bot_review_blocking` right when `dispatchContext` runs so serialized PR events always see
- * up-to-date same-head blocking state (dropping stale `bot_review_blocking` if a prior review round or native
- * human dismissal already cleared the blocker).
+ * Backward-compatible helper returning only the active same-head blocking state (`null` when not blocking).
+ */
+export async function querySameHeadBotReviewBlocking(
+  store: Store,
+  repositoryId: string,
+  prNumber: number,
+  headSha: string,
+  options?: { isBotPr?: boolean },
+): Promise<BotReviewBlockingState | null> {
+  return (await querySameHeadBotReviewStatus(store, repositoryId, prNumber, headSha, options)).blocking;
+}
+
+/**
+ * Refreshes `facts.bot_review_blocking` and `facts.bot_review_passed` right when `dispatchContext` runs so
+ * serialized PR events always see up-to-date same-head review status (dropping stale blocking/passed fields
+ * if a prior review round, native human dismissal, or new commit changed the head's status).
  */
 export async function refreshPrBlockingFacts(
   store: Store,
@@ -633,21 +711,26 @@ export async function refreshPrBlockingFacts(
   }
   if (facts?.bot_pull_request === true) return facts;
   const prNumber = Number(event.object_number ?? facts?.object?.number ?? 0);
-  const headSha = normalizeSha(facts?.object?.head ?? facts?.bot_review_blocking?.head_sha);
+  const headSha = normalizeSha(
+    facts?.object?.head ?? facts?.bot_review_blocking?.head_sha ?? facts?.bot_review_passed?.head_sha,
+  );
   if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha) return facts;
 
-  const latest = await querySameHeadBotReviewBlocking(
+  const status = await querySameHeadBotReviewStatus(
     store,
     String(event.repository_id),
     prNumber,
     headSha,
     facts?.bot_pull_request === false ? { isBotPr: false } : undefined,
   );
-  if (latest) {
-    return { ...facts, bot_review_blocking: latest };
+  const { bot_review_blocking: _staleBlocking, bot_review_passed: _stalePassed, ...rest } = facts;
+  if (status.blocking) {
+    return { ...rest, bot_review_blocking: status.blocking };
   }
-  if ('bot_review_blocking' in facts) {
-    const { bot_review_blocking: _stale, ...rest } = facts;
+  if (status.passed) {
+    return { ...rest, bot_review_passed: status.passed };
+  }
+  if ('bot_review_blocking' in facts || 'bot_review_passed' in facts) {
     return rest;
   }
   return facts;

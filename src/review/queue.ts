@@ -19,7 +19,7 @@ import { bodyMentionsBot, resolveMentionSpec, type ResolvedMentionSpec } from '.
 import { insertTask } from '../tasks/repo/tasks.js';
 import { postReviewLearningReceipt, processReviewLearningEvent, reviewLearningIssueCommentNeeded } from './learnings.js';
 import { handleHumanReviewDismissal } from './human-override.js';
-import { querySameHeadBotReviewBlocking, type BotReviewBlockingState } from './blocking-state.js';
+import { querySameHeadBotReviewStatus, type SameHeadBotReviewStatus } from './blocking-state.js';
 import { publishBotPrCodeReviewCheckRunIfVerified, type BotPrCheckRunCandidate } from './check-run.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { HEX40 } from '../github/git-push.js';
@@ -321,7 +321,7 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
     merge: string,
     review: { commentId?: string; updateId?: string; eventDiscriminator?: string },
     extra: Json = {},
-    precomputedBlocking?: BotReviewBlockingState | null,
+    precomputedReviewStatus?: SameHeadBotReviewStatus,
   ): Promise<EventInput> => {
     const kind = object === 'pr' ? 'review.pr' : 'review.issue', head = object === 'pr' ? sha(target?.head?.sha) : null;
     const input = { ...payload, trigger, ...(object === 'pr' ? { pull_request: target } : {}) };
@@ -337,15 +337,30 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
     const asks = (trigger as any)?.actor_type === 'Bot' || ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(association);
     const own = object === 'pr' ? await botPullRequest(store, repositoryId, target) : null, request = own && asks ? revisionRequest(p, trigger) : null;
     const revisions = own ? await revisionFacts(store, repositoryId, number, (trigger as any)?.actor_id) : null;
-    const botReviewBlocking = object === 'pr' && !own && head
-      ? (precomputedBlocking !== undefined
-          ? precomputedBlocking
-          : await querySameHeadBotReviewBlocking(store, repositoryId, number, head, { isBotPr: false }))
+    const sameHeadReview = object === 'pr' && !own && head
+      ? (precomputedReviewStatus !== undefined
+          ? precomputedReviewStatus
+          : await querySameHeadBotReviewStatus(store, repositoryId, number, head, { isBotPr: false }))
       : null;
+    const botReviewBlocking = sameHeadReview?.blocking ?? null;
+    const botReviewPassed = sameHeadReview?.passed ?? null;
     const revision: CreateOption | null = request ? { id: 'development', work: 'development.pr', title: `修订 bot PR #${number}`, default: false,
       spec: { type: 'generic', number, head, input: { revision: { source: 'request', requests: [request] } }, delivery, requests: [request] } } : null;
     return { ...base(type, `${type}:${number}:${discriminator}`, object, number, `${type === `${object === 'pr' ? 'pull_request' : 'issue'}.mention` ? '提到 bot' : '更新'}：${clip(target?.title, 120)} #${number}`,
-      { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(object === 'pr' ? { bot_pull_request: Boolean(own), ...(own ? { revisions } : {}), ...(botReviewBlocking ? { bot_review_blocking: botReviewBlocking } : {}) } : {}), ...extra }),
+      {
+        object: objectFacts(target),
+        trigger,
+        ...(development ? { development: developmentFacts(development) } : {}),
+        ...(object === 'pr'
+          ? {
+              bot_pull_request: Boolean(own),
+              ...(own ? { revisions } : {}),
+              ...(botReviewBlocking ? { bot_review_blocking: botReviewBlocking } : {}),
+              ...(botReviewPassed ? { bot_review_passed: botReviewPassed } : {}),
+            }
+          : {}),
+        ...extra,
+      }),
       options: [{ id: 'review', work: kind, title: `${object === 'pr' ? '检视 PR' : '检视 Issue'} #${number}`, default: true,
         spec: { type: 'generic', number, head, input, delivery, comment_id: review.commentId ?? null, update_id: review.commentId ? null : delivery } },
         replyOption(object, number, head, input, discriminator, delivery), ...(development ? [development.option] : []), ...(revision ? [revision] : [])],
@@ -456,7 +471,7 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
   }
   const otherBot = await otherBotOnBotPullRequest(store, repositoryId, event, payload);
   let allowEmptyApproval = false;
-  let precomputedBlocking: BotReviewBlockingState | null | undefined;
+  let precomputedReviewStatus: SameHeadBotReviewStatus | undefined;
   const isCandidateEmptyApproval = event === 'pull_request_review'
     && action === 'submitted'
     && !otherBot
@@ -476,14 +491,14 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
         || (botIdentity.bot_login && actor && actor.toLowerCase() === botIdentity.bot_login.toLowerCase()),
       );
       if (!isRepoBot) {
-        precomputedBlocking = await querySameHeadBotReviewBlocking(
+        precomputedReviewStatus = await querySameHeadBotReviewStatus(
           store,
           repositoryId,
           Number(p.pull_request.number),
           prHead,
           { isBotPr: false },
         );
-        allowEmptyApproval = Boolean(precomputedBlocking?.blocking);
+        allowEmptyApproval = Boolean(precomputedReviewStatus.blocking?.blocking);
       }
     }
   }
@@ -502,7 +517,7 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
   const reviewRef = reviewIdForKey ? { updateId: delivery, eventDiscriminator: `review:${reviewIdForKey}` } : { updateId: delivery };
   return update(type, object, changed.number, target, { event, action, ...changed.trigger as any }, mergeKey, reviewRef,
     { ...(p.comment ? { comment: commentFacts(p.comment) } : {}), ...(p.review ? { review: { state: p.review.state ?? null, body: clip(p.review.body, 2000), author: p.review.user?.login ?? null } } : {}) },
-    precomputedBlocking);
+    precomputedReviewStatus);
 }
 // A person adding the development label offers development to the Manager, which judges from these facts whether the
 // Issue can be developed now. Only the go-ahead itself is a control-plane condition: an open Issue, the label added by a

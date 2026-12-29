@@ -626,3 +626,59 @@ test('PR review prompts, reviewer role, continuation context, and task request b
   assert.match(headChangedPayload.instruction, /verify each earlier blocking finding against the new head first.*only merge or rebase the base branch or resolve merge conflicts.*official CI for the current head has already passed standard test suites/i);
   assert.doesNotMatch(commentPayload.instruction, /only merge or rebase the base branch/i);
 });
+
+test('PR review prompts, reviewer role, continuation context, and task request notes establish same-reviewer chronological APPROVED authority and a high bar against flipping already-passed same-head PRs (#510)', async t => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const loadedRule = resolveRules({}, {}).files.find(file => file.path === '.bot/rules/pr-review.md');
+  assert.equal(loadedRule?.source, 'builtin');
+  const prReviewPrompt = loadedRule?.effective ?? '';
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+
+  const prReviewProse = prReviewPrompt.replace(/```mermaid[\s\S]*?```/g, '');
+  assert.equal(/[\u4e00-\u9fff]/.test(prReviewProse), false, 'docs/prompts/pr-review.md model prose must stay consistent English');
+
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+  const resolvedReviewer = await resolveRole(store, 'r', 'reviewer', 'task.request', { persist: false });
+
+  for (const [label, content] of [
+    ['resolveRules(.bot/rules/pr-review.md)', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+    ['resolveRole(reviewer).system', resolvedReviewer.system],
+    ['workspaceProfile(review.pr)', workspaceProfile('review.pr', {}).system],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /later same-head `?APPROVED`?.*(?:same verified maintainer|matching Code Owner).*supersed(?:e|es|ing) their own earlier `?COMMENTED`?.*\*?-bot/i, `${label}: must establish same-reviewer later APPROVED chronological authority over earlier COMMENTED/*-bot remarks`);
+    assert.match(normalized, /already passed.*unchanged code.*(?:maintainer approval|downstream gates).*never flip.*other reviewers' ordinary comments.*missing edge(?:-case unit)? tests \(`?medium`?\).*deferrable optimizations/i, `${label}: must set a high bar against flipping already-passed same-head PRs over ordinary comments or medium test gaps`);
+    assert.match(normalized, /genuinely missed, unwaived `?high`?(?:-severity hard)? defect.*security.*data loss\/corruption.*deterministic crash.*core (?:functional )?breakage/i, `${label}: must limit same-head passed flips strictly to missed unwaived high-severity hard defects`);
+  }
+
+  // Same-head PR continuation includes both chronological APPROVED authority and unchanged-code already-passed flip bar.
+  const sameHeadPr = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'a'.repeat(40), true, false);
+  assert.match(sameHeadPr.instruction, /later same-head APPROVED review.*same verified maintainer or matching Code Owner.*superseding their own earlier COMMENTED.*\*?-bot/i);
+  assert.match(sameHeadPr.instruction, /already passed cleanly with unchanged code.*never flip it back to blocking over other reviewers' ordinary comments.*missing edge-case unit tests \(medium\).*deferrable optimizations/i);
+  assert.match(sameHeadPr.instruction, /genuinely missed, unwaived high-severity hard defect.*security.*data loss\/corruption.*deterministic crash.*core breakage/i);
+
+  // Moved-head PR continuation keeps chronological APPROVED authority while omitting unchanged-code flip wording.
+  const movedHeadPr = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'b'.repeat(40), true, false);
+  assert.match(movedHeadPr.instruction, /later same-head APPROVED review.*superseding their own earlier COMMENTED/i);
+  assert.doesNotMatch(movedHeadPr.instruction, /already passed cleanly with unchanged code/i);
+
+  // Issue continuation omits PR-only chronological APPROVED and passed-head wording.
+  const issueCont = continuationContext({ round: 2, previous_result: {} }, 'a'.repeat(40), false, false);
+  assert.doesNotMatch(issueCont.instruction, /later same-head APPROVED/i);
+  assert.doesNotMatch(issueCont.instruction, /already passed cleanly with unchanged code/i);
+
+  // Round-aware PR review guidance keeps round 1 focused on chronological authority and round 2+ on both rules.
+  const round1Note = prReviewRoundNote(1);
+  assert.match(round1Note, /later same-head APPROVED review.*superseding their own earlier COMMENTED/i);
+  assert.doesNotMatch(round1Note, /already passed cleanly with unchanged code/i);
+
+  const round2Note = prReviewRoundNote(2);
+  assert.match(round2Note, /later same-head APPROVED review.*superseding their own earlier COMMENTED/i);
+  assert.match(round2Note, /already passed cleanly with unchanged code.*never flip it back to blocking over other reviewers' ordinary comments.*missing edge-case unit tests \(medium\)/i);
+});

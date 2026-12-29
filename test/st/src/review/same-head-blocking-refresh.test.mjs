@@ -715,3 +715,119 @@ test('reusing an earlier CHANGES_REQUESTED while posting Round 2 inline findings
   const ev = copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE delivery_id='del-approved-head-b-reused'");
   assert.equal(JSON.parse(ev.facts).bot_review_blocking?.has_changes_requested, true);
 });
+
+test('passed same-head PR injects bot_review_passed for other reviewers\' COMMENTED reviews without control-plane hard drops, and drops it on a newer unreviewed head (#510)', async t => {
+  const f = await createDispatchFixture(t);
+  const pr = {
+    number: 7,
+    state: 'open',
+    draft: false,
+    title: 'Add parser fallback',
+    body: 'Initial PR body',
+    user: author,
+    head: { sha: HEAD_A, ref: 'fix/parser' },
+    base: { ref: 'main' },
+  };
+
+  // 1. Seed a clean passing PR review on HEAD_A (non-blocking COMMENT + green launchpad/code-review).
+  const taskId = 'rev-pass-7';
+  const passAt = '2026-12-26T02:00:00.000Z';
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at)
+     VALUES(?, '101', 'task.request', 'running', 'Review PR #7', ?, 7, ?, ?, ?)`,
+    taskId,
+    JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: HEAD_A } }),
+    HEAD_A,
+    passAt,
+    passAt,
+  );
+  await setGrant(f.h.store, { id: taskId, repository_id: '101' }, ['review'], 'role:manager', null);
+  const taskRow = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const passDelivery = {
+    target: { type: 'pr', number: 7 },
+    summary: 'Clean change with solid test coverage.',
+    findings: [],
+    verdict: 'pass',
+    resolved_comments: [],
+    labels: [],
+    key: 'pass-r1',
+  };
+  const published = await publishReviewDelivery(f.h.store, taskRow, passDelivery, new Redactor(), async () => {}, () => {}, f.githubUrl);
+  assert.equal(published.ok, true);
+  assert.equal(published.blocking, false);
+  assert.equal(published.check_run?.conclusion, 'success');
+
+  const finalResult = { review_delivery: passDelivery, ...published, reviewed_sha: HEAD_A };
+  await seed(
+    f.h.store,
+    "UPDATE tasks SET status='succeeded', phase='done', result=?, updated_at=? WHERE id=?",
+    JSON.stringify(finalResult),
+    passAt,
+    taskId,
+  );
+  await seed(
+    f.h.store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES(?,'delivery','framework','task_history:pass-r1','[]',?,?)`,
+    taskId,
+    JSON.stringify(finalResult),
+    passAt,
+  );
+
+  // 2. Another reviewer posts an ordinary COMMENTED review on the already-passed HEAD_A (no @bot, no new commit).
+  //    No hard control-plane drop: it reaches Object Manager with objective facts.bot_review_passed so Manager can ignore_event.
+  let seenFacts = null;
+  f.state.decide = payload => {
+    seenFacts = payload.event.facts;
+    return call('ignore_event', { reason: '当前 head 已通过 Bot 检视且无阻塞，其他评审人的普通评论默认不重复复检。' }, 'm-pass-ignore');
+  };
+
+  const queued = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: reviewer2,
+      pull_request: pr,
+      review: { id: 801, state: 'commented', body: 'Small follow-up suggestion for an edge-case unit test.', author_association: 'MEMBER', user: reviewer2 },
+    },
+    'del-commented-on-passed',
+  );
+  assert.equal(queued, 1);
+  await f.drain();
+
+  assert.equal(f.managerRequests.length, 1);
+  assert.equal(seenFacts?.bot_pull_request, false);
+  assert.equal('bot_review_blocking' in seenFacts, false);
+  assert.deepEqual(seenFacts?.bot_review_passed, {
+    passed: true,
+    head_sha: HEAD_A,
+    via: 'review',
+    has_passing_check_run: true,
+  });
+  const decided = copyGet(f.h.store, "SELECT state, decision FROM dispatch_events WHERE delivery_id='del-commented-on-passed'");
+  assert.equal(decided.state, 'decided');
+  assert.equal(decided.decision, 'ignore');
+
+  // 3. When a comment arrives after the PR moved to a newer unreviewed HEAD_B, facts.bot_review_passed is absent.
+  const queuedHeadB = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: reviewer2,
+      pull_request: { ...pr, head: { sha: HEAD_B, ref: 'fix/parser' } },
+      review: { id: 802, state: 'commented', body: 'Please review the new commit.', author_association: 'MEMBER', user: reviewer2 },
+    },
+    'del-commented-on-unreviewed-b',
+  );
+  assert.equal(queuedHeadB, 1);
+  const headBEvent = copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE delivery_id='del-commented-on-unreviewed-b'");
+  assert.equal('bot_review_passed' in JSON.parse(headBEvent.facts), false);
+  assert.equal('bot_review_blocking' in JSON.parse(headBEvent.facts), false);
+});
