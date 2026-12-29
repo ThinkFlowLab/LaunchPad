@@ -597,6 +597,7 @@ test('#1543 edge cases: closed PR records pr_settlement_skipped(pr_closed), lega
   let step = 0;
   let committedSha = null;
   let qaRuns = 0;
+  let round2MilestoneOffered = false;
 
   const model = createServer(async (req, res) => {
     let raw = '';
@@ -606,6 +607,7 @@ test('#1543 edge cases: closed PR records pr_settlement_skipped(pr_closed), lega
     const msgs = body.messages ?? [];
     const toolMsgs = msgs.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return { raw: m.content }; } });
     let message;
+    if (scenario === 'round2-no-push') round2MilestoneOffered ||= tools.includes('report_development_milestone');
 
     if (tools.includes('submit_acceptance')) {
       qaRuns++;
@@ -796,6 +798,7 @@ test('#1543 edge cases: closed PR records pr_settlement_skipped(pr_closed), lega
   const round2Done = copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', tLegacy);
   assert.equal(round2Done.status, 'completed', JSON.stringify({ status: round2Done.status, error: round2Done.error_code }));
   assert.equal(JSON.parse(round2Done.result || '{}').delivery, 'report');
+  assert.equal(round2MilestoneOffered, true, 'round > 1 Issue development must still be offered report_development_milestone');
   const round2Floor = JSON.parse(round2Done.input || '{}').round_started_history_id;
   const round2Skips = copyAll(fx.store, "SELECT id FROM task_history WHERE task_id=? AND id>? AND type='pr_settlement_skipped'", tLegacy, round2Floor);
   assert.equal(round2Skips.length, 0, 'Round 2+ no-push reply round must NOT emit false pr_settlement_skipped');

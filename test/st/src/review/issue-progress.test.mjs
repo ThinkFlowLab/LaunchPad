@@ -19,7 +19,7 @@ import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // #1047: what an Issue development shows on its Issue. A fake GitHub for Issue #5: labels by name, the Issue's labels and
 // comments, comment edits. `lose` drops the answer of the next comment POST after GitHub stored it; `fail` answers 500.
 async function fixture(t) {
-  const state = { requests: [], comments: [], labels: [], repositoryLabels: [], created: [], pullBodies: {}, next: 100, lose: false, fail: false };
+  const state = { requests: [], comments: [], labels: [], repositoryLabels: [], created: [], pullBodies: {}, pullStates: {}, next: 100, lose: false, fail: false };
   const repo = '/repos/fixture/project-101';
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -33,7 +33,11 @@ async function fixture(t) {
     if (named) return state.repositoryLabels.includes(named[1]) ? send({ name: named[1] }) : send({ message: 'Not Found' }, 404);
     if (path === repo + '/issues/5' && req.method === 'GET') return send({ number: 5, title: 'parsePairs', body: 'body', state: 'open', labels: state.labels.map(name => ({ name })) });
     const pullMatch = /^\/repos\/fixture\/project-101\/pulls\/(\d+)$/.exec(path);
-    if (pullMatch && req.method === 'GET') return send({ number: Number(pullMatch[1]), body: Object.prototype.hasOwnProperty.call(state.pullBodies, pullMatch[1]) ? state.pullBodies[pullMatch[1]] : '' });
+    if (pullMatch && req.method === 'GET') {
+      const prState = state.pullStates[pullMatch[1]] ?? {};
+      return send({ number: Number(pullMatch[1]), body: Object.prototype.hasOwnProperty.call(state.pullBodies, pullMatch[1]) ? state.pullBodies[pullMatch[1]] : '',
+        state: prState.state ?? 'open', merged: prState.merged ?? false });
+    }
     if (path === repo + '/labels' && req.method === 'GET') return send(state.repositoryLabels.map(name => ({ name, description: '' })));
     if (path === repo + '/labels' && req.method === 'POST') { state.created.push(body); state.repositoryLabels.push(body.name); return send(body, 201); }
     if (path === repo + '/issues/5/labels' && req.method === 'POST') { for (const name of body.labels) if (!state.labels.includes(name)) state.labels.push(name); return send(state.labels.map(name => ({ name }))); }
@@ -72,7 +76,8 @@ async function fixture(t) {
   const row = async id => (await h.store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${id}`)[0];
   const issue = { number: 5, title: 'parsePairs cuts values that contain "="', body: 'token=abc== loads as abc.' };
   const setPrBody = (number, body) => { state.pullBodies[String(number)] = body; };
-  return { h, admin, state, github, url, task, set, row, issue, setPrBody };
+  const setPrState = (number, patch) => { state.pullStates[String(number)] = { ...(state.pullStates[String(number)] ?? {}), ...patch }; };
+  return { h, admin, state, github, url, task, set, row, issue, setPrBody, setPrState };
 }
 const posts = state => state.requests.filter(r => r === 'POST /repos/fixture/project-101/issues/5/comments').length;
 const prReminders = (state, number) => state.comments.filter(c => c.issue === number && String(c.body).includes(`dept-bot:closing-keyword:`)).length;
@@ -807,9 +812,150 @@ test('a missing delivery declaration is treated as incomplete and never labels b
   assert.deepEqual([row.developed_on, row.final], [0, 1]);
   const issueComment = f.state.comments.find(c => c.issue === 5).body;
   assert.match(issueComment, /Partial pull request #12 opened/);
-  assert.match(issueComment, /Refs #5/);
+  assert.doesNotMatch(issueComment, /Refs #5/);
   assert.match(issueComment, /Delivery declaration missing \(treated as incomplete\)/);
   assert.match(issueComment, /Add delivery_status to the completed milestone/);
+  const prCard = f.state.comments.find(c => c.issue === 12).body;
+  assert.doesNotMatch(prCard, /Refs #5/);
+  assert.match(prCard, /Delivery declaration missing \(treated as incomplete\)/);
+});
+
+test('round > 1 can correct a partial completed declaration to complete without resending changes/tests and leaves other milestones untouched', async t => {
+  const f = await fixture(t), store = f.h.store, task = await f.task();
+  await startProgress(store, task, f.issue);
+  await settleProgress(store, task.id, f.github);
+  await reportMilestone(store, task.id, { milestone: 'plan', conclusion: 'Plan stays.', changes: ['src/fix.js'] });
+  await reportMilestone(store, task.id, {
+    milestone: 'completed', delivery_status: 'partial', remaining_items: ['Finish part two'], blocked_by: ['#77'],
+    changes: ['Part one'], tests: ['npm test: 3 passed'],
+  });
+  f.setPrBody(12, 'Refs #5');
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12', summary: 'Partial PR.' }) });
+  assert.equal(await settleProgress(store, task.id, f.github), true);
+  assert.deepEqual(f.state.labels, []);
+  const before = JSON.parse((await f.row(task.id)).milestones);
+  const beforeStart = JSON.stringify(before.start), beforePlan = JSON.stringify(before.plan);
+  assert.deepEqual(before.completed.remaining_items, ['Finish part two']);
+
+  await f.set(task.id, { input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }) });
+  f.setPrBody(12, 'Closes #5');
+  assert.deepEqual(await reportMilestone(store, task.id, { milestone: 'completed', delivery_status: 'complete' }), { recorded: true, milestone: 'completed' });
+  let row = await f.row(task.id);
+  assert.deepEqual([row.pending, row.final, row.settled_status], [1, 0, null]);
+  const updated = JSON.parse(row.milestones);
+  assert.deepEqual([updated.completed.delivery_status, updated.completed.changes, updated.completed.tests], ['complete', ['Part one'], ['npm test: 3 passed']]);
+  assert.deepEqual([updated.completed.remaining_items, updated.completed.blocked_by], [undefined, undefined]);
+  assert.equal(JSON.stringify(updated.start), beforeStart);
+  assert.equal(JSON.stringify(updated.plan), beforePlan);
+  assert.equal((await reportMilestone(store, task.id, { milestone: 'plan', conclusion: 'Late plan', changes: ['src/late.js'] })).error, 'milestone_unavailable');
+
+  assert.equal(await settleProgress(store, task.id, f.github, { now: Date.now() + 61_000 }), true);
+  row = await f.row(task.id);
+  assert.deepEqual(f.state.labels, ['bot-developed']);
+  assert.deepEqual([row.pending, row.final, row.settled_status, row.developed_on], [0, 1, 'pr_opened', 1]);
+  const issueComment = f.state.comments.find(c => c.issue === 5).body;
+  const prCard = f.state.comments.find(c => c.issue === 12).body;
+  assert.match(issueComment, /This card is frozen and handed off/);
+  assert.match(prCard, /Complete delivery \(closes the Issue on merge\)/);
+  assert.match(prCard, /Closes #5/);
+  assert.doesNotMatch(prCard, /Finish part two/);
+});
+
+test('an undeclared delivery never claims Refs #N, removes a legacy misapplied label, and recovers when round 2 declares complete', async t => {
+  const f = await fixture(t), store = f.h.store, task = await f.task();
+  await startProgress(store, task, f.issue);
+  await settleProgress(store, task.id, f.github);
+  await reportMilestone(store, task.id, { milestone: 'completed', changes: ['Legacy fix'], tests: ['npm test: 2 passed'] });
+  f.setPrBody(12, 'Closes #5');
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12', summary: 'PR opened.' }) });
+  assert.equal(await settleProgress(store, task.id, f.github), true);
+  assert.deepEqual(f.state.labels, []);
+  assert.equal((await f.row(task.id)).developed_on, 0);
+  assert.doesNotMatch(f.state.comments.find(c => c.issue === 5).body, /Refs #5/);
+  assert.doesNotMatch(f.state.comments.find(c => c.issue === 12).body, /Refs #5/);
+
+  // Simulate a migrated in-flight row created before #288: old settlement had applied bot-developed although no
+  // delivery declaration was ever recorded. Its next round fails safe (removes the label) without claiming Refs #5.
+  await store.pg.sql`UPDATE issue_development_progress SET developed_on=1 WHERE task_id=${task.id}`;
+  f.state.labels.push('bot-developed');
+  await f.set(task.id, { input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }) });
+  assert.equal(await settleProgress(store, task.id, f.github, { now: Date.now() + 61_000 }), true);
+  let row = await f.row(task.id);
+  assert.deepEqual(f.state.labels, []);
+  assert.deepEqual([row.developed_on, row.final], [0, 1]);
+  assert.doesNotMatch(f.state.comments.find(c => c.issue === 5).body, /Refs #5/);
+  assert.doesNotMatch(f.state.comments.find(c => c.issue === 12).body, /Refs #5/);
+
+  // Round 3 updates the completed declaration, falling back to the existing changes/tests, and restores the label.
+  await f.set(task.id, { input: JSON.stringify({ round: 3, target: { type: 'issue', number: 5 } }) });
+  assert.deepEqual(await reportMilestone(store, task.id, { milestone: 'completed', delivery_status: 'complete' }), { recorded: true, milestone: 'completed' });
+  assert.equal(await settleProgress(store, task.id, f.github, { now: Date.now() + 122_000 }), true);
+  row = await f.row(task.id);
+  assert.deepEqual(f.state.labels, ['bot-developed']);
+  assert.deepEqual([row.developed_on, row.final, row.pending], [1, 1, 0]);
+  const issueComment = f.state.comments.find(c => c.issue === 5).body;
+  const prCard = f.state.comments.find(c => c.issue === 12).body;
+  assert.match(issueComment, /Closes #5/);
+  assert.match(prCard, /Closes #5/);
+  assert.doesNotMatch(issueComment, /Refs #5/);
+  assert.doesNotMatch(prCard, /Refs #5/);
+});
+
+test('open-PR missing closing keyword rechecks back off exponentially, cap at one hour, respect dueProgress and reset after settlement', async t => {
+  const f = await fixture(t), store = f.h.store, task = await f.task();
+  await startProgress(store, task, f.issue);
+  await settleProgress(store, task.id, f.github);
+  await reportMilestone(store, task.id, { milestone: 'completed', delivery_status: 'complete', changes: ['Implemented fix'], tests: ['npm test: 4 passed'] });
+  f.setPrBody(12, 'Refs #5');
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
+  let now = 1_800_000_000_000;
+  assert.equal(await settleProgress(store, task.id, f.github, { now }), true);
+  let row = await f.row(task.id);
+  assert.deepEqual([row.closing_keyword_polls, Number(row.next_at) - now], [1, 60_000]);
+  const waits = [];
+  for (let polls = 2; polls <= 8; polls++) {
+    now = Number(row.next_at) + 1;
+    assert.equal(await settleProgress(store, task.id, f.github, { now }), true);
+    row = await f.row(task.id);
+    assert.equal(row.closing_keyword_polls, polls);
+    waits.push(Number(row.next_at) - now);
+  }
+  assert.deepEqual(waits, [120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000, 3_600_000]);
+  assert.equal(prReminders(f.state, 12), 1);
+  assert.deepEqual((await dueProgress(store, Number(row.next_at) - 1)).map(item => item.task_id), []);
+  assert.deepEqual((await dueProgress(store, Number(row.next_at))).map(item => item.task_id), [task.id]);
+  f.setPrBody(12, 'Closes #5');
+  assert.equal(await settleProgress(store, task.id, f.github, { now: Number(row.next_at) }), true);
+  row = await f.row(task.id);
+  assert.deepEqual([row.closing_keyword_polls, row.pending, row.final, row.error, row.developed_on], [0, 0, 1, null, 1]);
+  assert.deepEqual(f.state.labels, ['bot-developed']);
+});
+
+test('a missing closing keyword finalizes when the PR is closed or merged instead of polling forever', async t => {
+  for (const [label, prState] of [['closed', { state: 'closed', merged: false }], ['merged', { state: 'open', merged: true }]]) {
+    await t.test(label, async t2 => {
+      const f = await fixture(t2), store = f.h.store, task = await f.task();
+      await startProgress(store, task, f.issue);
+      await settleProgress(store, task.id, f.github);
+      await reportMilestone(store, task.id, { milestone: 'completed', delivery_status: 'complete', changes: ['Implemented fix'], tests: ['npm test: 4 passed'] });
+      f.setPrBody(12, 'Refs #5');
+      await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
+      const t0 = 1_800_000_000_000;
+      assert.equal(await settleProgress(store, task.id, f.github, { now: t0 }), true);
+      let row = await f.row(task.id);
+      assert.deepEqual([row.pending, row.final, row.error, row.closing_keyword_polls], [1, 0, 'pr_body_missing_closing_keyword', 1]);
+      f.setPrState(12, prState);
+      const at = Number(row.next_at) + 1;
+      assert.equal(await settleProgress(store, task.id, f.github, { now: at }), true);
+      row = await f.row(task.id);
+      assert.deepEqual([row.pending, row.final, row.error, row.developed_on, row.closing_keyword_pr, row.closing_keyword_ok, row.closing_keyword_polls],
+        [0, 1, null, 0, 12, 0, 0]);
+      assert.deepEqual(f.state.labels, []);
+      assert.equal(prReminders(f.state, 12), 1);
+      assert.equal((await dueProgress(store, at + 7 * 24 * 3600_000)).length, 0);
+      assert.match(f.state.comments.find(c => c.issue === 5).body, /missing Closes #5/);
+    });
+  }
 });
 
 test('an older PR-producing row superseded by a newer complete development does not remove or re-add the newer bot-developed label', async t => {
@@ -938,6 +1084,32 @@ test('round > 1 settle short-circuits before task_logs/task_history scans, clear
   assert.deepEqual([settledB.settled_status, settledB.pending, settledB.final], ['pr_opened', 0, 1]);
   assert.ok(f.state.labels.includes('bot-developed'));
   assert.equal((await dueProgress(store)).length, 0);
+});
+
+test('round > 1 settlement preserves PR progress card stage, verification counts, commands and changed files while updating delivery', async t => {
+  const f = await fixture(t), store = f.h.store, task = await f.task();
+  await startProgress(store, task, f.issue);
+  await settleProgress(store, task.id, f.github);
+  await insertTaskLog(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', task.id), JSON.stringify({ type: 'tool', name: 'write_file', arguments: { path: 'src/fix.js' }, result: {} }), '2026-12-19T06:33:00Z');
+  await insertTaskLog(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', task.id), JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0 }), '2026-12-19T06:34:00Z');
+  await reportMilestone(store, task.id, { milestone: 'plan', conclusion: 'Keep "=" intact.', changes: ['src/fix.js'] });
+  await reportMilestone(store, task.id, {
+    milestone: 'completed', delivery_status: 'partial', remaining_items: ['Finish docs'], changes: ['Fix parser'], tests: ['npm test: 9 passed'],
+  });
+  f.setPrBody(12, 'Refs #5');
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12', summary: 'Partial PR.' }) });
+  assert.equal(await settleProgress(store, task.id, f.github, { now: Date.now() }), true);
+  const before = f.state.comments.find(c => c.issue === 12).body;
+  for (const pattern of [/\*\*Stage\*\*: Publish/, /passed 1 \/ failed 0 \/ running 0/, /`npm test`/, /`src\/fix\.js`/, /Partial delivery \(in progress\)/]) assert.match(before, pattern);
+
+  await f.set(task.id, { input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }) });
+  f.setPrBody(12, 'Closes #5');
+  assert.deepEqual(await reportMilestone(store, task.id, { milestone: 'completed', delivery_status: 'complete' }), { recorded: true, milestone: 'completed' });
+  assert.equal(await settleProgress(store, task.id, f.github, { now: Date.now() + 61_000 }), true);
+  const after = f.state.comments.find(c => c.issue === 12).body;
+  for (const pattern of [/\*\*Stage\*\*: Publish/, /passed 1 \/ failed 0 \/ running 0/, /`npm test`/, /`src\/fix\.js`/, /Complete delivery \(closes the Issue on merge\)/, /Closes #5/]) assert.match(after, pattern);
+  assert.doesNotMatch(after, /Finish docs/);
+  assert.deepEqual(f.state.labels, ['bot-developed']);
 });
 
 test('settleStuckMultiRoundProgress and TaskEngine startup idempotently settle pre-existing stuck round > 1 rows', async t => {

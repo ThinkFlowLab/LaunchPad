@@ -150,10 +150,10 @@ export function renderProgressCard(input: ProgressCardInput): string {
     const nextStep = delivery.status === 'complete'
       ? (input.closingKeywordOk === false ? w.nextFixKeyword(issue) : w.nextComplete(issue))
       : (!delivery.declared ? w.nextUndeclared(issue) : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issue)));
-    const linkState = Number(input.prNumber ?? 0) > 0 && issue > 0
-      ? `#${input.prNumber} · ${delivery.status === 'complete'
-        ? (input.closingKeywordOk === false ? w.missingClosing(issue) : w.closes(issue))
-        : w.refs(issue)}`
+    const linkState = Number(input.prNumber ?? 0) > 0
+      ? `#${input.prNumber}${issue > 0 && delivery.status === 'complete'
+        ? ` · ${input.closingKeywordOk === false ? w.missingClosing(issue) : w.closes(issue)}`
+        : issue > 0 && delivery.declared ? ` · ${w.refs(issue)}` : ''}`
       : null;
     const deliveryLines: string[] = [
       `**${w.delivery}**${colon}${!delivery.declared ? w.deliveryUndeclared : (delivery.status === 'complete' ? (input.closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial)}`,

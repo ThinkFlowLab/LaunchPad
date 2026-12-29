@@ -159,7 +159,7 @@ export async function reportMilestone(store: Store, taskId: string, args: any): 
   const field = (value: unknown, limit: number) => excerpt(value, limit, redactor);
   const strings = (value: unknown) => Array.isArray(value) ? value.filter(v => typeof v === 'string' && v.trim()).slice(0, 12).map(v => field(v, maxItem)) : [];
   const kind = String(args?.milestone ?? ''), invalid = (message: string) => ({ error: 'milestone_invalid', message });
-  let value: any;
+  let value: any = null;
   if (kind === 'plan') {
     value = { conclusion: field(args.conclusion, maxText), changes: strings(args.changes), acceptance: strings(args.acceptance),
       decisions: (Array.isArray(args.decisions) ? args.decisions : []).filter((d: any) => typeof d?.decision === 'string' && d.decision.trim()).slice(0, 8)
@@ -170,15 +170,6 @@ export async function reportMilestone(store: Store, taskId: string, args: any): 
     if (deliveryStatus !== undefined && deliveryStatus !== 'complete' && deliveryStatus !== 'partial') {
       return invalid('delivery_status must be complete or partial.');
     }
-    const remaining = strings(args.remaining_items), blockedBy = strings(args.blocked_by);
-    if (deliveryStatus === 'partial' && !remaining.length) {
-      return invalid('A partial delivery needs the unfinished acceptance items in remaining_items.');
-    }
-    value = { changes: strings(args.changes), tests: strings(args.tests),
-      ...(deliveryStatus ? { delivery_status: deliveryStatus } : {}),
-      ...(remaining.length ? { remaining_items: remaining } : {}),
-      ...(blockedBy.length ? { blocked_by: blockedBy } : {}) };
-    if (!value.changes.length || !value.tests.length) return invalid('A completed milestone needs the key points of the change (changes) and the tests you ran (tests).');
   } else if (kind === 'stopped') {
     const options = (Array.isArray(args.options) ? args.options : [])
       .filter((o: any) => typeof o?.option === 'string' && o.option.trim())
@@ -198,16 +189,49 @@ export async function reportMilestone(store: Store, taskId: string, args: any): 
     const [row] = await sql`SELECT milestones,language,final,settled_status FROM issue_development_progress WHERE task_id=${taskId} FOR UPDATE`;
     if (!row) return { error: 'milestone_unavailable', message: 'This development has no status comment yet; report the milestone again later.' };
     const [taskRow] = await sql`SELECT input FROM tasks WHERE id=${taskId}`;
-    if (taskInputRound(taskRow?.input) > 1) {
-      return { error: 'milestone_unavailable', message: 'Issue status milestones are only recorded during the initial development round.' };
+    const round = taskInputRound(taskRow?.input);
+    if (round > 1 && kind !== 'completed') {
+      return { error: 'milestone_unavailable', message: 'Issue status milestones are only recorded during the initial development round; later rounds may only update the completed delivery declaration.' };
+    }
+    const milestones = JSON.parse(row.milestones);
+    const roundUpdate = round > 1;
+    if (kind === 'completed') {
+      const existing = milestones.completed && typeof milestones.completed === 'object' && !Array.isArray(milestones.completed) ? milestones.completed : {};
+      const requestedStatus = args?.delivery_status;
+      const deliveryStatus = requestedStatus !== undefined ? requestedStatus : (roundUpdate ? existing.delivery_status : undefined);
+      if (deliveryStatus !== undefined && deliveryStatus !== 'complete' && deliveryStatus !== 'partial') {
+        return invalid('delivery_status must be complete or partial.');
+      }
+      const remaining = args?.remaining_items !== undefined ? strings(args.remaining_items)
+        : (roundUpdate && deliveryStatus === 'partial' ? strings(existing.remaining_items) : []);
+      const blockedBy = args?.blocked_by !== undefined ? strings(args.blocked_by)
+        : (roundUpdate && deliveryStatus === 'partial' ? strings(existing.blocked_by) : []);
+      if (deliveryStatus === 'partial' && !remaining.length) {
+        return invalid('A partial delivery needs the unfinished acceptance items in remaining_items.');
+      }
+      const argChanges = strings(args?.changes), argTests = strings(args?.tests);
+      const existingChanges = Array.isArray(existing.changes) ? existing.changes.slice(0, 12) : [];
+      const existingTests = Array.isArray(existing.tests) ? existing.tests.slice(0, 12) : [];
+      const changes = argChanges.length ? argChanges : (roundUpdate ? existingChanges : []);
+      const tests = argTests.length ? argTests : (roundUpdate ? existingTests : []);
+      if (!changes.length || !tests.length) return invalid('A completed milestone needs the key points of the change (changes) and the tests you ran (tests).');
+      value = { changes, tests,
+        ...(deliveryStatus ? { delivery_status: deliveryStatus } : {}),
+        ...(deliveryStatus !== 'complete' && remaining.length ? { remaining_items: remaining } : {}),
+        ...(deliveryStatus !== 'complete' && blockedBy.length ? { blocked_by: blockedBy } : {}) };
     }
     const chinese = /[㐀-鿿]/.test(JSON.stringify(value));
     if (row.language === 'en' && chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in English: report the milestone again in English.' };
     if (row.language === 'zh' && !chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in Simplified Chinese: report the milestone again in Simplified Chinese.' };
-    const milestones = JSON.parse(row.milestones);
     milestones[kind] = { ...value, at: new Date().toISOString() };
-    const nextPending = Number(row.final) === 1 ? 0 : 1;
-    await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=${nextPending},next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
+    if (roundUpdate) {
+      // A later round corrects only the completed delivery declaration without touching start/plan/stopped, and reopens
+      // settlement so the Issue/PR cards and bot-developed label follow the corrected declaration.
+      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=1,final=0,settled_status=NULL,next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
+    } else {
+      const nextPending = Number(row.final) === 1 ? 0 : 1;
+      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=${nextPending},next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
+    }
     return { recorded: true, milestone: kind };
   });
 }
@@ -235,7 +259,7 @@ export async function startProgress(store: Store, task: Row, issue: any, options
       delete milestones.stopped;
       if (nonDefaultBase) milestones.start = { ...(milestones.start ?? {}), base_branch: nonDefaultBase };
       else if (resolvedBaseBranch && resolvedDefaultBranch && resolvedBaseBranch === resolvedDefaultBranch && milestones.start?.base_branch) delete milestones.start.base_branch;
-      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},final=0,pending=1,next_at=0,card_written_at=0,settled_status=NULL,updated_at=${now} WHERE task_id=${id}`;
+      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},final=0,pending=1,next_at=0,card_written_at=0,settled_status=NULL,closing_keyword_polls=0,updated_at=${now} WHERE task_id=${id}`;
       return;
     }
     const manager = parsedInput.manager;
@@ -390,13 +414,13 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
     const highlights = m.completed?.changes ?? [safe(publicText(String(now.pr.result.summary ?? ''), redactor).split(/\n\s*\n/)[0]!, 600)].filter(Boolean);
     const tests = m.completed?.tests ?? (now.pr.result.validation ? publicText(testEvidence(now.pr.result), redactor).split('\n').filter(Boolean).map(line => safe(line, maxItem)) : []);
     const linkState = delivery.status === 'complete'
-      ? (closingKeywordOk === false ? w.missingClosing(issueNumber) : w.closes(issueNumber))
-      : w.refs(issueNumber);
+      ? (closingKeywordOk === false ? ` · ${w.missingClosing(issueNumber)}` : ` · ${w.closes(issueNumber)}`)
+      : (delivery.declared ? ` · ${w.refs(issueNumber)}` : '');
     const nextStep = delivery.status === 'complete'
       ? (closingKeywordOk === false ? w.nextFixKeyword(issueNumber) : w.nextComplete(issueNumber))
       : (!delivery.declared ? w.nextUndeclared(issueNumber) : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issueNumber)));
     parts.push([`#### ${delivery.status === 'complete' ? w.done : w.delivered}`,
-      field(w.pr, `[#${now.pr.number}](${now.pr.url}) · ${linkState}`),
+      field(w.pr, `[#${now.pr.number}](${now.pr.url})${linkState}`),
       field(w.delivery, !delivery.declared ? w.deliveryUndeclared : (delivery.status === 'complete' ? (closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial)),
       ...(highlights.length ? [`**${w.highlights}**\n${bullets(highlights)}`] : []),
       ...(tests.length ? [`**${w.tests}**\n${bullets(tests)}`] : []),
@@ -448,7 +472,12 @@ const maxFailures = 12;
 const progressLeaseMs = 5 * 60_000;
 /** Installation-token permissions every Issue progress settlement client needs (labels/comments + PR body check). */
 export const progressGithubPermissions = { issues: 'write', pull_requests: 'read', metadata: 'read' };
-const closingKeywordHoldMs = 60_000;
+const closingKeywordHoldMs = 60_000, closingKeywordMaxHoldMs = 3_600_000;
+/** Capped exponential wait between missing-closing-keyword rechecks: 60s, 120s, 240s, ... up to one hour. */
+export function closingKeywordBackoffMs(polls: number): number {
+  const count = Math.max(1, Math.trunc(Number(polls) || 0));
+  return Math.min(closingKeywordHoldMs * 2 ** Math.min(count - 1, 10), closingKeywordMaxHoldMs);
+}
 function closingKeywordReminderBody(language: CardLanguage, taskId: string, issueNumber: number, prNumber: number): string {
   const marker = `<!-- dept-bot:closing-keyword:${taskId}:${prNumber} -->`;
   if (language === 'zh') return [
@@ -550,7 +579,9 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const handedOff = row.handoff_pr != null, handoffPr = handedOff ? Number(row.handoff_pr) : null;
   // The task-only trust fields appended to the same status comment (#49 S5); a read failure leaves the existing body.
   const deliverySummary = detailed ? await readTaskDeliverySummary(store, taskId, { now: nowMs }).catch(() => null) : null;
-  const progress = detailed ? await readTaskProgress(store, taskId, { now: nowMs }).catch(() => null) : null;
+  // Round 2+ PR settlements need the same S1 progress to preserve the card's stage/files/verification; the early
+  // round>1 returns above short-circuit before any task_logs/task_history scan.
+  const progress = detailed || now.pr ? await readTaskProgress(store, taskId, { now: nowMs }).catch(() => null) : null;
   const origin = consoleTaskOrigin(store);
   const language: CardLanguage = row.language === 'zh' ? 'zh' : 'en';
   const makeIssueBody = (redactor: PublicationValues, frozen?: { prNumber: number; url: string } | null, closingKeywordOk: boolean | null = null) =>
@@ -569,7 +600,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const settledFromRow = async () => {
     await renew();
     const rows = await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
-      failures=0,next_at=0,error=NULL,updated_at=${new Date().toISOString()}
+      failures=0,next_at=0,error=NULL,closing_keyword_polls=0,updated_at=${new Date().toISOString()}
       WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
         AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status}) RETURNING task_id`;
     if (rows.length > 0) markProgressed?.();
@@ -607,7 +638,9 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       const repoFullName = String(github.fullName || '').trim()
         || String((await sql`SELECT full_name FROM repositories WHERE id=${String(row.repository_id)}`)[0]?.full_name || '');
       closingKeywordOk = hasClosingKeywordForIssue(typeof pr.body === 'string' ? pr.body : '', repoFullName, number, now.pr.number);
-      holdForKeyword = !closingKeywordOk;
+      const prClosed = String((pr as any).state ?? '').toLowerCase() === 'closed' || (pr as any).merged === true;
+      // A closed/merged pull request can no longer receive a closing keyword: finalize the row instead of polling forever.
+      holdForKeyword = !closingKeywordOk && !prClosed;
     }
     const keywordFields = now.pr
       ? (completeDelivery
@@ -625,7 +658,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       const checkedAt = now.pr ? new Date(nowMs).toISOString() : row.closing_keyword_checked_at;
       // A milestone reported while this worker was writing still needs a later pass.
       const rows = await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
-        failures=0,next_at=0,error=NULL,closing_keyword_pr=${closingPr ?? null},closing_keyword_ok=${closingOk},closing_keyword_checked_at=${checkedAt ?? null},updated_at=${new Date().toISOString()}
+        failures=0,next_at=0,error=NULL,closing_keyword_polls=0,closing_keyword_pr=${closingPr ?? null},closing_keyword_ok=${closingOk},closing_keyword_checked_at=${checkedAt ?? null},updated_at=${new Date().toISOString()}
         WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
           AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})
         RETURNING task_id`;
@@ -633,8 +666,9 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     };
     const holdKeyword = async () => {
       await renew();
-      const rows = await sql`UPDATE issue_development_progress SET pending=1,next_at=${nowMs + closingKeywordHoldMs},
-        error='pr_body_missing_closing_keyword',final=0,closing_keyword_pr=${now.pr!.number},closing_keyword_ok=0,
+      const polls = Math.min(Number(row.closing_keyword_polls ?? 0) + 1, 1000);
+      const rows = await sql`UPDATE issue_development_progress SET pending=1,next_at=${nowMs + closingKeywordBackoffMs(polls)},
+        error='pr_body_missing_closing_keyword',final=0,closing_keyword_polls=${polls},closing_keyword_pr=${now.pr!.number},closing_keyword_ok=0,
         closing_keyword_checked_at=${new Date(nowMs).toISOString()},updated_at=${new Date().toISOString()}
         WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
           AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status}) RETURNING task_id`;

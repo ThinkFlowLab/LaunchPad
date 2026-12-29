@@ -66,7 +66,9 @@ comment yourself). Write milestones in the Issue's language:
   the label and reminds on the PR once when it is missing (never silently rewrites the PR body; keep
   the body's Issue link accurate and preserve it on `PATCH /pulls/{n}`). Partial deliveries use
   `Refs #<N>` and never get `bot-developed`; do not invent labels—use `stopped` for human decisions.
-  Progress comments/cards show `Refs`/`Closes`, remaining items, blockers and the next step.
+  In a later round of the same pull request, report `completed` again to correct `delivery_status` (existing
+  changes/tests are kept; start/plan/stopped stay as first reported). Progress comments/cards show `Refs`/`Closes`,
+  remaining items, blockers and the next step.
 - `stopped`, when stopping without a PR: state background, blocker, `human_action`, and `options`
   (recommended option + pros and cons) only when multiple paths are viable, plus structured
   `human_decision` (`kind`, `question`, `context`, `options` or `missing_items`, `resume_hint`).

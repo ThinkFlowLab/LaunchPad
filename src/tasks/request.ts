@@ -381,7 +381,6 @@ export async function runRequest(
   const issueProgressActive = async () =>
     targetSpec?.type === 'issue' &&
     Number.isSafeInteger(targetSpec.number) &&
-    Number(input.round || 1) <= 1 &&
     (await effectiveWrites(store, task)).includes('pull_request');
 
   const connectProgressClient = async () => {
@@ -1963,7 +1962,7 @@ export async function runRequest(
               ...(limit.includes('actions_rerun') ? [rerunFailedRunTool] : []),
               ...(limit.includes('workflow_dispatch') && input.workflow_dispatch_policy ? [dispatchWorkflowTool] : []),
               ...(limit.includes('board_data') && effective().includes('board_data') ? [writeBoardDataTool] : []),
-              ...(targetSpec?.type === 'issue' && Number(input.round || 1) <= 1 && limit.includes('pull_request') ? [milestoneTool] : []),
+              ...(targetSpec?.type === 'issue' && limit.includes('pull_request') ? [milestoneTool] : []),
             ]
           : [submit, ...(software() ? [pushBotBranchTool] : [])];
         const legacyGithubWrite = !generic;
