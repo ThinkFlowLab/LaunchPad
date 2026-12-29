@@ -79,7 +79,7 @@ test('DispatchBacklogMonitor alerts on >10m age or >500 pending, deduplicates in
   assert.equal(reminded.action, 'reminded');
   assert.equal(reminded.status.alert_count, 2);
   assert.equal(events.length, 2);
-  assert.match(events[1].text, /持续中 #2/);
+  assert.match(events[1].text, /已持续约 30\.0 分钟/);
 
   // 5. StorageReport exposes dispatch_backlog to super_admin only without extra DB queries.
   const storage = new StorageReport(store, undefined, {}, undefined, undefined, undefined, monitor);

@@ -7,7 +7,9 @@ import type { StallEvent, StallMonitor } from './stalls.js';
 import type { DispatchBacklogMonitor, DispatchBacklogStatus } from '../dispatch/backlog.js';
 import { inspectDueProgressBacklog, progressSettleMetrics } from '../review/progress.js';
 import {
+  alertTitle,
   DEFAULT_PLATFORM_ALERT_COOLDOWN_MS,
+  DEFAULT_PLATFORM_ALERT_PUSH_INTERVAL_MS,
   formatAlertMinutes,
   PlatformAlertTracker,
   type PlatformAlertAction,
@@ -57,7 +59,10 @@ export interface RuntimeHealthConfig {
   enabled: boolean;
   intervalMs: number;
   windowHours: number;
+  /** How often an ongoing alert is logged, audited and offered for a push again. */
   cooldownMs: number;
+  /** The least time between two pushes of the same kind of alert to the same person, for every platform alert (#506). */
+  pushIntervalMs: number;
   heapRatioThreshold: number;
   heapConsecutiveSamples: number;
   rssAnonThresholdBytes: number | null;
@@ -105,11 +110,14 @@ export function runtimeHealthConfigFromEnv(env: NodeJS.ProcessEnv = process.env)
   const rssAnonMib = envInt(env, 'BOT_RUNTIME_HEALTH_RSS_ANON_MIB', 0, 0);
   const heapRatioPct = envInt(env, 'BOT_RUNTIME_HEALTH_HEAP_RATIO_PCT', Math.round(DEFAULT_MEMORY_HEAP_RATIO_THRESHOLD * 100), 1, 99);
   const leakGrowthMib = envInt(env, 'BOT_RUNTIME_HEALTH_LEAK_GROWTH_MIB', Math.round(DEFAULT_MEMORY_LEAK_GROWTH_BYTES / MIB), 1);
+  const pushIntervalMs = envInt(env, 'BOT_RUNTIME_HEALTH_COOLDOWN_MS', DEFAULT_PLATFORM_ALERT_PUSH_INTERVAL_MS, 1000);
   return {
     enabled: envBool(env, 'BOT_RUNTIME_HEALTH_ENABLED', true),
     intervalMs: envInt(env, 'BOT_RUNTIME_HEALTH_INTERVAL_MS', DEFAULT_RUNTIME_HEALTH_INTERVAL_MS, 1000),
     windowHours: DEFAULT_RUNTIME_HEALTH_WINDOW_HOURS,
-    cooldownMs: envInt(env, 'BOT_RUNTIME_HEALTH_COOLDOWN_MS', DEFAULT_RUNTIME_HEALTH_COOLDOWN_MS, 1000),
+    // A deployment that asks for pushes more often than the default reminders gets reminders that often too.
+    cooldownMs: Math.min(DEFAULT_RUNTIME_HEALTH_COOLDOWN_MS, pushIntervalMs),
+    pushIntervalMs,
     heapRatioThreshold: heapRatioPct / 100,
     heapConsecutiveSamples: envInt(env, 'BOT_RUNTIME_HEALTH_HEAP_CONSECUTIVE', DEFAULT_MEMORY_HIGH_WATER_CONSECUTIVE, 1),
     rssAnonThresholdBytes: rssAnonMib > 0 ? rssAnonMib * MIB : null,
@@ -944,10 +952,8 @@ export class RuntimeHealthMonitor {
       breached: hwBreached,
       reasons: hwReasons,
       summary: hwSummary,
-      formatAlert: alertCount => {
-        const header = alertCount > 1
-          ? `【LaunchPad 告警（持续中 #${alertCount}）】控制面进程内存持续处于高水位`
-          : '【LaunchPad 告警】控制面进程内存达到高水位';
+      formatAlert: ongoingMs => {
+        const header = alertTitle(ongoingMs, '控制面进程内存达到高水位', '控制面进程内存持续处于高水位');
         const triggers: string[] = [];
         if (hwReasons.includes('heap_ratio')) {
           triggers.push(`V8 堆占比连续 ${this.consecutiveHeapBreaches} 次 >= ${formatPct(this.config.heapRatioThreshold)}`);
@@ -995,10 +1001,8 @@ export class RuntimeHealthMonitor {
       breached: leakEval.breached,
       reasons: leakReasons,
       summary: leakSummary,
-      formatAlert: alertCount => {
-        const header = alertCount > 1
-          ? `【LaunchPad 告警（持续中 #${alertCount}）】控制面堆内存持续单调爬升`
-          : '【LaunchPad 告警】控制面检测到堆内存持续爬升（潜在泄漏风险）';
+      formatAlert: ongoingMs => {
+        const header = alertTitle(ongoingMs, '控制面检测到堆内存持续爬升（潜在泄漏风险）', '控制面堆内存持续单调爬升');
         return [
           header,
           `触发条件：最近 ${leakWindowMin} 分钟内堆内存基线单调上升且净增长 ${formatMiB(leakEval.growthBytes)}（阈值 >= ${formatMiB(this.config.leakGrowthBytes)}）`,
@@ -1194,10 +1198,8 @@ export class RuntimeHealthMonitor {
       breached,
       reasons,
       summary: summaryText,
-      formatAlert: alertCount => {
-        const header = alertCount > 1
-          ? `【LaunchPad 告警（持续中 #${alertCount}）】Webhook 收件队列仍存在积压或阻塞`
-          : '【LaunchPad 告警】Webhook 收件队列（webhook_inbox）出现积压或阻塞';
+      formatAlert: ongoingMs => {
+        const header = alertTitle(ongoingMs, 'Webhook 收件队列（webhook_inbox）出现积压或阻塞', 'Webhook 收件队列仍存在积压或阻塞');
         const lines = [
           header,
           `触发条件：${reasonText()}`,
@@ -1290,10 +1292,8 @@ export class RuntimeHealthMonitor {
       breached,
       reasons,
       summary: summaryText,
-      formatAlert: alertCount => {
-        const header = alertCount > 1
-          ? `【LaunchPad 告警（持续中 #${alertCount}）】Issue 开发进度结算仍存在滞留或空转`
-          : '【LaunchPad 告警】Issue 开发进度表（issue_development_progress）异常滞留或空转';
+      formatAlert: ongoingMs => {
+        const header = alertTitle(ongoingMs, 'Issue 开发进度表（issue_development_progress）异常滞留或空转', 'Issue 开发进度结算仍存在滞留或空转');
         const lines = [
           header,
           `触发条件：${reasonText()}`,
@@ -1355,10 +1355,8 @@ export class RuntimeHealthMonitor {
       breached,
       reasons,
       summary: summaryText,
-      formatAlert: alertCount => {
-        const header = alertCount > 1
-          ? `【LaunchPad 告警（持续中 #${alertCount}）】控制面事件循环持续出现严重卡顿`
-          : '【LaunchPad 告警】控制面事件循环出现严重阻塞或卡顿风暴';
+      formatAlert: ongoingMs => {
+        const header = alertTitle(ongoingMs, '控制面事件循环出现严重阻塞或卡顿风暴', '控制面事件循环持续出现严重卡顿');
         const triggers: string[] = [];
         if (reasons.includes('single_stall')) triggers.push(`单次主线程阻塞 >= ${formatSec(this.config.stallSingleMs)}`);
         if (reasons.includes('stall_storm')) triggers.push(`${windowMin} 分钟内阻塞次数 >= ${this.config.stallWindowCount} 次`);
@@ -1435,10 +1433,8 @@ export class RuntimeHealthMonitor {
       breached,
       reasons,
       summary: summaryText,
-      formatAlert: alertCount => {
-        const header = alertCount > 1
-          ? `【LaunchPad 告警（持续中 #${alertCount}）】PostgreSQL 慢查询风暴仍在持续`
-          : '【LaunchPad 告警】PostgreSQL 出现严重慢查询或慢查风暴';
+      formatAlert: ongoingMs => {
+        const header = alertTitle(ongoingMs, 'PostgreSQL 出现严重慢查询或慢查风暴', 'PostgreSQL 慢查询风暴仍在持续');
         const triggers: string[] = [];
         if (reasons.includes('single_slow_sql')) triggers.push(`单条 SQL >= ${formatSec(this.config.slowSqlSingleMs)}`);
         if (reasons.includes('slow_sql_storm')) triggers.push(`${windowMin} 分钟内慢 SQL >= ${this.config.slowSqlWindowCount} 条`);

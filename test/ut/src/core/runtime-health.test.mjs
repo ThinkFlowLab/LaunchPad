@@ -132,6 +132,12 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
   assert.equal(defaults.heapRatioThreshold, 0.75);
   assert.equal(defaults.heapConsecutiveSamples, 3);
   assert.equal(defaults.rssAnonThresholdBytes, null);
+  // One variable limits the pushes (#506). Reminders in the log and the audit keep their own pace, unless pushes are
+  // asked for more often than that.
+  const paces = env => { const { pushIntervalMs, cooldownMs } = runtimeHealthConfigFromEnv(env); return [pushIntervalMs / 60_000, cooldownMs / 60_000]; };
+  assert.deepEqual(paces({}), [240, 30]);
+  assert.deepEqual(paces({ BOT_RUNTIME_HEALTH_COOLDOWN_MS: '3600000' }), [60, 30]);
+  assert.deepEqual(paces({ BOT_RUNTIME_HEALTH_COOLDOWN_MS: '600000' }), [10, 10]);
 
   const custom = runtimeHealthConfigFromEnv({
     BOT_RUNTIME_HEALTH_ENABLED: 'false',
@@ -207,7 +213,7 @@ test('memory high-water requires 3 consecutive samples, deduplicates in cooldown
   assert.equal(notices.length, 2);
   assert.equal(notices[1].kind, 'alert');
   assert.equal(notices[1].sequence, 2);
-  assert.match(notices[1].text, /持续中 #2/);
+  assert.match(notices[1].text, /已持续约 30\.0 分钟/);
 
   // Memory drops back -> recovers cleanly.
   clock += 60_000;
@@ -400,7 +406,7 @@ test('StallMonitor storm linkage alerts on single >=10s block or >=3 blocks in 5
   await emitStall(11_000);
   assert.equal(notices.length, 4);
   assert.equal(notices[3].sequence, 2);
-  assert.match(notices[3].text, /持续中 #2/);
+  assert.match(notices[3].text, /已持续约 \d+\.\d 分钟/);
 });
 
 test('SlowStatements storm linkage alerts on single >=10s SQL or >=20 slow SQL in 5m with sanitized fingerprints only', async t => {

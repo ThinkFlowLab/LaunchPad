@@ -269,7 +269,7 @@ test('GET /api/storage exposes full runtime health to platform super_admin only 
   });
   t.after(async () => { await runtimeHealth.stop(); await dispatchBacklog.stop(); });
 
-  // Trigger alert (3 consecutive samples), then reminder after 30m (sequence=2), then recovery -> all 3 MUST be delivered (outbox must not swallow reminder).
+  // Trigger alert (3 consecutive samples), then a reminder once the push interval has passed, then recovery -> all 3 MUST be delivered (outbox must not swallow reminder).
   await runtimeHealth.sampleMemory(clock);
   clock += 60_000;
   await runtimeHealth.sampleMemory(clock);
@@ -278,10 +278,10 @@ test('GET /api/storage exposes full runtime health to platform super_admin only 
   await until(() => sentTo('oc_super_dm').length === 1);
   assert.match(sentTo('oc_super_dm')[0], /进程内存达到高水位/);
 
-  clock += 30 * 60_000;
+  clock += 4 * 3_600_000;
   assert.equal((await runtimeHealth.sampleMemory(clock)).highWaterAction, 'reminded');
   await until(() => sentTo('oc_super_dm').length === 2);
-  assert.match(sentTo('oc_super_dm')[1], /持续中 #2/);
+  assert.match(sentTo('oc_super_dm')[1], /已持续约 240\.0 分钟/);
 
   heapMib = 300;
   clock += 60_000;

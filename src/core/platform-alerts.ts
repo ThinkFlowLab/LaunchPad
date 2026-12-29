@@ -1,6 +1,10 @@
 import type { Store } from '../storage/database.js';
 
+/** How often an ongoing alert is logged, audited and offered to the notifier again. How often a person hears of it is
+ * the notifier's decision (`channels.notifyPlatformAlert`). */
 export const DEFAULT_PLATFORM_ALERT_COOLDOWN_MS = 30 * 60_000;
+/** The least time between two pushes of the same kind of alert to the same person (#506), unless the deployment sets another. */
+export const DEFAULT_PLATFORM_ALERT_PUSH_INTERVAL_MS = 4 * 3_600_000;
 
 export type PlatformAlertKind = 'alert' | 'recovered';
 export type PlatformAlertCategory = 'memory' | 'queue' | 'stall' | 'slow_sql';
@@ -11,6 +15,8 @@ export interface PlatformAlertNotification {
   incidentId: string;
   kind: PlatformAlertKind;
   sequence?: number;
+  /** When the tracker evaluated it; what the time between two pushes is measured with. */
+  at: number;
   text: string;
   consolePath?: string;
 }
@@ -53,7 +59,8 @@ export interface PlatformAlertEvaluationInput<R extends string = string> {
   breached: boolean;
   reasons: readonly R[];
   summary?: string | null;
-  formatAlert: (alertCount: number, incidentId: string) => string;
+  /** `ongoingMs` is how long the incident has lasted: 0 when it is first raised, more in a reminder. */
+  formatAlert: (ongoingMs: number) => string;
   formatRecovered: (durationMs: number, incidentId: string) => string;
   formatAlertLog?: (alertCount: number, incidentId: string) => string;
   formatRecoveredLog?: (durationMs: number, incidentId: string) => string;
@@ -66,7 +73,8 @@ export interface PlatformAlertEvaluationInput<R extends string = string> {
  *
  * Manages incident lifecycle (`ok` -> `alerted` -> `suppressed` / `reminded` -> `recovered`), cooldown deduplication,
  * strictly increasing reminder sequence numbers (required so channel_outbox idempotency keys deliver reminders),
- * structured audit logging, and a pure in-memory status view for console diagnostics (`GET /api/storage`).
+ * structured audit logging, and a pure in-memory status view for console diagnostics (`GET /api/storage`). Every alert,
+ * reminder and recovery goes to the notifier, which decides per person what is pushed (#506).
  */
 export class PlatformAlertTracker<R extends string = string> {
   readonly alertKey: string;
@@ -158,7 +166,8 @@ export class PlatformAlertTracker<R extends string = string> {
         incidentId: this.incidentId,
         kind: 'alert',
         sequence: this.alertCount,
-        text: input.formatAlert(this.alertCount, this.incidentId),
+        at: nowMs,
+        text: input.formatAlert(0),
         consolePath: this.consolePath,
       });
       return 'alerted';
@@ -182,7 +191,8 @@ export class PlatformAlertTracker<R extends string = string> {
           incidentId,
           kind: 'alert',
           sequence: this.alertCount,
-          text: input.formatAlert(this.alertCount, incidentId),
+          at: nowMs,
+          text: input.formatAlert(nowMs - (this.startedAtMs ?? nowMs)),
           consolePath: this.consolePath,
         });
         return 'reminded';
@@ -210,6 +220,7 @@ export class PlatformAlertTracker<R extends string = string> {
         incidentId,
         kind: 'recovered',
         sequence: finalSeq,
+        at: nowMs,
         text: input.formatRecovered(durationMs, incidentId),
         consolePath: this.consolePath,
       });
@@ -238,4 +249,10 @@ export class PlatformAlertTracker<R extends string = string> {
 
 export function formatAlertMinutes(ms: number): string {
   return (Math.max(0, ms) / 60_000).toFixed(1);
+}
+
+/** The title of an alert text. A reminder says how long the incident has lasted: pushes are limited per person, so a
+ * running number would read as messages the person missed. */
+export function alertTitle(ongoingMs: number, raised: string, ongoing: string): string {
+  return ongoingMs > 0 ? `【LaunchPad 告警（已持续约 ${formatAlertMinutes(ongoingMs)} 分钟）】${ongoing}` : `【LaunchPad 告警】${raised}`;
 }

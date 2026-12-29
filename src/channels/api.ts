@@ -10,6 +10,7 @@ import { applicationConsole, applicationOrganizationLabel, applicationOrganizati
 import { ChannelConsole } from './console.js';
 import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
+import { setReceivesPlatformAlerts } from './platform-alerts.js';
 import { sshAccess } from '../projects/ssh-access.js';
 import { secretAccess } from '../projects/secret-access.js';
 import { channelAll, channelGet, channelRun, channelSourcesChanged, channelTransaction, lockChannelKey } from './repo.js';
@@ -84,6 +85,17 @@ export class ChannelApi {
         return this.localChatAction(actor, chatId, sub, method, url, input);
       }
       return fail(405, 'method_not_allowed');
+    }
+    // A super administrator's own switch for platform alert pushes (#506): always the caller's, never someone else's.
+    if (path === '/api/channels/platform-alerts') {
+      authorize(actor, 'platform.manage');
+      if (method === 'PUT') {
+        fields(input, ['receive']);
+        if (typeof input.receive !== 'boolean') return fail(400, 'invalid_field', 'receive');
+        await setReceivesPlatformAlerts(store, actor.principal_id, input.receive);
+        store.audit(actor.principal_id, input.receive ? 'platform_alert.push.enabled' : 'platform_alert.push.disabled', actor.principal_id);
+      } else if (method !== 'GET') return fail(405, 'method_not_allowed');
+      return this.service.platformAlertSettings(actor);
     }
     const chatName = /^\/api\/channels\/chats\/([a-f0-9]{48})\/name$/.exec(path);
     if (chatName && method === 'POST') { fields(input, []); return console.refreshName(actor, chatName[1]!); }

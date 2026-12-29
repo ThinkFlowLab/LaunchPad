@@ -1,6 +1,7 @@
 import type { Store } from '../storage/database.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import {
+  alertTitle,
   DEFAULT_PLATFORM_ALERT_COOLDOWN_MS,
   formatAlertMinutes,
   PlatformAlertTracker,
@@ -80,11 +81,9 @@ function formatAlertText(
   reasons: DispatchBacklogReason[],
   pendingThreshold: number,
   ageThresholdMs: number,
-  alertCount: number,
+  ongoingMs: number,
 ): string {
-  const header = alertCount > 1
-    ? `【LaunchPad 告警（持续中 #${alertCount}）】事件分派队列仍存在积压`
-    : '【LaunchPad 告警】事件分派队列出现积压';
+  const header = alertTitle(ongoingMs, '事件分派队列出现积压', '事件分派队列仍存在积压');
   const lines = [
     header,
     `触发条件：${describeReasons(reasons, pendingThreshold, ageThresholdMs)}`,
@@ -295,7 +294,7 @@ export class DispatchBacklogMonitor {
       breached,
       reasons,
       summary: summaryText,
-      formatAlert: alertCount => formatAlertText(snapshot, reasons, this.pendingThreshold, this.ageThresholdMs, alertCount),
+      formatAlert: ongoingMs => formatAlertText(snapshot, reasons, this.pendingThreshold, this.ageThresholdMs, ongoingMs),
       formatRecovered: durationMs => formatRecoveredText(snapshot, durationMs),
       formatAlertLog: (alertCount, incidentId) => alertCount > 1
         ? `[dispatch-backlog] reminder #${alertCount} (${incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`

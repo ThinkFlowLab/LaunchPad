@@ -297,6 +297,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const managementApi = new ManagementApi(sharedManagement);
   // Feishu turns renew a lapsed GitHub proof the way console writes do (#846), with the deployment's current GitHub login.
   const channels = new ChannelService(store, managementApi.agent, { ...options.channels, githubUrl:options.channels?.githubUrl??options.githubUrl, manager:options.channels?.manager??options.projects?.manager??options.engine?.manager,
+    platformAlertIntervalMs: options.channels?.platformAlertIntervalMs ?? options.runtimeHealth?.config.pushIntervalMs,
     github: () => githubLogin.identity, get origin() { return options.channels?.origin || githubLogin.origin || options.publicOrigin; } });
   const channelApi = new ChannelApi(channels), channelConnections = new ChannelConnections(channels);
   options.onChannels?.(channels);

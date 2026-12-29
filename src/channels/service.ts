@@ -14,6 +14,8 @@ import { commands } from '../management/catalog.js';
 import { lastEvent, messageCommands, readMessage } from '../management/repo.js';
 import { managementAssistant } from '../service-roles/roles.js';
 import { classifyChannelDelivery } from './delivery-class.js';
+import { DEFAULT_PLATFORM_ALERT_PUSH_INTERVAL_MS } from '../core/platform-alerts.js';
+import { lastPlatformAlertPush, platformAlertDelivery, receivesPlatformAlerts, recordPlatformAlertPush } from './platform-alerts.js';
 import { decideDeferredDelivery, profileUnavailableBackoff } from '../identity/profile/delivery.js';
 import { ChannelBindings, externalSubject, normalizeBindingCode } from './binding.js';
 import {
@@ -50,7 +52,7 @@ import { chatProfile } from './profiles.js';
 import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { buildServiceTaskCallbackRequest, formatTaskResultCardText, isNonRetryableAssistantError, MAX_SERVICE_TASK_CALLBACK_ATTEMPTS, type ServiceTaskSourceRef } from './task-results.js';
 import { credentialView } from '../core/credential-view.js';
-import { channelAll, channelCredentialRows, channelGet, channelRun, channelSourcesChanged, channelTransaction, loadChannelCredentials, onChannelSources, onChannelSyncWork, onChannelWork } from './repo.js';
+import { channelAll, channelCredentialRows, channelGet, channelRun, channelSourcesChanged, channelTransaction, loadChannelCredentials, lockChannelKey, onChannelSources, onChannelSyncWork, onChannelWork } from './repo.js';
 
 function bindingApp(c: Row) {
   const appName = String(c.app_name || '').trim() || '当前飞书机器人';
@@ -76,7 +78,9 @@ export interface GitHubProofs {
   renewIfLapsed(principal: string, options?: { confined?: boolean }): Promise<boolean>;
   syncPrincipalFromCache?(principal: string): Promise<void>;
 }
-export interface ChannelOptions { origin?: string; fetch?: ChannelFetch; longConnections?: boolean; manager?: Manager; githubUrl?: string; github?: () => GitHubProofs | undefined; clock?: () => number; }
+export interface ChannelOptions { origin?: string; fetch?: ChannelFetch; longConnections?: boolean; manager?: Manager; githubUrl?: string; github?: () => GitHubProofs | undefined; clock?: () => number;
+  /** The least time between two pushes of the same kind of platform alert to the same person (#506). */
+  platformAlertIntervalMs?: number; }
 /** Per-group cooldown for minimal system/model failure notices sent to a group chat (at most 1 per category in window). */
 export const GROUP_FAILURE_NOTICE_COOLDOWN_MS = 5 * 60_000;
 /** Per-group/owner/category cooldown for private-chat operational failure alerts sent to the group maintainer. */
@@ -1361,14 +1365,16 @@ export class ChannelService {
   }
   /**
    * Sends a platform-wide operational alert or recovery notice to active super administrators who have bound a
-   * personal private chat on a platform-scope Feishu application. Never throws and never posts to group chats or
-   * org-scoped apps.
+   * personal private chat on a platform-scope Feishu application and have not turned these pushes off. The same kind of
+   * alert reaches a person at most once per interval, whichever incident raised it, and a recovery only follows an
+   * alert that was pushed to them (#506). Never throws and never posts to group chats or org-scoped apps.
    */
   async notifyPlatformAlert(input: {
     alertKey: string;
     incidentId: string;
     kind: 'alert' | 'recovered';
     sequence?: number;
+    at: number;
     text: string;
     consolePath?: string;
   }): Promise<{ notified: number; skipped: number }> {
@@ -1382,48 +1388,56 @@ export class ChannelService {
     const body = input.text + link;
     let notified = 0, skipped = 0;
     for (const principal of principals) {
-      let sentForPrincipal = false;
       try {
-        const candidates = await channelAll(
-          this.store,
-          `SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
-           WHERE o.principal_id=? AND c.chat_type='p2p' AND c.state='active'
-           ORDER BY c.created_at DESC`,
-          principal,
-        );
-        for (const row of candidates) {
-          try {
-            const chat = await this.employees.chat(String(row.id));
-            if (this.applicationTenants(chat).length > 0) continue;
-            await this.schedules.owner(chat, principal);
-            const key = `platform-alert:${input.alertKey}:${input.incidentId}:${input.kind}:${input.sequence ?? 1}:${chat.id}`;
-            await this.post(
-              chat,
-              body,
-              key,
-              `platform-alert:${input.alertKey}:${input.incidentId}`,
-              {
-                kind: 'platform_alert',
-                alert_key: input.alertKey,
-                incident_id: input.incidentId,
-                state: input.kind,
-                chat_id: chat.id,
-                principal_id: principal,
-              },
-            );
-            notified++;
-            sentForPrincipal = true;
-            break;
-          } catch (error) {
-            if (!(error instanceof HttpError)) throw error;
-          }
-        }
+        if (await receivesPlatformAlerts(this.store, principal) && await this.pushPlatformAlert(principal, input, body)) { notified++; continue; }
       } catch (error) {
         console.error('[channels] platform alert failed:', errorCode(error));
       }
-      if (!sentForPrincipal) skipped++;
+      skipped++;
     }
     return { notified, skipped };
+  }
+  /** Queues one platform alert or recovery to one person, or returns false when they are not to be told about it now. */
+  private async pushPlatformAlert(principal: string, input: { alertKey: string; incidentId: string; kind: 'alert' | 'recovered'; sequence?: number; at: number }, body: string): Promise<boolean> {
+    const chats = await this.platformAlertChats(principal);
+    if (!chats.length) return false;
+    // The limit is read and the push recorded in one transaction, so a crash between them cannot lose the record.
+    return channelTransaction(this.store, async () => {
+      await lockChannelKey(this.store, `platform-alert:${principal}:${input.alertKey}`);
+      const last = await lastPlatformAlertPush(this.store, principal, input.alertKey);
+      if (input.kind === 'recovered' ? last?.incidentId !== input.incidentId : last && input.at - last.pushedAtMs < this.platformAlertIntervalMs) return false;
+      for (const chat of chats) {
+        try {
+          const outboxId = await this.post(chat, body, `platform-alert:${input.alertKey}:${input.incidentId}:${input.kind}:${input.sequence ?? 1}:${chat.id}`,
+            `platform-alert:${input.alertKey}:${input.incidentId}`, {
+              kind: 'platform_alert', alert_key: input.alertKey, incident_id: input.incidentId, state: input.kind, chat_id: chat.id, principal_id: principal,
+            });
+          if (input.kind === 'alert') await recordPlatformAlertPush(this.store, principal, input.alertKey, { incidentId: input.incidentId, pushedAtMs: input.at, outboxId });
+          return true;
+        } catch (error) { if (!(error instanceof HttpError)) throw error; }
+      }
+      return false;
+    });
+  }
+  private get platformAlertIntervalMs(): number { return this.options.platformAlertIntervalMs ?? DEFAULT_PLATFORM_ALERT_PUSH_INTERVAL_MS; }
+  /** The private chats that can carry a platform alert to this person: their own, on a platform-scope application, newest first. */
+  private async platformAlertChats(principal: string): Promise<Row[]> {
+    const chats: Row[] = [];
+    for (const row of await channelAll(this.store, `SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
+      WHERE o.principal_id=? AND c.chat_type='p2p' AND c.state='active' ORDER BY c.created_at DESC`, principal)) {
+      try {
+        const chat = await this.employees.chat(String(row.id));
+        if (this.applicationTenants(chat).length) continue;
+        await this.schedules.owner(chat, principal);
+        chats.push(chat);
+      } catch (error) { if (!(error instanceof HttpError)) throw error; }
+    }
+    return chats;
+  }
+  /** A super administrator's own platform alert pushes: the switch, whether a push can reach them, and the interval. */
+  async platformAlertSettings(actor: ActorContext): Promise<Json> {
+    return { receive: await receivesPlatformAlerts(this.store, actor.principal_id), reachable: (await this.platformAlertChats(actor.principal_id)).length > 0,
+      interval_ms: this.platformAlertIntervalMs };
   }
   chatBusy(chat: string): boolean { return this.business.has(chat); }
   /** Serializes turns, including timers; the active turn may absorb incoming messages before its final answer. */
@@ -2083,12 +2097,19 @@ export class ChannelService {
           if(!currentBinding||currentBinding.id!==protection.binding_id||currentBinding.owner_id!==protection.principal_id)fail(409,'conversation_source_changed');
           return;
         }
-        // Platform-wide operational alert: recheck personal chat ownership, platform-scope app, and active super_admin role.
+        // Platform-wide operational alert: recheck personal chat ownership, platform-scope app, active super_admin role and
+        // the recipient's own switch. A recovery waits for its alert and is dropped when that alert was never delivered.
         if(protection.kind==='platform_alert'){
           const dmChat=await this.employees.chat(String(protection.chat_id));await this.schedules.owner(dmChat,String(protection.principal_id));
           if(this.applicationTenants(dmChat).length>0)fail(403,'channel_application_tenant_mismatch');
           const recipient=this.store.directory.userOfPrincipal(String(protection.principal_id));
           if(!(recipient?.role==='super_admin'&&recipient?.active))fail(403,'super_admin_required');
+          if(!await receivesPlatformAlerts(this.store,String(protection.principal_id)))fail(403,'platform_alert_turned_off');
+          if(protection.state==='recovered'){
+            const alert=await platformAlertDelivery(this.store,String(protection.principal_id),String(protection.alert_key),String(protection.incident_id));
+            if(alert==='pending')fail(503,'platform_alert_pending');
+            if(alert==='failed')fail(409,'platform_alert_not_delivered');
+          }
           return;
         }
         if(protection.kind==='channel_schedule'){await this.schedules.guardDelivery(protection);return;}
