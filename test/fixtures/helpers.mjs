@@ -76,7 +76,7 @@ export async function harness(t, manager, options = {}) {
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     // One listener serves the console and every delivery path; both names stay so tests read as the caller would use them.
     const base = `http://127.0.0.1:${server.address().port}`;
-    Object.assign(h, { store, cluster, webhooks, admin: base, webhook: base });
+    Object.assign(h, { store, server, cluster, webhooks, admin: base, webhook: base });
   };
   // A browser page may still hold open connections (including speculative ones without a request) when a test stops
   // its servers; close them instead of waiting for the browser to give them up.

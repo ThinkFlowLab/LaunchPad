@@ -1077,7 +1077,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (method === 'POST' && path === '/api/onboarding/board-origin') await options.boards?.seed();
     respond(res, method === 'POST' ? 201 : 200, result);
   }));
-  server.requestTimeout = 30_000; server.headersTimeout = 10_000;
+  // The whole body must arrive within requestTimeout. A tunnel can bring it in slowly (about 115 KB/s was measured), so a
+  // 5 MiB image upload needs far more than 30 s (#476). Headers stay short. webhook/main.mjs uses the same limits.
+  server.requestTimeout = 120_000; server.headersTimeout = 10_000;
   server.on('upgrade', (req, socket, head) => {
     const boardOrigin = independentBoardOrigin(store);
     if (boardOrigin && hostMatchesOrigin(req.headers.host, boardOrigin)) {

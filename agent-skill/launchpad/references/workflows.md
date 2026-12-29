@@ -100,6 +100,7 @@ MCP and `POST /api/agent/v1/tools/media_upload` accept `project` + `content_base
 - **Same project**: upload to the repository where the image will be used; `fetch_github_media` only resolves hosted images for their own repository.
 - **Limits**: PNG/JPEG/GIF/WebP only (SVG/HTML/video refused), ≤5 MiB per image; per-person rolling quota of 180 images/hour (`media_upload_hourly_limit`) and 1 GiB/24h (`media_upload_daily_limit`) across all your tokens and projects.
 - **Retention**: revoking the token or disabling the account keeps already-posted images readable; deleting the project makes its links return 404. Self-hosted reverse proxies should allow request bodies of at least 8 MiB (nginx defaults to 1 MiB).
+- **Slow links**: the whole body must reach the instance within 120 seconds; otherwise the connection closes with a `408` that has no body. Compress the image and retry.
 
 ## 3. Customize & Publish a Public Board Static-Site Tab (`board` scope)
 

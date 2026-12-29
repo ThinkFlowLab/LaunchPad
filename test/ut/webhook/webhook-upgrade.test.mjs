@@ -320,3 +320,10 @@ test('webhook proxy allowlists /api/agent/v1/events/ws WebSocket upgrades and st
   assert.match(sseRes.body, /event: hello/);
   assert.match(sseRes.body, /id: 1/);
 });
+
+test('gateway gives a request body 120 seconds, so a 5 MiB upload fits a slow tunnel, and keeps the header limit short (#476)', () => {
+  const { proxy } = createWebhookProxy();
+  assert.ok(proxy.requestTimeout >= 5 * 1024 * 1024 / (64 * 1024) * 1000, '5 MiB must fit at 64 KiB/s');
+  assert.ok(proxy.requestTimeout <= 120_000, 'a stalled body must not hold a connection for longer');
+  assert.equal(proxy.headersTimeout, 10_000);
+});

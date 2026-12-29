@@ -243,7 +243,9 @@ export function createWebhookProxy({ upstreamHost = 'bot', upstreamPort = 8791, 
     upstream.end();
   });
 
-  proxy.requestTimeout = 30000;
+  // Time for a whole request body, the same as the control plane's (src/server.ts): a 5 MiB image upload can take most of a
+  // minute through a slow tunnel (#476).
+  proxy.requestTimeout = 120000;
   proxy.headersTimeout = 10000;
 
   const closeUpgrades = () => {

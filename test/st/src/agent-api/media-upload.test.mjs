@@ -12,6 +12,7 @@ import { auditAll } from '../../../fixtures/identity-copies.mjs';
 import { Redactor, sha } from '../../../../dist/agent/common.js';
 import { fetchGitHubMedia } from '../../../../dist/github/fetch-media.js';
 import { registerHostedMedia } from '../../../../dist/github/hosted-pr-media.js';
+import { AGENT_MEDIA_UPLOAD_LIMITS } from '../../../../dist/agent-api/media.js';
 
 const execFileAsync = promisify(execFile);
 const ORIGIN = 'https://media.example.test';
@@ -88,6 +89,9 @@ test('media_upload REST accepts PNG/JPEG/GIF/WebP by magic bytes, ignores Conten
   const repo = await repository(admin, acc.id, '101');
   await h.store.settings.set('onboarding.public', { origin: ORIGIN });
   const { token } = await createToken(admin, { project_ids: [repo.id] });
+  // The largest image must fit the control plane's request time limit even through a slow tunnel (64 KiB/s here).
+  assert.ok(h.server.requestTimeout >= AGENT_MEDIA_UPLOAD_LIMITS.max_bytes / (64 * 1024) * 1000);
+  assert.equal(h.server.headersTimeout, 10_000);
 
   const formats = [
     ['png', png, 'image/png'],
