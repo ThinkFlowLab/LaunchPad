@@ -221,8 +221,21 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   assert.ok(fx.state.labels.some(l => l.number === 7 && l.labels.includes('bot-developed')));
   // Progress settlement clients must mint pull_requests:read so GET /pulls/{n} can validate the closing keyword.
   const progressTokens = fx.state.mintedTokens.filter(tok => tok.requested?.issues === 'write' && tok.requested?.pull_requests === 'read');
-  assert.ok(progressTokens.length >= 2, `both engine and task progress settlement clients must request pull_requests:read: ${JSON.stringify(fx.state.mintedTokens)}`);
+  assert.ok(progressTokens.length >= 1, `progress settlement must request pull_requests:read: ${JSON.stringify(fx.state.mintedTokens)}`);
   assert.ok(progressTokens.every(tok => tok.granted?.pull_requests === 'read'), 'minted progress tokens must receive pull_requests:read');
+
+  // Reset the row to due so TaskEngine's own sweep settlement client (not request.ts) runs and must pass the fixture's
+  // pull_requests:read enforcement on GET /pulls/10.
+  await fx.store.pg.sql`UPDATE issue_development_progress SET pending=1,final=0,settled_status='running',developed_on=0,closing_keyword_pr=NULL,closing_keyword_ok=0,next_at=0,error=NULL WHERE task_id=${id}`;
+  const mintBeforeSweep = fx.state.mintedTokens.length;
+  await engine.tick();
+  await engine.progressSweep;
+  const [sweptRow] = await fx.store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${id}`;
+  assert.deepEqual([sweptRow.final, sweptRow.pending, sweptRow.developed_on, sweptRow.closing_keyword_ok, sweptRow.error], [1, 0, 1, 1, null]);
+  const sweepTokens = fx.state.mintedTokens.slice(mintBeforeSweep);
+  assert.ok(sweepTokens.length >= 1, 'engine sweep must mint a settlement token');
+  assert.ok(sweepTokens.every(tok => ['read', 'write'].includes(String(tok.granted?.pull_requests))), 'engine sweep token must have pull_requests:read');
+  assert.ok(fx.state.labels.some(l => l.number === 7 && l.labels.includes('bot-developed')), 'engine sweep must reapply bot-developed after validating the closing keyword');
 
   // Closing bot PR via github_write PATCH /pulls/10 automatically updates bot_pr_states to closed
   const gw = grantedTaskWrite(fx.store, task, new Redactor(), async () => {}, fx.apiUrl);

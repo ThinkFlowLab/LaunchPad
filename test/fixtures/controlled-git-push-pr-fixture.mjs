@@ -49,6 +49,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
   const mainSha = git(bareDir, 'rev-parse', 'refs/heads/main');
 
   const validTokens = new Set(['fixture-token']);
+  const tokenPermissions = new Map([['fixture-token', { contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' }]]);
   const state = {
     prs: [],
     comments: [],
@@ -114,6 +115,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
       const token = 'ghs_inst_' + randomBytes(12).toString('hex');
       const granted = Object.fromEntries(Object.entries(requested).filter(([k]) => state.installationPermissions[k]));
       validTokens.add(token);
+      tokenPermissions.set(token, granted);
       state.mintedTokens.push({ token, requested, granted });
       return send({ token, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: granted }, 201);
     }
@@ -264,6 +266,11 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
       const pr = state.prs.find(p => p.number === Number(prMatch[1]));
       if (!pr) return send({ message: 'Not Found' }, 404);
       if (req.method === 'GET') {
+        const authorization = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+        const granted = tokenPermissions.get(authorization);
+        if (app && !['read', 'write'].includes(String(granted?.pull_requests || ''))) {
+          return send({ message: 'Resource not accessible by integration: requires pull_requests: read' }, 403);
+        }
         const liveSha = readRef(pr.head.ref);
         if (liveSha) pr.head.sha = liveSha;
         return send(pr);

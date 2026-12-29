@@ -285,6 +285,40 @@ test('board issues shows legacy undeclared PRs explicitly and keeps blocked rows
   assert.deepEqual((await admin('/api/board/issues?repository_id=101&status=developing')).value.issues.map(item => item.number), [31]);
 });
 
+test('board issues keeps an actively running development with an older PR as developing without a stale delivery projection', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+  await seedIssue(store, '101', 33, 'Continuation with older PR', 'open', '2026-11-22T11:00:00.000Z');
+  // Older development opened PR #133.
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-old-33', '101', 'task.request', 'pr_opened', '开发 Issue #33',
+    JSON.stringify({ target: { type: 'issue', number: 33 }, executor_role: 'dev' }),
+    JSON.stringify({ pr_number: 133, pr_url: 'https://github.com/org/repo/pull/133' }),
+    33, '2026-11-22T11:00:00.000Z', '2026-11-22T11:10:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-old-33', JSON.stringify(['pull_request']), '2026-11-22T11:00:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',133,'pr-133','999','101','bot/issue-33','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','t-old-33',0)`);
+
+  // A newer continuation task is actively running with only its start-only progress row.
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-running-33', '101', 'task.request', 'running', '继续开发 Issue #33',
+    JSON.stringify({ target: { type: 'issue', number: 33 }, executor_role: 'dev' }),
+    JSON.stringify({}), 33, '2026-11-22T11:20:00.000Z', '2026-11-22T11:21:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-running-33', JSON.stringify(['pull_request']), '2026-11-22T11:20:00.000Z');
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,created_at,updated_at)
+    VALUES('t-running-33','101',33,'zh',${JSON.stringify({ start: { basis: { kind: 'project_rule' } } })},'2026-11-22T11:20:00.000Z','2026-11-22T11:21:00.000Z')`;
+
+  const list = await admin('/api/board/issues?repository_id=101');
+  assert.equal(list.status, 200);
+  const row = list.value.issues.find(item => item.number === 33);
+  assert.equal(row.status, 'developing');
+  assert.match(row.reason, /正在开发（执行中）/);
+  assert.equal(row.next_step, null);
+  assert.equal(row.pr?.number, 133);
+  assert.equal(row.delivery, null, 'active development must not attach the older PR as stale delivery');
+  assert.equal(list.value.counts.developing, 1);
+  assert.equal(list.value.counts.partial_pr, 0);
+});
+
 test('board issues ignores unrelated reviewer reply tasks, ignored comments, and treats user_cancel as skipped (#1215)', async t => {
   const { h, admin } = await fixture(t);
   const store = h.store;

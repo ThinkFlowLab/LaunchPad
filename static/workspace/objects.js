@@ -151,7 +151,9 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
   const sub = element('div', '', 'issue-row-sub');
   if (item.github_state === 'closed') sub.append(badge('已关闭', ''));
   const delivery = item.delivery || null;
-  const partialPr = item.status === 'developing' && !!item.pr && delivery?.status === 'partial';
+  const activeDev = ['queued', 'running', 'preparing', 'implementing', 'validating', 'publishing', 'retry_wait', 'waiting_pr_head', 'result_ready', 'waiting_coordination', 'waiting_event']
+    .includes(item.development?.status);
+  const partialPr = item.status === 'developing' && !activeDev && !!item.pr && delivery?.status === 'partial';
   const undeclaredDelivery = partialPr && delivery?.declared === false;
   if (item.pr) {
     const prText = partialPr && !undeclaredDelivery ? `→ 部分 PR #${item.pr.number}` : `→ PR #${item.pr.number}`;

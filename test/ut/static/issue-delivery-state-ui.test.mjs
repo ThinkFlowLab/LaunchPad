@@ -65,6 +65,27 @@ test('undeclared legacy PRs and blocked rows do not get partial-delivery badges 
   assert.doesNotMatch(blocked.text, /已开部分 PR/);
 });
 
+test('an actively running development with an older PR keeps the 开发中 badge instead of a stale delivery override', () => {
+  const active = render({
+    number: 26, title: 'Active continuation issue', status: 'developing', pr: { number: 126, url: 'https://github.invalid/pull/126' },
+    development: { status: 'running' }, delivery: null,
+    reason: '正在开发（执行中）', next_step: null,
+  });
+  assert.match(active.text, /开发中/);
+  assert.match(active.text, /→ PR #126/);
+  assert.doesNotMatch(active.text, /未声明交付完整度|已开部分 PR|已完整开 PR/);
+
+  // Defensive UI guard: even a stale delivery payload paired with an active development state cannot override the badge.
+  const stale = render({
+    number: 27, title: 'Defensive active issue', status: 'developing', pr: { number: 127, url: 'https://github.invalid/pull/127' },
+    development: { status: 'implementing' },
+    delivery: { status: 'partial', declared: false, remaining_items: [], blocked_by: [], pr_number: 127, closing_keyword: null },
+    reason: '正在开发（修改代码）', next_step: null,
+  });
+  assert.match(stale.text, /开发中/);
+  assert.doesNotMatch(stale.text, /未声明交付完整度|已开部分 PR/);
+});
+
 test('Issue progress group captions keep stable status ids while splitting complete PR from partial delivery', () => {
   const page = loadConsole(scripts, () => [200, {}]);
   assert.deepEqual(JSON.parse(page.run('JSON.stringify(workspaceIssueGroups)')).map(([id, caption]) => [id, caption]), [

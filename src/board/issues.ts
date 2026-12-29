@@ -104,6 +104,7 @@ export function deriveIssueRow(
   const closingKeyword = completeDelivery ? (progress?.closingKeyword ?? null) : null;
 
   const devStatus = dev ? String(dev.status) : '';
+  const activeDevelopment = !!dev && activeDevStates.has(devStatus);
   const reviewStatus = review ? String(review.status) : '';
   const reviewTime = review ? String(review.updated_at || review.created_at || '') : '';
   const devTime = dev ? String(dev.updated_at || dev.created_at || '') : '';
@@ -121,7 +122,7 @@ export function deriveIssueRow(
     : undefined;
   const governingDispatch = review ? activeReviewDispatch : intakeDispatch;
 
-  if (dev && activeDevStates.has(devStatus)) {
+  if (activeDevelopment) {
     status = 'developing';
     const stageText = devStateNames[devStatus] || devStatus;
     reason = progress?.plan?.conclusion
@@ -269,7 +270,7 @@ export function deriveIssueRow(
     last_activity: lastActivity,
     human_decision: humanDecision as unknown as Json,
     pr: effectivePr,
-    delivery: effectivePr
+    delivery: effectivePr && !activeDevelopment
       ? {
           status: completeDelivery ? 'complete' : 'partial',
           declared: deliveryDeclarationValue.declared,

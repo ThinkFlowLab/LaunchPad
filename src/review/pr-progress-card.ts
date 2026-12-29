@@ -145,7 +145,7 @@ export function renderProgressCard(input: ProgressCardInput): string {
   const hasPr = Number(input.prNumber ?? 0) > 0 || Number(input.pr?.number ?? 0) > 0
     || (['pr_opened', 'completed'].includes(String(input.task?.status ?? '')) && !!taskResult.pr_url);
   if (completedChanges.length) parts.push([`#### ${w.done}`, `**${w.changes}**\n${completedChanges.map(item => `- ${clip(item, 240, redactor)}`).join('\n')}`].join('\n\n'));
-  if (completed && Object.keys(completed).length > 0 && (hasPr || completed.delivery_status !== undefined || delivery.remaining_items.length || delivery.blocked_by.length)) {
+  if (hasPr || (completed && Object.keys(completed).length > 0 && (completed.delivery_status !== undefined || delivery.remaining_items.length || delivery.blocked_by.length))) {
     const issue = Number(input.issueNumber ?? input.prNumber ?? 0);
     const nextStep = delivery.status === 'complete'
       ? (input.closingKeywordOk === false ? w.nextFixKeyword(issue) : w.nextComplete(issue))
