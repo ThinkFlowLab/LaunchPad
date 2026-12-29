@@ -57,8 +57,16 @@ comment yourself). Write milestones in the Issue's language:
 
 - `plan`, after analysis and before editing code: analysis conclusion, design decisions and reasons,
   main changes, and verification plan (including user-scenario checks).
-- `completed`, right before pushing and opening the PR: key changes and tests run with actual results
-  (control plane adds the PR link once opened; it does not add `Closes #<N>` to the PR body).
+- `completed`, right before pushing and opening the PR: key changes and tests run with actual results,
+  plus the structured delivery declaration `delivery_status: complete | partial`. For `partial`, also
+  list the unfinished acceptance items in `remaining_items` and optional same-repo `blocked_by`
+  references (for example `#123`); a missing or partial declaration is treated as incomplete. Declare
+  `complete` only when the PR fully resolves the target Issue and its body contains a valid
+  `Closes/Fixes/Resolves #<N>`; settlement validates that keyword before adding `bot-developed`, holds
+  the label and reminds on the PR once when it is missing (never silently rewrites the PR body; keep
+  the body's Issue link accurate and preserve it on `PATCH /pulls/{n}`). Partial deliveries use
+  `Refs #<N>` and never get `bot-developed`; do not invent labels—use `stopped` for human decisions.
+  Progress comments/cards show `Refs`/`Closes`, remaining items, blockers and the next step.
 - `stopped`, when stopping without a PR: state background, blocker, `human_action`, and `options`
   (recommended option + pros and cons) only when multiple paths are viable, plus structured
   `human_decision` (`kind`, `question`, `context`, `options` or `missing_items`, `resume_hint`).

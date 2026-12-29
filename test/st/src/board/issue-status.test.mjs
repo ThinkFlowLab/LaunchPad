@@ -45,6 +45,8 @@ test('board issues projects all 7 statuses across legacy tasks and #1122 task.re
   await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',88,'pr-88','999','101','bot/issue-1','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','t-dev-1',0)`);
   await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','ci:unit','unit','completed','success','https://github.com/org/repo/runs/1','2026-11-20T10:35:00.000Z')`,
   );
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at)
+    VALUES('t-dev-1','101',1,'zh',${JSON.stringify({ completed: { changes: ['Fix eviction'], tests: ['npm test'], delivery_status: 'complete' } })},88,1,'2026-11-20T10:30:00.000Z','2026-11-20T10:10:00.000Z','2026-11-20T10:30:00.000Z')`;
 
   // #2: developing via #1122 task.request + issue_development_progress plan milestone
   await seedIssue(store, '101', 2, 'Add retry backoff option', 'open', '2026-11-20T10:50:00.000Z');
@@ -120,6 +122,7 @@ test('board issues projects all 7 statuses across legacy tasks and #1122 task.re
   assert.deepEqual(list.value.counts, {
     all: 7,
     pr_opened: 1,
+    partial_pr: 0,
     developing: 1,
     needs_human: 3,
     needs_information: 1,
@@ -197,6 +200,48 @@ test('board issues projects all 7 statuses across legacy tasks and #1122 task.re
   assert.ok(copyGet(store, "SELECT count(*) n FROM board_issue_tasks WHERE repository_id='101'").n > 0);
   await removeProjectRecords(store, '101', { files: false });
   assert.equal(copyGet(store, "SELECT count(*) n FROM board_issue_tasks WHERE repository_id='101'").n, 0);
+});
+
+test('board issues splits complete PR (pr_opened) from partial delivery in progress with structured delivery fields and stable filters', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+  const seedDevPr = async (issue, taskId, prNumber, milestones, closing = {}) => {
+    await seedIssue(store, '101', issue, `Issue ${issue}`, 'open', '2026-11-21T10:00:00.000Z');
+    await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      taskId, '101', 'task.request', 'pr_opened', `开发 Issue #${issue}`,
+      JSON.stringify({ target: { type: 'issue', number: issue }, executor_role: 'dev' }),
+      JSON.stringify({ pr_number: prNumber, pr_url: `https://github.com/org/repo/pull/${prNumber}` }),
+      issue, '2026-11-21T10:00:00.000Z', '2026-11-21T10:30:00.000Z');
+    await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', taskId, JSON.stringify(['pull_request']), '2026-11-21T10:00:00.000Z');
+    await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',?,'pr-${prNumber}','999','101',?,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?,0)`,
+      prNumber, `bot/issue-${issue}`, taskId);
+    await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at)
+      VALUES(${taskId},'101',${issue},'zh',${JSON.stringify(milestones)},${closing.pr ?? null},${closing.ok ? 1 : 0},'2026-11-21T10:30:00.000Z','2026-11-21T10:00:00.000Z','2026-11-21T10:30:00.000Z')`;
+  };
+  await seedDevPr(21, 't-deliv-complete', 121, { completed: { changes: ['Done'], tests: ['npm test'], delivery_status: 'complete' } }, { pr: 121, ok: true });
+  await seedDevPr(22, 't-deliv-partial', 122, {
+    completed: { changes: ['Stage 1'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Stage 2 mount'], blocked_by: ['#99'] },
+  });
+
+  const list = await admin('/api/board/issues?repository_id=101');
+  assert.equal(list.status, 200);
+  assert.deepEqual({ pr_opened: list.value.counts.pr_opened, partial_pr: list.value.counts.partial_pr, developing: list.value.counts.developing },
+    { pr_opened: 1, partial_pr: 1, developing: 1 });
+  const byNum = new Map(list.value.issues.map(i => [i.number, i]));
+  const complete = byNum.get(21), partial = byNum.get(22);
+  assert.equal(complete.status, 'pr_opened');
+  assert.deepEqual([complete.delivery.status, complete.delivery.declared, complete.delivery.closing_keyword, complete.delivery.pr_number], ['complete', true, true, 121]);
+  assert.match(complete.reason, /已完整开出 PR #121（合入关单/);
+  assert.match(complete.next_step, /自动关闭本 Issue/);
+  assert.equal(partial.status, 'developing');
+  assert.deepEqual([partial.delivery.status, partial.delivery.remaining_items, partial.delivery.blocked_by, partial.delivery.pr_number], ['partial', ['Stage 2 mount'], ['#99'], 122]);
+  assert.match(partial.reason, /已开出部分 PR #122（分步开发中/);
+  assert.match(partial.reason, /剩余 1 项/);
+  assert.match(partial.next_step, /等待前置 #99 合入后继续剩余开发/);
+
+  // Stable filters: pr_opened is complete only; developing includes the partial delivery.
+  assert.deepEqual((await admin('/api/board/issues?repository_id=101&status=pr_opened')).value.issues.map(i => i.number), [21]);
+  assert.deepEqual((await admin('/api/board/issues?repository_id=101&status=developing')).value.issues.map(i => i.number), [22]);
 });
 
 test('board issues ignores unrelated reviewer reply tasks, ignored comments, and treats user_cancel as skipped (#1215)', async t => {

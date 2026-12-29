@@ -4,6 +4,7 @@ import { configuredRedactor, publicText } from '../core/redaction.js';
 import type { Redactor } from '../../runner/credential-redaction.mjs';
 import { consoleOriginCandidates } from '../public-board/state.js';
 import { readTaskProgress } from '../tasks/progress.js';
+import { deliveryDeclaration } from './delivery-state.js';
 
 /**
  * The single throttled in-place development progress card (#49 S2). The card is rendered from structured, already-recorded
@@ -24,14 +25,24 @@ const stages: Record<string, { zh: string; en: string }> = {
 };
 const words = {
   zh: { title: '开发进度卡', status: '状态', working: '开发中', opened: (n: number) => `已开出 PR #${n}`, updated: (n: number) => `已更新 PR #${n}`,
+    partialOpened: (n: number) => `已开出部分 PR #${n}`, partialUpdated: (n: number) => `已更新部分 PR #${n}`,
+    openedMissing: (n: number, i: number) => `已开出 PR #${n}（待补齐 Closes #${i}）`, updatedMissing: (n: number, i: number) => `已更新 PR #${n}（待补齐 Closes #${i}）`,
     stopped: '已停止', paused: '已暂停', ended: '已结束', done: '完成', stage: '阶段', elapsed: '已耗时', plan: '方案要点', conclusion: '结论',
     decisions: '自动做的决定', changes: '主要改动', acceptance: '验收', scope: '已改范围', changed: '已改', proposed: '拟改', none: '暂无',
     verification: '验证态', passed: '通过', failed: '失败', running: '运行中', tests: '测试', stoppedReason: '停止原因', action: '需要人做的',
+    pr: 'PR', delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐 closing keyword）', deliveryPartial: '部分交付（分步开发中）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
+    closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `缺少 Closes #${i}`,
+    nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`, nextBlocked: '等待前置依赖合入后自动继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`,
     console: '控制台过程', openConsole: '查看任务过程', footer: 'bot 只在这一条卡片里节流更新这次开发的进展。', frozen: (n: number) => `本卡已冻结并交接至 [PR #${n} 进度卡]` },
   en: { title: 'Development progress card', status: 'Status', working: 'In development', opened: (n: number) => `Pull request #${n} opened`, updated: (n: number) => `Pull request #${n} updated`,
+    partialOpened: (n: number) => `Partial pull request #${n} opened`, partialUpdated: (n: number) => `Partial pull request #${n} updated`,
+    openedMissing: (n: number, i: number) => `Pull request #${n} opened (missing Closes #${i})`, updatedMissing: (n: number, i: number) => `Pull request #${n} updated (missing Closes #${i})`,
     stopped: 'Stopped', paused: 'Paused', ended: 'Ended', done: 'Completed', stage: 'Stage', elapsed: 'Elapsed', plan: 'Plan', conclusion: 'Conclusion',
     decisions: 'Decisions made on its own', changes: 'Main changes', acceptance: 'Acceptance', scope: 'Changed scope', changed: 'changed', proposed: 'planned', none: 'None yet',
     verification: 'Verification', passed: 'passed', failed: 'failed', running: 'running', tests: 'Tests', stoppedReason: 'Reason', action: 'What a person needs to do',
+    pr: 'Pull request', delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
+    closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `Missing Closes #${i}`,
+    nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`, nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`,
     console: 'Console', openConsole: 'Open task progress', footer: 'The bot updates this development only in this single throttled card.', frozen: (n: number) => `This card is frozen and handed off to the [pull request #${n} progress card]` },
 } as const;
 
@@ -70,12 +81,16 @@ export function extractProgressCardSection(body: string, taskId: string): string
   return begin >= 0 && finish > begin ? body.slice(begin + start.length, finish).trim() : null;
 }
 
-function cardStatus(language: CardLanguage, task: Record<string, any>, milestones: Record<string, any>, pr?: { number: number; updated?: boolean } | null): string {
+function cardStatus(language: CardLanguage, task: Record<string, any>, milestones: Record<string, any>, pr?: { number: number; updated?: boolean } | null, closingKeywordOk?: boolean | null, issueNumber?: number | null): string {
   const w = words[language], status = String(task.status ?? ''), result = parseObject(task.result);
-  if (pr && Number.isSafeInteger(pr.number) && pr.number > 0) return pr.updated ? w.updated(pr.number) : w.opened(pr.number);
+  const delivery = deliveryDeclaration(milestones);
+  const withState = (number: number, updated: boolean) => delivery.status === 'complete'
+    ? (closingKeywordOk === false ? (updated ? w.updatedMissing(number, Number(issueNumber ?? 0)) : w.openedMissing(number, Number(issueNumber ?? 0))) : (updated ? w.updated(number) : w.opened(number)))
+    : (updated ? w.partialUpdated(number) : w.partialOpened(number));
+  if (pr && Number.isSafeInteger(pr.number) && pr.number > 0) return withState(pr.number, !!pr.updated);
   if (['pr_opened', 'completed'].includes(status) && result.pr_url) {
     const number = Number(result.pr_number);
-    if (Number.isSafeInteger(number) && number > 0) return status === 'completed' ? w.updated(number) : w.opened(number);
+    if (Number.isSafeInteger(number) && number > 0) return withState(number, status === 'completed');
   }
   if (status === 'completed' || status === 'succeeded') return w.ended;
   if (status === 'paused') return w.paused;
@@ -91,6 +106,8 @@ export interface ProgressCardInput {
   progress: TaskProgress | null;
   origin?: string | null;
   prNumber?: number | null;
+  issueNumber?: number | null;
+  closingKeywordOk?: boolean | null;
   pr?: { number: number; updated?: boolean } | null;
   frozen?: { prNumber: number; url: string } | null;
   redactor?: PublicationValues;
@@ -101,7 +118,8 @@ export function renderProgressCard(input: ProgressCardInput): string {
   const language: CardLanguage = input.language === 'zh' ? 'zh' : 'en', w = words[language];
   const redactor = input.redactor ?? { publicationPattern: undefined };
   const parts: string[] = [`### ${w.title}`];
-  const status = cardStatus(language, input.task, input.milestones, input.pr);
+  const delivery = deliveryDeclaration(input.milestones);
+  const status = cardStatus(language, input.task, input.milestones, input.pr, input.closingKeywordOk, input.issueNumber);
   const progress = input.progress;
   const stageLine: string[] = [];
   if (progress?.stage) stageLine.push(stages[progress.stage.key]?.[language] ?? w.working);
@@ -124,6 +142,25 @@ export function renderProgressCard(input: ProgressCardInput): string {
 
   const completed = parseObject(input.milestones.completed), completedChanges = strings(completed.changes);
   if (completedChanges.length) parts.push([`#### ${w.done}`, `**${w.changes}**\n${completedChanges.map(item => `- ${clip(item, 240, redactor)}`).join('\n')}`].join('\n\n'));
+  if (completed && (completed.delivery_status !== undefined || delivery.remaining_items.length || delivery.blocked_by.length)) {
+    const issue = Number(input.issueNumber ?? input.prNumber ?? 0);
+    const nextStep = delivery.status === 'complete'
+      ? (input.closingKeywordOk === false ? w.nextFixKeyword(issue) : w.nextComplete(issue))
+      : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issue));
+    const linkState = Number(input.prNumber ?? 0) > 0 && issue > 0
+      ? `#${input.prNumber} · ${delivery.status === 'complete'
+        ? (input.closingKeywordOk === false ? w.missingClosing(issue) : w.closes(issue))
+        : w.refs(issue)}`
+      : null;
+    const deliveryLines: string[] = [
+      `**${w.delivery}**${colon}${delivery.status === 'complete' ? (input.closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial}`,
+      ...(linkState ? [`**${w.pr}**${colon}${linkState}`] : []),
+      ...(delivery.remaining_items.length ? [`**${w.remaining}**\n${delivery.remaining_items.map(item => `- ${clip(item, 240, redactor)}`).join('\n')}`] : []),
+      ...(delivery.blocked_by.length ? [`**${w.blockedBy}**${colon}${delivery.blocked_by.map(item => clip(item, 120, redactor)).join(', ')}`] : []),
+      `**${w.nextStep}**${colon}${nextStep}`,
+    ];
+    parts.push([`#### ${w.delivery}`, ...deliveryLines].join('\n\n'));
+  }
 
   const changed = Array.isArray(progress?.files.changed) ? progress!.files.changed.slice(0, MAX_FILES).map(path => clip(path, 240, redactor)) : [];
   const proposed = Array.isArray(progress?.files.proposed) ? progress!.files.proposed.filter(path => !progress!.files.changed.includes(path)).slice(0, MAX_FILES).map(path => clip(path, 240, redactor)) : [];
@@ -177,8 +214,8 @@ export const consoleTaskOrigin = (store: Store): string | null => consoleOriginC
 /** Reads the card section for a task from stored rows. Never writes; returns null when the task has no progress card. */
 export async function readProgressCardSection(store: Store, taskId: string, options: { now?: number; prNumber?: number | null } = {}): Promise<string | null> {
   const sql = store.pg.sql;
-  const [row] = await sql`SELECT milestones,language,handoff_pr FROM issue_development_progress WHERE task_id=${taskId}`;
-  const [task] = await sql`SELECT id,repository_id,status,result FROM tasks WHERE id=${taskId}`;
+  const [row] = await sql`SELECT milestones,language,handoff_pr,closing_keyword_pr,closing_keyword_ok FROM issue_development_progress WHERE task_id=${taskId}`;
+  const [task] = await sql`SELECT id,repository_id,object_number,status,result FROM tasks WHERE id=${taskId}`;
   if (!row || !task) return null;
   const milestones = parseObject(row.milestones);
   const progress = await readTaskProgress(store, taskId, { now: options.now }).catch(() => null);
@@ -189,7 +226,9 @@ export async function readProgressCardSection(store: Store, taskId: string, opti
   // Mirror state(): only a task that reached its pull request renders the PR status; a stopped/failed task keeps showing why it stopped.
   const pr = prNumber && Number.isSafeInteger(prNumber) && prNumber > 0 && ['pr_opened', 'completed', 'succeeded'].includes(status)
     ? { number: prNumber, updated: status === 'completed' } : null;
-  return renderProgressCard({ language, taskId, task, milestones, progress, origin: consoleTaskOrigin(store), prNumber, pr, redactor });
+  const closingKeywordOk = prNumber && Number(row.closing_keyword_pr ?? 0) === prNumber ? Number(row.closing_keyword_ok) === 1 : null;
+  return renderProgressCard({ language, taskId, task, milestones, progress, origin: consoleTaskOrigin(store), prNumber,
+    issueNumber: task.object_number == null ? null : Number(task.object_number), closingKeywordOk, pr, redactor });
 }
 
 /**

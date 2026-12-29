@@ -1,0 +1,59 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadConsole } from '../../fixtures/console-page.mjs';
+
+const scripts = ['static/app.js', 'static/views.js', 'static/workspace.js'];
+const textOf = node => [node.textContent, ...(node.children || []).flatMap(textOf)].join(' ');
+
+function render(item) {
+  const page = loadConsole(scripts, () => [200, {}]);
+  const row = page.run(`renderWorkbenchIssueRow(${JSON.stringify(item)}, { expanded: false, detail: null, loading: false, err: null, onToggle() {} })`);
+  return { page, row, text: textOf(row) };
+}
+
+test('complete PR and partial delivery rows use distinct badges and show remaining items, blocked dependencies and next step', () => {
+  const complete = render({
+    number: 21, title: 'Complete PR issue', status: 'pr_opened', pr: { number: 121, url: 'https://github.invalid/pull/121' },
+    delivery: { status: 'complete', declared: true, remaining_items: [], blocked_by: [], pr_number: 121, closing_keyword: true },
+    reason: '已完整开出 PR #121（合入关单 · 开放中）', next_step: 'PR 合入后自动关闭本 Issue',
+  });
+  assert.match(complete.text, /已完整开 PR/);
+  assert.match(complete.text, /→ PR #121/);
+  assert.match(complete.text, /PR 合入后自动关闭本 Issue/);
+
+  const partial = render({
+    number: 22, title: 'Partial delivery issue', status: 'developing', pr: { number: 122, url: 'https://github.invalid/pull/122' },
+    delivery: { status: 'partial', declared: true, remaining_items: ['Stage 2 mount', 'Session reload'], blocked_by: ['#99'], pr_number: 122, closing_keyword: null },
+    reason: '已开出部分 PR #122（分步开发中 · 阻塞于 #99 · 剩余 2 项 · 开放中）',
+    next_step: '等待前置 #99 合入后继续剩余开发',
+  });
+  assert.match(partial.text, /已开部分 PR/);
+  assert.doesNotMatch(partial.text, /已完整开 PR/);
+  assert.match(partial.text, /→ 部分 PR #122/);
+  assert.match(partial.text, /剩余项：Stage 2 mount；Session reload/);
+  assert.match(partial.text, /阻塞依赖：#99/);
+  assert.match(partial.text, /下一步：等待前置 #99 合入后继续剩余开发/);
+
+  const missingKeyword = render({
+    number: 23, title: 'Missing keyword issue', status: 'pr_opened', pr: { number: 123, url: 'https://github.invalid/pull/123' },
+    delivery: { status: 'complete', declared: true, remaining_items: [], blocked_by: [], pr_number: 123, closing_keyword: false },
+    reason: '已完整开出 PR #123，但 PR 正文缺少 Closes #23（开放中）',
+    next_step: '在 PR 正文补充 Closes #23（或 Fixes/Resolves #23）后完成结算',
+  });
+  assert.match(missingKeyword.text, /待补关单关键词/);
+  assert.match(missingKeyword.text, /补充 Closes #23/);
+});
+
+test('Issue progress group captions keep stable status ids while splitting complete PR from partial delivery', () => {
+  const page = loadConsole(scripts, () => [200, {}]);
+  assert.deepEqual(JSON.parse(page.run('JSON.stringify(workspaceIssueGroups)')).map(([id, caption]) => [id, caption]), [
+    ['all', '全部'],
+    ['pr_opened', '已完整开 PR'],
+    ['developing', '开发中 / 部分交付'],
+    ['needs_human', '开发不了 · 需人工'],
+    ['skipped', '无需 / 暂不开发'],
+    ['pending', '待检视'],
+  ]);
+  assert.equal(JSON.parse(page.run('JSON.stringify(issueStatusMeta.pr_opened[0])')), '已完整开 PR');
+  assert.equal(JSON.parse(page.run('JSON.stringify(issueStatusMeta.developing[0])')), '开发中');
+});

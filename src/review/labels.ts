@@ -4,7 +4,7 @@
 const names = (labels: unknown): string[] => (Array.isArray(labels) ? labels : [])
   .map(label => typeof label === 'string' ? label : (label as any)?.name).filter((name): name is string => typeof name === 'string' && !!name);
 const axis = (name: string) => name.includes('/') ? name.slice(0, name.indexOf('/')).toLowerCase() : null;
-export const developedLabel = { name: 'bot-developed', color: '0e8a16', description: 'The bot opened a pull request for this Issue' };
+export const developedLabel = { name: 'bot-developed', color: '0e8a16', description: 'The bot fully resolved this Issue in a pull request with a closing keyword (Closes/Fixes/Resolves #N)' };
 export function developingIssueLabel(name: string) {
   // A project may already use the completion marker as its custom in-progress label.
   if (!name || name.toLowerCase() === developedLabel.name) return null;

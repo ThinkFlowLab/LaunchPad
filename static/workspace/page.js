@@ -683,7 +683,7 @@ function workspaceOverview() {
       issueStatus.setAttribute('role', 'status');
       const total = data.total ?? 0;
       const shown = data.issues?.length ? `显示 ${effectiveOffset + 1}–${effectiveOffset + data.issues.length} 项 · ` : '';
-      issueStatus.textContent = `${total} 个 Issue · 已开 PR ${data.counts?.pr_opened ?? 0} · 需人工 ${data.counts?.needs_human ?? 0} · ${shown}更新于 ${timestamp(lastIssues)}`;
+      issueStatus.textContent = `${total} 个 Issue · 已完整开 PR ${data.counts?.pr_opened ?? 0} · 部分交付 ${data.counts?.partial_pr ?? 0} · 需人工 ${data.counts?.needs_human ?? 0} · ${shown}更新于 ${timestamp(lastIssues)}`;
 
       const nextSig = JSON.stringify(data.issues || []);
       if (issueSignature !== nextSig || !issueRows.childElementCount) {

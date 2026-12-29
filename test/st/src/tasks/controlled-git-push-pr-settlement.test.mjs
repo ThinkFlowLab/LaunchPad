@@ -389,6 +389,7 @@ test('#1543 end-to-end: push_bot_branch -> POST /pulls -> subscribe_event (waiti
   let sawUnpushedAfterResume = false;
   let managerFactsOnResume = null;
   let devFactsOnResume = null;
+  let milestoneReported = false;
 
   const model = createServer(async (req, res) => {
     let raw = '';
@@ -410,7 +411,9 @@ test('#1543 end-to-end: push_bot_branch -> POST /pulls -> subscribe_event (waiti
       }
       const delegated = toolMsgs.find(r => typeof r.result_ref === 'string');
       message = delegated
-        ? call('nominate_delivery', { result_ref: delegated.result_ref })
+        ? (milestoneReported
+          ? call('nominate_delivery', { result_ref: delegated.result_ref })
+          : (() => { milestoneReported = true; return call('report_development_milestone', { milestone: 'completed', delivery_status: 'complete', changes: ['Fixed add() for issue #60'], tests: ['node --test passed'] }); })())
         : call('delegate_role', { role: 'dev', purpose: phase === 1 ? 'Implement fix, push, open PR, wait for CI' : 'CI passed; verify and finish', refs: [] });
     } else if (phase === 1) {
       run1DevStep++;

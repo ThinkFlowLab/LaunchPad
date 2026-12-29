@@ -15,11 +15,15 @@ import { readTaskDeliverySummary, renderDeliverySummaryMarkdown, type TaskDelive
 import { PROGRESS_CARD_MIN_INTERVAL_MS, consoleTaskOrigin, markedProgressCard, progressCardBounds, renderProgressCard, renderProgressSnapshot, upsertProgressCardSection, type CardLanguage } from './pr-progress-card.js';
 import { indexedReviewSummary, saveReviewSummary } from './repo.js';
 import { readTaskProgress } from '../tasks/progress.js';
+import { deliveryDeclaration, hasClosingKeywordForIssue, type DeliveryDeclaration } from './delivery-state.js';
+export { deliveryDeclaration, hasClosingKeywordForIssue } from './delivery-state.js';
 
 /**
  * What an Issue development shows on the Issue while it runs (#1047): the project's developing label (default
  * `bot-developing`) and one status comment. The label is on while the development works and comes off once its pull request
- * exists or it stops without one. An Issue with a published pull request keeps bot-developed. The comment is only edited after creation.
+ * exists or it stops without one. An Issue keeps bot-developed only when the delivery is declared complete and its pull
+ * request closes the Issue with a valid closing keyword; partial deliveries keep progress visible without that label. The
+ * comment is only edited after creation.
  *
  * The comment holds milestones only: why the development started (the Manager's basis and brief), the analysis and plan and
  * the result, which the development agent submits with report_development_milestone, and how it ended (its pull request,
@@ -34,7 +38,7 @@ const text = { type: 'string' }, list = (description: string) => ({ type: 'array
 export const milestoneTool = { type: 'function', function: { name: milestoneToolName,
   description: 'Update the one status comment the control plane keeps on this Issue for your development; the people on the Issue read it to follow '
     + 'your work and correct it early. Report only these milestones, each when it happens: plan, once your analysis is done and before you change '
-    + 'code; completed, right before pushing the branch and opening the pull request (the control plane adds the pull request link to this Issue status comment once the PR exists); stopped, when you stop '
+    + 'code; completed, right before pushing the branch and opening the pull request (the control plane adds the pull request link to this Issue status comment once the PR exists) with delivery_status complete or partial, remaining_items, and optional blocked_by; stopped, when you stop '
     + 'without a pull request. Reporting a milestone again replaces it. Never report routine status such as "developing" or "running tests". '
     + 'The comment is public: write for the people on the Issue, in the language its title and body are written in, whatever language your brief uses.',
   parameters: { type: 'object', additionalProperties: false, required: ['milestone'], properties: {
@@ -45,6 +49,9 @@ export const milestoneTool = { type: 'function', function: { name: milestoneTool
     changes: list('plan: the main changes you will make; completed: the key points of the change you made'),
     acceptance: list('plan: how the change will be checked: the tests and criteria'),
     tests: list('completed: the tests you ran and what they showed'),
+    delivery_status: { type: 'string', enum: ['complete', 'partial'], description: 'completed: whether this pull request fully resolves the target Issue (complete) or is one partial delivery step (partial); a missing declaration is treated as incomplete' },
+    remaining_items: list('completed: acceptance items still unfinished for a partial delivery; required when delivery_status is partial'),
+    blocked_by: list('completed: optional same-repo pull request or issue references blocking the remaining work (for example #123)'),
     reason: { type: 'string', description: 'stopped: background and concrete blocker explaining what was checked and why you stop' },
     options: { type: 'array', maxItems: 5, description: 'stopped: when multiple viable paths exist, list candidate options with one recommended option and pros and cons of each; omit for single-path blockers',
       items: { type: 'object', additionalProperties: false, required: ['option', 'pros', 'cons'], properties: {
@@ -159,7 +166,18 @@ export async function reportMilestone(store: Store, taskId: string, args: any): 
         .map((d: any) => ({ decision: field(d.decision, maxItem), reason: field(d.reason, maxItem) })) };
     if (!value.conclusion || !value.changes.length) return invalid('A plan needs the conclusion of your analysis and the main changes (changes).');
   } else if (kind === 'completed') {
-    value = { changes: strings(args.changes), tests: strings(args.tests) };
+    const deliveryStatus = args?.delivery_status;
+    if (deliveryStatus !== undefined && deliveryStatus !== 'complete' && deliveryStatus !== 'partial') {
+      return invalid('delivery_status must be complete or partial.');
+    }
+    const remaining = strings(args.remaining_items), blockedBy = strings(args.blocked_by);
+    if (deliveryStatus === 'partial' && !remaining.length) {
+      return invalid('A partial delivery needs the unfinished acceptance items in remaining_items.');
+    }
+    value = { changes: strings(args.changes), tests: strings(args.tests),
+      ...(deliveryStatus ? { delivery_status: deliveryStatus } : {}),
+      ...(remaining.length ? { remaining_items: remaining } : {}),
+      ...(blockedBy.length ? { blocked_by: blockedBy } : {}) };
     if (!value.changes.length || !value.tests.length) return invalid('A completed milestone needs the key points of the change (changes) and the tests you ran (tests).');
   } else if (kind === 'stopped') {
     const options = (Array.isArray(args.options) ? args.options : [])
@@ -285,18 +303,31 @@ function state(task: Row, owned: { number: number; url: string } | null = null) 
 
 type Language = 'zh' | 'en';
 const words = {
-  zh: { title: 'bot 开发进展', status: '状态', working: '开发中', opened: (n: number) => `已开出 PR #${n}`, updated: (n: number) => `已更新 PR #${n}`, stopped: '已停止', paused: '已暂停',
-    endedNoPr: '已结束（未开出 PR）', ended: '已结束', endedNoPrReason: '任务已正常结束，未开出 PR。', baseBranch: '基线分支',
+  zh: { title: 'bot 开发进展', status: '状态', working: '开发中', opened: (n: number) => `已开出 PR #${n}`, updated: (n: number) => `已更新 PR #${n}`,
+    partialOpened: (n: number) => `已开出部分 PR #${n}`, partialUpdated: (n: number) => `已更新部分 PR #${n}`,
+    openedMissing: (n: number, i: number) => `已开出 PR #${n}（待补齐 Closes #${i}）`, updatedMissing: (n: number, i: number) => `已更新 PR #${n}（待补齐 Closes #${i}）`,
+    stopped: '已停止', paused: '已暂停', endedNoPr: '已结束（未开出 PR）', ended: '已结束', endedNoPrReason: '任务已正常结束，未开出 PR。', baseBranch: '基线分支',
     basis: '开始依据', goal: '目标', criteria: '验收标准', plan: '分析与计划', conclusion: '结论', decisions: '自动做的决定', changes: '主要改动', acceptance: '验收',
-    done: '完成', pr: 'PR', highlights: '修改重点', tests: '测试', stop: '停止', reason: '原因', options: '备选方案', recommended: '推荐', pros: '优点', cons: '缺点', action: '需要人做的',
+    done: '完成', delivered: '已交付', pr: 'PR', highlights: '修改重点', tests: '测试', stop: '停止', reason: '原因', options: '备选方案', recommended: '推荐', pros: '优点', cons: '缺点', action: '需要人做的',
+    delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐 closing keyword）', deliveryPartial: '部分交付（分步开发中）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
+    closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `缺少 Closes #${i}`,
+    nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`,
+    nextBlocked: '等待前置依赖合入后自动继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`,
     footer: 'bot 只在这一条评论里更新这次开发的进展。',
     label: (who: string, label: string) => `${who} 加了开发标签「${label}」`, request: (who: string, url: string | null) => `维护者 ${who} 在${url ? `[评论](${url})` : '评论'}里要求开发`,
     rule: '项目 Manager 提示词里的规则允许 bot 自行开发', own: 'bot 从 Actions 失败提报的 Issue' },
   en: { title: 'Bot development progress', status: 'Status', working: 'In development', opened: (n: number) => `Pull request #${n} opened`, updated: (n: number) => `Pull request #${n} updated`,
+    partialOpened: (n: number) => `Partial pull request #${n} opened`, partialUpdated: (n: number) => `Partial pull request #${n} updated`,
+    openedMissing: (n: number, i: number) => `Pull request #${n} opened (missing Closes #${i})`, updatedMissing: (n: number, i: number) => `Pull request #${n} updated (missing Closes #${i})`,
     stopped: 'Stopped', paused: 'Paused', endedNoPr: 'Ended (no pull request)', ended: 'Ended', endedNoPrReason: 'The task ended normally without opening a pull request.', baseBranch: 'Base branch',
     basis: 'Started on', goal: 'Goal', criteria: 'Acceptance criteria', plan: 'Analysis and plan', conclusion: 'Conclusion',
-    decisions: 'Decisions made on its own', changes: 'Main changes', acceptance: 'Acceptance', done: 'Done', pr: 'Pull request', highlights: 'Key changes', tests: 'Tests',
-    stop: 'Stopped', reason: 'Reason', options: 'Candidate options', recommended: 'Recommended', pros: 'Pros', cons: 'Cons', action: 'What a person needs to do', footer: 'The bot reports this development only in this comment.',
+    decisions: 'Decisions made on its own', changes: 'Main changes', acceptance: 'Acceptance', done: 'Done', delivered: 'Delivered', pr: 'Pull request', highlights: 'Key changes', tests: 'Tests',
+    stop: 'Stopped', reason: 'Reason', options: 'Candidate options', recommended: 'Recommended', pros: 'Pros', cons: 'Cons', action: 'What a person needs to do',
+    delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
+    closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `Missing Closes #${i}`,
+    nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`,
+    nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`,
+    footer: 'The bot reports this development only in this comment.',
     label: (who: string, label: string) => `${who} added the development label "${label}"`, request: (who: string, url: string | null) => `maintainer ${who} asked for it in ${url ? `[a comment](${url})` : 'a comment'}`,
     rule: 'a rule of the project\'s Manager prompt lets the bot develop it on its own', own: 'the bot filed this Issue from an Actions failure' } };
 
@@ -321,14 +352,23 @@ function controlStop(language: Language, status: string, code: string): { reason
 }
 
 /** The status comment of a development, as it reads for the task's current state. */
-export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), now = state(task), deliverySummary?: TaskDeliverySummary | null, options: { progress?: import('../tasks/progress.js').TaskProgress | null; origin?: string | null; frozen?: { prNumber: number; url: string } | null } = {}): string {
+export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), now = state(task), deliverySummary?: TaskDeliverySummary | null, options: { progress?: import('../tasks/progress.js').TaskProgress | null; origin?: string | null; frozen?: { prNumber: number; url: string } | null; delivery?: DeliveryDeclaration; closingKeywordOk?: boolean | null } = {}): string {
   const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}');
+  const delivery = options.delivery ?? deliveryDeclaration(m);
+  const issueNumber = Number(row.number), closingKeywordOk = options.closingKeywordOk ?? null;
   // Only the branch names are read: small values stay in the row (#1403).
   const taskInput = (() => { try { return JSON.parse(task.input || '{}'); } catch { return {}; } })();
   const colon = language === 'zh' ? '：' : ': ', field = (name: string, value: string) => `**${name}**${colon}${value}`;
   const bullets = (items: string[]) => items.map(item => `- ${item}`).join('\n');
   const parts: string[] = [`### ${w.title}`];
-  parts.push(field(w.status, now.pr ? (now.pr.updated ? w.updated(now.pr.number) : w.opened(now.pr.number)) : now.endedWithoutPr ? w.endedNoPr : now.stopped ? (now.status === 'paused' ? w.paused : w.stopped) : w.working));
+  const prStatus = now.pr
+    ? (delivery.status === 'complete'
+      ? (closingKeywordOk === false
+        ? (now.pr.updated ? w.updatedMissing(now.pr.number, issueNumber) : w.openedMissing(now.pr.number, issueNumber))
+        : (now.pr.updated ? w.updated(now.pr.number) : w.opened(now.pr.number)))
+      : (now.pr.updated ? w.partialUpdated(now.pr.number) : w.partialOpened(now.pr.number)))
+    : null;
+  parts.push(field(w.status, prStatus ?? (now.endedWithoutPr ? w.endedNoPr : now.stopped ? (now.status === 'paused' ? w.paused : w.stopped) : w.working)));
   const start = m.start ?? {}, basis = start.basis, lines: string[] = [];
   const said = basis?.kind === 'label' ? w.label(`\`${basis.labeled_by}\``, basis.label) : basis?.kind === 'maintainer_request' ? w.request(`\`${basis.author}\``, basis.url)
     : basis?.kind === 'project_rule' ? w.rule : basis?.kind === 'own_issue' ? w.own : null;
@@ -349,8 +389,20 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
     // The agent's own account of the change, or else what it said when it published (the pull request summary and tests).
     const highlights = m.completed?.changes ?? [safe(publicText(String(now.pr.result.summary ?? ''), redactor).split(/\n\s*\n/)[0]!, 600)].filter(Boolean);
     const tests = m.completed?.tests ?? (now.pr.result.validation ? publicText(testEvidence(now.pr.result), redactor).split('\n').filter(Boolean).map(line => safe(line, maxItem)) : []);
-    parts.push([`#### ${w.done}`, field(w.pr, `[#${now.pr.number}](${now.pr.url})`), ...(highlights.length ? [`**${w.highlights}**\n${bullets(highlights)}`] : []),
-      ...(tests.length ? [`**${w.tests}**\n${bullets(tests)}`] : [])].join('\n\n'));
+    const linkState = delivery.status === 'complete'
+      ? (closingKeywordOk === false ? w.missingClosing(issueNumber) : w.closes(issueNumber))
+      : w.refs(issueNumber);
+    const nextStep = delivery.status === 'complete'
+      ? (closingKeywordOk === false ? w.nextFixKeyword(issueNumber) : w.nextComplete(issueNumber))
+      : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issueNumber));
+    parts.push([`#### ${delivery.status === 'complete' ? w.done : w.delivered}`,
+      field(w.pr, `[#${now.pr.number}](${now.pr.url}) · ${linkState}`),
+      field(w.delivery, delivery.status === 'complete' ? (closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial),
+      ...(highlights.length ? [`**${w.highlights}**\n${bullets(highlights)}`] : []),
+      ...(tests.length ? [`**${w.tests}**\n${bullets(tests)}`] : []),
+      ...(delivery.remaining_items.length ? [`**${w.remaining}**\n${bullets(delivery.remaining_items)}`] : []),
+      ...(delivery.blocked_by.length ? [field(w.blockedBy, delivery.blocked_by.join(', '))] : []),
+      field(w.nextStep, nextStep)].join('\n\n'));
   } else if (now.endedWithoutPr) {
     const summaryText = typeof now.result?.summary === 'string' && now.result.summary.trim() ? excerpt(now.result.summary, maxText, redactor) : null;
     const reason = (typeof m.stopped?.reason === 'string' && m.stopped.reason.trim() ? m.stopped.reason : null) ?? summaryText ?? w.endedNoPrReason;
@@ -394,6 +446,22 @@ async function addIssueLabel(github: GitHub, number: number, label: typeof devel
 }
 const maxFailures = 12;
 const progressLeaseMs = 5 * 60_000;
+const closingKeywordHoldMs = 60_000;
+function closingKeywordReminderBody(language: CardLanguage, taskId: string, issueNumber: number, prNumber: number): string {
+  const marker = `<!-- dept-bot:closing-keyword:${taskId}:${prNumber} -->`;
+  if (language === 'zh') return [
+    '### bot 开发进展',
+    `PR #${prNumber} 声明为完整交付 Issue #${issueNumber}，但 PR 正文缺少关闭该 Issue 的 closing keyword。请在 PR 正文中补充 \`Closes #${issueNumber}\`（或 \`Fixes #${issueNumber}\` / \`Resolves #${issueNumber}\`）；补齐后控制面会自动完成标签与进展结算。`,
+    '<sub>bot 只在需要补齐 PR 正文时提醒一次。</sub>',
+    marker,
+  ].join('\n\n');
+  return [
+    '### Bot development progress',
+    `Pull request #${prNumber} is declared as a complete delivery for Issue #${issueNumber}, but its body has no closing keyword for that Issue. Add \`Closes #${issueNumber}\` (or \`Fixes #${issueNumber}\` / \`Resolves #${issueNumber}\`) to the pull request body; settlement and the label complete automatically once it lands.`,
+    '<sub>The bot posts this reminder once when the pull request body needs the closing keyword.</sub>',
+    marker,
+  ].join('\n\n');
+}
 const progressClock = (sql: Queryable) => sql`(extract(epoch FROM clock_timestamp())*1000)::bigint`;
 
 interface ProgressClaim { repository: string; number: number; token: string }
@@ -455,20 +523,21 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       WHERE task_id=${taskId} AND ${holdsProgressClaim(sql, claim)} RETURNING task_id`;
     if (!rows.length) throw new Error('issue_progress_claim_lost');
   };
-  // Once a continuous multi-round task enters Round 2+ PR revisions, never mutate or regress the
-  // original Issue's labels or status comment once PR opening has been settled (or while non-PR states run).
-  // Evaluate this before readTaskDeliverySummary() / readTaskProgress() so round > 1 tasks never scan
-  // task_logs / task_history, and persist cleared pending/final flags under the held claim so the row never loops.
-  const inputRound = taskInputRound(task.input);
-  if (inputRound > 1 && row.settled_status === 'pr_opened') {
+  const inputRound = taskInputRound(task.input), detailed = inputRound <= 1;
+  const owned = ['pr_opened', 'completed', 'succeeded'].includes(String(task.status)) ? await ownedOpenPrForTask(store, task) : null;
+  const now = state(task, owned), number = Number(row.number);
+  const milestones = (() => { try { const parsed = JSON.parse(String(row.milestones || '{}')); return parsed && typeof parsed === 'object' ? parsed : {}; } catch { return {}; } })();
+  const delivery = deliveryDeclaration(milestones), completeDelivery = delivery.status === 'complete';
+  // An already settled round 2+ PR with no complete declaration never needs GitHub again (keeps the startup/sweep
+  // short-circuit free of task_logs/task_history scans). A complete declaration is re-checked so a later round that
+  // adds or removes the PR closing keyword still reconciles bot-developed.
+  if (inputRound > 1 && row.settled_status === 'pr_opened' && !completeDelivery && Number(row.developed_on) === 0) {
     if (Number(row.pending) !== 0 || Number(row.final) !== 1 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
       await update({ pending: 0, final: 1, failures: 0, next_at: 0, error: null });
       markProgressed?.();
     }
     return true;
   }
-  const owned = ['pr_opened', 'completed', 'succeeded'].includes(String(task.status)) ? await ownedOpenPrForTask(store, task) : null;
-  const now = state(task, owned), number = Number(row.number);
   if (inputRound > 1 && !now.pr) {
     if (Number(row.pending) !== 0 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
       await update({ pending: 0, failures: 0, next_at: 0, error: null });
@@ -477,17 +546,16 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     return true;
   }
   const handedOff = row.handoff_pr != null, handoffPr = handedOff ? Number(row.handoff_pr) : null;
-  const handoffNeeded = !handedOff && !!now.pr;
   // The task-only trust fields appended to the same status comment (#49 S5); a read failure leaves the existing body.
-  const deliverySummary = await readTaskDeliverySummary(store, taskId, { now: nowMs }).catch(() => null);
-  const progress = await readTaskProgress(store, taskId, { now: nowMs }).catch(() => null);
+  const deliverySummary = detailed ? await readTaskDeliverySummary(store, taskId, { now: nowMs }).catch(() => null) : null;
+  const progress = detailed ? await readTaskProgress(store, taskId, { now: nowMs }).catch(() => null) : null;
   const origin = consoleTaskOrigin(store);
-  const milestones = (() => { try { const parsed = JSON.parse(String(row.milestones || '{}')); return parsed && typeof parsed === 'object' ? parsed : {}; } catch { return {}; } })();
   const language: CardLanguage = row.language === 'zh' ? 'zh' : 'en';
-  const makeIssueBody = (redactor: PublicationValues, frozen?: { prNumber: number; url: string } | null) =>
-    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen });
-  const makePrSection = (redactor: PublicationValues, prNumber: number) =>
-    renderProgressCard({ language, taskId, task: task as any, milestones, progress, origin, prNumber, pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, redactor });
+  const makeIssueBody = (redactor: PublicationValues, frozen?: { prNumber: number; url: string } | null, closingKeywordOk: boolean | null = null) =>
+    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk });
+  const makePrSection = (redactor: PublicationValues, prNumber: number, closingKeywordOk: boolean | null = null) =>
+    renderProgressCard({ language, taskId, task: task as any, milestones, progress, origin, prNumber, issueNumber: number,
+      pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, closingKeywordOk, redactor });
   const supersededByNewer = await hasNewerIssueProgress(store, row);
   const wanted = !now.pr && !now.stopped ? developingIssueLabel(String(row.label ?? '')) : null;
   // An older development settling after a newer one started on the same Issue must not remove the newer task's
@@ -496,29 +564,86 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const nhDef = needsHumanIssueLabel(String(row.needs_human_label ?? ''));
   const wantNeedsHuman = !!nhDef && needsHumanWhenStopped(task, now);
   const changeNeedsHuman = !supersededByNewer && !!nhDef && wantNeedsHuman !== !!row.needs_human_on;
-  const markDeveloped = !!now.pr && (row.settled_status !== now.status || !!row.needs_human_on);
-  const settled = async () => {
+  const settledFromRow = async () => {
     await renew();
-    // A milestone reported while this worker was writing still needs a later pass.
     const rows = await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
       failures=0,next_at=0,error=NULL,updated_at=${new Date().toISOString()}
       WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
-        AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})
-      RETURNING task_id`;
+        AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status}) RETURNING task_id`;
     if (rows.length > 0) markProgressed?.();
   };
+  const settledNoop = async () => {
+    if (Number(row.pending) !== 0 || Number(row.final) !== (now.ended ? 1 : 0) || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) await settledFromRow();
+  };
   try {
-    if (typeof client === 'function' && !changeDeveloping && !changeNeedsHuman && !markDeveloped && !handoffNeeded) {
+    if (typeof client === 'function' && !now.pr && !changeDeveloping && !changeNeedsHuman) {
       const redactor = registeredRedactor(store);
-      if (handedOff) {
-        if (sha(makePrSection(redactor, handoffPr!)) === row.pr_card_sha) { await settled(); return true; }
-      } else if (sha(makeIssueBody(redactor)) === row.body_sha) { await settled(); return true; }
+      if (sha(makeIssueBody(redactor)) === row.body_sha) { await settledNoop(); return true; }
+    }
+    if (typeof client === 'function' && now.pr && inputRound <= 1 && !changeDeveloping && !changeNeedsHuman) {
+      const settledComplete = completeDelivery && row.settled_status === now.status && Number(row.final) === 1 && Number(row.pending) === 0
+        && Number(row.developed_on) === 1 && Number(row.closing_keyword_pr ?? 0) === now.pr.number && Number(row.closing_keyword_ok) === 1 && !row.needs_human_on;
+      const settledPartial = !completeDelivery && row.settled_status === now.status && Number(row.final) === 1 && Number(row.pending) === 0
+        && Number(row.developed_on) === 0 && !row.needs_human_on;
+      if (handedOff && (settledComplete || settledPartial)) {
+        const redactor = registeredRedactor(store);
+        if (sha(makePrSection(redactor, handoffPr!, settledComplete ? true : null)) === row.pr_card_sha) { await settledFromRow(); return true; }
+      } else if (!handedOff && settledPartial) {
+        const redactor = registeredRedactor(store);
+        if (sha(makeIssueBody(redactor, null, null)) === row.body_sha) { await settledFromRow(); return true; }
+      }
     }
     const github = typeof client === 'function' ? await client() : client;
     const write: GitHub['request'] = async (...args) => {
       await renew();
       return github.request(...args);
     };
+    let closingKeywordOk: boolean | null = null, holdForKeyword = false;
+    if (now.pr && completeDelivery) {
+      const pr = await write('GET', github.path('/pulls/' + now.pr.number), undefined, true);
+      if (!pr || typeof pr.body !== 'string') throw new TaskError('github_pull_request_unreadable');
+      const repoFullName = String(github.fullName || '').trim()
+        || String((await sql`SELECT full_name FROM repositories WHERE id=${String(row.repository_id)}`)[0]?.full_name || '');
+      closingKeywordOk = hasClosingKeywordForIssue(pr.body, repoFullName, number, now.pr.number);
+      holdForKeyword = !closingKeywordOk;
+    }
+    const keywordFields = now.pr
+      ? (completeDelivery
+        ? { closing_keyword_pr: now.pr.number, closing_keyword_ok: closingKeywordOk ? 1 : 0, closing_keyword_checked_at: new Date(nowMs).toISOString() }
+        : { closing_keyword_pr: null, closing_keyword_ok: 0, closing_keyword_checked_at: new Date(nowMs).toISOString() })
+      : {};
+    const qualified = !!now.pr && completeDelivery && !!closingKeywordOk;
+    const markDeveloped = qualified && (Number(row.developed_on) !== 1 || row.settled_status !== now.status || !!row.needs_human_on);
+    const removeDeveloped = !!now.pr && !qualified && (Number(row.developed_on) === 1 || row.settled_status !== now.status || !!row.needs_human_on);
+    const handoffNeeded = !handedOff && !!now.pr && !holdForKeyword;
+    const settled = async () => {
+      await renew();
+      const closingPr = now.pr ? (completeDelivery ? now.pr.number : null) : row.closing_keyword_pr;
+      const closingOk = now.pr ? (completeDelivery && closingKeywordOk ? 1 : 0) : Number(row.closing_keyword_ok ?? 0);
+      const checkedAt = now.pr ? new Date(nowMs).toISOString() : row.closing_keyword_checked_at;
+      // A milestone reported while this worker was writing still needs a later pass.
+      const rows = await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
+        failures=0,next_at=0,error=NULL,closing_keyword_pr=${closingPr ?? null},closing_keyword_ok=${closingOk},closing_keyword_checked_at=${checkedAt ?? null},updated_at=${new Date().toISOString()}
+        WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
+          AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})
+        RETURNING task_id`;
+      if (rows.length > 0) markProgressed?.();
+    };
+    const holdKeyword = async () => {
+      await renew();
+      const rows = await sql`UPDATE issue_development_progress SET pending=1,next_at=${nowMs + closingKeywordHoldMs},
+        error='pr_body_missing_closing_keyword',final=0,closing_keyword_pr=${now.pr!.number},closing_keyword_ok=0,
+        closing_keyword_checked_at=${new Date(nowMs).toISOString()},updated_at=${new Date().toISOString()}
+        WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
+          AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status}) RETURNING task_id`;
+      if (rows.length > 0) markProgressed?.();
+    };
+    if (typeof client === 'function' && !changeDeveloping && !changeNeedsHuman && !markDeveloped && !removeDeveloped && !holdForKeyword && !handoffNeeded) {
+      const redactor = registeredRedactor(store);
+      if (handedOff) {
+        if (sha(makePrSection(redactor, handoffPr!, closingKeywordOk)) === row.pr_card_sha) { await settled(); return true; }
+      } else if (sha(makeIssueBody(redactor, null, closingKeywordOk)) === row.body_sha) { await settled(); return true; }
+    }
     if (changeDeveloping) {
       if (wanted) await addIssueLabel(github, number, wanted, write);
       else await write('DELETE', github.path(`/issues/${number}/labels/${encodeURIComponent(row.label)}`), undefined, true);
@@ -539,8 +664,20 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     if (markDeveloped) {
       try {
         await addIssueLabel(github, number, developedLabel, write);
-        await update({ settled_status: now.status, pending: 1 });
+        await update({ settled_status: now.status, pending: 1, developed_on: 1, ...keywordFields });
       } catch (error) { labelError = error; }
+    } else if (removeDeveloped) {
+      try {
+        await write('DELETE', github.path(`/issues/${number}/labels/${encodeURIComponent(developedLabel.name)}`), undefined, true);
+        await update({ settled_status: now.status, pending: 1, developed_on: 0, ...keywordFields });
+      } catch (error) { labelError = error; }
+    }
+    if (holdForKeyword && now.pr && Number(row.closing_keyword_reminder_pr ?? 0) !== now.pr.number) {
+      const marker = `<!-- dept-bot:closing-keyword:${taskId}:${now.pr.number} -->`;
+      const existing = (await github.pages(github.path(`/issues/${now.pr.number}/comments`)))
+        .find(c => String(c.user?.id) === github.actorId && String(c.body ?? '').includes(marker));
+      if (!existing) await write('POST', github.path(`/issues/${now.pr.number}/comments`), { body: closingKeywordReminderBody(language, taskId, number, now.pr.number) });
+      await update({ closing_keyword_reminder_pr: now.pr.number });
     }
     const redactor = registeredRedactor(store);
     for (const value of github.redactor?.values ?? []) redactor.add(value);
@@ -615,9 +752,9 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     };
     if (handoffNeeded && now.pr) {
       // Hand off once: write the live PR summary card first, then freeze the Issue card with a link to it.
-      const section = makePrSection(redactor, now.pr.number);
+      const section = makePrSection(redactor, now.pr.number, closingKeywordOk);
       const card = await writePrCard(now.pr.number, section, now.pr.url);
-      const frozenBody = makeIssueBody(redactor, { prNumber: now.pr.number, url: card.url }), frozenDigest = sha(frozenBody);
+      const frozenBody = makeIssueBody(redactor, { prNumber: now.pr.number, url: card.url }, closingKeywordOk), frozenDigest = sha(frozenBody);
       if (frozenDigest !== row.body_sha || !row.comment_id) await saveIssueComment(frozenBody, frozenDigest);
       await update({ handoff_pr: now.pr.number, handoff_at: new Date(nowMs).toISOString(), pr_card_sha: card.digest, card_written_at: nowMs });
       if (labelError) throw labelError;
@@ -625,21 +762,23 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       return true;
     }
     if (handedOff && handoffPr) {
-      const section = makePrSection(redactor, handoffPr), digest = sha(section);
+      const section = makePrSection(redactor, handoffPr, closingKeywordOk), digest = sha(section);
       if (digest !== row.pr_card_sha) {
         if (throttled) { await deferCard(); return true; }
         await writePrCard(handoffPr, section, now.pr?.url ?? '');
       }
       if (labelError) throw labelError;
+      if (holdForKeyword) { await holdKeyword(); return true; }
       await settled();
       return true;
     }
-    const body = makeIssueBody(redactor), digest = sha(body);
+    const body = makeIssueBody(redactor, null, closingKeywordOk), digest = sha(body);
     if (digest !== row.body_sha) {
       if (throttled) { await deferCard(); return true; }
       await saveIssueComment(body, digest);
     }
     if (labelError) throw labelError;
+    if (holdForKeyword) { await holdKeyword(); return true; }
     await settled();
     return true;
   } catch (error) {
@@ -678,6 +817,7 @@ export async function settleStuckMultiRoundProgress(store: Store): Promise<numbe
     WHERE t.id=p.task_id
       AND p.final=0
       AND p.settled_status='pr_opened'
+      AND coalesce(p.error,'')<>'pr_body_missing_closing_keyword'
       AND ${multiRoundTaskSql(sql)}
     RETURNING p.task_id`;
   const cleared = await sql`UPDATE issue_development_progress p

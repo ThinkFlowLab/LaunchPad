@@ -17,8 +17,8 @@ const workspaceTaskGroups = [
 
 const workspaceIssueGroups = [
   ['all', '全部'],
-  ['pr_opened', '已开 PR'],
-  ['developing', '开发中'],
+  ['pr_opened', '已完整开 PR'],
+  ['developing', '开发中 / 部分交付'],
   ['needs_human', '开发不了 · 需人工'],
   ['skipped', '无需 / 暂不开发'],
   ['pending', '待检视'],
@@ -31,7 +31,7 @@ const workspaceIssueSubGroups = [
 ];
 
 const issueStatusMeta = {
-  pr_opened: ['已开 PR', 'success'],
+  pr_opened: ['已完整开 PR', 'success'],
   developing: ['开发中', 'info'],
   needs_information: ['需补充信息', 'warning'],
   human_decision_required: ['需人工决定', 'warning'],

@@ -8,6 +8,7 @@ import { oldRow } from '../tasks/repo/shape.js';
 import { boardDetailHistory, boardObject, boardObjects, checkSummaries, latestBoardTasks, latestDispatch, objectKeys } from './projection-reads.js';
 import { synthesizeHumanDecision } from './decision.js';
 import { issuePullRequests } from './pull-request-links.js';
+import { deliveryDeclaration, type DeliveryDeclaration } from '../review/delivery-state.js';
 
 export type IssueDevStatus =
   | 'pr_opened'
@@ -75,7 +76,7 @@ export function deriveIssueRow(
   pr: PrInfo | null,
   reviewDispatch: Row | undefined,
   intakeDispatch: Row | undefined,
-  progress: { plan?: any; stopped?: any } | null,
+  progress: { plan?: any; stopped?: any; delivery?: DeliveryDeclaration; closingKeyword?: boolean | null } | null,
   ceiling: Ceiling,
 ): Json {
   const repoId = String(obj.repository_id);
@@ -98,6 +99,9 @@ export function deriveIssueRow(
   let status: IssueDevStatus = 'pending';
   let reason = '尚未开始检视';
   let nextStep: string | null = null;
+  const deliveryDeclarationValue = progress?.delivery ?? { status: 'partial' as const, declared: false, remaining_items: [], blocked_by: [] };
+  const completeDelivery = deliveryDeclarationValue.status === 'complete';
+  const closingKeyword = completeDelivery ? (progress?.closingKeyword ?? null) : null;
 
   const devStatus = dev ? String(dev.status) : '';
   const reviewStatus = review ? String(review.status) : '';
@@ -124,12 +128,30 @@ export function deriveIssueRow(
       ? `正在开发（${stageText}）：${clip(progress.plan.conclusion, 180)}`
       : `正在开发（${stageText}）`;
   } else if (effectivePr && !devBlocked) {
-    status = 'pr_opened';
     const stateLabel = effectivePr.github_state === 'closed' ? '已关闭/合入' : effectivePr.draft ? '草稿' : '开放中';
     const checkLabel = effectivePr.checks && effectivePr.checks.total > 0
       ? (effectivePr.checks.failed > 0 ? ` · 检查 ${effectivePr.checks.failed} 项失败` : effectivePr.checks.running > 0 ? ' · 检查运行中' : ` · 检查 ${effectivePr.checks.passed}/${effectivePr.checks.total} 通过`)
       : '';
-    reason = `已开出 PR #${effectivePr.number}（${stateLabel}${checkLabel}）`;
+    if (completeDelivery) {
+      status = 'pr_opened';
+      if (closingKeyword === false) {
+        reason = `已完整开出 PR #${effectivePr.number}，但 PR 正文缺少 Closes #${number}（${stateLabel}${checkLabel}）`;
+        nextStep = `在 PR 正文补充 Closes #${number}（或 Fixes/Resolves #${number}）后完成结算`;
+      } else {
+        reason = `已完整开出 PR #${effectivePr.number}（合入关单 · ${stateLabel}${checkLabel}）`;
+        nextStep = 'PR 合入后自动关闭本 Issue';
+      }
+    } else {
+      // A partial delivery is still in progress: it is not the green terminal "PR opened" state.
+      status = 'developing';
+      const details = [stateLabel + checkLabel];
+      if (deliveryDeclarationValue.remaining_items.length) details.unshift(`剩余 ${deliveryDeclarationValue.remaining_items.length} 项`);
+      if (deliveryDeclarationValue.blocked_by.length) details.unshift(`阻塞于 ${deliveryDeclarationValue.blocked_by.join('、')}`);
+      reason = `已开出部分 PR #${effectivePr.number}（分步开发中 · ${details.join(' · ')}）`;
+      nextStep = deliveryDeclarationValue.blocked_by.length
+        ? `等待前置 ${deliveryDeclarationValue.blocked_by.join('、')} 合入后继续剩余开发`
+        : `继续开发剩余验收项，直至带 Closes #${number} 的收口 PR`;
+    }
   } else if (devBlocked && dev) {
     status = 'blocked';
     const stoppedReason = progress?.stopped?.reason ? clip(progress.stopped.reason, 220) : '';
@@ -242,6 +264,17 @@ export function deriveIssueRow(
     last_activity: lastActivity,
     human_decision: humanDecision as unknown as Json,
     pr: effectivePr,
+    delivery: effectivePr
+      ? {
+          status: completeDelivery ? 'complete' : 'partial',
+          declared: deliveryDeclarationValue.declared,
+          remaining_items: deliveryDeclarationValue.remaining_items,
+          blocked_by: deliveryDeclarationValue.blocked_by,
+          pr_number: effectivePr.number,
+          pr_url: effectivePr.url,
+          closing_keyword: closingKeyword,
+        }
+      : null,
     review: review
       ? {
           task_id: String(review.task_id),
@@ -278,7 +311,7 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
   const sql = store.pg.sql, keys = objectKeys(objects);
   const ceilings = new Map<string, Ceiling>();
   const latestPr = new Map<string, PrInfo>();
-  const progressByTask = new Map<string, { plan?: any; stopped?: any }>();
+  const progressByTask = new Map<string, { plan?: any; stopped?: any; delivery?: DeliveryDeclaration; closingKeywordPr?: number | null; closingKeywordOk?: boolean }>();
   const repos = [...new Set(keys.repos)];
   const [{ review: latestReview, development: latestDev }, dispatch, prRows, policies] = await Promise.all([
     latestBoardTasks(sql, 'board_issue_tasks', keys),
@@ -316,9 +349,15 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
   }
   const devTaskIds = [...new Set([...latestDev.values()].map(r => String(r.task_id)))];
   if (devTaskIds.length) {
-    for (const row of await sql`SELECT task_id, milestones FROM issue_development_progress WHERE task_id=ANY(${devTaskIds}::text[])`) {
+    for (const row of await sql`SELECT task_id, milestones, closing_keyword_pr, closing_keyword_ok FROM issue_development_progress WHERE task_id=ANY(${devTaskIds}::text[])`) {
       const parsed = parseJson(row.milestones);
-      if (parsed && typeof parsed === 'object') progressByTask.set(String(row.task_id), { plan: parsed.plan, stopped: parsed.stopped });
+      if (parsed && typeof parsed === 'object') progressByTask.set(String(row.task_id), {
+        plan: parsed.plan,
+        stopped: parsed.stopped,
+        delivery: deliveryDeclaration(parsed),
+        closingKeywordPr: row.closing_keyword_pr == null ? null : Number(row.closing_keyword_pr),
+        closingKeywordOk: Number(row.closing_keyword_ok) === 1,
+      });
     }
   }
   return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake, progressByTask };
@@ -327,14 +366,20 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
 function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadContextMaps>>): Json {
   const key = `${obj.repository_id}:${obj.object_number}`;
   const dev = maps.latestDev.get(key);
+  const pr = maps.latestPr.get(key) ?? null;
+  const progress = dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null;
+  const withKeyword = progress ? {
+    ...progress,
+    closingKeyword: progress.closingKeywordPr != null && pr?.number === progress.closingKeywordPr ? !!progress.closingKeywordOk : null,
+  } : null;
   return deriveIssueRow(
     obj,
     maps.latestReview.get(key),
     dev,
-    maps.latestPr.get(key) ?? null,
+    pr,
     maps.latestReviewDispatch.get(key),
     maps.latestIntakeDispatch.get(key),
-    dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null,
+    withKeyword,
     maps.ceilings.get(String(obj.repository_id)) ?? 'issue',
   );
 }
@@ -367,6 +412,7 @@ export async function listBoardIssues(store: Store, user: Actor, url: URL): Prom
   const counts: Record<string, number> = {
     all: 0,
     pr_opened: 0,
+    partial_pr: 0,
     developing: 0,
     needs_human: 0,
     needs_information: 0,
@@ -381,6 +427,7 @@ export async function listBoardIssues(store: Store, user: Actor, url: URL): Prom
     counts.all = (counts.all ?? 0) + 1;
     counts[st] = (counts[st] ?? 0) + 1;
     if (needsHumanSet.has(st)) counts.needs_human = (counts.needs_human ?? 0) + 1;
+    if ((item.delivery as any)?.status === 'partial' && (item.delivery as any)?.pr_number != null) counts.partial_pr = (counts.partial_pr ?? 0) + 1;
     return item;
   });
 

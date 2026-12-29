@@ -213,7 +213,7 @@ test('onboarding prompt and label helpers preserve development status labels (#1
   assert.deepEqual(developedLabel, {
     name: 'bot-developed',
     color: '0e8a16',
-    description: 'The bot opened a pull request for this Issue',
+    description: 'The bot fully resolved this Issue in a pull request with a closing keyword (Closes/Fixes/Resolves #N)',
   });
   assert.match(onboardingInstructions, /bot-developing/);
   assert.match(onboardingInstructions, /bot-developed/);

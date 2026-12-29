@@ -638,7 +638,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   assert.ok(pr88, 'PR #88 opened');
   const prHead1 = pr88.head.sha;
   const issueCommentAfterR1 = (ghState.comments.get(42) || [])[0]?.body || '';
-  assert.match(issueCommentAfterR1, /Pull request #88 opened|已开出 PR #88/);
+  assert.match(issueCommentAfterR1, /Pull request #88 opened|已开出 PR #88|Partial pull request #88 opened/);
   const r1ModelReqs = copyGet(store, 'SELECT count(*) n FROM model_requests WHERE task_id=?', taskId).n;
   assert.ok(r1ModelReqs >= 3, 'round 1 model_requests recorded under taskId');
 

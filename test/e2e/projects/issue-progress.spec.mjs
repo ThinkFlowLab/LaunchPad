@@ -61,6 +61,8 @@ async function fixture() {
   await seed(store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','ci:unit','unit','completed','success','https://github.com/org/repo/runs/1','2026-11-20T11:31:00.000Z')`,
   );
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at)
+    VALUES('t-issue-101-dev','101',101,'zh',${JSON.stringify({ completed: { changes: ['Fix retry overflow'], tests: ['npm test'], delivery_status: 'complete' } })},205,1,'2026-11-20T11:30:00.000Z','2026-11-20T11:00:00.000Z','2026-11-20T11:30:00.000Z')`;
 
   // #102: developing
   await seedIssue('101', 102, 'Support custom timeout in runner config', 'open', '2026-11-20T11:20:00.000Z');

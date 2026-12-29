@@ -95,7 +95,8 @@ items that add nothing for this Issue, and do not split minor observations into 
 2. **Classification**: labels from `repository_labels` only (`labels.md`), returned in `labels`. Pass
    conflicting/outdated labels to clean up in `remove_labels` when trusted base-branch rules require;
    never remove platform-managed labels (`review_label`, `development_label`, `developing_label`,
-   `needs_human_label`, `bot-developed`) or reserved gate labels.
+   `needs_human_label`, `bot-developed`—settlement applies `bot-developed` only to complete deliveries
+   with a valid closing keyword) or reserved gate labels.
 3. **Grounded analysis**:
    - Feature/UX: positioning & history fit, provenance, reuse/anti-parallel check (`path:line`),
      inferred user scenarios & "works smoothly" bar, cognitive-tax audit, and 1–3 focused questions.

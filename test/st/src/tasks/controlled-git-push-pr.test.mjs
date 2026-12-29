@@ -33,6 +33,7 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   let pushResult = null;
   let scopedRefusals = [];
   let openedPrResult = null;
+  let milestoneReported = false;
 
   const model = createServer(async (req, res) => {
     let raw = '';
@@ -50,7 +51,9 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
     } else if (tools.includes('delegate_role')) {
       const delegated = toolMsgs.find(r => typeof r.result_ref === 'string');
       message = delegated
-        ? call('nominate_delivery', { result_ref: delegated.result_ref })
+        ? (milestoneReported
+          ? call('nominate_delivery', { result_ref: delegated.result_ref })
+          : (() => { milestoneReported = true; return call('report_development_milestone', { milestone: 'completed', delivery_status: 'complete', changes: ['Fixed add() to sum both operands'], tests: ['node --test passed'] }); })())
         : call('delegate_role', { role: 'dev', purpose: 'Fix calc.mjs, commit cleanly, push with push_bot_branch, open PR via github_write, and submit_report', refs: [] });
     } else {
       assert.ok(tools.includes('push_bot_branch') && tools.includes('github_write'), 'dev must receive push_bot_branch and scoped github_write under pull_request grant');

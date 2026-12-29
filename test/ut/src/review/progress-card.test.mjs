@@ -49,6 +49,24 @@ test('progress card shows the frozen handoff notice, disappeared stopped details
   assert.match(stopped, /\*\*What a person needs to do\*\*: pick an option/);
 });
 
+test('progress card shows partial delivery remaining items, blocked dependencies, next step and Refs/Closes status', () => {
+  const partial = renderProgressCard({ ...base, milestones: { ...base.milestones,
+    completed: { ...base.milestones.completed, delivery_status: 'partial', remaining_items: ['Wire mount'], blocked_by: ['#77'] } },
+    prNumber: 12, issueNumber: 5, closingKeywordOk: null, pr: { number: 12, updated: false } });
+  assert.match(partial, /\*\*Status\*\*: Partial pull request #12 opened/);
+  assert.match(partial, /\*\*Delivery\*\*: Partial delivery \(in progress\)/);
+  assert.match(partial, /\*\*Pull request\*\*: #12 · Refs #5/);
+  assert.match(partial, /\*\*Remaining\*\*\n- Wire mount/);
+  assert.match(partial, /\*\*Blocked by\*\*: #77/);
+  assert.match(partial, /\*\*Next step\*\*: Wait for the blocking dependency to merge/);
+  const complete = renderProgressCard({ ...base, milestones: { ...base.milestones,
+    completed: { ...base.milestones.completed, delivery_status: 'complete' } },
+    prNumber: 12, issueNumber: 5, closingKeywordOk: false, pr: { number: 12, updated: false } });
+  assert.match(complete, /Pull request #12 opened \(missing Closes #5\)/);
+  assert.match(complete, /#12 · Missing Closes #5/);
+  assert.match(complete, /\*\*Next step\*\*: Add Closes #5 to the pull request body/);
+});
+
 test('marked card sections replace in place without disturbing other blocks and never duplicate', () => {
   const section = renderProgressCard(base);
   const marked = upsertProgressCardSection('', 'task-1', section);

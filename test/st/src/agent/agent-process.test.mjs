@@ -401,7 +401,7 @@ async function developmentHarness(t, { policy = '', change = true, extraFiles = 
       }
       if (!prOpened && !pushedBranch.existing_pr_number) {
         prReqId ||= randomBytes(24).toString('hex');
-        return { ok: true, result: { state: 'running', tool_requests: [{ id: prReqId, kind: 'control', name: 'github_write', arguments: { method: 'POST', path: '/pulls', key: `open-pr-${revision}`, body: { title: 'Fix requested addition', head: pushedBranch.branch, base: pushedBranch.base_branch, body: `Fix requested addition (\`${pushedBranch.remote_sha}\`).` } } }] } };
+        return { ok: true, result: { state: 'running', tool_requests: [{ id: prReqId, kind: 'control', name: 'github_write', arguments: { method: 'POST', path: '/pulls', key: `open-pr-${revision}`, body: { title: 'Fix requested addition', head: pushedBranch.branch, base: pushedBranch.base_branch, body: `Closes #1\n\nFix requested addition (\`${pushedBranch.remote_sha}\`).` } } }] } };
       }
       submitReqId ||= randomBytes(24).toString('hex');
       return { ok: true, result: { state: 'running', tool_requests: [{ id: submitReqId, kind: 'control', name: 'submit_report', arguments: { summary: 'Fix requested addition', artifacts: [{ path: 'calc.mjs', description: 'Fixed add' }], evidence: [], unknowns: [] } }] } };
@@ -609,7 +609,7 @@ async function developmentHarness(t, { policy = '', change = true, extraFiles = 
 test('an Issue development shows on the Issue: the developing label while it works and one status comment from start to pull request (#1047)', async t => {
   const plan = { milestone: 'plan', conclusion: 'add() subtracts instead of adding.', decisions: [{ decision: 'Fix add() in place', reason: 'No caller relies on the old result' }],
     changes: ['Return a + b from add()'], acceptance: ['A test for add(1, 2)'] };
-  const d = await developmentHarness(t, { milestones: [{ milestone: 'plan' }, plan, { milestone: 'completed', changes: ['add() returns the sum'], tests: ['npm test: 3 passed'] }] });
+  const d = await developmentHarness(t, { milestones: [{ milestone: 'plan' }, plan, { milestone: 'completed', delivery_status: 'complete', changes: ['add() returns the sum'], tests: ['npm test: 3 passed'] }] });
   assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   // The milestone tool is offered to an Issue development as a control tool; an incomplete plan is refused with what to add.
   const config = d.lastConfig;

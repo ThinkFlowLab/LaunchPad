@@ -150,8 +150,9 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
   infoCol.append(headLine);
   const sub = element('div', '', 'issue-row-sub');
   if (item.github_state === 'closed') sub.append(badge('已关闭', ''));
+  const delivery = item.delivery || null;
   if (item.pr) {
-    const prText = `→ PR #${item.pr.number}`;
+    const prText = delivery?.status === 'partial' ? `→ 部分 PR #${item.pr.number}` : `→ PR #${item.pr.number}`;
     const prNode = item.pr.url ? link(item.pr.url, prText, 'issue-pr-link') : element('span', prText, 'issue-pr-link');
     sub.append(prNode);
     if (item.pr.checks && item.pr.checks.total > 0) {
@@ -165,12 +166,18 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
 
   // Col 2: Auto-development status badge
   const statusCol = element('div', '', 'issue-col issue-col-status');
-  const [stLabel, stTone] = issueStatusMeta[item.status] || [item.status, ''];
+  const [stLabel, stTone] = delivery?.status === 'partial' && item.pr
+    ? ['已开部分 PR', 'info']
+    : delivery?.status === 'complete' && delivery.closing_keyword === false
+      ? ['待补关单关键词', 'warning']
+      : (issueStatusMeta[item.status] || [item.status, '']);
   statusCol.append(badge(stLabel, stTone));
 
   // Col 3: Outcome or reason why not developed + next step
   const reasonCol = element('div', '', 'issue-col issue-col-reason');
   reasonCol.append(element('p', item.reason || '—', 'issue-reason-text'));
+  if (delivery?.remaining_items?.length) reasonCol.append(element('p', `剩余项：${delivery.remaining_items.join('；')}`, 'muted issue-next-step'));
+  if (delivery?.blocked_by?.length) reasonCol.append(element('p', `阻塞依赖：${delivery.blocked_by.join('、')}`, 'muted issue-next-step'));
   if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
 
   // Col 4: Activity time & toggle detail chain
