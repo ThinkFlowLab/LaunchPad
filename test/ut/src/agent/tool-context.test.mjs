@@ -134,7 +134,7 @@ test('only gateway faults read as an unavailable model for management; group ser
     const zh = managementFailure(code, 'zh-CN');
     const en = managementFailure(code, 'en');
     assert.match(zh, /系统设置 → 监控与存储/, code);
-    assert.match(en, /Storage and cleanup/, code);
+    assert.match(en, /Monitoring & storage/, code);
     assert.doesNotMatch(zh, /本次请求未完成，请登录控制台查看执行记录/, code);
     assert.doesNotMatch(en, /This request did not complete\. Sign in to the console/, code);
     assert.equal(serviceFailure(code, '群聊助手'), '暂时遇到服务异常未能回复，已通知维护人处理，请稍后再试。', code);

@@ -422,19 +422,48 @@ function storageAlertPushCard(settings) {
   return section;
 }
 
-// Interactive hourly SVG bar chart for 24h V8 heap ratio peaks (with threshold line and pointer/keyboard readout).
+function storageHourBucketMs(value) {
+  const ms = Date.parse(String(value || ''));
+  return Number.isFinite(ms) ? Math.floor(ms / 3_600_000) * 3_600_000 : null;
+}
+
+// Expand sparse hourly records onto a continuous time axis (ending at the latest recorded hour, up to windowHours)
+// so widely separated incidents render at their true chronological distance instead of adjacent bars.
+function storageFillHourlySlots(items, windowHours = 24) {
+  const ordered = [...items].sort((a, b) => String(a.hour).localeCompare(String(b.hour)));
+  if (!ordered.length) return [];
+  const parsed = ordered.map(item => [storageHourBucketMs(item.hour), item]);
+  if (parsed.some(([ms]) => ms === null)) {
+    return ordered.map(item => ({ hour: item.hour, item }));
+  }
+  const byMs = new Map();
+  for (const [ms, item] of parsed) byMs.set(ms, item);
+  const latestMs = parsed[parsed.length - 1][0];
+  const count = Math.max(1, Math.min(24, Number(windowHours) || 24));
+  const startMs = latestMs - (count - 1) * 3_600_000;
+  const slots = [];
+  for (let i = 0; i < count; i++) {
+    const ms = startMs + i * 3_600_000;
+    const item = byMs.get(ms) || null;
+    slots.push({ hour: item ? item.hour : new Date(ms).toISOString(), item });
+  }
+  return slots;
+}
+
+// Interactive hourly SVG bar chart for 24h V8 heap ratio peaks (with continuous 24h axis, gaps for missing hours, threshold line and pointer/keyboard readout).
 function storageMemoryTrendChart(hours, thresholdRatio, timeFn = v => String(v), countFn = v => String(v)) {
-  const ordered = [...hours].sort((a, b) => String(a.hour).localeCompare(String(b.hour)));
-  if (!ordered.length) return null;
+  const slots = storageFillHourlySlots(hours, 24);
+  if (!slots.length) return null;
+  const sampledCount = slots.filter(slot => slot.item).length;
   const threshold = Number.isFinite(thresholdRatio) && thresholdRatio > 0 && thresholdRatio < 1 ? thresholdRatio : 0.75;
   const figure = element('figure', '', 'resource-chart storage-hourly-chart');
   const caption = element('figcaption', '', 'resource-chart-head');
-  const peakRatio = Math.max(0, ...ordered.map(h => Number(h.heap_used_ratio_peak) || 0));
+  const peakRatio = Math.max(0, ...slots.map(slot => Number(slot.item?.heap_used_ratio_peak) || 0));
   const headMain = element('div', '', 'resource-chart-title-row');
   headMain.append(element('span', '24 小时 V8 堆占比峰值趋势', 'resource-title'), element('strong', storagePercent(peakRatio), 'resource-value'));
   const headSub = element('div', '', 'resource-chart-meta-row');
   headSub.append(
-    element('small', `共 ${ordered.length} 个小时桶`, 'muted'),
+    element('small', `最近 ${slots.length} 小时 · 有采样 ${sampledCount} 小时`, 'muted'),
     element('small', `虚线为告警阈值 ${storagePercent(threshold)}`, 'resource-limit-badge'),
   );
   caption.append(headMain, headSub);
@@ -449,14 +478,15 @@ function storageMemoryTrendChart(hours, thresholdRatio, timeFn = v => String(v),
     preserveAspectRatio: 'none',
     class: 'storage-memory-trend-svg resource-bars-svg',
     role: 'img',
-    'aria-label': `最近 ${ordered.length} 小时 V8 堆内存占比峰值趋势`,
+    'aria-label': `最近 ${slots.length} 小时 V8 堆内存占比峰值趋势（有采样 ${sampledCount} 小时）`,
   });
 
-  const slotW = 1000 / Math.max(ordered.length, 1);
+  const slotW = 1000 / Math.max(slots.length, 1);
   const barW = Math.max(6, Math.min(36, slotW * 0.68));
   const inset = (slotW - barW) / 2;
-  for (const [i, item] of ordered.entries()) {
-    const ratio = Math.max(0, Math.min(1, Number(item.heap_used_ratio_peak) || 0));
+  for (const [i, slot] of slots.entries()) {
+    if (!slot.item) continue;
+    const ratio = Math.max(0, Math.min(1, Number(slot.item.heap_used_ratio_peak) || 0));
     const h = Math.max(2, ratio * 100);
     const x = i * slotW + inset;
     const fill = ratio >= threshold ? '#ad3039' : ratio >= 0.6 ? '#d08524' : '#245de0';
@@ -469,10 +499,10 @@ function storageMemoryTrendChart(hours, thresholdRatio, timeFn = v => String(v),
   area.append(limitLine);
 
   const times = element('div', '', 'resource-times');
-  const labelSteps = ordered.length <= 4 ? ordered.map((_, idx) => idx) : [0, Math.floor(ordered.length / 2), ordered.length - 1];
+  const labelSteps = slots.length <= 4 ? slots.map((_, idx) => idx) : [0, Math.floor((slots.length - 1) / 2), slots.length - 1];
   for (const idx of [...new Set(labelSteps)]) {
-    const share = (idx + 0.5) / ordered.length;
-    const text = timeFn(ordered[idx].hour);
+    const share = (idx + 0.5) / slots.length;
+    const text = timeFn(slots[idx].hour);
     const shortLabel = text.length >= 16 ? text.slice(11, 16) : text;
     const tick = element('span', shortLabel);
     tick.style.left = Math.max(6, Math.min(94, share * 100)) + '%';
@@ -488,17 +518,21 @@ function storageMemoryTrendChart(hours, thresholdRatio, timeFn = v => String(v),
     shown = idx;
     cursor.hidden = readout.hidden = idx === null;
     if (idx === null) return;
-    const item = ordered[idx], share = (idx + 0.5) / ordered.length;
+    const slot = slots[idx], item = slot.item, share = (idx + 0.5) / slots.length;
     cursor.style.left = share * 100 + '%';
     readout.style.left = share < 0.5 ? share * 100 + '%' : 'auto';
     readout.style.right = share < 0.5 ? 'auto' : (1 - share) * 100 + '%';
+    readout.replaceChildren(element('p', timeFn(slot.hour), 'resource-readout-time'));
+    if (!item) {
+      readout.append(element('p', '该时段无采样', 'resource-reading muted'));
+      return;
+    }
     const rows = [
       ['V8 堆峰值', `${storageSize(item.heap_used_peak_bytes)} (${storagePercent(item.heap_used_ratio_peak)})`, '#245de0'],
       ['RSS 峰值', storageSize(item.rss_peak_bytes), '#0f766e'],
     ];
     if (item.rss_anon_peak_bytes != null) rows.push(['匿名 RSS 峰值', storageSize(item.rss_anon_peak_bytes), '#6d28d9']);
     rows.push(['采样次数', `${countFn(item.samples)} 次`, null]);
-    readout.replaceChildren(element('p', timeFn(item.hour), 'resource-readout-time'));
     for (const [name, val, color] of rows) {
       const p = element('p', '', 'resource-reading');
       if (color) p.append(storageDot(color));
@@ -508,7 +542,7 @@ function storageMemoryTrendChart(hours, thresholdRatio, timeFn = v => String(v),
   };
   const follow = event => {
     const box = area.getBoundingClientRect();
-    show(Math.max(0, Math.min(ordered.length - 1, Math.floor((event.clientX - box.left) / box.width * ordered.length))));
+    show(Math.max(0, Math.min(slots.length - 1, Math.floor((event.clientX - box.left) / box.width * slots.length))));
   };
   area.addEventListener('pointermove', follow);
   area.addEventListener('pointerdown', follow);
@@ -516,10 +550,10 @@ function storageMemoryTrendChart(hours, thresholdRatio, timeFn = v => String(v),
   plot.tabIndex = 0;
   plot.setAttribute('role', 'group');
   plot.setAttribute('aria-label', `24 小时 V8 堆占比峰值趋势，最高 ${storagePercent(peakRatio)}。左右方向键查看各小时`);
-  plot.addEventListener('focus', () => { if (plot.matches(':focus-visible')) show(ordered.length - 1); });
+  plot.addEventListener('focus', () => { if (plot.matches(':focus-visible')) show(slots.length - 1); });
   plot.addEventListener('blur', () => show(null));
   plot.addEventListener('keydown', event => {
-    const last = ordered.length - 1, at = shown ?? last;
+    const last = slots.length - 1, at = shown ?? last;
     const next = { ArrowLeft: Math.max(0, at - 1), ArrowRight: Math.min(last, at + 1), Home: 0, End: last }[event.key];
     if (next !== undefined) { event.preventDefault(); show(next); } else if (event.key === 'Escape') show(null);
   });
@@ -529,10 +563,10 @@ function storageMemoryTrendChart(hours, thresholdRatio, timeFn = v => String(v),
   return figure;
 }
 
-// Generic interactive hourly bar chart for 24h stalls and slow SQL distributions.
+// Generic interactive hourly bar chart for 24h stalls and slow SQL distributions on a continuous 24h axis.
 function storageHourlyMetricChart({ title, headline, hint, items, valueOf, format, color, readRows, timeFn }) {
-  const ordered = [...items].sort((a, b) => String(a.hour).localeCompare(String(b.hour)));
-  const maxVal = Math.max(0, ...ordered.map(valueOf));
+  const slots = storageFillHourlySlots(items, 24);
+  const maxVal = Math.max(0, ...slots.map(slot => (slot.item ? valueOf(slot.item) : 0)));
   const top = maxVal > 0 ? (typeof resourceTop === 'function' ? resourceTop(maxVal) : maxVal) : 1;
 
   const figure = element('figure', '', 'resource-chart resource-chart-compact');
@@ -549,11 +583,11 @@ function storageHourlyMetricChart({ title, headline, hint, items, valueOf, forma
   for (const share of [1, 0.5, 0]) scale.append(element('span', format(top * share)));
   const area = element('div', '', 'resource-area resource-area-compact');
   const svg = storageSvg('svg', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none', class: 'resource-bars-svg', 'aria-hidden': true });
-  const slotW = 1000 / Math.max(ordered.length, 1);
+  const slotW = 1000 / Math.max(slots.length, 1);
   const barW = Math.max(6, Math.min(34, slotW * 0.68));
   const inset = (slotW - barW) / 2;
-  for (const [i, item] of ordered.entries()) {
-    const val = valueOf(item);
+  for (const [i, slot] of slots.entries()) {
+    const val = slot.item ? valueOf(slot.item) : 0;
     if (val <= 0) continue;
     const h = Math.max(3, Math.min(100, (val / top) * 100));
     svg.append(storageSvg('rect', { x: (i * slotW + inset).toFixed(1), y: (100 - h).toFixed(2), width: barW.toFixed(1), height: h.toFixed(2), rx: 2, fill: color }));
@@ -561,10 +595,10 @@ function storageHourlyMetricChart({ title, headline, hint, items, valueOf, forma
   area.append(svg);
 
   const times = element('div', '', 'resource-times');
-  const labelSteps = ordered.length <= 4 ? ordered.map((_, idx) => idx) : [0, Math.floor(ordered.length / 2), ordered.length - 1];
+  const labelSteps = slots.length <= 4 ? slots.map((_, idx) => idx) : [0, Math.floor((slots.length - 1) / 2), slots.length - 1];
   for (const idx of [...new Set(labelSteps)]) {
-    const share = (idx + 0.5) / ordered.length;
-    const t = timeFn(ordered[idx].hour);
+    const share = (idx + 0.5) / slots.length;
+    const t = timeFn(slots[idx].hour);
     const tick = element('span', t.length >= 16 ? t.slice(11, 16) : t);
     tick.style.left = Math.max(6, Math.min(94, share * 100)) + '%';
     times.append(tick);
@@ -579,12 +613,12 @@ function storageHourlyMetricChart({ title, headline, hint, items, valueOf, forma
     shown = idx;
     cursor.hidden = readout.hidden = idx === null;
     if (idx === null) return;
-    const item = ordered[idx], share = (idx + 0.5) / ordered.length;
+    const slot = slots[idx], share = (idx + 0.5) / slots.length;
     cursor.style.left = share * 100 + '%';
     readout.style.left = share < 0.5 ? share * 100 + '%' : 'auto';
     readout.style.right = share < 0.5 ? 'auto' : (1 - share) * 100 + '%';
-    readout.replaceChildren(element('p', timeFn(item.hour), 'resource-readout-time'));
-    for (const [name, val, dotCol] of readRows(item)) {
+    readout.replaceChildren(element('p', timeFn(slot.hour), 'resource-readout-time'));
+    for (const [name, val, dotCol] of readRows(slot.item)) {
       const p = element('p', '', 'resource-reading');
       if (dotCol) p.append(storageDot(dotCol));
       p.append(element('span', name), element('strong', val));
@@ -593,7 +627,7 @@ function storageHourlyMetricChart({ title, headline, hint, items, valueOf, forma
   };
   const follow = event => {
     const box = area.getBoundingClientRect();
-    show(Math.max(0, Math.min(ordered.length - 1, Math.floor((event.clientX - box.left) / box.width * ordered.length))));
+    show(Math.max(0, Math.min(slots.length - 1, Math.floor((event.clientX - box.left) / box.width * slots.length))));
   };
   area.addEventListener('pointermove', follow);
   area.addEventListener('pointerdown', follow);
@@ -601,10 +635,10 @@ function storageHourlyMetricChart({ title, headline, hint, items, valueOf, forma
   plot.tabIndex = 0;
   plot.setAttribute('role', 'group');
   plot.setAttribute('aria-label', `${title}：${headline}。左右方向键查看各小时`);
-  plot.addEventListener('focus', () => { if (plot.matches(':focus-visible')) show(ordered.length - 1); });
+  plot.addEventListener('focus', () => { if (plot.matches(':focus-visible')) show(slots.length - 1); });
   plot.addEventListener('blur', () => show(null));
   plot.addEventListener('keydown', event => {
-    const last = ordered.length - 1, at = shown ?? last;
+    const last = slots.length - 1, at = shown ?? last;
     const next = { ArrowLeft: Math.max(0, at - 1), ArrowRight: Math.min(last, at + 1), Home: 0, End: last }[event.key];
     if (next !== undefined) { event.preventDefault(); show(next); } else if (event.key === 'Escape') show(null);
   });
@@ -893,30 +927,30 @@ function storageRuntimeCard(runtime, count, time) {
       storageHourlyMetricChart({
         title: '事件循环累计阻塞时长',
         headline: stalls ? `${stalls.totals.blocked_seconds.toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒` : '未接入',
-        hint: `共 ${mergedHours.length} 个活跃小时`,
+        hint: `24 小时轴 · ${mergedHours.length} 个活跃小时`,
         items: hourlyItems,
-        valueOf: it => Number(it.s?.blocked_seconds) || 0,
+        valueOf: it => Number(it?.s?.blocked_seconds) || 0,
         format: v => v.toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + ' 秒',
         color: '#d08524',
         timeFn: time,
         readRows: it => [
-          ['阻塞次数', it.s ? `${count(it.s.stall_count)} 次` : '0 次', '#d08524'],
-          ['累计阻塞', it.s ? `${it.s.blocked_seconds.toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒` : '0 秒', null],
-          ['慢请求', it.s ? `${count(it.s.slow_request_count)} 次` : '0 次', null],
+          ['阻塞次数', it?.s ? `${count(it.s.stall_count)} 次` : '0 次', '#d08524'],
+          ['累计阻塞', it?.s ? `${it.s.blocked_seconds.toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒` : '0 秒', null],
+          ['慢请求', it?.s ? `${count(it.s.slow_request_count)} 次` : '0 次', null],
         ],
       }),
       storageHourlyMetricChart({
         title: 'PostgreSQL 慢查询累计耗时',
         headline: slowSql?.totals ? storageDuration(slowSql.totals.total_ms) : '0 ms',
-        hint: `共 ${count(slowSql?.totals?.count ?? 0)} 条慢查询`,
+        hint: `24 小时轴 · 共 ${count(slowSql?.totals?.count ?? 0)} 条慢查询`,
         items: hourlyItems,
-        valueOf: it => Number(it.q?.total_ms) || 0,
+        valueOf: it => Number(it?.q?.total_ms) || 0,
         format: storageDuration,
         color: '#245de0',
         timeFn: time,
         readRows: it => [
-          ['慢查询次数', it.q ? `${count(it.q.count)} 次` : '0 次', '#245de0'],
-          ['累计耗时', it.q ? storageDuration(it.q.total_ms) : '0 ms', null],
+          ['慢查询次数', it?.q ? `${count(it.q.count)} 次` : '0 次', '#245de0'],
+          ['累计耗时', it?.q ? storageDuration(it.q.total_ms) : '0 ms', null],
         ],
       }),
     );

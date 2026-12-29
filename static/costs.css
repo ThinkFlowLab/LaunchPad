@@ -29,6 +29,8 @@
 .storage-legend li,.storage-share-name{display:flex;gap:.4rem;align-items:center;min-width:0}
 .storage-legend li{font-size:.85rem}.storage-legend strong{font-variant-numeric:tabular-nums}
 .storage-legend svg,.storage-share-name svg{flex:none}
+.storage-live-alerts{display:contents}
+.storage-live-alerts[hidden]{display:none}
 .storage-overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-5);align-items:stretch}
 .storage-overview-grid>.side-card{min-width:0;display:flex;flex-direction:column}
 .storage-donut-layout{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--space-5);align-items:center;margin:var(--space-2) 0 var(--space-3)}

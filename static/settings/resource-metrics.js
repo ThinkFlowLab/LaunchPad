@@ -455,7 +455,10 @@ function resourcePipelineStrip(counts, all) {
  */
 function resourceMetricsPanel(request, options = {}) {
   const mode = options.mode || 'all';
-  const storageView = options.storageView || null;
+  let liveStorage = options.storageView || null;
+  let liveStorageFresh = Boolean(liveStorage);
+  const refreshStorage = typeof options.refreshStorage === 'function' ? options.refreshStorage : null;
+  const onStorageRefreshed = typeof options.onStorageRefreshed === 'function' ? options.onStorageRefreshed : null;
   const panel = element('div', '', 'resource-monitor');
   panel.dataset.mode = mode;
 
@@ -473,11 +476,11 @@ function resourceMetricsPanel(request, options = {}) {
   const buttons = resourceRanges.map(([value, caption]) => [value, button(caption, () => {
     resourceRange = value;
     mark();
-    void load();
+    void load(true);
   })]);
   const mark = () => { for (const [value, node] of buttons) node.setAttribute('aria-pressed', String(value === resourceRange)); };
   ranges.append(...buttons.map(([, node]) => node));
-  const refreshBtn = button('刷新监控', () => void load(), 'quiet');
+  const refreshBtn = button('刷新监控', () => void load(true), 'quiet');
   bar.append(ranges, refreshBtn, status);
   panel.append(bar, body);
   mark();
@@ -502,12 +505,28 @@ function resourceMetricsPanel(request, options = {}) {
     return card;
   };
 
-  const load = async () => {
+  const load = async (isRefresh = false) => {
     const turn = ++latest;
     try {
+      const storagePromise = isRefresh && refreshStorage
+        ? refreshStorage().then(value => ({ ok: true, value }), () => ({ ok: false, value: null }))
+        : null;
       const next = await api('/api/storage/metrics?range=' + resourceRange);
+      const refreshed = storagePromise ? await storagePromise : null;
       if (turn !== latest || request !== renderVersion) return;
       data = next;
+      if (isRefresh) {
+        if (refreshed?.ok && refreshed.value) {
+          liveStorage = refreshed.value;
+          liveStorageFresh = true;
+          if (typeof updateConsoleDispatchBacklog === 'function') {
+            updateConsoleDispatchBacklog(liveStorage.runtime?.dispatch_backlog ?? null);
+          }
+          onStorageRefreshed?.(liveStorage);
+        } else {
+          liveStorageFresh = false;
+        }
+      }
       draw();
     } catch (error) {
       if (turn === latest && request === renderVersion) {
@@ -614,20 +633,22 @@ function resourceMetricsPanel(request, options = {}) {
           mode === 'resources' ? ['队列 →', '#/settings/storage?tab=queues'] : null,
         ),
       );
-      if (storageView) {
-        const machine = storageView.overview?.machine;
+      if (liveStorage) {
+        const machine = liveStorage.overview?.machine;
         const diskRatio = machine && machine.total > 0 ? machine.used / machine.total : null;
-        const activeAlerts = Number(storageView.runtime?.alerts?.active_count ?? (storageView.runtime?.alerts?.active?.length || 0))
-          + (storageView.alerts?.length || 0);
+        const runtimeAlerts = Number(liveStorage.runtime?.alerts?.active_count ?? (liveStorage.runtime?.alerts?.active?.length || 0));
+        const diskAlerts = liveStorage.alerts?.length || 0;
+        const activeAlerts = runtimeAlerts + diskAlerts;
+        const kpiSub = activeAlerts > 0
+          ? `${activeAlerts} 项活跃告警` + (machine ? ` · 剩余 ${storageSize(machine.free)}` : '')
+          : (machine ? `剩余 ${storageSize(machine.free)} · 无活跃告警` : '无活跃告警');
         kpiStrip.append(kpiCard(
           '磁盘与健康态',
           diskRatio !== null ? `磁盘 ${resourcePercent(diskRatio * 100)}` : (activeAlerts > 0 ? `${activeAlerts} 项告警` : '运行正常'),
-          activeAlerts > 0
-            ? `${activeAlerts} 项活跃告警` + (machine ? ` · 剩余 ${storageSize(machine.free)}` : '')
-            : (machine ? `剩余 ${storageSize(machine.free)} · 无活跃告警` : '无活跃告警'),
+          liveStorageFresh ? kpiSub : kpiSub + (liveStorage.refreshed_at ? `（快照 ${timeText(liveStorage.refreshed_at)}）` : '（上次快照）'),
           diskRatio,
           activeAlerts > 0 ? resourceColors.failed : (diskRatio !== null && diskRatio >= 0.85 ? resourceColors.failed : diskRatio !== null && diskRatio >= 0.75 ? resourceColors.stopped : resourceColors.memory),
-          activeAlerts > 0 ? ['健康 →', '#/settings/storage?tab=health'] : ['存储 →', '#/settings/storage?tab=storage'],
+          runtimeAlerts > 0 ? ['健康 →', '#/settings/storage?tab=health'] : ['存储 →', '#/settings/storage?tab=storage'],
         ));
       }
       cards.push(kpiStrip);
@@ -825,17 +846,25 @@ function resourceMetricsPanel(request, options = {}) {
 
       // Card 1: Queue Backlog & Wait Time (4 interactive sparkline overview cards + focused detail charts + optional expand-all).
       const queues = settingsCard('消息队列积压', 'h2');
-      const liveQueues = storageView?.runtime?.queues ?? null;
-      const queueAlerting = name => {
+      const liveQueues = liveStorage?.runtime?.queues ?? null;
+      const queueState = name => {
         const q = now.queues[name];
-        const live = liveQueues?.[name];
-        if (live?.alerting) return true;
-        if (q?.alert_length && q.length >= q.alert_length) return true;
-        if (q?.alert_age_ms && q.oldest_age_ms >= q.alert_age_ms) return true;
-        return false;
+        if (!q) return { kind: 'unsampled', cardLabel: '未采样', detailLabel: '尚未采样', badgeClass: 'status', alerting: false };
+        const live = liveStorageFresh ? (liveQueues?.[name] ?? null) : null;
+        const hasThreshold = (q.alert_length != null && q.alert_length > 0) || (q.alert_age_ms != null && q.alert_age_ms > 0);
+        const hasMonitor = live != null && typeof live.alerting === 'boolean';
+        if (!hasThreshold && !hasMonitor) {
+          return { kind: 'unmonitored', cardLabel: '未设告警线', detailLabel: '未设告警线', badgeClass: 'status', alerting: false };
+        }
+        const isAlerting = (live?.alerting === true)
+          || (q.alert_length != null && q.length >= q.alert_length)
+          || (q.alert_age_ms != null && q.oldest_age_ms >= q.alert_age_ms);
+        return isAlerting
+          ? { kind: 'alert', cardLabel: '告警', detailLabel: '告警中', badgeClass: 'status status-danger', alerting: true }
+          : { kind: 'normal', cardLabel: '正常', detailLabel: '正常', badgeClass: 'status status-success', alerting: false };
       };
       const defaultQueue = resourceQueues.find(([name]) => name === resourceChosenQueue)?.[0]
-        ?? resourceQueues.find(([name]) => queueAlerting(name))?.[0]
+        ?? resourceQueues.find(([name]) => queueState(name).alerting)?.[0]
         ?? resourceQueues.reduce((best, [name]) => (now.queues[name]?.length ?? -1) > (now.queues[best]?.length ?? -1) ? name : best, resourceQueues[0][0]);
       resourceChosenQueue = defaultQueue;
 
@@ -846,7 +875,7 @@ function resourceMetricsPanel(request, options = {}) {
 
       const buildQueuePair = (name, title, meaning) => {
         const queue = now.queues[name], key = 'queue/' + name;
-        const alertNow = queueAlerting(name);
+        const alertNow = queueState(name).alerting;
         const charts = element('div', '', 'resource-charts');
         charts.append(
           resourceTrend(data, key + '/length', {
@@ -882,7 +911,11 @@ function resourceMetricsPanel(request, options = {}) {
             parts.push('主要仓库：' + live.top_repositories.slice(0, 3).map(r => `${r.repository_name || r.repository_id}（${resourceCount(r.pending_count)}）`).join('、'));
           }
         }
-        return parts.length ? element('p', '实时诊断：' + parts.join('；'), 'resource-queue-diag muted') : null;
+        if (!parts.length) return null;
+        const prefix = liveStorageFresh
+          ? '实时诊断：'
+          : (liveStorage?.refreshed_at ? `上次快照诊断（${timeText(liveStorage.refreshed_at)}）：` : '上次快照诊断：');
+        return element('p', prefix + parts.join('；'), 'resource-queue-diag muted');
       };
 
       const selectQueue = targetName => {
@@ -890,10 +923,10 @@ function resourceMetricsPanel(request, options = {}) {
         for (const [qName, btn] of queueButtons) btn.setAttribute('aria-pressed', String(qName === targetName));
         const [, title, meaning] = resourceQueues.find(([n]) => n === targetName) || resourceQueues[0];
         const head = element('div', '', 'resource-detail-head');
-        const alerting = queueAlerting(targetName);
+        const state = queueState(targetName);
         head.append(
           element('h3', title),
-          element('span', !now.queues[targetName] ? '尚未采样' : alerting ? '告警中' : '正常', !now.queues[targetName] ? 'status' : alerting ? 'status status-danger' : 'status status-success'),
+          element('span', state.detailLabel, state.badgeClass),
           element('small', meaning, 'muted'),
         );
         const diag = renderLiveDiag(targetName);
@@ -904,7 +937,7 @@ function resourceMetricsPanel(request, options = {}) {
         const queue = now.queues[name], key = 'queue/' + name;
         const series = data.series[key + '/length'];
         const peakLen = resourceMax(series?.peak ?? []);
-        const alertNow = queueAlerting(name);
+        const state = queueState(name);
         const cardBtn = element('button', '', 'quiet resource-queue-card');
         cardBtn.type = 'button';
         cardBtn.dataset.queueName = name;
@@ -914,7 +947,7 @@ function resourceMetricsPanel(request, options = {}) {
         const topRow = element('div', '', 'resource-queue-card-head');
         topRow.append(
           element('span', title, 'resource-queue-card-title'),
-          element('span', !queue ? '未采样' : alertNow ? '告警' : '正常', !queue ? 'status' : alertNow ? 'status status-danger' : 'status status-success'),
+          element('span', state.cardLabel, state.badgeClass),
         );
         const valRow = element('div', '', 'resource-queue-card-vals');
         valRow.append(
@@ -926,7 +959,7 @@ function resourceMetricsPanel(request, options = {}) {
         if (queue?.alert_length) metaRow.append(element('small', '阈值 ' + resourceCount(queue.alert_length), 'muted'));
         const sparkWrap = element('div', '', 'resource-queue-spark-wrap');
         if (series) {
-          const sparkColor = alertNow ? resourceColors.failed : (peakLen > 0 ? resourceColors.main : resourceColors.other);
+          const sparkColor = state.alerting ? resourceColors.failed : (peakLen > 0 ? resourceColors.main : resourceColors.other);
           sparkWrap.append(resourceSpark(series.peak, Math.max(peakLen, queue?.alert_length || 1), sparkColor, 'resource-queue-spark'));
         }
         cardBtn.append(topRow, valRow, sparkWrap, metaRow);
@@ -964,9 +997,12 @@ function resourceMetricsPanel(request, options = {}) {
       if (progressQueue) {
         const ps = progressQueue.snapshot;
         const chip = element('div', '', 'resource-inline-status');
+        const chipBadge = !ps ? '未采样' : !liveStorageFresh ? '上次快照' : progressQueue.alerting ? '告警中' : '正常';
+        const chipClass = !ps || !liveStorageFresh ? 'status' : progressQueue.alerting ? 'status status-danger' : 'status status-success';
+        const snapSuffix = !liveStorageFresh && liveStorage?.refreshed_at ? `（快照 ${timeText(liveStorage.refreshed_at)}）` : '';
         chip.append(
-          element('span', progressQueue.alerting ? '告警中' : (ps ? '正常' : '未采样'), !ps ? 'status' : progressQueue.alerting ? 'status status-danger' : 'status status-success'),
-          element('span', 'Issue 进度结算：' + (ps ? `到期未结算 ${resourceCount(ps.due_count || 0)} · 近 1 分尝试 ${resourceCount(ps.attempts_last_minute || 0)}` : '尚未首次巡检'), 'muted'),
+          element('span', chipBadge, chipClass),
+          element('span', 'Issue 进度结算：' + (ps ? `到期未结算 ${resourceCount(ps.due_count || 0)} · 近 1 分尝试 ${resourceCount(ps.attempts_last_minute || 0)}${snapSuffix}` : '尚未首次巡检'), 'muted'),
         );
         const healthJump = element('a', '运行健康详情 →', 'ops-kpi-link');
         healthJump.href = '#/settings/storage?tab=health';
@@ -1013,8 +1049,8 @@ function resourceMetricsPanel(request, options = {}) {
   const timer = setInterval(() => {
     if (request !== renderVersion || !panel.isConnected) { clearInterval(timer); return; }
     // Keep the chart still while a reader inspects a readout; the next tick refreshes.
-    if (!document.hidden && ![...panel.querySelectorAll('.resource-readout')].some(node => !node.hidden)) void load();
+    if (!document.hidden && ![...panel.querySelectorAll('.resource-readout')].some(node => !node.hidden)) void load(true);
   }, 60_000);
-  void load();
+  void load(false);
   return panel;
 }

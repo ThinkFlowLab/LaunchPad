@@ -629,3 +629,46 @@ test('#506 the platform alert push switch saves at once, goes back when saving f
   assert.match(textOf(section), /现在收不到推送/);
   assert.equal(byTag(section, 'a')[0].href, '#/identity/feishu');
 });
+
+test('24h hourly health charts fill missing hours onto a continuous 24h axis with gaps for unsampled memory hours', () => {
+  const page = loadConsole(scripts, () => [200, {}]);
+  const mib = 1024 * 1024;
+  // Sparse memory hours separated by 13 hours (01:00 and 14:00) map onto 24 continuous slots; only 2 bars are drawn.
+  const memChart = page.run(`storageMemoryTrendChart([
+    { hour: '2026-12-28T01:00:00.000Z', samples: 6, heap_used_peak_bytes: ${512 * mib}, heap_used_ratio_peak: 0.5, rss_peak_bytes: ${700 * mib}, rss_anon_peak_bytes: null },
+    { hour: '2026-12-28T14:00:00.000Z', samples: 6, heap_used_peak_bytes: ${820 * mib}, heap_used_ratio_peak: 0.8, rss_peak_bytes: ${960 * mib}, rss_anon_peak_bytes: null },
+  ], 0.75, v => v, String)`);
+  const memBars = byTag(memChart, 'rect');
+  assert.equal(memBars.length, 2, 'missing memory hours are gaps, not zero bars');
+  const memX = memBars.map(r => Number(r.getAttribute('x')));
+  // 13 hours apart on a 24-slot 1000px axis = 13 * (1000/24) = 541.67px apart.
+  assert.ok(Math.abs((memX[1] - memX[0]) - (13 * 1000 / 24)) < 1, `expected 13-hour gap, got ${memX[1] - memX[0]}`);
+  assert.match(textOf(memChart), /最近 24 小时 · 有采样 2 小时/);
+  // Pressing Home jumps to slot 0 (15:00 previous day, unsampled) and reports 该时段无采样.
+  const memPlot = memChart.querySelector('.resource-plot');
+  for (const fn of memPlot.listeners.keydown) fn({ key: 'Home', preventDefault() {} });
+  assert.match(textOf(memChart.querySelector('.resource-readout')), /该时段无采样/);
+
+  // Sparse stall hours at 01:00 and 14:00 also sit 13 slots apart on a 24-slot axis.
+  const stallChart = page.run(`storageHourlyMetricChart({
+    title: '事件循环累计阻塞时长',
+    headline: '6 秒',
+    hint: '24 小时轴 · 2 个活跃小时',
+    items: [
+      { hour: '2026-12-28T01:00:00.000Z', s: { stall_count: 1, blocked_seconds: 2, slow_request_count: 0 } },
+      { hour: '2026-12-28T14:00:00.000Z', s: { stall_count: 2, blocked_seconds: 4, slow_request_count: 1 } },
+    ],
+    valueOf: it => Number(it?.s?.blocked_seconds) || 0,
+    format: v => v + ' 秒',
+    color: '#d08524',
+    timeFn: v => v,
+    readRows: it => [['阻塞次数', it?.s ? it.s.stall_count + ' 次' : '0 次', '#d08524']],
+  })`);
+  const stallBars = byTag(stallChart, 'rect');
+  assert.equal(stallBars.length, 2);
+  const stallX = stallBars.map(r => Number(r.getAttribute('x')));
+  assert.ok(Math.abs((stallX[1] - stallX[0]) - (13 * 1000 / 24)) < 1, `expected 13-hour gap, got ${stallX[1] - stallX[0]}`);
+  const stallPlot = stallChart.querySelector('.resource-plot');
+  for (const fn of stallPlot.listeners.keydown) fn({ key: 'Home', preventDefault() {} });
+  assert.match(textOf(stallChart.querySelector('.resource-readout')), /阻塞次数 0 次/);
+});

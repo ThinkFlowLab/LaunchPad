@@ -162,3 +162,188 @@ test('with several nodes, each failure is named at its node and the containers s
   // It runs on the second node, so the first one, which it left, does not make it a stopped project.
   assert.match(shown, /另有 1 个项目的工作容器没有运行：org\/quiet/);
 });
+
+test('queues without alert thresholds or monitors show neutral 未设告警线 even under heavy backlog', async () => {
+  const queue = (length, wait, alert_length = null, alert_age_ms = null) => ({ length, oldest_age_ms: wait, alert_length, alert_age_ms });
+  const page = await panelFor(() => [200, answer({
+    current: {
+      queues: {
+        webhook_inbox: queue(12, 30_000, 500, null),
+        dispatch_events: queue(3, 1_000, 500, 10 * MINUTE),
+        channel_inbox: queue(900, 24 * 60 * MINUTE, null, null),
+        tasks: queue(5000, 3 * 24 * 60 * MINUTE, null, null),
+      },
+    },
+    series: {
+      'queue/channel_inbox/length': [900],
+      'queue/tasks/length': [5000],
+    },
+  })], 'queues');
+
+  const cards = page.panel.querySelectorAll('.resource-queue-card');
+  const cardBy = name => cards.find(c => c.dataset.queueName === name);
+  const badgeOf = el => el.querySelector('.status');
+  assert.equal(badgeOf(cardBy('webhook_inbox')).textContent, '正常');
+  assert.equal(badgeOf(cardBy('webhook_inbox')).className, 'status status-success');
+  assert.equal(badgeOf(cardBy('dispatch_events')).textContent, '正常');
+  assert.equal(badgeOf(cardBy('channel_inbox')).textContent, '未设告警线');
+  assert.equal(badgeOf(cardBy('channel_inbox')).className, 'status');
+  assert.equal(badgeOf(cardBy('tasks')).textContent, '未设告警线');
+  assert.equal(badgeOf(cardBy('tasks')).className, 'status');
+  assert.match(textOf(cardBy('channel_inbox')), /^飞书消息 未设告警线 900 条/);
+  assert.match(textOf(cardBy('tasks')), /^等待执行的任务 未设告警线 5,000 条/);
+
+  // Detail header also uses neutral 未设告警线 when clicking unmonitored queues.
+  cardBy('tasks').click();
+  const detailHead = () => page.panel.querySelector('.resource-queue-detail .resource-detail-head');
+  assert.equal(badgeOf(detailHead()).textContent, '未设告警线');
+  assert.equal(badgeOf(detailHead()).className, 'status');
+  cardBy('channel_inbox').click();
+  assert.equal(badgeOf(detailHead()).textContent, '未设告警线');
+  assert.equal(badgeOf(detailHead()).className, 'status');
+});
+
+test('refreshing metrics also refreshes /api/storage runtime status in both directions and falls back safely when storage refresh fails', async () => {
+  const queue = (length, wait, alert_length = null, alert_age_ms = null) => ({ length, oldest_age_ms: wait, alert_length, alert_age_ms });
+  let metricsResp = answer({
+    current: {
+      queues: {
+        webhook_inbox: queue(640, 2 * MINUTE, 500, null),
+        dispatch_events: queue(0, 0, 500, 10 * MINUTE),
+      },
+    },
+  });
+  let storageResp = [200, {
+    refreshed_at: '2026-12-28T10:00:00.000Z',
+    alerts: [],
+    runtime: {
+      alerts: { active_count: 1, active: [{ alert_key: 'webhook_inbox_backlog', title: 'Webhook 收件队列积压告警' }] },
+      queues: {
+        webhook_inbox: {
+          alerting: true,
+          snapshot: { due_pending_count: 640, backoff_pending_count: 0, processing_count: 2, expired_lease_count: 0, top_repositories: [], top_events: [] },
+        },
+        dispatch_events: { alerting: false, snapshot: { due_pending_count: 0, dispatching_count: 0, top_repositories: [] } },
+      },
+    },
+  }];
+
+  const page = loadConsole(scripts, (method, path) => {
+    if (path.startsWith('/api/storage/metrics')) return [200, metricsResp];
+    if (path === '/api/storage') return storageResp;
+    throw new Error('Unexpected request: ' + method + ' ' + path);
+  });
+  page.run(`window.__initialStorage = ${JSON.stringify(storageResp[1])};`);
+  page.panel = page.run(`resourceMetricsPanel(renderVersion, { mode: 'queues', storageView: window.__initialStorage, refreshStorage: () => api('/api/storage') })`);
+  page.$('settings-panel').append(page.panel);
+  await settled();
+
+  const cardText = name => textOf(page.panel.querySelectorAll('.resource-queue-card').find(c => c.dataset.queueName === name));
+  const detailText = () => textOf(page.panel.querySelector('.resource-queue-detail'));
+  const refreshBtn = () => page.panel.querySelectorAll('.resource-filter button').at(-1);
+
+  assert.match(cardText('webhook_inbox'), /^Webhook 收件 告警 640 条/);
+  assert.match(detailText(), /Webhook 收件 告警中.*实时诊断：就绪 640/);
+
+  // Direction 1: backlog clears from 640 -> 0 and alert recovers on refresh.
+  metricsResp = answer({
+    current: {
+      queues: {
+        webhook_inbox: queue(0, 0, 500, null),
+        dispatch_events: queue(0, 0, 500, 10 * MINUTE),
+      },
+    },
+  });
+  storageResp = [200, {
+    refreshed_at: '2026-12-28T10:01:00.000Z',
+    alerts: [],
+    runtime: {
+      alerts: { active_count: 0, active: [] },
+      queues: {
+        webhook_inbox: {
+          alerting: false,
+          snapshot: { due_pending_count: 0, backoff_pending_count: 0, processing_count: 0, expired_lease_count: 0, top_repositories: [], top_events: [] },
+        },
+        dispatch_events: { alerting: false, snapshot: { due_pending_count: 0, dispatching_count: 0, top_repositories: [] } },
+      },
+    },
+  }];
+  refreshBtn().click();
+  await settled();
+  assert.match(cardText('webhook_inbox'), /^Webhook 收件 正常 0 条/);
+  assert.match(detailText(), /Webhook 收件 正常.*实时诊断：就绪 0/);
+
+  // Direction 2: webhook_inbox age alert starts after load (metrics alert_age_ms is null, runtime alerting becomes true).
+  metricsResp = answer({
+    current: {
+      queues: {
+        webhook_inbox: queue(15, 12 * MINUTE, 500, null),
+        dispatch_events: queue(0, 0, 500, 10 * MINUTE),
+      },
+    },
+  });
+  storageResp = [200, {
+    refreshed_at: '2026-12-28T10:02:00.000Z',
+    alerts: [],
+    runtime: {
+      alerts: { active_count: 1, active: [{ alert_key: 'webhook_inbox_backlog', title: 'Webhook 收件队列积压告警' }] },
+      queues: {
+        webhook_inbox: {
+          alerting: true,
+          snapshot: { due_pending_count: 15, backoff_pending_count: 0, processing_count: 1, expired_lease_count: 0, top_repositories: [], top_events: [] },
+        },
+        dispatch_events: { alerting: false, snapshot: { due_pending_count: 0, dispatching_count: 0, top_repositories: [] } },
+      },
+    },
+  }];
+  refreshBtn().click();
+  await settled();
+  assert.match(cardText('webhook_inbox'), /^Webhook 收件 告警 15 条/);
+  assert.match(detailText(), /Webhook 收件 告警中.*实时诊断：就绪 15/);
+
+  // Fallback: if /api/storage refresh fails, stale alerting: true must not override refreshed 0-backlog metrics,
+  // and stale diagnostics are labeled as last snapshot instead of 实时诊断.
+  metricsResp = answer({
+    current: {
+      queues: {
+        webhook_inbox: queue(0, 0, 500, null),
+        dispatch_events: queue(0, 0, 500, 10 * MINUTE),
+      },
+    },
+  });
+  storageResp = [503, { error: 'unavailable' }];
+  refreshBtn().click();
+  await settled();
+  assert.match(cardText('webhook_inbox'), /^Webhook 收件 正常 0 条/);
+  assert.match(detailText(), /Webhook 收件 正常.*上次快照诊断/);
+  assert.doesNotMatch(detailText(), /实时诊断/);
+});
+
+test('disk-only alert links to storage tab while runtime alert links to health tab', async () => {
+  const makeResourcesPanel = async storageView => {
+    const page = loadConsole(scripts, (method, path) => {
+      if (path.startsWith('/api/storage/metrics')) return [200, answer()];
+      throw new Error('Unexpected request: ' + method + ' ' + path);
+    });
+    page.run(`window.__sv = ${JSON.stringify(storageView)};`);
+    page.panel = page.run(`resourceMetricsPanel(renderVersion, { mode: 'resources', storageView: window.__sv })`);
+    page.$('settings-panel').append(page.panel);
+    await settled();
+    const kpiLinks = page.panel.querySelectorAll('.ops-kpi-card a.ops-kpi-link');
+    return kpiLinks.at(-1);
+  };
+
+  const diskOnly = await makeResourcesPanel({
+    overview: { machine: { total: 100 * GIB, used: 90 * GIB, free: 10 * GIB } },
+    alerts: [{ where: 'control', free_bytes: 10 * GIB, total_bytes: 100 * GIB, reserve_bytes: 20 * GIB }],
+    runtime: { alerts: { active_count: 0, active: [] } },
+  });
+  assert.equal(diskOnly.href, '#/settings/storage?tab=storage');
+
+  const runtimeOnly = await makeResourcesPanel({
+    overview: { machine: { total: 100 * GIB, used: 40 * GIB, free: 60 * GIB } },
+    alerts: [],
+    runtime: { alerts: { active_count: 1, active: [{ alert_key: 'runtime_memory_high_water' }] } },
+  });
+  assert.equal(runtimeOnly.href, '#/settings/storage?tab=health');
+});

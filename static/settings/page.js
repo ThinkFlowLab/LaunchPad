@@ -83,12 +83,34 @@ const settingsCards = {
 
     const cards = [];
     // Active disk or runtime health alerts surface at the top of every super-admin tab so incidents are never hidden.
+    // On live monitoring tabs (resources/queues), wrap them in a host so background refreshes stay synchronized.
+    const alertHost = !personal && (activeTab === 'resources' || activeTab === 'queues')
+      ? element('div', '', 'storage-live-alerts')
+      : null;
+    const renderAlerts = currentView => {
+      const items = [];
+      const diskAlert = storageDiskAlertsCard(currentView.alerts, size, activeTab);
+      if (diskAlert) items.push(diskAlert);
+      const runtimeAlert = currentView.runtime ? storageRuntimeAlertsCard(currentView.runtime, count, time, activeTab) : null;
+      if (runtimeAlert) items.push(runtimeAlert);
+      return items;
+    };
     if (!personal) {
-      const diskAlert = storageDiskAlertsCard(view.alerts, size, activeTab);
-      if (diskAlert) cards.push(diskAlert);
-      const runtimeAlert = view.runtime ? storageRuntimeAlertsCard(view.runtime, count, time, activeTab) : null;
-      if (runtimeAlert) cards.push(runtimeAlert);
+      const alertItems = renderAlerts(view);
+      if (alertHost) {
+        alertHost.replaceChildren(...alertItems);
+        alertHost.hidden = alertItems.length === 0;
+        cards.push(alertHost);
+      } else {
+        cards.push(...alertItems);
+      }
     }
+    const syncRefreshedAlerts = nextView => {
+      if (!alertHost || request !== renderVersion) return;
+      const items = renderAlerts(nextView);
+      alertHost.replaceChildren(...items);
+      alertHost.hidden = items.length === 0;
+    };
 
     // Tab 1: Hosts & Work Containers (default for super_admin).
     if (!personal && activeTab === 'resources') {
@@ -97,13 +119,23 @@ const settingsCards = {
         staleBox.append(note(buildIntroText(view.scan_schedule)));
         cards.push(staleBox);
       }
-      cards.push(resourceMetricsPanel(request, { mode: 'resources', storageView: view }));
+      cards.push(resourceMetricsPanel(request, {
+        mode: 'resources',
+        storageView: view,
+        refreshStorage: () => api('/api/storage'),
+        onStorageRefreshed: syncRefreshedAlerts,
+      }));
       return cards;
     }
 
     // Tab 2: Queues & Throughput.
     if (!personal && activeTab === 'queues') {
-      cards.push(resourceMetricsPanel(request, { mode: 'queues', storageView: view }));
+      cards.push(resourceMetricsPanel(request, {
+        mode: 'queues',
+        storageView: view,
+        refreshStorage: () => api('/api/storage'),
+        onStorageRefreshed: syncRefreshedAlerts,
+      }));
       return cards;
     }
 
