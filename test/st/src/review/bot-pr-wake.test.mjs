@@ -280,6 +280,13 @@ async function createBotPrWakeFixture(t, { accountType = 'github_app', installat
     const page = Number(url.searchParams.get('page') || 1);
 
     let m;
+    if (sub === '/issues/88/labels' && method === 'POST') {
+      const { labels } = state.pulls.get(88);
+      for (const name of body.labels) {
+        if (!labels.some(label => label.name === name)) labels.push({ name });
+      }
+      return send(labels);
+    }
     if (sub === '/labels' && method === 'GET') return send(page === 1 ? [{ name: 'bug' }, { name: 'bot-develop' }] : []);
     if ((m = /^\/pulls\/(\d+)$/.exec(sub))) {
       const num = Number(m[1]);
@@ -927,6 +934,18 @@ test('no hard retry cap: >5 failure/conflict rounds still wake Manager with full
       }
       return toolCall('wk_report_rerun', 'submit_report', { summary: 'Triggered rerun for workflow run.', artifacts: [] });
     }
+    // The synchronize hook also starts a separate push review. Its contract rejects submit_report.
+    if (toolNames.includes('post_review')) {
+      return toolCall('wk_review', 'post_review', {
+        pull_number: 88,
+        summary: 'Verified the multiplication helper on PR #88.',
+        findings: [],
+        compliance: [{
+          issue_number: 42,
+          requirements: [{ requirement: 'Add mul(a, b)', status: 'covered', evidence: 'calc.test.mjs checks mul(2, 3) equals 6.' }],
+        }],
+      });
+    }
     return toolCall('wk_report', 'submit_report', {
       summary: `Attempted diagnosis in ${promptObj.task?.contract?.goal || promptObj.contract?.goal || 'round'}; external fixture service still unreachable.`,
       artifacts: [],
@@ -940,11 +959,14 @@ test('no hard retry cap: >5 failure/conflict rounds still wake Manager with full
       await dispatcher.idle();
       await engine.tick();
       if (engine.working('101').length) await Promise.allSettled(engine.working('101'));
-      const pendingEvents = copyGet(h.store, "SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')");
-      const activeTasks = copyGet(h.store, "SELECT 1 FROM tasks WHERE repository_id='101' AND status NOT IN ('pr_opened','completed','succeeded','failed','cancelled','superseded')");
-      if (!pendingEvents && !activeTasks) break;
+      const [row] = await h.store.pg.sql`SELECT
+        EXISTS (SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')) AS pending,
+        EXISTS (SELECT 1 FROM tasks WHERE repository_id='101'
+          AND status NOT IN ('pr_opened','completed','succeeded','failed','cancelled','superseded')) AS active`;
+      if (!row.pending && !row.active) return;
       await new Promise(r => setTimeout(r, 20));
     }
+    assert.fail('PR wake round did not drain all dispatch events and tasks within 15 seconds');
   };
 
   for (let round = 1; round <= 4; round++) {
@@ -968,6 +990,11 @@ test('no hard retry cap: >5 failure/conflict rounds still wake Manager with full
     sender: { id: 800, login: 'alice', type: 'User' },
   }, { 'X-GitHub-Event': 'pull_request' });
   await drainAll();
+  const reviews = await h.store.pg.sql`SELECT status FROM tasks
+    WHERE repository_id='101' AND object_number=88 AND input->>'intent'='review'`;
+  assert.deepEqual(reviews.map(row => row.status), ['succeeded']);
+  assert.ok(state.pulls.get(88).labels.some(label => label.name === 'bot-reviewed'));
+  assert.equal(state.comments.get(88).filter(c => c.body.includes('Verified the multiplication helper on PR #88.')).length, 1);
   assert.equal(state.createdCommits.length, 0, 'no-edit conflict round must never mint a 2-parent commit reverting main');
 
   await h.hook(acc.path, acc.secret, 'loop-wf-6', {
