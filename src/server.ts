@@ -107,6 +107,7 @@ import type { StallMonitor } from './core/stalls.js';
 import { DispatchBacklogMonitor } from './dispatch/backlog.js';
 import { registerDefaultRuntimeGauges, RuntimeHealthMonitor } from './core/runtime-health.js';
 import { slowStatements } from './storage/sql-telemetry.js';
+import { ResourceMetrics } from './core/resource-metrics.js';
 import { loginBucket } from './core/client-address.js';
 import { invokesHostedMedia, serveHostedMedia } from './github/hosted-pr-media.js';
 import { AssistantComputerService, assistantComputersApi } from './service-roles/assistant-computers.js';
@@ -359,7 +360,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   });
   runtimeHealth.setNotifier(payload => channels.notifyPlatformAlert(payload));
   options.onRuntimeHealth?.(runtimeHealth);
-  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls, dispatchBacklog, runtimeHealth);
+  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls, dispatchBacklog, runtimeHealth,
+    new ResourceMetrics({ store, manager: options.projects?.manager, runtimeHealth, dispatchBacklog }));
   const releases = options.releases || new ReleaseService(store, options.githubUrl);
   const loginAttempts = new Map<string, { n: number; until: number }>();
   const requestOrigin = (req: IncomingMessage) => `${options.secureCookies ? 'https' : 'http'}://${req.headers.host}`;
@@ -1013,7 +1015,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await settingsApi(store, user, method, path, input, options.imageTag, options.projects?.manager, assistants)
       ?? await agentToolsApi(store, agentTools, user, method, path, input)
       ?? await assistantComputersApi(assistants, user, method, path)
-      ?? await storage.api(user, method, path, input)
+      ?? await storage.api(user, method, path, input, url.searchParams)
       ?? await serviceRolesApi(store, user, method, path, input)
       ?? await trustedOrganizationsApi(store, user, method, path, input)
       ?? await boardApi(store, user, method, url, input)

@@ -54,6 +54,7 @@ export function classifyManagerRoute(method: string, rawPath: string): Classifie
   }
   if (pathname === '/v1/defaults/build/cancel' && m === 'POST') return { kind: 'global_fanout', action: 'defaults_build_cancel' };
   if (pathname === '/v1/storage' && m === 'GET') return { kind: 'global_aggregate', action: 'storage' };
+  if (pathname === '/v1/metrics' && m === 'GET') return { kind: 'global_aggregate', action: 'metrics' };
   if (pathname === '/v1/storage/retention' && m === 'PUT') return { kind: 'global_fanout', action: 'storage_retention' };
   if (pathname === '/v1/storage/reclaim' && m === 'POST') return { kind: 'global_fanout', action: 'storage_reclaim' };
   if (pathname === '/v1/precompiled-images' && m === 'GET') return { kind: 'global_aggregate', action: 'precompiled_images' };
@@ -681,6 +682,16 @@ export class ClusterManager implements Manager {
           ...remoteReports.map(r => ({ node_id: r.node_id, disk: r.data.disk ?? null, docker: r.data.docker ?? null })),
         ],
       };
+    }
+
+    // Each node's own reading: hosts and containers of different machines are shown side by side, never added up.
+    if (action === 'metrics') {
+      const targets = [...(this.hasLocalManager() ? [LOCAL_NODE_ID] : []), ...this.onlineRemoteNodes().map(n => n.id)];
+      const settled = await Promise.allSettled(targets.map(id => this.callSpecificNode(id, 'GET', path, undefined, timeoutMs)));
+      const nodes = settled.flatMap((entry, index) => entry.status === 'fulfilled' && entry.value
+        ? [{ node_id: targets[index]!, node_name: this.clusterStore.getNode(targets[index]!)?.name ?? targets[index]!, ...entry.value }] : []);
+      if (!nodes.length) fail(503, 'manager_unavailable');
+      return { nodes };
     }
 
     if (action === 'precompiled_images') {

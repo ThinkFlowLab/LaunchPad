@@ -53,6 +53,7 @@ test('classifyManagerRoute keeps notes/file-tree authoritative, separates notes/
     '/v1/notes-volumes',
     '/v1/defaults',
     '/v1/storage',
+    '/v1/metrics',
     '/v1/precompiled-images',
     '/v1/project-tools/mounts',
   ]) {

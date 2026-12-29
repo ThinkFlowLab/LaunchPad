@@ -15,6 +15,8 @@ export { runnerRequestLimit };
 export class ManagerError extends Error {
   constructor(code, status = 409) { super(code); this.status = status; }
 }
+// Memory in use without the file cache the kernel can drop at once, as `docker stats` counts it.
+const usedMemory = memory => Math.max(0, (memory?.usage || 0) - (memory?.stats?.inactive_file || 0));
 export class Docker {
   constructor(socketPath = '/var/run/docker.sock') {
     this.socketPath = socketPath;
@@ -159,6 +161,13 @@ export class Docker {
       req.end(context);
     });
   }
+  // One reading of a container's counters. `one-shot` answers at once instead of waiting a second for a second sample.
+  async usage(container, timeout) {
+    const s = await this.request('GET', `/containers/${encodeURIComponent(container)}/stats?stream=false&one-shot=true`, undefined, false, timeout);
+    if (!Number.isFinite(s?.cpu_stats?.cpu_usage?.total_usage) || !Number.isFinite(Date.parse(s.read))) return null;
+    return { cpu_ns: s.cpu_stats.cpu_usage.total_usage, read_at: s.read, memory_bytes: usedMemory(s.memory_stats),
+      memory_limit_bytes: s.memory_stats?.limit || null, pids: s.pids_stats?.current ?? null };
+  }
   async stats(container) {
     const s = await this.request('GET', `/containers/${encodeURIComponent(container)}/stats?stream=false`, undefined, false, 15000);
     if (!s) return null;
@@ -167,7 +176,7 @@ export class Docker {
     const memory = s.memory_stats || {}, io = s.blkio_stats?.io_service_bytes_recursive || [];
     const sum = (rows, key) => rows.reduce((total, row) => total + (row[key] || 0), 0), networks = Object.values(s.networks || {});
     return { cpu_percent: systemDelta > 0 ? Math.round(cpuDelta / systemDelta * cpus * 1000) / 10 : 0,
-      memory_bytes: Math.max(0, (memory.usage || 0) - (memory.stats?.inactive_file || 0)), memory_limit_bytes: memory.limit || null, pids: s.pids_stats?.current ?? null,
+      memory_bytes: usedMemory(memory), memory_limit_bytes: memory.limit || null, pids: s.pids_stats?.current ?? null,
       net_rx_bytes: sum(networks, 'rx_bytes'), net_tx_bytes: sum(networks, 'tx_bytes'),
       block_read_bytes: io.filter(r => /read/i.test(r.op)).reduce((t, r) => t + r.value, 0), block_write_bytes: io.filter(r => /write/i.test(r.op)).reduce((t, r) => t + r.value, 0) };
   }

@@ -12,6 +12,7 @@ import { fail, HttpError, type Json } from '../core/security.js';
 import type { StallMonitor } from '../core/stalls.js';
 import type { DispatchBacklogMonitor } from '../dispatch/backlog.js';
 import type { RuntimeHealthMonitor } from '../core/runtime-health.js';
+import type { ResourceMetrics } from '../core/resource-metrics.js';
 import { diskState, noteTaskUsage } from '../storage/disk.js';
 import { storageFootprint, type Footprint, type Category } from '../../manager/storage-footprint.mjs';
 import {
@@ -90,7 +91,8 @@ export class StorageReport {
   constructor(private readonly store: Store, private readonly manager?: Manager, paths: { git_cache?: string; public_boards?: string; homes?: string; tools?: string; project_tools?: string; skill_store?: string; machine?: string } = {},
     // The approval gate's sweep is the retention cleanup's second daily task; the two never affect each other.
     retention = new RetentionCleanup(store, manager, { daily: () => runApprovalStickinessSweep({ store }) }), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> },
-    private readonly stalls?: StallMonitor, private readonly dispatchBacklog?: DispatchBacklogMonitor, private readonly runtimeHealth?: RuntimeHealthMonitor) {
+    private readonly stalls?: StallMonitor, private readonly dispatchBacklog?: DispatchBacklogMonitor, private readonly runtimeHealth?: RuntimeHealthMonitor,
+    private readonly resourceMetrics?: ResourceMetrics) {
     this.machineDirectory = paths.machine;
     this.extra = [paths.homes, paths.tools].filter((path): path is string => Boolean(path));
     this.reclaim = new ManualReclaim(store, retention, manager, workspaces, async () => {
@@ -315,7 +317,7 @@ export class StorageReport {
     return (this.store.disk?.check() ?? (this.store.trajectories.root ? diskState(dirname(this.store.trajectories.root)) : null)) as Json | null;
   }
 
-  async api(user: Actor, method: string, path: string, input: Json = {}): Promise<Json | undefined> {
+  async api(user: Actor, method: string, path: string, input: Json = {}, query?: URLSearchParams): Promise<Json | undefined> {
     if (path === '/api/storage/precompiled-images') {
       superAdmin(user);
       if (method !== 'GET') return fail(405, 'method_not_allowed');
@@ -341,6 +343,11 @@ export class StorageReport {
       superAdmin(user);
       if (method !== 'GET') return fail(405, 'method_not_allowed');
       return { dispatch_backlog: this.dispatchBacklog?.status() ?? null };
+    }
+    if (path === '/api/storage/metrics') {
+      superAdmin(user);
+      if (method !== 'GET') return fail(405, 'method_not_allowed');
+      return this.resourceMetrics ? await this.resourceMetrics.view(query?.get('range') ?? '24h') : fail(503, 'resource_metrics_unavailable');
     }
     if (path === '/api/storage/retention') return this.retention(user, method, input);
     if (path === '/api/storage/scan-schedule') return this.scanSchedule(user, method, input);

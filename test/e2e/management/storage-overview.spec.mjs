@@ -8,6 +8,10 @@ import { browserEvidenceRoot } from '../../../dist/browser/evidence.js';
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { nextFrames } from '../helpers/settle.mjs';
+import { StorageReport } from '../../../dist/app/storage.js';
+import { DispatchBacklogMonitor } from '../../../dist/dispatch/backlog.js';
+import { RuntimeHealthMonitor } from '../../../dist/core/runtime-health.js';
+import { resourceSamples } from '../../fixtures/resource-samples.mjs';
 
 import { seed } from '../../fixtures/store.mjs';
 test('the administrator can inspect shares and reclaim expired files from storage settings', async ({ page }) => {
@@ -366,4 +370,49 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     }
     expect(errors).toEqual([]);
   });
+});
+
+test('the administrator follows the host, a work container, the queues and the message counts over time', async ({ page }) => {
+  const teardown = [], hooks = { after: cb => teardown.unshift(cb) }, errors = [];
+  let metrics, monitors;
+  const h = await harness(hooks, null, store => {
+    monitors = { dispatchBacklog: new DispatchBacklogMonitor(store), runtimeHealth: new RuntimeHealthMonitor({ store, log: () => {} }) };
+    return { storage: new StorageReport(store, undefined, {}, undefined, undefined, undefined, monitors.dispatchBacklog, monitors.runtimeHealth, { view: range => metrics.view(range) }) };
+  });
+  const { admin, password } = await setup(h), a = await account(admin), repositories = ['101', '201'];
+  for (const id of repositories) await repository(admin, a.id, id);
+  await Promise.all([monitors.dispatchBacklog.check(), monitors.runtimeHealth.check()]);
+  metrics = await resourceSamples(h.store, repositories, monitors);
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    await page.goto(h.admin + '/#/settings/storage');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    const monitor = page.locator('.resource-monitor'), chart = title => monitor.locator('.resource-chart').filter({ hasText: title }).first();
+    const card = title => monitor.locator('.side-card').filter({ has: page.getByRole('heading', { name: title }) });
+    await expect(card('整机 CPU 与内存')).toContainText('共 32 核');
+    await expect(card('消息队列积压').locator('.resource-chart').first()).toContainText('积压长度0 条');
+    // A container's name puts it into the charts above the tables.
+    await card('工作容器').getByRole('button', { name: 'fixture/project-101' }).click();
+    await expect(chart('fixture/project-101 的 CPU')).toBeVisible(); await expect(chart('fixture/project-201 的 CPU')).toHaveCount(0);
+    // Pointer and keyboard read the same values.
+    const inbound = chart('Webhook 入站'), area = inbound.locator('.resource-area'), readout = inbound.locator('.resource-readout');
+    await area.scrollIntoViewIfNeeded(); await area.hover(); await expect(readout).toContainText('进入收件队列');
+    await page.mouse.move(0, 0); await expect(readout).toBeHidden();
+    await inbound.locator('.resource-plot').focus(); await page.keyboard.press('ArrowLeft'); await expect(readout).toContainText('仅存档，不处理');
+    await inbound.locator('.resource-plot').blur();
+    const range = monitor.getByRole('group', { name: '监控时间范围' });
+    await range.getByRole('button', { name: '近 7 天' }).click(); await expect(inbound).toContainText('每 6 小时最多');
+    // Saving the cleanup settings redraws the page around the charts.
+    await page.getByText('保留天数与项目设置', { exact: true }).click(); await page.getByRole('button', { name: '保存清理设置' }).click();
+    await expect(page.getByText('已保存，下一次每日清理按新设置执行。')).toBeVisible();
+    await expect(range.getByRole('button', { name: '近 7 天' })).toHaveAttribute('aria-pressed', 'true'); await expect(chart('fixture/project-101 的 CPU')).toBeVisible();
+    for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+      await page.setViewportSize({ width, height }); await nextFrames(page, 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `monitoring ${width}px`).toBe(true);
+      expect(await monitor.locator('.side-card').evaluateAll(cards => cards.filter(card => card.scrollWidth > card.clientWidth + 1).length), `card overflow ${width}px`).toBe(0);
+    }
+    expect(errors).toEqual([]);
+  } finally { for (const finish of teardown) await finish(); }
 });

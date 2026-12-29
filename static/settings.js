@@ -1,6 +1,7 @@
 /** @console-modules
  * settings/nav.js
  * settings/storage-overview.js
+ * settings/resource-metrics.js
  * settings/render.js
  * settings/retention.js
  * settings/scan-schedule.js

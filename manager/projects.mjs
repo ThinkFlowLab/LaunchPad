@@ -15,6 +15,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ManagerError } from './docker.mjs';
 import { CONSERVATIVE_FALLBACK_CPUS, CONSERVATIVE_FALLBACK_MEMORY_MB, clampMemoryToHost, hostMemoryCap, resourceBounds, validResource } from './computer-resources.mjs';
 import { collectDockerUsage, readDockerContainers, readDockerVolumes } from './docker-usage.mjs';
+import { collectResourceUsage } from './resource-usage.mjs';
 import { Notes, noteName } from '../runner/notes.mjs';
 import { FileTree } from './file-tree.mjs';
 import { validNoteId } from '../runner/note-catalog.mjs';
@@ -1568,6 +1569,10 @@ export class Projects {
       usage = result?.ok ? result.result : null; this.usage.set(repo, { at: Date.now(), value: usage });
     }
     return { running: true, ...(await this.docker.stats(name)), workspace_bytes: usage?.workspace_bytes ?? null, sampled_at: new Date().toISOString() };
+  }
+  /** The host's and every running platform container's resource counters, for the control plane's monitoring samples. */
+  async metrics() {
+    return collectResourceUsage({ docker: this.docker, deployment: this.deployment, projects: await this.list(), log: logFailure });
   }
   register(repo) {
     this.validate(repo);

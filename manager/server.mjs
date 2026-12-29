@@ -40,6 +40,7 @@ export function createManagerServer({ projects, token, assistants = null }) {
       else if (req.method === 'GET' && path === '/v1/notes-volumes') result = await projects.notesVolumes();
       else if (req.method === 'POST' && /^\/v1\/projects\/[1-9]\d{0,19}\/notes\/reclaim$/.test(path)) result = await projects.reclaimNotes(path.split('/')[3]);
       else if (req.method === 'GET' && path === '/v1/storage') result = await projects.storage();
+      else if (req.method === 'GET' && path === '/v1/metrics') result = await projects.metrics();
       else if (req.method === 'POST' && path === '/v1/storage/reclaim') {
         result = await projects.reclaimStorage(await json(req));
       }

@@ -210,6 +210,11 @@ function storageMemoryTrendChart(hours, thresholdRatio) {
   }
   return svg;
 }
+function storageStat(label, value, sub) {
+  const box = element('div', '', 'storage-health-stat');
+  box.append(element('span', label, 'muted'), element('strong', value), element('small', sub, 'muted'));
+  return box;
+}
 function storageRuntimeHealthCard(runtime, count, time) {
   const section = settingsCard('运行时健康与内存水位', 'h2');
   section.classList.add('storage-health-card');
@@ -254,11 +259,6 @@ function storageRuntimeHealthCard(runtime, count, time) {
     ]);
 
     const statsGrid = element('div', '', 'storage-health-stats');
-    const statBox = (label, value, sub) => {
-      const box = element('div', '', 'storage-health-stat');
-      box.append(element('span', label, 'muted'), element('strong', value), element('small', sub, 'muted'));
-      return box;
-    };
     const rssAnonLabel = cur.rss_anon_bytes != null
       ? `匿名 RSS ${storageSize(cur.rss_anon_bytes)}` + (cur.rss_anon_threshold_bytes ? `（阈值 ${storageSize(cur.rss_anon_threshold_bytes)}）` : '')
       : '尚无 /proc 采样（非 Linux 自动降级）';
@@ -267,10 +267,10 @@ function storageRuntimeHealthCard(runtime, count, time) {
       ? `${cur.threads != null ? count(cur.threads) : '—'} 线程 / ${cur.open_fds != null ? count(cur.open_fds) : '—'} FD`
       : '—';
     statsGrid.append(
-      statBox('V8 堆已用 / 上限', `${storageSize(cur.heap_used_bytes)} / ${storageSize(cur.heap_size_limit_bytes)}`, `已分配堆 ${storageSize(cur.heap_total_bytes)}`),
-      statBox('进程 RSS', storageSize(cur.rss_bytes), cur.rss_anon_bytes != null ? `${rssAnonLabel}；${linuxSub}` : linuxSub),
-      statBox('线程 / 打开句柄', fdValue, cur.cgroup_memory_limit_bytes != null ? `容器内存上限 ${storageSize(cur.cgroup_memory_limit_bytes)}` : (cur.threads != null ? 'Linux /proc 实时采集' : '待首次采样 / 非 Linux 降级')),
-      statBox('堆外 / 原生分配', storageSize(cur.external_bytes), `ArrayBuffers ${storageSize(cur.array_buffers_bytes)} · Malloced ${storageSize(cur.malloced_memory_bytes)}`),
+      storageStat('V8 堆已用 / 上限', `${storageSize(cur.heap_used_bytes)} / ${storageSize(cur.heap_size_limit_bytes)}`, `已分配堆 ${storageSize(cur.heap_total_bytes)}`),
+      storageStat('进程 RSS', storageSize(cur.rss_bytes), cur.rss_anon_bytes != null ? `${rssAnonLabel}；${linuxSub}` : linuxSub),
+      storageStat('线程 / 打开句柄', fdValue, cur.cgroup_memory_limit_bytes != null ? `容器内存上限 ${storageSize(cur.cgroup_memory_limit_bytes)}` : (cur.threads != null ? 'Linux /proc 实时采集' : '待首次采样 / 非 Linux 降级')),
+      storageStat('堆外 / 原生分配', storageSize(cur.external_bytes), `ArrayBuffers ${storageSize(cur.array_buffers_bytes)} · Malloced ${storageSize(cur.malloced_memory_bytes)}`),
     );
     memSection.append(statsGrid);
 

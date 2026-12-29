@@ -95,6 +95,8 @@ const settingsCards = {
     if (runtimeAlertCard) cards.push(runtimeAlertCard);
     if (view.runtime) cards.push(storageAlertPushCard(await api('/api/channels/platform-alerts').catch(() => null)));
     if (view.overview) cards.push(...storageCapacity(view.overview, view.host, time), storageProjects(view.overview));
+    // Saving the cleanup settings redraws this page; the charts keep their data and place.
+    if (view.runtime) cards.push(retained?.parentElement?.querySelector(':scope > .resource-monitor') ?? resourceMetricsPanel(request));
     if (view.totals) cards.push(retained ?? await retentionCard(size, count, time, async section => {
       const next = await settingsCards.storage(request, null, section);
       if (section.isConnected && request === renderVersion) {

@@ -265,6 +265,7 @@ export class DockerComputeDriver {
     }
     if (method === 'POST' && path === '/v1/defaults/build/cancel') return projects.cancelGlobalBuild();
     if (method === 'GET' && path === '/v1/storage') return await projects.storage();
+    if (method === 'GET' && path === '/v1/metrics') return await projects.metrics();
     if (method === 'PUT' && path === '/v1/storage/retention') return projects.setRetention(input);
     if (method === 'POST' && path === '/v1/storage/reclaim') return projects.reclaimStorage(input);
     if (method === 'PUT' && path === '/v1/storage/scan-schedule') return projects.setScanSchedule(input);
