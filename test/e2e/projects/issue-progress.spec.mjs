@@ -64,6 +64,45 @@ async function fixture() {
   await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at)
     VALUES('t-issue-101-dev','101',101,'zh',${JSON.stringify({ completed: { changes: ['Fix retry overflow'], tests: ['npm test'], delivery_status: 'complete' } })},205,1,'2026-11-20T11:30:00.000Z','2026-11-20T11:00:00.000Z','2026-11-20T11:30:00.000Z')`;
 
+  // #108: complete PR missing closing keyword (待补关单关键词)
+  await seedIssue('101', 108, 'Complete delivery missing closing keyword', 'open', '2026-11-20T11:42:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-issue-108-dev', '101', 'task.request', 'pr_opened', '开发 Issue #108',
+    JSON.stringify({ target: { type: 'issue', number: 108 }, executor_role: 'dev' }),
+    JSON.stringify({ pr_number: 206, pr_url: 'https://github.com/org/repo/pull/206' }),
+    108, '2026-11-20T11:35:00.000Z', '2026-11-20T11:45:00.000Z',
+  );
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-108-dev', JSON.stringify(['pull_request']), '2026-11-20T11:35:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',206,'pr-206','999','101','bot/issue-108','cccccccccccccccccccccccccccccccccccccccc','t-issue-108-dev',0)`);
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at)
+    VALUES('t-issue-108-dev','101',108,'zh',${JSON.stringify({ completed: { changes: ['Fix retry cache'], tests: ['npm test'], delivery_status: 'complete' } })},206,0,'2026-11-20T11:45:00.000Z','2026-11-20T11:35:00.000Z','2026-11-20T11:45:00.000Z')`;
+
+  // #109: declared partial delivery with remaining items and a blocking dependency
+  await seedIssue('101', 109, 'Split session reload into two delivery steps', 'open', '2026-11-20T11:47:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-issue-109-dev', '101', 'task.request', 'pr_opened', '开发 Issue #109',
+    JSON.stringify({ target: { type: 'issue', number: 109 }, executor_role: 'dev' }),
+    JSON.stringify({ pr_number: 207, pr_url: 'https://github.com/org/repo/pull/207' }),
+    109, '2026-11-20T11:40:00.000Z', '2026-11-20T11:50:00.000Z',
+  );
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-109-dev', JSON.stringify(['pull_request']), '2026-11-20T11:40:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',207,'pr-207','999','101','bot/issue-109','dddddddddddddddddddddddddddddddddddddddd','t-issue-109-dev',0)`);
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at)
+    VALUES('t-issue-109-dev','101',109,'zh',${JSON.stringify({ completed: { changes: ['Stage one'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Wire session reload', 'Add retry backoff'], blocked_by: ['#77'] } })},NULL,0,'2026-11-20T11:50:00.000Z','2026-11-20T11:40:00.000Z','2026-11-20T11:50:00.000Z')`;
+
+  // #110: legacy PR with no delivery declaration (fail-safe undeclared completeness)
+  await seedIssue('101', 110, 'Legacy PR without delivery declaration', 'open', '2026-11-20T11:52:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-issue-110-dev', '101', 'task.request', 'pr_opened', '开发 Issue #110',
+    JSON.stringify({ target: { type: 'issue', number: 110 }, executor_role: 'dev' }),
+    JSON.stringify({ pr_number: 208, pr_url: 'https://github.com/org/repo/pull/208' }),
+    110, '2026-11-20T11:45:00.000Z', '2026-11-20T11:55:00.000Z',
+  );
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-110-dev', JSON.stringify(['pull_request']), '2026-11-20T11:45:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',208,'pr-208','999','101','bot/issue-110','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','t-issue-110-dev',0)`);
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at)
+    VALUES('t-issue-110-dev','101',110,'zh',${JSON.stringify({ completed: { changes: ['Legacy change'], tests: ['npm test'] } })},NULL,0,'2026-11-20T11:55:00.000Z','2026-11-20T11:45:00.000Z','2026-11-20T11:55:00.000Z')`;
+
   // #102: developing
   await seedIssue('101', 102, 'Support custom timeout in runner config', 'open', '2026-11-20T11:20:00.000Z');
   await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
@@ -148,13 +187,13 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     // Tab active and counts accurate
     await expect(page.locator('[data-workbench-view="objects"]')).toHaveAttribute('aria-current', 'page');
     await expect(page.locator('[data-workbench-subview="issues"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-workbench-subview="issues"] .workbench-tab-count')).toHaveText('6');
-    await expect(page.locator('[data-issue-group="all"] strong')).toHaveText('6');
-    await expect(page.locator('[data-issue-group="pr_opened"] strong')).toHaveText('1');
-    await expect(page.locator('[data-issue-group="developing"] strong')).toHaveText('1');
+    await expect(page.locator('[data-workbench-subview="issues"] .workbench-tab-count')).toHaveText('9');
+    await expect(page.locator('[data-issue-group="all"] strong')).toHaveText('9');
+    await expect(page.locator('[data-issue-group="pr_opened"] strong')).toHaveText('2');
+    await expect(page.locator('[data-issue-group="developing"] strong')).toHaveText('3');
     await expect(page.locator('[data-issue-group="needs_human"] strong')).toHaveText('3');
     await expect(page.locator('[data-issue-group="skipped"] strong')).toHaveText('1');
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(6);
+    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
     const flow = page.locator('[data-testid="objects-flow-stats"]');
     await expect(flow).toBeVisible();
     await expect(flow.locator('[data-flow-stat="issues:opened"]')).toHaveText('2');
@@ -168,9 +207,45 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     await flow.locator('[data-flow-window="7d"]').click();
     await expect(flow.locator('[data-flow-window="7d"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(flow.locator('[data-flow-stat="issues:opened"]')).toHaveText('2');
-    await expect(page.locator('[data-issue-number="101"]')).toContainText('→ PR #205');
+    await expect(page.locator('.workspace-issue-status')).toContainText('9 个 Issue · 已完整开 PR 2 · 部分交付 1 · 需人工 3');
+    const completeRow = page.locator('[data-issue-number="101"]');
+    await expect(completeRow).toContainText('→ PR #205');
+    await expect(completeRow).toContainText('已完整开 PR');
+    await expect(completeRow).toContainText('已完整开出 PR #205（合入关单');
+    await expect(completeRow).toContainText('下一步：PR 合入后自动关闭本 Issue');
+    const missingKeywordRow = page.locator('[data-issue-number="108"]');
+    await expect(missingKeywordRow).toHaveAttribute('data-issue-status', 'pr_opened');
+    await expect(missingKeywordRow).toContainText('待补关单关键词');
+    await expect(missingKeywordRow).toContainText('→ PR #206');
+    await expect(missingKeywordRow).toContainText('缺少 Closes #108');
+    await expect(missingKeywordRow).toContainText('下一步：在 PR 正文补充 Closes #108');
+    const partialRow = page.locator('[data-issue-number="109"]');
+    await expect(partialRow).toHaveAttribute('data-issue-status', 'developing');
+    await expect(partialRow).toContainText('已开部分 PR');
+    await expect(partialRow).toContainText('→ 部分 PR #207');
+    await expect(partialRow).toContainText('剩余项：Wire session reload；Add retry backoff');
+    await expect(partialRow).toContainText('阻塞依赖：#77');
+    await expect(partialRow).toContainText('下一步：等待前置 #77 合入后继续剩余开发');
+    const undeclaredRow = page.locator('[data-issue-number="110"]');
+    await expect(undeclaredRow).toHaveAttribute('data-issue-status', 'developing');
+    await expect(undeclaredRow).toContainText('未声明交付完整度');
+    await expect(undeclaredRow).toContainText('→ PR #208');
+    await expect(undeclaredRow).not.toContainText('→ 部分 PR');
+    await expect(undeclaredRow).not.toContainText('Refs #110');
+    await expect(undeclaredRow).toContainText('已开出 PR #208（未声明交付完整度，按不完整处理');
+    await expect(undeclaredRow).toContainText('下一步：补充 completed 里程碑的 delivery_status');
     await expect(page.locator('[data-issue-number="103"]')).toContainText('请补充浏览器报错日志');
     await expect(page.locator('[data-issue-number="104"]')).toContainText('决定是否保留旧长期令牌');
+
+    // Desktop 1440x900 and mobile 390x844 must render all four delivery states without horizontal overflow.
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(viewport);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await expect(page.locator('[data-issue-number="108"]')).toBeVisible();
+      await expect(page.locator('[data-issue-number="109"]')).toBeVisible();
+      await expect(page.locator('[data-issue-number="110"]')).toBeVisible();
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
 
 
     // Filter to "开发不了 · 需人工" and check sub-pills + expand chain
@@ -208,21 +283,21 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
 
     // Return to all, test search & include_closed
     await page.locator('[data-issue-group="all"]').click();
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(6);
+    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
     const search = page.getByLabel('搜索 Issue');
     await search.fill('#101');
     await expect(page.locator('.workbench-issue-row')).toHaveCount(1);
     await search.fill('');
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(6);
+    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
     await page.getByLabel('含已关闭').check();
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(7);
+    await expect(page.locator('.workbench-issue-row')).toHaveCount(10);
     await expect(page.locator('[data-issue-number="107"]')).toContainText('已关闭');
     await page.getByLabel('含已关闭').uncheck();
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(6);
+    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
 
-    // Mobile 390px and narrow 320px: no horizontal overflow
-    for (const width of [390, 320, 768]) {
-      await page.setViewportSize({ width, height: 844 });
+    // Desktop 1440px, mobile 390px and narrow 320/768px: no horizontal overflow
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 844 }, { width: 768, height: 844 }]) {
+      await page.setViewportSize(viewport);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
 
@@ -247,7 +322,7 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     memberPage.on('pageerror', e => errors.push(e.message));
     try {
       await login(memberPage, h, memberPassword, 'proj-admin', '#/projects/101/overview/issues');
-      await expect(memberPage.locator('.workbench-issue-row')).toHaveCount(6);
+      await expect(memberPage.locator('.workbench-issue-row')).toHaveCount(9);
       await expect(memberPage.locator('.workspace-issue-rows')).not.toContainText('Secret repo issue');
       await memberPage.goto(h.admin + '/#/projects/202/overview/issues');
       await expect(memberPage.locator('#project-page')).toContainText('403');
