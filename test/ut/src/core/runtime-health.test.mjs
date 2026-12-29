@@ -464,3 +464,175 @@ test('SlowStatements storm linkage alerts on single >=10s SQL or >=20 slow SQL i
   assert.match(notices[2].text, /UPDATE deliveries SET response = \? WHERE id = \?/);
   assert.ok(!notices[2].text.includes('top-secret-token'));
 });
+
+test('SlowStatements burst of 100 events coalesces into a single alert evaluation with zero missed alerts', async t => {
+  const baseMs = Date.parse('2026-12-28T14:00:00.000Z');
+  let clock = baseMs;
+  const notices = [];
+  const slow = new SlowStatements({ thresholdMs: 100, logMs: 1000, wallClock: () => clock, log: () => {} });
+  const monitor = new RuntimeHealthMonitor({
+    slowStatements: slow,
+    now: () => clock,
+    config: {
+      cooldownMs: 30 * 60_000,
+      slowSqlSingleMs: 10_000,
+      slowSqlWindowMs: 5 * 60_000,
+      slowSqlWindowCount: 20,
+    },
+    log: () => {},
+    notifier: payload => { notices.push(payload); },
+  });
+  monitor.attachEventListeners();
+  t.after(() => monitor.stop());
+
+  let evalCalls = 0;
+  const originalEvaluate = monitor.evaluateSlowSqlAlerts.bind(monitor);
+  monitor.evaluateSlowSqlAlerts = async (...args) => {
+    evalCalls++;
+    return originalEvaluate(...args);
+  };
+
+  // Emit 100 slow SQL events synchronously in one burst (including 1 severe >= 10s statement).
+  for (let i = 0; i < 100; i++) {
+    clock = baseMs + i * 10;
+    const duration = i === 42 ? 12_500 : 1_500;
+    slow.observe({ query: `SELECT * FROM channel_event_deliveries WHERE id = ${i}`, sent: 0, complete: duration, command: 'SELECT' });
+  }
+  await monitor.flushEvents();
+
+  assert.equal(evalCalls, 1, 'synchronous burst of 100 slow SQL samples must coalesce into 1 evaluation');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].alertKey, 'slow_sql_storm');
+  assert.equal(notices[0].kind, 'alert');
+  assert.match(notices[0].text, /慢 SQL 100 条/);
+  assert.match(notices[0].text, /单条 SQL >= 10\.0s/);
+  const active = monitor.status(clock).alerts.active.find(a => a.alert_key === 'slow_sql_storm');
+  assert.ok(active);
+  assert.deepEqual([...active.reasons].sort(), ['single_slow_sql', 'slow_sql_storm']);
+});
+
+test('SlowStatements storm arriving during an in-flight async notification coalesces into one follow-up evaluation', async t => {
+  const baseMs = Date.parse('2026-12-28T15:00:00.000Z');
+  let clock = baseMs;
+  const notices = [];
+  let releaseFirstNotice;
+  let notifyStartedResolve;
+  const notifyStarted = new Promise(resolve => { notifyStartedResolve = resolve; });
+  const firstNoticeGate = new Promise(resolve => { releaseFirstNotice = resolve; });
+
+  const slow = new SlowStatements({ thresholdMs: 100, logMs: 1000, wallClock: () => clock, log: () => {} });
+  const monitor = new RuntimeHealthMonitor({
+    slowStatements: slow,
+    now: () => clock,
+    config: {
+      cooldownMs: 30 * 60_000,
+      slowSqlSingleMs: 10_000,
+      slowSqlWindowMs: 5 * 60_000,
+      slowSqlWindowCount: 20,
+    },
+    log: () => {},
+    notifier: async payload => {
+      notices.push(payload);
+      if (notices.length === 1) {
+        notifyStartedResolve();
+        await firstNoticeGate;
+      }
+    },
+  });
+  monitor.attachEventListeners();
+  t.after(() => monitor.stop());
+
+  let evalCalls = 0;
+  const originalEvaluate = monitor.evaluateSlowSqlAlerts.bind(monitor);
+  monitor.evaluateSlowSqlAlerts = async (...args) => {
+    evalCalls++;
+    return originalEvaluate(...args);
+  };
+
+  // Wave 1 (25 slow SQLs of 1.5s) triggers evaluation #1 and pauses inside notifier.
+  for (let i = 0; i < 25; i++) {
+    clock = baseMs + i * 10;
+    slow.observe({ query: `SELECT * FROM tasks WHERE id = ${i}`, sent: 0, complete: 1_500, command: 'SELECT' });
+  }
+  await notifyStarted;
+  assert.equal(evalCalls, 1);
+
+  // Wave 2 (50 slow SQLs including a severe 15s SQL) arrives while evaluation #1 is awaiting notifier.
+  for (let i = 0; i < 50; i++) {
+    clock = baseMs + 1000 + i * 10;
+    const duration = i === 10 ? 15_000 : 1_500;
+    slow.observe({ query: `UPDATE tasks SET status = 'queued' WHERE id = ${i}`, sent: 0, complete: duration, command: 'UPDATE' });
+  }
+
+  releaseFirstNotice();
+  await monitor.flushEvents();
+
+  assert.equal(evalCalls, 2, '50 slow SQL events during in-flight evaluation must coalesce into 1 follow-up');
+  const active = monitor.status(clock).alerts.active.find(a => a.alert_key === 'slow_sql_storm');
+  assert.ok(active);
+  assert.deepEqual([...active.reasons].sort(), ['single_slow_sql', 'slow_sql_storm']);
+});
+
+test('StallMonitor burst coalesces alert evaluation and stop() cancels any pending follow-up', async t => {
+  const baseMs = Date.parse('2026-12-28T16:00:00.000Z');
+  let clock = baseMs;
+  const notices = [];
+  let releaseNotice;
+  let noticeStartedResolve;
+  const noticeStarted = new Promise(resolve => { noticeStartedResolve = resolve; });
+  const noticeGate = new Promise(resolve => { releaseNotice = resolve; });
+
+  const stalls = new StallMonitor({ stallMs: 2000, now: () => clock, log: () => {} });
+  const monitor = new RuntimeHealthMonitor({
+    stalls,
+    now: () => clock,
+    config: {
+      cooldownMs: 30 * 60_000,
+      stallSingleMs: 10_000,
+      stallWindowMs: 5 * 60_000,
+      stallWindowCount: 3,
+    },
+    log: () => {},
+    notifier: async payload => {
+      notices.push(payload);
+      if (notices.length === 1) {
+        noticeStartedResolve();
+        await noticeGate;
+      }
+    },
+  });
+  monitor.attachEventListeners();
+  t.after(() => monitor.stop());
+
+  let evalCalls = 0;
+  const originalEvaluate = monitor.evaluateStallAlerts.bind(monitor);
+  monitor.evaluateStallAlerts = async (...args) => {
+    evalCalls++;
+    return originalEvaluate(...args);
+  };
+
+  // Emit 5 stalls synchronously in one burst.
+  for (let i = 0; i < 5; i++) {
+    stalls.start(1000);
+    stalls.stop();
+    clock += 1000 + 3000;
+    stalls.check(clock);
+  }
+  await noticeStarted;
+  assert.equal(evalCalls, 1, 'burst of 5 stalls must coalesce into 1 evaluation');
+
+  // Emit more stalls while notifier is paused, then stop() before releasing.
+  for (let i = 0; i < 3; i++) {
+    stalls.start(1000);
+    stalls.stop();
+    clock += 1000 + 3000;
+    stalls.check(clock);
+  }
+  const stopping = monitor.stop();
+  releaseNotice();
+  await stopping;
+
+  assert.equal(evalCalls, 1, 'stop() must cancel queued follow-up stall evaluation');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].alertKey, 'event_loop_stall');
+});

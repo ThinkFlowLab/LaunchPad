@@ -1,6 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import { assertCurrent, authorize, changeAuthority, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, type ActorContext } from '../identity/authorization.js';
 import { fail, fields, randomId, text, type Json } from '../core/security.js';
+import { SingleFlightRunner } from '../core/single-flight.js';
 import { liveRoleConfiguration } from '../roles/definition.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { roleTaskCaller, taskSourceGuard, type TaskCaller } from '../tasks/management.js';
@@ -18,13 +19,18 @@ export const AUDIENCE_FAILURE_BACKOFF_MS = 30_000;
  * New groups bind a service role instead (service-bindings.ts); an employee grant now only authorizes the tasks it created. */
 export class ChannelEmployees {
   private readonly pending = new Map<string, Promise<void>>();
+  private readonly tickRunner: SingleFlightRunner;
   private stopped = false;
   /** Set by the channel service: tasks a group binding delegated are checked against that binding (one source guard per store). */
   bindingGuard?: (origin: Row) => void | Promise<void>;
   constructor(readonly store: Store, readonly adapter: (connector: Row, guard: () => void) => FeishuAdapter) {
     taskSourceGuard(store, origin => this.guardOrigin(origin));
+    this.tickRunner = new SingleFlightRunner(() => this.runTick(), {
+      isStopped: () => this.stopped,
+    });
   }
-  close(): void { this.stopped = true; }
+  close(): void { this.stopped = true; this.tickRunner.stop(); }
+  drain(): Promise<void> { return this.tickRunner.drain(); }
   async chat(id: string): Promise<Row> {
     // The chat and its connector in one query; the connector's columns come back as one JSON object.
     const found = await channelGet(this.store, 'SELECT h.*,(SELECT row_to_json(c) FROM channel_connectors c WHERE c.id=h.connector_id) AS connector_row FROM channel_chats h WHERE h.id=?', id);
@@ -350,13 +356,17 @@ export class ChannelEmployees {
       projects: listEffectiveProjectAccess(this.store, actor.principal_id).filter(p => p.can_configure), capability_options: capabilities };
   }
   /** Refresh authority, never run business work. Queries themselves perform no provider reads. */
-  async tick(): Promise<void> {
+  tick(): Promise<void> {
+    return this.tickRunner.run();
+  }
+  private async runTick(): Promise<void> {
     if (this.stopped) return;
     // Legacy grants only authorize tasks they already created; a group with no open legacy task needs no membership polling.
     for (const row of (await channelAll(this.store, `SELECT DISTINCT g.chat_id FROM channel_employee_grants g LEFT JOIN channel_audiences a ON a.chat_id=g.chat_id
       WHERE g.enabled=1 AND (a.verified_until IS NULL OR a.verified_until<?) AND (a.checked_at IS NULL OR a.checked_at<?)
       AND EXISTS(SELECT 1 FROM task_origins o JOIN tasks t ON t.id=o.task_id WHERE o.principal_id=g.principal_id
         AND t.status NOT IN ('completed','succeeded','pr_opened','cancelled','failed','superseded'))`, Date.now() + 60_000, Date.now() - 30_000))) {
+      if (this.stopped) return;
       try { await this.verify(row.chat_id, true); } catch { /* A failed check keeps the last snapshot unusable. */ }
     }
   }

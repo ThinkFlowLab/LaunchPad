@@ -17,6 +17,7 @@ import {
   type PlatformAlertNotifier,
   type PlatformAlertState,
 } from './platform-alerts.js';
+import { SingleFlightRunner } from './single-flight.js';
 import { approvalGateQueueStats } from '../approval/gate/trigger.js';
 import { getBotWakeQueueMetrics } from '../review/bot-pr-wake.js';
 import { getEventFilterSandboxStats } from '../events/sandbox.js';
@@ -550,7 +551,10 @@ export class RuntimeHealthMonitor {
   private firstTimer?: ReturnType<typeof setTimeout>;
   private timer?: ReturnType<typeof setInterval>;
   private checking: Promise<void> | null = null;
-  private eventChain: Promise<void> = Promise.resolve();
+  private pendingStallAt: number | undefined;
+  private pendingSlowSqlAt: number | undefined;
+  private readonly stallEventRunner: SingleFlightRunner;
+  private readonly slowSqlEventRunner: SingleFlightRunner;
   private stopped = false;
 
   constructor(options: RuntimeHealthMonitorOptions = {}) {
@@ -633,6 +637,27 @@ export class RuntimeHealthMonitor {
       auditAlertAction: 'runtime.slow_sql.alert',
       auditRecoveredAction: 'runtime.slow_sql.recovered',
     });
+
+    const logEventError = (error: unknown) => {
+      console.error('[runtime-health] alert evaluation failed:', error instanceof Error ? error.message : String(error));
+    };
+    this.stallEventRunner = new SingleFlightRunner(async () => {
+      await Promise.resolve();
+      if (this.stopped || !this.config.enabled) return;
+      const at = this.pendingStallAt;
+      this.pendingStallAt = undefined;
+      if (at === undefined) return;
+      await this.evaluateStallAlerts(at);
+    }, { isStopped: () => this.stopped || !this.config.enabled, onError: logEventError });
+
+    this.slowSqlEventRunner = new SingleFlightRunner(async () => {
+      await Promise.resolve();
+      if (this.stopped || !this.config.enabled) return;
+      const at = this.pendingSlowSqlAt;
+      this.pendingSlowSqlAt = undefined;
+      if (at === undefined) return;
+      await this.evaluateSlowSqlAlerts(at);
+    }, { isStopped: () => this.stopped || !this.config.enabled, onError: logEventError });
   }
 
   setNotifier(notifier: PlatformAlertNotifier | undefined): void {
@@ -671,12 +696,12 @@ export class RuntimeHealthMonitor {
     if (this.stopped || !this.config.enabled) return;
     if (this.stalls && !this.unsubStall) {
       this.unsubStall = this.stalls.subscribeStall(event => {
-        this.enqueueEvent(() => this.handleStallEvent(event));
+        this.enqueueStallEvaluation(event);
       });
     }
     if (this.slowSql && !this.unsubSlowSql) {
       this.unsubSlowSql = this.slowSql.subscribeSlow(sample => {
-        this.enqueueEvent(() => this.handleSlowSqlEvent(sample));
+        this.enqueueSlowSqlEvaluation(sample);
       });
     }
   }
@@ -708,16 +733,20 @@ export class RuntimeHealthMonitor {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.pendingStallAt = undefined;
+    this.pendingSlowSqlAt = undefined;
+    this.stallEventRunner.stop();
+    this.slowSqlEventRunner.stop();
     this.detachEventListeners();
     if (this.firstTimer) { clearTimeout(this.firstTimer); this.firstTimer = undefined; }
     if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
     await this.checking?.catch(() => undefined);
-    await this.eventChain.catch(() => undefined);
+    await Promise.all([this.stallEventRunner.drain(), this.slowSqlEventRunner.drain()]);
   }
 
   /** Waits for any queued stall/slow-SQL alert evaluations to finish (primarily for deterministic tests). */
   async flushEvents(): Promise<void> {
-    await this.eventChain.catch(() => undefined);
+    await Promise.all([this.stallEventRunner.drain(), this.slowSqlEventRunner.drain()]);
   }
 
   /** Runs a full periodic pass: memory sampling, queue inspections, and storm recovery evaluation. */
@@ -737,13 +766,20 @@ export class RuntimeHealthMonitor {
     await this.evaluateSlowSqlAlerts(nowMs);
   }
 
-  private enqueueEvent(work: () => Promise<unknown>): void {
-    this.eventChain = this.eventChain.then(async () => {
-      if (this.stopped || !this.config.enabled) return;
-      await work();
-    }).catch(error => {
-      console.error('[runtime-health] alert evaluation failed:', error instanceof Error ? error.message : String(error));
-    });
+  private enqueueStallEvaluation(event: StallEvent): void {
+    if (this.stopped || !this.config.enabled) return;
+    this.recordStallEvent(event);
+    const hadPending = this.pendingStallAt !== undefined;
+    this.pendingStallAt = hadPending ? Math.max(this.pendingStallAt!, event.at) : event.at;
+    if (!hadPending) void this.stallEventRunner.run();
+  }
+
+  private enqueueSlowSqlEvaluation(sample: SlowStatementSample): void {
+    if (this.stopped || !this.config.enabled) return;
+    this.recordSlowSqlSample(sample);
+    const hadPending = this.pendingSlowSqlAt !== undefined;
+    this.pendingSlowSqlAt = hadPending ? Math.max(this.pendingSlowSqlAt!, sample.at) : sample.at;
+    if (!hadPending) void this.slowSqlEventRunner.run();
   }
 
   // --- Memory sampling & alerting ------------------------------------------------------------------------------------
@@ -1320,9 +1356,13 @@ export class RuntimeHealthMonitor {
 
   // --- Event-loop stall storm alerting -------------------------------------------------------------------------------
 
-  async handleStallEvent(event: StallEvent): Promise<PlatformAlertAction> {
+  private recordStallEvent(event: StallEvent): void {
     this.recentStalls.push(event);
     if (this.recentStalls.length > 512) this.recentStalls.shift();
+  }
+
+  async handleStallEvent(event: StallEvent): Promise<PlatformAlertAction> {
+    this.recordStallEvent(event);
     return this.evaluateStallAlerts(event.at);
   }
 
@@ -1385,9 +1425,13 @@ export class RuntimeHealthMonitor {
 
   // --- Slow SQL storm alerting ---------------------------------------------------------------------------------------
 
-  async handleSlowSqlEvent(sample: SlowStatementSample): Promise<PlatformAlertAction> {
+  private recordSlowSqlSample(sample: SlowStatementSample): void {
     this.recentSlowSql.push(sample);
     if (this.recentSlowSql.length > 2048) this.recentSlowSql.shift();
+  }
+
+  async handleSlowSqlEvent(sample: SlowStatementSample): Promise<PlatformAlertAction> {
+    this.recordSlowSqlSample(sample);
     return this.evaluateSlowSqlAlerts(sample.at);
   }
 

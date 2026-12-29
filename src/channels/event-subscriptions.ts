@@ -1,6 +1,7 @@
 import { TaskError } from '../agent/common.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { configuredRedactor } from '../core/redaction.js';
+import { SingleFlightRunner } from '../core/single-flight.js';
 import { unexpectedErrorSummary } from '../harness/service-progress.js';
 import {
   acquirePlatformEventFeedWindow,
@@ -133,7 +134,7 @@ export class ChannelEventSubscriptions {
   private readonly running = new Map<string, Promise<void>>();
   private readonly runningChats = new Set<string>();
   private readonly shutdownController = new AbortController();
-  private ticking?: Promise<void>;
+  private readonly tickRunner: SingleFlightRunner;
   private stopped = false;
   private lastPruneAt = 0;
   private readonly scriptTimeoutMs?: number;
@@ -147,6 +148,9 @@ export class ChannelEventSubscriptions {
   ) {
     this.scriptTimeoutMs = options.scriptTimeoutMs;
     this.codeownersResolver = options.codeownersResolver;
+    this.tickRunner = new SingleFlightRunner(() => this.runTick(), {
+      isStopped: () => this.stopped,
+    });
   }
 
   /** At start-up: mark any in-flight deliveries owned by dead engine instances as failed without blind replay,
@@ -171,9 +175,11 @@ export class ChannelEventSubscriptions {
 
   close(): void {
     this.stopped = true;
+    this.tickRunner.stop();
     this.shutdownController.abort();
   }
   async drain(): Promise<void> {
+    await this.tickRunner.drain();
     await Promise.allSettled([...this.running.values()]);
   }
 
@@ -2123,15 +2129,8 @@ export class ChannelEventSubscriptions {
   }
 
   /** Processes feed fan-out and claims due delivery batches for read-only assistant turns. */
-  async tick(): Promise<void> {
-    if (this.stopped) return;
-    while (this.ticking) {
-      await this.ticking;
-      if (this.stopped) return;
-    }
-    const work = this.runTick().finally(() => { if (this.ticking === work) this.ticking = undefined; });
-    this.ticking = work;
-    await work;
+  tick(): Promise<void> {
+    return this.tickRunner.run();
   }
 
   /**

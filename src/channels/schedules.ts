@@ -3,6 +3,7 @@ import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import type { Store, Row } from '../storage/database.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { configuredRedactor } from '../core/redaction.js';
+import { SingleFlightRunner } from '../core/single-flight.js';
 import { unexpectedErrorSummary } from '../harness/service-progress.js';
 import { TaskError } from '../agent/common.js';
 import { assertCurrent, authorize, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
@@ -84,8 +85,12 @@ type TimerLanguage = 'zh-CN' | 'en';
 
 export class ChannelSchedules {
   private readonly running = new Map<string, Promise<void>>();
+  private readonly tickRunner: SingleFlightRunner;
   private stopped = false;
   constructor(readonly store: Store, readonly host: ChannelService, readonly clock = () => Date.now()) {
+    this.tickRunner = new SingleFlightRunner(() => this.runTick(), {
+      isStopped: () => this.stopped,
+    });
   }
   /** At start: a restarted process cannot resume a primary model turn, so orphaned primary runs are recorded as interrupted
    * and never replayed. Claimed runs waiting in pending_dispatch (including merged runs released from interrupted turns)
@@ -111,8 +116,8 @@ export class ChannelSchedules {
       FROM interrupted i
       WHERE s.id=i.schedule_id AND i.trigger='timer' AND s.state='active' AND s.revision=i.schedule_revision AND s.run_at IS NOT NULL AND s.next_at IS NULL`;
   }
-  close(): void { this.stopped = true; }
-  async drain(): Promise<void> { await Promise.allSettled([...this.running.values()]); }
+  close(): void { this.stopped = true; this.tickRunner.stop(); }
+  async drain(): Promise<void> { await this.tickRunner.drain(); await Promise.allSettled([...this.running.values()]); }
 
   // --- Authority -------------------------------------------------------------------------------------------------------
   /** A private chat's owner whose Feishu binding for this chat's app is still active. */
@@ -624,7 +629,10 @@ export class ChannelSchedules {
       injected_at: row.injected_at,
     }));
   }
-  async tick(): Promise<void> {
+  tick(): Promise<void> {
+    return this.tickRunner.run();
+  }
+  private async runTick(): Promise<void> {
     if (this.stopped) return;
     const now = this.clock();
     // Phase 1: Re-dispatch previously claimed runs waiting in pending_dispatch (released from a sealed/failed/crashed turn
@@ -698,6 +706,7 @@ export class ChannelSchedules {
       else await this.startOrMerge(scheduleRow, runId, Number(pending.scheduled_at), pending.trigger as 'timer' | 'manual', recovered);
     }
 
+    if (this.stopped) return;
     // Phase 2: Claim newly due active schedules.
     for (const row of (await channelAll(this.store, "SELECT * FROM channel_schedules WHERE state='active' AND next_at IS NOT NULL AND next_at<=? ORDER BY next_at,seq LIMIT 20", now))) {
       if (this.stopped) return;

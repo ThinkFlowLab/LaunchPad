@@ -35,6 +35,7 @@ import { insertTaskLog, logContent, storedInput, taskInput } from '../storage/pa
 import { diskFull, floorBytes, taskUsageBytes } from '../storage/disk.js';
 import { type Manager } from '../projects/service.js';
 import { randomId, fail, HttpError, type Json } from '../core/security.js';
+import { SingleFlightRunner } from '../core/single-flight.js';
 import { type Actor, pgScope } from '../app/auth.js';
 import { GitHub } from '../github/client.js';
 import { repositoryExecutionDenied } from '../installations/archive.js';
@@ -159,8 +160,7 @@ export class TaskEngine {
   private orphanCheckAt = 0;
   // The start's recovery, which claiming waits for; one tick at a time, and a tick asked for while one runs runs after it.
   private started: Promise<void> | undefined;
-  private ticking: Promise<void> | undefined;
-  private tickQueued: Promise<void> | undefined;
+  private readonly tickRunner: SingleFlightRunner;
   readonly rules: RuleService;
   // #713: moves tasks nobody needs to act on out of 待处理; main.ts runs it in the background, run() for its own work.
   readonly obsolete: ObsoleteSweep;
@@ -173,6 +173,10 @@ export class TaskEngine {
     this.obsolete = new ObsoleteSweep(store);
     this.botPrWake = new BotPrWakeScanner(store, githubUrl);
     this.dispatcher = new Dispatcher(store, (s, context) => managerDecision(s, context, githubUrl, manager), () => this.scheduleTick());
+    this.tickRunner = new SingleFlightRunner(() => this.store.pg.outside(() => this.tickOnce()), {
+      isStopped: () => this.closing,
+      onError: error => console.error(`[engine] tick: ${(error as Error)?.message}`),
+    });
     // Safe shutdown (#1463): while paused nothing new starts here; the work still running is what the pause waits for.
     this.unpause = [safeShutdown.provide('engine', () => this.pausingWork()), safeShutdown.onResume(() => this.scheduleTick())];
   }
@@ -237,11 +241,7 @@ export class TaskEngine {
   }
   /** Runs one tick after the one running now, if any; resolves when it has run. */
   tick(): Promise<void> {
-    return this.store.pg.outside(() => {
-      if (this.ticking) return this.tickQueued ??= this.ticking.then(() => { this.tickQueued = undefined; return this.tick(); });
-      const run = this.tickOnce().catch(error => console.error(`[engine] tick: ${(error as Error)?.message}`)).finally(() => { if (this.ticking === run) this.ticking = undefined; });
-      return this.ticking = run;
-    });
+    return this.store.pg.outside(() => this.tickRunner.run());
   }
   private async tickOnce() {
     // Safe shutdown (#1463): no task, merge continuation or progress sweep starts while the control plane is paused.
@@ -510,12 +510,13 @@ export class TaskEngine {
   }
   async close() {
     this.closing = true;
+    this.tickRunner.stop();
     for (const off of this.unpause.splice(0)) off();
     onSubscriptionWake(null);
     if (this.scheduledTick) { clearImmediate(this.scheduledTick); this.scheduledTick = undefined; }
     if (this.timer) clearInterval(this.timer);
     await this.started;
-    await this.ticking;
+    await this.tickRunner.drain();
     await this.botPrWake.close();
     await this.dispatcher.close();
     await Promise.allSettled([...this.active.values(), ...this.merging.values()]);

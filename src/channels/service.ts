@@ -591,7 +591,7 @@ export class ChannelService {
     clearInterval(this.timer);
     clearInterval(this.syncTimer);
   }
-  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.resultHistoryWrites,this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain(),this.eventSubscriptions.drain()]);}
+  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.resultHistoryWrites,this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain(),this.eventSubscriptions.drain(),this.employees.drain()]);}
   /** Console readers of a chat's local history: platform managers, its binding's managers, the personal owner or a legacy maintainer. */
   async authorizeHistory(actor:ActorContext,id:string):Promise<void>{
     if(await this.serviceBindings.canView(actor,id))return;
