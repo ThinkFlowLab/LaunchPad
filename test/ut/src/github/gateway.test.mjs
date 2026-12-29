@@ -388,11 +388,18 @@ test('validateProxyTarget enforces shared single-repo REST, scoped /search/*, Gr
     allowAuxiliaryPaths: false,
   };
 
-  // Single-repo REST GET allowed; cross-repo, traversal, and write methods rejected.
+  // Single-repo REST GET allowed (including literal `%` filenames such as 100%25.md); cross-repo, traversal, and write methods rejected.
   assert.equal(validateProxyTarget('GET', '/repos/octo/hello/pulls/7', Buffer.alloc(0), basePolicy).ok, true);
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/contents/100%25.md', Buffer.alloc(0), basePolicy).ok, true);
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/contents/50%25off%20sale.md', Buffer.alloc(0), basePolicy).ok, true);
   assert.equal(validateProxyTarget('GET', '/repos/evil/other/pulls/7', Buffer.alloc(0), basePolicy).error, 'github_proxy_repository_forbidden');
   assert.equal(validateProxyTarget('GET', '/repos/octo/hello/../other/pulls', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
   assert.equal(validateProxyTarget('GET', '/repos/octo/hello/%2e%2e/other', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/%252e%252e/other', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/contents/%252f..', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/contents/100%25%252f..', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/contents/%255cfoo', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/contents/bad%ZZ.md', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
   assert.equal(validateProxyTarget('GET', '/repos/octo/hello/pulls/7#frag', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
   assert.equal(validateProxyTarget('POST', '/repos/octo/hello/issues', Buffer.from('{}'), basePolicy).error, 'github_proxy_write_forbidden');
   assert.equal(validateProxyTarget('GET', '/users/octocat', Buffer.alloc(0), basePolicy).error, 'github_proxy_path_forbidden');
@@ -411,8 +418,15 @@ test('validateProxyTarget enforces shared single-repo REST, scoped /search/*, Gr
   assert.equal(validateScopedSearchQuery('-repo:octo/hello is:pr', 'octo/hello'), false);
 
   assert.equal(validateProxyTarget('GET', '/search/issues?q=repo%3Aocto%2Fhello+is%3Apr+is%3Aopen', Buffer.alloc(0), basePolicy).ok, true);
+  assert.equal(validateProxyTarget('GET', '/search/code?q=repo%3Aocto%2Fhello+validateProxyTarget', Buffer.alloc(0), basePolicy).ok, true);
+  assert.equal(validateProxyTarget('GET', '/search/commits?q=repo%3Aocto%2Fhello+abc1234', Buffer.alloc(0), basePolicy).ok, true);
   assert.equal(validateProxyTarget('GET', '/search/issues?q=is%3Apr+is%3Aopen', Buffer.alloc(0), basePolicy).error, 'github_proxy_repository_forbidden');
   assert.equal(validateProxyTarget('GET', '/search/issues?q=repo%3Aocto%2Fhello&q=is%3Aopen', Buffer.alloc(0), basePolicy).error, 'github_proxy_repository_forbidden');
+  // Non-repo-scoped search endpoints (/search/labels uses repository_id, /search/users & /search/topics ignore repo:) are rejected fail-closed.
+  assert.equal(validateProxyTarget('GET', '/search/labels?repository_id=999&q=repo%3Aocto%2Fhello+bug', Buffer.alloc(0), basePolicy).error, 'github_proxy_path_forbidden');
+  assert.equal(validateProxyTarget('GET', '/search/users?q=repo%3Aocto%2Fhello+octocat', Buffer.alloc(0), basePolicy).error, 'github_proxy_path_forbidden');
+  assert.equal(validateProxyTarget('GET', '/search/topics?q=repo%3Aocto%2Fhello+typescript', Buffer.alloc(0), basePolicy).error, 'github_proxy_path_forbidden');
+  assert.equal(validateProxyTarget('GET', '/search/repositories?q=repo%3Aocto%2Fhello', Buffer.alloc(0), basePolicy).error, 'github_proxy_path_forbidden');
 
   // GraphQL document inspection blocks mutations/subscriptions including fragment-preceded and multi-operation documents.
   assert.equal(inspectGraphqlDocument('query { repository(owner:"octo",name:"hello"){ name } }').hasMutation, false);

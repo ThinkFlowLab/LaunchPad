@@ -1696,17 +1696,21 @@ function renderUnifiedAutomationRules(panel, ctx) {
       maxAutoHealsIn.disabled = isReadOnly;
 
       const actionScriptBar = element('div', '', 'actions');
+      let templateInsertSeq = 0;
       const insertActionTplBtn = button('插入脚本模板', async () => {
+        const reqSeq = ++templateInsertSeq;
         const ev = eventSel.value;
+        const beforeVal = actionScriptIn.value;
         let code = eventTriggerActionScriptTemplate(ev);
         try {
           const doc = await loadAutomationScriptSdk();
-          if (!active()) return;
+          if (!active() || reqSeq !== templateInsertSeq || eventSel.value !== ev || actionScriptIn.value !== beforeVal) return;
           const serverTpl = Array.isArray(doc?.templates)
             ? doc.templates.find(t => t && t.recommended_event === ev && typeof t.code === 'string' && t.code.trim())
             : null;
           if (serverTpl) code = serverTpl.code;
         } catch {
+          if (!active() || reqSeq !== templateInsertSeq || eventSel.value !== ev || actionScriptIn.value !== beforeVal) return;
           // Keep synchronous fallback template when SDK fetch is unavailable.
         }
         actionScriptIn.value = code;

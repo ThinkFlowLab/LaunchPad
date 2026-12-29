@@ -249,3 +249,90 @@ test('findOpenPullRequestsByCommit resolves same-repo PRs via REST and personal 
   assert.deepEqual(directRes, []);
   assert.equal(searchCalls, searchBefore, 'exhaustive GraphQL miss must not call /search/issues');
 });
+
+test('findOpenPullRequestsByCommit with requireHeadShaMatch=false keeps looser REST matching while preventing false Search attribution and unnecessary Search calls', async () => {
+  const commitSha = 'a'.repeat(40);
+  const movedHeadSha = 'b'.repeat(40);
+  const mainPushSha = 'c'.repeat(40);
+  const forkSha = 'd'.repeat(40);
+  const matcherOpts = { requireHeadShaMatch: false, includeDraft: true, baseRepositoryId: '101' };
+
+  // 1. REST `/commits/:sha/pulls` fast path still accepts an open PR whose head moved past `commitSha`.
+  let gqlCalls = 0;
+  let searchCalls = 0;
+  const movedPrRes = await findOpenPullRequestsByCommit(
+    {
+      fullName: 'acme/repo',
+      path: (s = '') => `/repos/acme/repo${s}`,
+      async request(method, path) {
+        if (path.includes(`/commits/${commitSha}/pulls`)) {
+          return [{ number: 55, state: 'open', draft: true, head: { sha: movedHeadSha }, base: { repo: { id: 101 } } }];
+        }
+        return [];
+      },
+      async graphql() { gqlCalls++; return {}; },
+    },
+    commitSha,
+    matcherOpts,
+  );
+  assert.deepEqual(movedPrRes.map(r => r.number), [55]);
+  assert.equal(gqlCalls, 0);
+
+  // 2. Exhaustive GraphQL miss (`hasNextPage: false`) returns [] and skips `/search/issues` even when requireHeadShaMatch=false.
+  const mainRes = await findOpenPullRequestsByCommit(
+    {
+      fullName: 'acme/repo',
+      path: (s = '') => `/repos/acme/repo${s}`,
+      async request(method, path) {
+        if (path.startsWith('/search/')) searchCalls++;
+        return [];
+      },
+      async graphql() {
+        gqlCalls++;
+        return { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [] } } };
+      },
+    },
+    mainPushSha,
+    matcherOpts,
+  );
+  assert.deepEqual(mainRes, []);
+  assert.equal(gqlCalls, 1);
+  assert.equal(searchCalls, 0, 'exhaustive GraphQL miss must not invoke Search API even with requireHeadShaMatch=false');
+
+  // 3. When GraphQL is non-exhaustive (`hasNextPage: true`), Search fallback MUST reject unrelated open PRs that merely mention the SHA in body/comments,
+  //    while still returning a genuine Fork PR whose `head.sha` equals `forkSha`.
+  const searchRes = await findOpenPullRequestsByCommit(
+    {
+      fullName: 'acme/repo',
+      path: (s = '') => `/repos/acme/repo${s}`,
+      async request(method, path) {
+        if (path.includes(`/commits/${forkSha}/pulls`)) return [];
+        if (path.startsWith('/search/issues?')) {
+          searchCalls++;
+          return {
+            items: [
+              { number: 91, repository_url: 'https://api.github.com/repos/acme/repo' },
+              { number: 92, repository_url: 'https://api.github.com/repos/acme/repo' },
+            ],
+          };
+        }
+        if (path === '/repos/acme/repo/pulls/91') {
+          // Unrelated PR quoting `forkSha` in its description, with a completely different head SHA!
+          return { number: 91, state: 'open', draft: false, head: { sha: movedHeadSha }, base: { repo: { id: 101 } } };
+        }
+        if (path === '/repos/acme/repo/pulls/92') {
+          // Actual open personal Fork PR whose head matches `forkSha`.
+          return { number: 92, state: 'open', draft: true, head: { sha: forkSha, repo: { id: 999 } }, base: { repo: { id: 101 } } };
+        }
+        return null;
+      },
+      async graphql() {
+        return { repository: { pullRequests: { pageInfo: { hasNextPage: true }, nodes: [] } } };
+      },
+    },
+    forkSha,
+    matcherOpts,
+  );
+  assert.equal(searchCalls, 1);
+  assert.deepEqual(searchRes.map(r => r.number), [92], 'Search fallback must reject PR #91 with mismatched head.sha and accept Fork PR #92');
+});

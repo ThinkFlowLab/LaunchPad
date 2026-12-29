@@ -924,7 +924,7 @@ test('automation script read host reuses unified read-only proxy policy (REST, s
   const mainShaApp = '2'.repeat(40);
   const forkShaPat = '3'.repeat(40);
   const requests = [];
-  let injectCrossRepoSearchItem = false;
+  let searchItemMode = 'normal'; // 'normal' | 'cross_repo' | 'missing_repo_metadata' | 'non_array_items'
 
   const ghServer = createServer(async (req, res) => {
     let raw = '';
@@ -981,11 +981,20 @@ test('automation script read host reuses unified read-only proxy policy (REST, s
 
     if (req.method === 'GET' && url.pathname === '/search/issues') {
       const q = url.searchParams.get('q') || '';
-      if (injectCrossRepoSearchItem) {
+      if (searchItemMode === 'cross_repo') {
         return send({
           total_count: 1,
           items: [{ number: 99, repository_url: 'https://api.github.com/repos/evil/other' }],
         });
+      }
+      if (searchItemMode === 'missing_repo_metadata') {
+        return send({
+          total_count: 1,
+          items: [{ number: 98, url: 'https://api.github.com/repos/evil/other/labels/bug' }],
+        });
+      }
+      if (searchItemMode === 'non_array_items') {
+        return send({ total_count: 1, items: null });
       }
       if (q.includes('repo:acme/pat-repo') && q.includes(forkShaPat)) {
         return send({
@@ -1000,6 +1009,9 @@ test('automation script read host reuses unified read-only proxy policy (REST, s
         });
       }
       return send({ total_count: 0, items: [] });
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/acme/app-repo/contents/100%25.md') {
+      return send({ name: '100%.md', path: '100%.md', type: 'file' });
     }
 
     if (req.method === 'GET' && url.pathname === '/repos/acme/app-repo/pulls/41') {
@@ -1051,6 +1063,9 @@ test('automation script read host reuses unified read-only proxy policy (REST, s
   assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/repos/evil/other/pulls/1' })).error, 'github_proxy_repository_forbidden');
   assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=is:pr+is:open' })).error, 'github_proxy_repository_forbidden');
   assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo:acme/app-repo+org:evil' })).error, 'github_proxy_repository_forbidden');
+  assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/search/labels?repository_id=999&q=repo:acme/app-repo+bug' })).error, 'github_proxy_path_forbidden');
+  assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/search/users?q=repo:acme/app-repo+octocat' })).error, 'github_proxy_path_forbidden');
+  assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/search/topics?q=repo:acme/app-repo+ts' })).error, 'github_proxy_path_forbidden');
   assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/pulls/../secrets' })).error, 'github_proxy_invalid_path');
   assert.equal((await appHost.handlers.githubGraphql({ query: 'mutation { mergePullRequest(input:{}) { clientMutationId } }' })).error, 'github_proxy_write_forbidden');
   assert.equal((await appHost.handlers.githubGraphql({ query: 'fragment F on PullRequest { number } mutation Bad { deleteRef(input:{}) { clientMutationId } }' })).error, 'github_proxy_write_forbidden');
@@ -1058,10 +1073,14 @@ test('automation script read host reuses unified read-only proxy policy (REST, s
   assert.equal((await appHost.handlers.githubGraphql({ query: 'query { viewer { login } }' })).error, 'github_proxy_repository_forbidden');
   assert.equal(requests.length, beforeBlocked, 'rejected proxy targets must not send upstream HTTP requests');
 
-  // Allowed REST GET, scoped /search/*, and scoped GraphQL query succeed & cache!
+  // Allowed REST GET (including literal `%` filenames), scoped /search/issues, and scoped GraphQL query succeed & cache!
   const restOk = await appHost.handlers.githubRead({ method: 'GET', path: '/pulls/41' });
   assert.equal(restOk.ok, true);
   assert.equal(restOk.data.number, 41);
+
+  const percentOk = await appHost.handlers.githubRead({ method: 'GET', path: '/contents/100%25.md' });
+  assert.equal(percentOk.ok, true);
+  assert.equal(percentOk.data.name, '100%.md');
 
   const searchOk = await appHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo%3Aacme%2Fapp-repo+is%3Apr+is%3Aopen' });
   assert.equal(searchOk.ok, true);
@@ -1104,11 +1123,21 @@ test('automation script read host reuses unified read-only proxy policy (REST, s
   assert.equal(botGqlDenied.error, 'github_proxy_graphql_forbidden');
   assert.equal(requests.length, beforeBotGql, 'bot_account GraphQL rejection must be fail-closed with 0 upstream HTTP calls');
 
-  injectCrossRepoSearchItem = true;
+  searchItemMode = 'cross_repo';
   const badSearch = await patHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo%3Aacme%2Fpat-repo+is%3Apr' });
   assert.equal(badSearch.ok, false);
   assert.equal(badSearch.error, 'github_search_repository_mismatch');
-  injectCrossRepoSearchItem = false;
+
+  searchItemMode = 'missing_repo_metadata';
+  const missingMetaSearch = await patHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo%3Aacme%2Fpat-repo+is%3Apr' });
+  assert.equal(missingMetaSearch.ok, false);
+  assert.equal(missingMetaSearch.error, 'github_search_repository_mismatch');
+
+  searchItemMode = 'non_array_items';
+  const nonArraySearch = await patHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo%3Aacme%2Fpat-repo+is%3Apr' });
+  assert.equal(nonArraySearch.ok, false);
+  assert.equal(nonArraySearch.error, 'github_search_repository_mismatch');
+  searchItemMode = 'normal';
 
   // 3. End-to-end official pr_gate_auto_merge template merges BOTH personal Fork PR (#41) and same-repo PR (#42) on github_app,
   //    AND personal Fork PR (#61) on bot_account via /search/issues fallback — even though /commits/:sha/pulls returns []!

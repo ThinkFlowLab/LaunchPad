@@ -388,21 +388,38 @@ function hasUnsafePathSegments(pathname: string): boolean {
   for (const part of pathname.split('/')) {
     if (!part) continue;
     let decoded = part;
+    if (decoded === '.' || decoded === '..' || /[\\\x00-\x1f\x7f]/.test(decoded)) return true;
     for (let i = 0; i < 3; i++) {
-      if (decoded === '.' || decoded === '..' || /[\\\x00-\x1f\x7f]/.test(decoded)) return true;
       let next: string;
-      try {
-        next = decodeURIComponent(decoded);
-      } catch {
-        return true;
+      if (i === 0) {
+        try {
+          next = decodeURIComponent(decoded);
+        } catch {
+          return true;
+        }
+      } else {
+        // After pass 0 validates wire percent-encoding, decode only valid percent-encoded
+        // sequences so legitimate literal `%` characters (e.g. `100%25.md` -> `100%.md`)
+        // remain allowed while double-encoded traversal (`%252e%252e`, `%252f`, `%255c`) is still caught.
+        next = decoded.replace(/(?:%[0-9a-fA-F]{2})+/g, seq => {
+          try {
+            return decodeURIComponent(seq);
+          } catch {
+            return seq;
+          }
+        });
       }
       if (next === decoded) break;
       decoded = next;
-      if (decoded.includes('/')) return true;
+      if (decoded === '.' || decoded === '..' || decoded.includes('/') || /[\\\x00-\x1f\x7f]/.test(decoded)) {
+        return true;
+      }
     }
   }
   return false;
 }
+
+const SCOPED_SEARCH_PATHS = new Set(['/search/issues', '/search/code', '/search/commits']);
 
 /**
  * Validates that a GitHub search query string `q` is strictly conjoined with `repo:<allowedFullLower>` at
@@ -889,7 +906,7 @@ export function validateProxyTarget(
         return { ok: true, cleanPath };
       }
     }
-    if (cleanPath.startsWith('/search/')) {
+    if (SCOPED_SEARCH_PATHS.has(cleanPath)) {
       const allQ = parsed.searchParams.getAll('q');
       if (allQ.length === 1 && validateScopedSearchQuery(allQ[0]!, policy.allowedRepoFullName)) {
         return { ok: true, cleanPath };

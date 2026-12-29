@@ -549,6 +549,108 @@ test('event triggers UI supports status/check_run, action_mode script, explicit 
   assert.match(insertedCode, /\/search\/issues\?q=/);
 });
 
+test('event triggers async template insertion ignores stale SDK responses after event switch or user edits', async () => {
+  const { describeAutomationScriptSdk } = await import('../../../dist/events/action-script-sdk.js');
+  const realSdkDoc = describeAutomationScriptSdk({ include_templates: true });
+
+  // Helper to mount a fresh script editor with a deferred /api/events/automation-script-sdk fetch.
+  async function mountWithDeferredSdk() {
+    let resolveSdk;
+    const sdkPromise = new Promise(resolve => { resolveSdk = resolve; });
+    const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/schedules.js', 'static/event-triggers.js'], (method, path) => {
+      if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
+      if (method === 'GET' && path === '/api/events/automation-script-sdk') {
+        return sdkPromise.then(() => [200, realSdkDoc]);
+      }
+      return [200, {}];
+    });
+    page.run(`(() => {
+      const panel = element('div', '');
+      $('project-page').replaceChildren(panel);
+      renderEventTriggerEditor(panel, {
+        project: '101',
+        read: async (op) => {
+          if (op === 'list_automation_rules' || op === 'list_event_triggers') {
+            return {
+              revision: 'rev-race-1',
+              actor_write_tier: 'merge',
+              project_capability_ceiling: 'merge',
+              rules: [{
+                id: 'et_race_1',
+                name: 'Race Test Rule',
+                state: 'active',
+                revision: 1,
+                action_mode: 'script',
+                spec: {
+                  name: 'Race Test Rule',
+                  event: 'status',
+                  action_mode: 'script',
+                  permissions: { github_write_tier: 'merge', capabilities: [] },
+                  script: { code: '// initial', self_heal_mode: 'disabled' },
+                },
+              }],
+            };
+          }
+          return { revision: 'rev-race-1', runs: [] };
+        },
+        command: async () => {},
+        busy: () => false,
+        invalidate: () => false,
+        active: () => true,
+      });
+    })()`);
+    await settle();
+    await settle();
+    page.run(`(() => {
+      const host = $('project-page');
+      const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+      all(host).find(e => e.tagName === 'BUTTON' && e.textContent === '编辑').click();
+    })()`);
+    await settle();
+    return { page, resolveSdk };
+  }
+
+  // Case 1: User clicks "插入脚本模板" on `status`, then switches event selector to `workflow_run` before SDK resolves.
+  const c1 = await mountWithDeferredSdk();
+  c1.page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    const nodes = all(host);
+    nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-insert-action-template-btn').click();
+    const evSel = nodes.find(e => e.tagName === 'SELECT' && e.value === 'status');
+    evSel.value = 'workflow_run';
+  })()`);
+  c1.resolveSdk();
+  await settle();
+  await settle();
+  const c1Val = c1.page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    return all(host).find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-action-script-input').value;
+  })()`);
+  assert.equal(c1Val, '// initial', 'stale status template response must not overwrite editor after switching event type');
+
+  // Case 2: User clicks "插入脚本模板" on `status`, then manually edits the script before SDK resolves.
+  const c2 = await mountWithDeferredSdk();
+  c2.page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    const nodes = all(host);
+    nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-insert-action-template-btn').click();
+    const ta = nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-action-script-input');
+    ta.value = '// user typed while loading';
+  })()`);
+  c2.resolveSdk();
+  await settle();
+  await settle();
+  const c2Val = c2.page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    return all(host).find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-action-script-input').value;
+  })()`);
+  assert.equal(c2Val, '// user typed while loading', 'stale SDK template response must not overwrite manual edits');
+});
+
 test('automationSection renders offline suggestions with double-cap blocking, discuss handoff with suggestionId, anti-duplicate state, and permission boundaries', async () => {
   const mgmtCommands = [];
   let openedRequest = null;

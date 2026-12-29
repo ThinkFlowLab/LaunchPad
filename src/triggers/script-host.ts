@@ -98,22 +98,26 @@ export function resolveScriptReadApiPath(rawPath: string, repoFullName: string):
 }
 
 function searchItemsMatchRepository(data: unknown, repoFullName: string): boolean {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return true;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const items = (data as Record<string, unknown>).items;
-  if (!Array.isArray(items)) return true;
+  if (!Array.isArray(items)) return false;
   const expectedLower = repoFullName.toLowerCase();
   const expectedSuffix = `/repos/${expectedLower}`;
   for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
     const rec = item as Record<string, unknown>;
+    let verified = false;
     if (typeof rec.repository_url === 'string' && rec.repository_url.trim()) {
       const normalized = rec.repository_url.trim().replace(/\/+$/, '').toLowerCase();
       if (!normalized.endsWith(expectedSuffix)) return false;
+      verified = true;
     }
     const repoObj = rec.repository;
-    if (repoObj && typeof repoObj === 'object' && typeof (repoObj as any).full_name === 'string') {
-      if (String((repoObj as any).full_name).toLowerCase() !== expectedLower) return false;
+    if (repoObj && typeof repoObj === 'object' && typeof (repoObj as any).full_name === 'string' && String((repoObj as any).full_name).trim()) {
+      if (String((repoObj as any).full_name).trim().toLowerCase() !== expectedLower) return false;
+      verified = true;
     }
+    if (!verified) return false;
   }
   return true;
 }
@@ -174,7 +178,7 @@ export interface AutomationScriptHostSession {
 
 /**
  * Creates the controlled Host Capability Bridge for a QuickJS deterministic automation script:
- * - `ctx.github.read`: single-repo REST GET + strictly `repo:<owner>/<repo>` scoped `/search/*`, validated by shared `src/github/gateway.ts` `validateProxyTarget`, <= 256 KiB, redacted.
+ * - `ctx.github.read`: single-repo REST GET + strictly `repo:<owner>/<repo>` scoped `/search/{issues,code,commits}`, validated by shared `src/github/gateway.ts` `validateProxyTarget`, <= 256 KiB, redacted.
  * - `ctx.github.graphql`: single-repo read-only GraphQL (`github_app` single-repo installation tokens only; `bot_account` user tokens fail-closed), validated by shared `validateProxyTarget` (no mutations, strict repo root scoping), <= 256 KiB, redacted.
  * - `ctx.github.write`: 100% delegates to `src/github/write.ts` (same tier/ceiling/auto_merge_policy/workflows/mergeQueue/idempotency).
  * - `ctx.workflow.dispatch`: enforces `workflow_dispatch` capability + policy whitelist + ceiling >= issue + anti-self-recursion recording.
@@ -230,7 +234,7 @@ export function createAutomationScriptHostHandlers(
         ok: false,
         status: 400,
         error: 'invalid_arguments',
-        detail: 'ctx.github.read requires a repository-relative or /search/* path starting with "/".',
+        detail: 'ctx.github.read requires a repository-relative or /search/{issues,code,commits} path starting with "/".',
       };
     }
     const apiPath = resolveScriptReadApiPath(rawInput, repoFullName);

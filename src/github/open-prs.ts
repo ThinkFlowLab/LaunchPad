@@ -358,7 +358,11 @@ query LaunchpadFindOpenPrsByCommit($owner: String!, $name: String!, $first: Int!
 `;
 
 export interface FindOpenPullRequestsByCommitOptions {
-  /** Require the PR's current head commit SHA to equal `headSha` (default `true`). */
+  /**
+   * Require the PR's current head commit SHA to equal `headSha` on the REST `/commits/:sha/pulls` fast path
+   * (default `true`). GraphQL and `/search/issues` fallbacks always verify `head.sha === headSha` to avoid
+   * attributing a commit to unrelated open PRs that merely mention the SHA in body/comments.
+   */
   requireHeadShaMatch?: boolean;
   /** Include draft pull requests (default `false`). */
   includeDraft?: boolean;
@@ -404,14 +408,14 @@ export async function findOpenPullRequestsByCommit(
     : null;
   const graphqlLimit = Math.max(1, Math.min(100, Math.floor(options.graphqlLimit ?? 100)));
 
-  const matchesRestPr = (pr: any): boolean => {
+  const matchesRestPr = (pr: any, enforceHeadSha: boolean): boolean => {
     if (!pr || typeof pr !== 'object') return false;
     const n = Number(pr.number);
     if (!Number.isSafeInteger(n) || n < 1) return false;
     if (String(pr.state ?? '').toLowerCase() !== 'open') return false;
     if (!includeDraft && pr.draft === true) return false;
     if (baseRepoId && pr.base?.repo?.id != null && String(pr.base.repo.id) !== baseRepoId) return false;
-    if (requireHeadShaMatch && String(pr.head?.sha ?? '').trim().toLowerCase() !== sha) return false;
+    if (enforceHeadSha && String(pr.head?.sha ?? '').trim().toLowerCase() !== sha) return false;
     if (headRepoId && (pr.head?.repo?.id == null || String(pr.head.repo.id) !== headRepoId)) return false;
     return true;
   };
@@ -424,7 +428,7 @@ export async function findOpenPullRequestsByCommit(
     const seen = new Set<number>();
     const matched: DiscoveredOpenPullRequest[] = [];
     for (const pr of commitPulls) {
-      if (!matchesRestPr(pr)) continue;
+      if (!matchesRestPr(pr, requireHeadShaMatch)) continue;
       const n = Number(pr.number);
       if (seen.has(n)) continue;
       seen.add(n);
@@ -461,7 +465,7 @@ export async function findOpenPullRequestsByCommit(
         matched.push({ number: n });
       }
       if (matched.length > 0) return matched;
-      if (prConn.pageInfo?.hasNextPage === false && requireHeadShaMatch) {
+      if (prConn.pageInfo?.hasNextPage === false) {
         graphqlExhaustive = true;
       }
     }
@@ -470,6 +474,7 @@ export async function findOpenPullRequestsByCommit(
   if (graphqlExhaustive || !hasOwnerRepo) return [];
 
   // 3. Repository-scoped Search API fallback (covers repositories with >100 open PRs or GraphQL unavailable).
+  // Always enforce `head.sha === sha` here because GitHub issue search matches commit SHAs quoted in PR body/comments.
   const query = `repo:${fullName} is:pr is:open ${sha}`;
   const searchRes = await github
     .request('GET', `/search/issues?q=${encodeURIComponent(query)}&per_page=10`, undefined, true)
@@ -490,7 +495,7 @@ export async function findOpenPullRequestsByCommit(
     if (!Number.isSafeInteger(n) || n < 1 || seen.has(n)) continue;
     seen.add(n);
     const pr = await github.request('GET', github.path(`/pulls/${n}`), undefined, true).catch(() => null);
-    if (!matchesRestPr(pr)) continue;
+    if (!matchesRestPr(pr, true)) continue;
     matched.push({ number: n, pullRequest: pr });
   }
   return matched;
