@@ -87,7 +87,9 @@ export class Workspace {
   private operationOf(key:string){return operationId(`${this.task.id}:${this.task.attempt}:${key}`);}
   // ssh (#1379) and secrets (#1464) are the run's ephemeral grants for calls that start processes. They go to the manager
   // beside the request and are neither recorded nor part of the operation's hash: a repeated call replays the result, not the grant.
-  async call(key:string,request:any,{ssh,secrets}:{ssh?:SshGrantPayload;secrets?:SecretGrantPayload}={}){
+  // returnUnavailable is restricted strictly to idempotent `workspace_agent_tool` mailbox replies (#505) so the caller can
+  // back off and retry with a fresh operation key without ever broadening auto-retry to side-effecting commands or file writes.
+  async call(key:string,request:any,{ssh,secrets,returnUnavailable}:{ssh?:SshGrantPayload;secrets?:SecretGrantPayload;returnUnavailable?:boolean}={}){
     await this.guard();
     // A task gets its worktree when it first needs one (#769): the one its controller or agent chose, or the system's.
     if(!aside(request)){const ready=await this.ensure();if(ready.error)return ready;}
@@ -172,6 +174,7 @@ export class Workspace {
           if(code==='disk_full')return stop('disk_full','waiting_environment',`manager 的数据盘空间不足，调用未完成：${what}`);
           if(code==='operation_result_expired')return stop('operation_result_expired','waiting_environment',`manager 中这次调用的结果已过保留期被删除：${what}`);
           if(code==='invalid_runner_request')return stop('invalid_runner_request','failed',`Manager rejected runner request: ${what}`);
+          if(code==='manager_unavailable'&&returnUnavailable&&request.type==='workspace_agent_tool')return {error:'manager_unavailable'};
           return stop('execution_interrupted','waiting_environment',`Runner request interrupted: ${what}${code?` (${code})`:''}`);
         }
       }

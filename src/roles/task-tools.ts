@@ -4,6 +4,14 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { HttpError, randomId } from '../core/security.js';
 import { stop, TaskError, type Redactor } from '../agent/common.js';
+import {
+  abortableDelay,
+  abortablePromise,
+  createManagerRetry,
+  isManagerUnavailable,
+  retryManagerUnavailable,
+  type ManagerRetryOptions,
+} from '../agent/manager-retry.js';
 import type { AgentSpec, ToolImageBlock } from '../agent/runtime.js';
 import { traceEvent } from '../tasks/trace.js';
 import { guardStates } from '../tasks/guard-state.js';
@@ -218,31 +226,129 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
   };
 }
 
+export type MailboxToolChunk = {
+  type: 'workspace_agent_tool';
+  request_id: string;
+  base64: string;
+  offset: number;
+  final: boolean;
+};
+
+export type MailboxTokenRequest = {
+  type: 'workspace_agent_token';
+  request_id: string;
+  base64: string;
+};
+
 export const abandonedToolReply = (sent: { error?: string; detail?: string } | null | undefined) =>
   sent?.error === 'agent_request_changed' || (sent?.error === 'runner_operation_failed' && sent?.detail === 'workspace_agent_tool: agent_request_changed');
 
+export const abandonedTokenReply = (sent: { error?: string; detail?: string } | null | undefined) =>
+  sent?.error === 'agent_request_changed' || (sent?.error === 'runner_operation_failed' && sent?.detail === 'workspace_agent_token: agent_request_changed');
+
+const isRetryableToolReplyOffsetRace = (sent: { error?: string; detail?: string } | null | undefined) =>
+  sent?.error === 'agent_reply_offset'
+  || (sent?.error === 'runner_operation_failed' && typeof sent?.detail === 'string'
+    && (sent.detail === 'workspace_agent_tool: agent_reply_offset' || /^workspace_agent_tool: ENOENT\b/.test(sent.detail)));
+
+/**
+ * Delivers an idempotent `workspace_agent_tool` mailbox reply in chunks, tolerating transient `manager_unavailable`
+ * within `managerReadRetry` (#505). When an unanswered call occurs at `offset > 0` (where the runner may already have
+ * appended or finalized `.tmp`), the next attempt restarts from `offset = 0` (which opens `.tmp` with `'w'` in
+ * `runner/agent.mjs`) with an incremented `attempt` index so callers using `Workspace.call` issue fresh operation keys
+ * without replaying stale chunk-0 receipts or hitting `tool_operation_conflict` / `agent_reply_offset`.
+ */
 export async function deliverMailboxToolReply(
   value: unknown,
   requestId: string,
-  sendChunk: (chunk: { type: 'workspace_agent_tool'; request_id: string; base64: string; offset: number; final: boolean }) => Promise<{ error?: string; detail?: string }>,
-  failureDetail = '发送工具结果时中断。'
+  sendChunk: (chunk: MailboxToolChunk, attempt: number) => Promise<{ error?: string; detail?: string }>,
+  failureDetail = '发送工具结果时中断。',
+  retryOptions?: ManagerRetryOptions | false,
 ): Promise<boolean> {
   const bytes = Buffer.from(JSON.stringify(value ?? null));
-  for (let at = 0; at < bytes.length || at === 0; at += RUNNER_TRANSFER_CHUNK_BYTES) {
-    const part = bytes.subarray(at, at + RUNNER_TRANSFER_CHUNK_BYTES);
-    const sent = await sendChunk({ type: 'workspace_agent_tool', request_id: requestId, base64: part.toString('base64'), offset: at, final: at + RUNNER_TRANSFER_CHUNK_BYTES >= bytes.length });
-    if (abandonedToolReply(sent)) return false;
-    if (sent?.error) stop('execution_interrupted', 'waiting_environment', failureDetail);
-    if (bytes.length === 0) break;
+  const retries = retryOptions === false ? null : createManagerRetry('workspace_agent_tool', retryOptions);
+  const signal = retryOptions ? retryOptions.signal : undefined;
+  const guard = retryOptions ? retryOptions.guard : undefined;
+  const wait = retryOptions && retryOptions.wait ? retryOptions.wait : (ms: number) => abortableDelay(ms, signal);
+  const checkLive = async () => {
+    if (signal?.aborted) throw signal.reason ?? new TaskError('harness_cancelled', 'cancelled');
+    await guard?.();
+    if (signal?.aborted) throw signal.reason ?? new TaskError('harness_cancelled', 'cancelled');
+  };
+
+  let attempt = 0;
+  for (;;) {
+    let restart = false;
+    for (let at = 0; at < bytes.length || at === 0; at += RUNNER_TRANSFER_CHUNK_BYTES) {
+      if (retryOptions !== false) await checkLive();
+      const part = bytes.subarray(at, at + RUNNER_TRANSFER_CHUNK_BYTES);
+      const sent = await abortablePromise(
+        sendChunk({
+          type: 'workspace_agent_tool',
+          request_id: requestId,
+          base64: part.toString('base64'),
+          offset: at,
+          final: at + RUNNER_TRANSFER_CHUNK_BYTES >= bytes.length,
+        }, attempt),
+        signal,
+      );
+      if (abandonedToolReply(sent)) return false;
+      const retryableUnavailable = retries !== null && isManagerUnavailable(sent);
+      const retryableOffsetRace = retries !== null && attempt > 0 && at > 0 && isRetryableToolReplyOffsetRace(sent);
+      if (retryableUnavailable || retryableOffsetRace) {
+        await checkLive();
+        const delay = retries.next({
+          request_id: requestId,
+          offset: at,
+          ...(at > 0 ? { restart_from_offset: 0 } : {}),
+          ...(retryableOffsetRace ? { reason: 'agent_reply_offset' } : {}),
+        });
+        if (delay === null) {
+          return stop('execution_interrupted', 'waiting_environment', `${failureDetail}manager 连续 ${retries.failures} 次没有回答（${retries.seconds()} 秒），offset=${at}。`);
+        }
+        await wait(delay);
+        attempt++;
+        restart = true;
+        break;
+      }
+      if (sent?.error) stop('execution_interrupted', 'waiting_environment', failureDetail);
+      if (bytes.length === 0) break;
+    }
+    if (!restart) return true;
   }
-  return true;
+}
+
+/**
+ * Delivers an idempotent `workspace_agent_token` mailbox reply (single atomic `.tmp` -> `.json` write in
+ * `runner/agent.mjs`), retrying transient `manager_unavailable` within `managerReadRetry` (#505). Stops immediately on
+ * success, `agent_request_changed`, any other manager/runner error, or abort/guard failure.
+ */
+export async function deliverMailboxTokenReply(
+  value: unknown,
+  requestId: string,
+  send: (request: MailboxTokenRequest) => Promise<{ error?: string; detail?: string }>,
+  retryOptions?: ManagerRetryOptions | false,
+): Promise<{ error?: string; detail?: string; written?: boolean }> {
+  const request: MailboxTokenRequest = {
+    type: 'workspace_agent_token',
+    request_id: requestId,
+    base64: Buffer.from(JSON.stringify(value ?? null)).toString('base64'),
+  };
+  if (retryOptions === false) return send(request);
+  const { result } = await retryManagerUnavailable(
+    'workspace_agent_token',
+    () => send(request),
+    { ...retryOptions, extra: { request_id: requestId } },
+  );
+  return result;
 }
 
 export async function handleMailboxToolRequest<T>(
   dispatcher: TaskToolDispatcher<T>,
   redactor: Redactor,
   request: { id: string; name: string; arguments?: any; token?: unknown },
-  sendChunk: (chunk: { type: 'workspace_agent_tool'; request_id: string; base64: string; offset: number; final: boolean }) => Promise<{ error?: string; detail?: string }>
+  sendChunk: (chunk: MailboxToolChunk, attempt: number) => Promise<{ error?: string; detail?: string }>,
+  retryOptions?: ManagerRetryOptions | false,
 ): Promise<{ delivered: boolean; observation: any; submitted: boolean }> {
   if (typeof request?.id !== 'string' || !/^[a-f0-9]{48}$/.test(request.id)) stop('model_request_invalid');
   const rawCallId = (request as any)?.call_id;
@@ -261,18 +367,24 @@ export async function handleMailboxToolRequest<T>(
           isError: out.isError,
         }
       : cleanedObservation;
-    const delivered = await deliverMailboxToolReply(wireReply, request.id, sendChunk);
+    const delivered = await deliverMailboxToolReply(wireReply, request.id, sendChunk, '发送工具结果时中断。', retryOptions);
     return { delivered, observation: out.observation, submitted: out.submitted };
   } catch (error) {
     const code = String((error as any)?.code ?? '');
     if (code === 'harness_run_closed') {
       const observation = { error: code };
-      const delivered = await deliverMailboxToolReply(observation, request.id, sendChunk).catch(() => false);
+      const delivered = await deliverMailboxToolReply(observation, request.id, sendChunk, '发送工具结果时中断。', false).catch(() => false);
       return { delivered, observation, submitted: false };
     }
     if (/^(?:run_token_|lease_epoch_stale$)/.test(code)) {
       const observation = { error: code };
-      const delivered = await deliverMailboxToolReply(observation, request.id, sendChunk).catch(() => false);
+      const delivered = await deliverMailboxToolReply(
+        observation,
+        request.id,
+        sendChunk,
+        '发送工具结果时中断。',
+        request.token === dispatcher.token ? false : retryOptions,
+      ).catch(() => false);
       if (request.token === dispatcher.token) throw error;
       return { delivered, observation, submitted: false };
     }

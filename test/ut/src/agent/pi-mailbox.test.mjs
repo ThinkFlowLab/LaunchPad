@@ -2,15 +2,17 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStore, seed } from '../../../fixtures/store.mjs';
-import { Redactor } from '../../../../dist/agent/common.js';
+import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { piAdapter } from '../../../../dist/agent/pi.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { HttpError } from '../../../../dist/core/security.js';
-import { agentPollWaitLimit } from '../../../../runner/agent.mjs';
+import { deliverMailboxTokenReply, deliverMailboxToolReply } from '../../../../dist/roles/task-tools.js';
+import { agentOperation, agentPollWaitLimit } from '../../../../runner/agent.mjs';
+import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../../../runner/command-policy.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // The control plane's side of a Pi session's mailbox (src/agent/pi.ts): how it starts the session and how often it polls,
@@ -357,4 +359,302 @@ test('piAdapter propagates upstream HTTP 422 gatewayFailure even if the runner r
     return origDeliver3(request);
   };
   assert.deepEqual(await runWithGateway(await setupStore(), mailboxRecover), { harness_turn: true, text: 'recovered' });
+});
+
+test('deliverMailboxToolReply rides out manager_unavailable on single and multi-chunk replies, restarts from offset 0 without agent_reply_offset, and stops on agent_request_changed or window expiry', async t => {
+  // 1. Multi-chunk (>1 MiB) against real runner/agent.mjs: chunk 1 actually writes and renames on disk before
+  // manager_unavailable simulates a lost HTTP response, then retry restarts at offset 0 cleanly without agent_reply_offset.
+  const root = mkdtempSync(join(tmpdir(), 'pi-mailbox-reply-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const reqDir = join(root, 'agent', 'tool-requests');
+  mkdirSync(reqDir, { recursive: true });
+  const reqId = 'c'.repeat(48);
+  writeFileSync(join(reqDir, `${reqId}.json`), JSON.stringify({ id: reqId, kind: 'control', name: 'probe', arguments: {} }));
+
+  const bigPayload = { result: { text: 'M'.repeat(RUNNER_TRANSFER_CHUNK_BYTES + 128 * 1024) } };
+  const logs = [];
+  const seen = [];
+  let droppedSecondChunk = false;
+  const delivered = await deliverMailboxToolReply(
+    bigPayload,
+    reqId,
+    async (chunk, attempt) => {
+      seen.push({ offset: chunk.offset, final: chunk.final, attempt });
+      await agentOperation(chunk, root);
+      if (!droppedSecondChunk && chunk.offset > 0) {
+        droppedSecondChunk = true;
+        return { error: 'manager_unavailable' };
+      }
+      return { written: true };
+    },
+    '发送控制面工具结果时中断。',
+    { policy: quick, log: entry => logs.push(entry) },
+  );
+  assert.equal(delivered, true);
+  assert.deepEqual(seen, [
+    { offset: 0, final: false, attempt: 0 },
+    { offset: RUNNER_TRANSFER_CHUNK_BYTES, final: true, attempt: 0 },
+    { offset: 0, final: false, attempt: 1 },
+    { offset: RUNNER_TRANSFER_CHUNK_BYTES, final: true, attempt: 1 },
+  ]);
+  assert.deepEqual(JSON.parse(readFileSync(join(root, 'agent', 'tool-replies', `${reqId}.json`), 'utf8')), bigPayload);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].type, 'manager_retry');
+  assert.equal(logs[0].operation, 'workspace_agent_tool');
+  assert.equal(logs[0].offset, RUNNER_TRANSFER_CHUNK_BYTES);
+  assert.equal(logs[0].restart_from_offset, 0);
+
+  // 2. Multi-chunk where runner already consumed the reply after a lost response -> retry gets agent_request_changed and ends cleanly.
+  let consumedCalls = 0;
+  const consumed = await deliverMailboxToolReply(
+    bigPayload,
+    reqId,
+    async chunk => {
+      consumedCalls++;
+      if (consumedCalls === 1) return { written: true };
+      if (consumedCalls === 2) return { error: 'manager_unavailable' };
+      assert.equal(chunk.offset, 0);
+      return { error: 'runner_operation_failed', detail: 'workspace_agent_tool: agent_request_changed' };
+    },
+    '发送工具结果时中断。',
+    { policy: quick },
+  );
+  assert.equal(consumed, false);
+  assert.equal(consumedCalls, 3);
+
+  // 3. Exhausting managerReadRetry.windowMs ends with execution_interrupted (waiting_environment).
+  const expiredLogs = [];
+  const began = Date.now();
+  await assert.rejects(
+    deliverMailboxToolReply(
+      { ok: true },
+      reqId,
+      async () => ({ error: 'manager_unavailable' }),
+      '发送控制面工具结果时中断。',
+      { policy: { windowMs: 80, delaysMs: [10, 15] }, log: entry => expiredLogs.push(entry) },
+    ),
+    err => err instanceof TaskError && err.code === 'execution_interrupted' && err.state === 'waiting_environment' && /manager 连续 \d+ 次没有回答/.test(err.detail),
+  );
+  assert.ok(Date.now() - began >= 80, `${Date.now() - began} ms`);
+  assert.ok(expiredLogs.length >= 2);
+
+  // 4. Aborting signal or failing guard() stops retry immediately without waiting out backoff/window.
+  const ac = new AbortController();
+  const abortErr = new Error('aborted during reply retry');
+  let abortCalls = 0;
+  const abortStart = Date.now();
+  setTimeout(() => ac.abort(abortErr), 30);
+  await assert.rejects(
+    deliverMailboxToolReply(
+      { ok: true },
+      reqId,
+      async () => { abortCalls++; return { error: 'manager_unavailable' }; },
+      '发送工具结果时中断。',
+      { policy: { windowMs: 60_000, delaysMs: [5_000] }, signal: ac.signal },
+    ),
+    err => err === abortErr,
+  );
+  assert.equal(abortCalls, 1);
+  assert.ok(Date.now() - abortStart < 1000, `${Date.now() - abortStart} ms`);
+
+  let guardOk = true;
+  let guardCalls = 0;
+  await assert.rejects(
+    deliverMailboxToolReply(
+      { ok: true },
+      reqId,
+      async () => { guardCalls++; guardOk = false; return { error: 'manager_unavailable' }; },
+      '发送工具结果时中断。',
+      {
+        policy: { windowMs: 60_000, delaysMs: [5_000] },
+        guard: async () => { if (!guardOk) throw new TaskError('task_cancelled', 'cancelled'); },
+      },
+    ),
+    err => err instanceof TaskError && err.code === 'task_cancelled',
+  );
+  assert.equal(guardCalls, 1);
+});
+
+test('piAdapter retries workspace_agent_tool (deliver + Workspace.call single/multi-chunk) and workspace_agent_token across task and service turns without retrying side-effecting calls', async t => {
+  const value = await shared();
+  let attemptSeq = 100;
+  for (const kind of ['task', 'service turn']) {
+    const root = mkdtempSync(join(tmpdir(), `pi-mailbox-${kind.replace(/\s+/g, '-')}-`));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const reqDir = join(root, 'agent', 'tool-requests');
+    const tokDir = join(root, 'agent', 'token-requests');
+    mkdirSync(reqDir, { recursive: true });
+    mkdirSync(tokDir, { recursive: true });
+
+    const controlId = '1'.repeat(48), repoId = '2'.repeat(48), prId = '3'.repeat(48), tokId = '4'.repeat(48);
+    for (const id of [controlId, repoId, prId]) writeFileSync(join(reqDir, `${id}.json`), JSON.stringify({ id }));
+    writeFileSync(join(tokDir, `${tokId}.json`), JSON.stringify({ id: tokId }));
+
+    const bigControlPayload = { ok: true, blob: 'C'.repeat(RUNNER_TRANSFER_CHUNK_BYTES + 64 * 1024) };
+    const seenToolOps = new Map();
+    const seenTokens = [];
+    let droppedControlChunk1 = false, droppedRepo = false, droppedPr = false, droppedToken = 0;
+    const logs = [];
+    const row = {
+      ...copyGet(value, "SELECT * FROM tasks WHERE id='t'"),
+      workspace_id: 'e'.repeat(48),
+      generation: 1,
+      attempt: ++attemptSeq,
+      ...(kind === 'service turn' ? { conversation_id: 'c-reply' } : {}),
+    };
+
+    const fakeManager = {
+      async call(_method, _path, input) {
+        const req = input.request;
+        if (req.type === 'workspace_agent_gateway') return { ok: true, result: { written: true } };
+        if (req.type === 'workspace_agent_config') return { ok: true, result: { written: true, started: true, runtime: { agent: 'pi', package: '@earendil-works/pi-coding-agent', version: '1.4.0' } } };
+        if (req.type === 'workspace_agent_poll') {
+          const doneAll = [controlId, repoId, prId].every(id => (req.known_tool_ids ?? []).includes(id))
+            && (req.known_token_ids ?? []).includes(tokId);
+          if (!doneAll) {
+            return {
+              ok: true,
+              result: {
+                state: 'running',
+                long_poll: true,
+                events: [],
+                offset: 0,
+                token_requests: [{ id: tokId }],
+                tool_requests: [
+                  { id: controlId, kind: 'control', name: 'probe', arguments: {} },
+                  { id: repoId, kind: 'repository', name: 'github_read', arguments: { path: '/issues/1' } },
+                  { id: prId, kind: 'pull_request', name: 'create_pull_request', arguments: { summary: 'fix', test_command: 'npm test' } },
+                ],
+              },
+            };
+          }
+          return { ok: true, result: { state: 'completed', long_poll: true, events: [], offset: 0, result: { summary: `recovered:${kind}` } } };
+        }
+        if (req.type === 'workspace_agent_tool') {
+          const opList = seenToolOps.get(req.request_id) ?? [];
+          opList.push({ op: input.operation_id, offset: req.offset, final: req.final });
+          seenToolOps.set(req.request_id, opList);
+          // Execute against the real runner file writer first so a dropped chunk leaves real .tmp/.json state on disk!
+          const res = await agentOperation(req, root);
+          if (req.request_id === controlId && req.offset > 0 && !droppedControlChunk1) {
+            droppedControlChunk1 = true;
+            throw new HttpError(503, 'manager_unavailable');
+          }
+          if (req.request_id === repoId && !droppedRepo) {
+            droppedRepo = true;
+            throw new HttpError(503, 'manager_unavailable');
+          }
+          if (req.request_id === prId && !droppedPr) {
+            droppedPr = true;
+            throw new HttpError(503, 'manager_unavailable');
+          }
+          return { ok: true, result: res };
+        }
+        if (req.type === 'workspace_agent_token') {
+          seenTokens.push(input.operation_id);
+          const res = await agentOperation(req, root);
+          if (droppedToken < 2) {
+            droppedToken++;
+            throw new HttpError(503, 'manager_unavailable');
+          }
+          return { ok: true, result: res };
+        }
+        return { ok: true, result: { written: true } };
+      },
+    };
+
+    const ws = new Workspace(
+      value,
+      fakeManager,
+      row,
+      new Redactor(),
+      async () => {},
+      entry => logs.push(entry),
+      kind === 'service turn' ? 'service_role_operations' : undefined,
+    );
+
+    const out = await run(t, { workspace: ws, calls: [], logs }, {
+      store: value,
+      managerReadRetry: quick,
+      control: async () => ({ result: bigControlPayload }),
+      repository: async () => ({ issue: 1 }),
+      publication: 'pull_request',
+      createPullRequest: async () => ({ pr: { number: 42 } }),
+      token: async () => ({ token: 'ghs_test_token', expires_at: '2026-12-31T00:00:00Z', permissions: { contents: 'read' } }),
+    });
+
+    assert.deepEqual(out, { summary: `recovered:${kind}` });
+    // Multi-chunk control tool reply over Workspace.call restarted from offset 0 with fresh operation_ids (no conflict/offset error).
+    const controlOps = seenToolOps.get(controlId);
+    assert.deepEqual(controlOps.map(x => [x.offset, x.final]), [
+      [0, false],
+      [RUNNER_TRANSFER_CHUNK_BYTES, true],
+      [0, false],
+      [RUNNER_TRANSFER_CHUNK_BYTES, true],
+    ]);
+    assert.equal(new Set(controlOps.map(x => x.op)).size, 4, `${kind}: every chunk attempt uses a distinct operation_id`);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, 'agent', 'tool-replies', `${controlId}.json`), 'utf8')).result, bigControlPayload);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, 'agent', 'tool-replies', `${repoId}.json`), 'utf8')), { issue: 1 });
+    assert.deepEqual(JSON.parse(readFileSync(join(root, 'agent', 'tool-replies', `${prId}.json`), 'utf8')), { pr: { number: 42 } });
+    assert.equal(seenTokens.length, 3);
+    assert.equal(JSON.parse(readFileSync(join(root, 'agent', 'token-replies', `${tokId}.json`), 'utf8')).token, 'ghs_test_token');
+    const tokenLog = logs.find(entry => entry.type === 'github_read_token');
+    assert.ok(tokenLog && tokenLog.delivered !== false);
+    const retryOps = logs.filter(entry => entry.type === 'manager_retry').map(entry => entry.operation);
+    assert.equal(retryOps.filter(op => op === 'workspace_agent_tool').length, 3, `${kind}: control + repo + pr retries`);
+    assert.equal(retryOps.filter(op => op === 'workspace_agent_token').length, 2, `${kind}: token retries`);
+  }
+
+  // Non-manager_unavailable refusal on Workspace.call (runner_not_ready / assistant_computer_released) must NOT retry.
+  for (const code of ['runner_not_ready', 'assistant_computer_released']) {
+    let calls = 0;
+    const row = { ...copyGet(value, "SELECT * FROM tasks WHERE id='t'"), workspace_id: 'f'.repeat(48), generation: 1, attempt: ++attemptSeq };
+    const ws = new Workspace(value, {
+      async call(_m, _p, input) {
+        if (input.request.type === 'workspace_agent_tool') { calls++; throw new HttpError(code === 'assistant_computer_released' ? 410 : 503, code); }
+        return { ok: true, result: { written: true } };
+      },
+    }, row, new Redactor(), async () => {}, () => {});
+    await assert.rejects(
+      deliverMailboxToolReply({ ok: true }, '9'.repeat(48), (chunk, a) => ws.call(`k:${chunk.offset}:${a}`, chunk, { returnUnavailable: true }), 'err', { policy: quick }),
+      err => err instanceof TaskError && err.code === 'execution_interrupted' && err.detail.includes(code),
+    );
+    assert.equal(calls, 1, `${code} must not retry`);
+  }
+
+  // Side-effecting runner calls (workspace_command, workspace_write) MUST NOT opt into manager_unavailable auto-retry.
+  for (const type of ['workspace_command', 'workspace_write']) {
+    let calls = 0;
+    const row = { ...copyGet(value, "SELECT * FROM tasks WHERE id='t'"), workspace_id: 'f'.repeat(48), generation: 1, attempt: ++attemptSeq };
+    const ws = new Workspace(value, {
+      async call(_m, _p, input) {
+        if (input.request.type === type) { calls++; throw new HttpError(503, 'manager_unavailable'); }
+        return { ok: true, result: { written: true } };
+      },
+    }, row, new Redactor(), async () => {}, () => {});
+    const req = type === 'workspace_command'
+      ? { type, command: 'echo hi' }
+      : { type, path: 'a.txt', base64: Buffer.from('x').toString('base64'), offset: 0, final: true };
+    await assert.rejects(
+      ws.call(`side-effect:${type}`, req, { returnUnavailable: true }),
+      err => err instanceof TaskError && err.code === 'execution_interrupted' && /manager_unavailable/.test(err.detail),
+    );
+    assert.equal(calls, 1, `${type} must fail immediately on manager_unavailable`);
+  }
+
+  // deliverMailboxTokenReply stops immediately on agent_request_changed after a transient manager_unavailable.
+  let tokCalls = 0;
+  const tokRes = await deliverMailboxTokenReply(
+    { token: 'ghs_x' },
+    '8'.repeat(48),
+    async () => {
+      tokCalls++;
+      return tokCalls === 1
+        ? { error: 'manager_unavailable' }
+        : { error: 'runner_operation_failed', detail: 'workspace_agent_token: agent_request_changed' };
+    },
+    { policy: quick },
+  );
+  assert.equal(tokCalls, 2);
+  assert.equal(tokRes.detail, 'workspace_agent_token: agent_request_changed');
 });

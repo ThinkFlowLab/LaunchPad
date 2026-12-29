@@ -8,7 +8,10 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
+import { HttpError } from '../../../../dist/core/security.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
+import { agentOperation } from '../../../../runner/agent.mjs';
+import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../../../runner/command-policy.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { withContainerHarnessSession } from '../../../../dist/harness/container-session.js';
@@ -1109,4 +1112,248 @@ test('task tool dispatch forwards the harness tool-call id beside the generated 
   assert.match(observed.id, /^[a-f0-9]{48}$/);
   assert.equal(observed.call_id, 'pi-call-42');
   assert.notEqual(observed.id, observed.call_id);
+});
+
+test('withContainerHarnessSession retries transient manager_unavailable for workspace_agent_tool (single, multi-chunk, oversized) and workspace_agent_token, and stops on window expiry or abort/guard', async t => {
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  const wsId = hex48();
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,workspace_id) VALUES('t-retry','r','task.request','running','retry test','{}',1,?)", wsId);
+
+  const quickRetry = { windowMs: 60_000, delaysMs: [5, 10] };
+  const makeFixture = (onRequest, extraSpec = {}) => {
+    const logs = [];
+    const task = { ...copyGet(store, "SELECT * FROM tasks WHERE id='t-retry'"), generation: 1 };
+    const manager = {
+      async call(_method, _path, input) {
+        return onRequest(input.request, input.operation_id);
+      },
+    };
+    const workspace = new Workspace(store, manager, task, new Redactor(), async () => {}, entry => logs.push(entry));
+    const runAccess = makeRunAccess();
+    const spec = {
+      store,
+      task,
+      redactor: new Redactor(),
+      guard: async () => {},
+      runAccess,
+      roleWorkspace: workspace,
+      system: 'test',
+      prompt: 'test',
+      tools: [{ type: 'function', function: { name: 'big_tool', description: 'big', parameters: { type: 'object', properties: {} } } }],
+      ...extraSpec,
+    };
+    return { spec, logs, runAccess };
+  };
+
+  // 1. Recovery: multi-chunk tool reply (fails at offset > 0 after runner wrote .tmp), oversized tool reply, and token reply.
+  const root = mkdtempSync(join(tmpdir(), 'harness-mailbox-retry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const toolReqDir = join(root, 'agent', 'tool-requests');
+  const tokReqDir = join(root, 'agent', 'token-requests');
+  mkdirSync(toolReqDir, { recursive: true });
+  mkdirSync(tokReqDir, { recursive: true });
+
+  const bigToolId = '1'.repeat(48), oversizedId = '2'.repeat(48), tokId = '3'.repeat(48);
+  for (const id of [bigToolId, oversizedId]) writeFileSync(join(toolReqDir, `${id}.json`), JSON.stringify({ id }));
+  writeFileSync(join(tokReqDir, `${tokId}.json`), JSON.stringify({ id: tokId }));
+
+  const bigImage = { type: 'image', mimeType: 'image/png', data: 'H'.repeat(RUNNER_TRANSFER_CHUNK_BYTES + 64 * 1024) };
+  let instanceId = null;
+  let droppedBigChunk1 = false, droppedOversized = false, droppedTok = 0;
+  let completedAll = false;
+  const toolChunkOffsets = [];
+
+  const f1 = makeFixture(async req => {
+    if (req.type === 'workspace_harness_config') return { ok: true, result: { written: true } };
+    if (req.type === 'workspace_harness_start') { instanceId = req.instance_id; return { ok: true, result: { started: true, state: 'running', pid: 1234, instance_id: instanceId } }; }
+    if (req.type === 'workspace_harness_poll') {
+      const toolDone = [bigToolId, oversizedId].every(id => (req.known_tool_ids ?? []).includes(id));
+      const tokDone = (req.known_token_ids ?? []).includes(tokId);
+      if (completedAll && toolDone && tokDone) {
+        return { ok: true, result: { state: 'completed', exit_code: 0, instance_id: instanceId, pid: 1234, stdout_base64: '', next_offset: 0, stdout_size: 0, has_more: false, tool_requests: [], token_requests: [] } };
+      }
+      return {
+        ok: true,
+        result: {
+          state: 'running',
+          instance_id: instanceId,
+          pid: 1234,
+          stdout_base64: '',
+          next_offset: 0,
+          stdout_size: 0,
+          has_more: false,
+          token_requests: tokDone ? [{ id: tokId, stub: true }] : [{ id: tokId, purpose: 'gh', token: f1.runAccess.token }],
+          tool_requests: [
+            toolDone ? { id: bigToolId, stub: true } : { id: bigToolId, name: 'big_tool', arguments: {}, token: f1.runAccess.token },
+            toolDone ? { id: oversizedId, stub: true } : { id: oversizedId, oversized: true },
+          ],
+        },
+      };
+    }
+    if (req.type === 'workspace_agent_tool') {
+      const res = await agentOperation(req, root);
+      if (req.request_id === bigToolId) {
+        toolChunkOffsets.push([req.offset, req.final]);
+        if (req.offset > 0 && !droppedBigChunk1) { droppedBigChunk1 = true; throw new HttpError(503, 'manager_unavailable'); }
+        if (req.final) completedAll = true;
+      }
+      if (req.request_id === oversizedId && !droppedOversized) {
+        droppedOversized = true;
+        throw new HttpError(503, 'manager_unavailable');
+      }
+      return { ok: true, result: res };
+    }
+    if (req.type === 'workspace_agent_token') {
+      const res = await agentOperation(req, root);
+      if (droppedTok < 2) { droppedTok++; throw new HttpError(503, 'manager_unavailable'); }
+      return { ok: true, result: res };
+    }
+    return { ok: true, result: { written: true } };
+  }, {
+    execute: async () => ({ ok: true }),
+    takeToolImages: () => [bigImage],
+    containerOptions: { githubReadScopes: () => [] },
+  });
+
+  const exit = await withContainerHarnessSession(
+    f1.spec,
+    { cli: 'codex', model: 'gpt-5-codex', pollWaitMs: 5, managerReadRetry: quickRetry, executableOverride: { executable: '/bin/true', version: '0.166.0' } },
+    new AbortController().signal,
+    () => {},
+    session => session.waitExit(),
+  );
+  assert.equal(exit.state, 'completed');
+  assert.deepEqual(toolChunkOffsets, [
+    [0, false],
+    [RUNNER_TRANSFER_CHUNK_BYTES, true],
+    [0, false],
+    [RUNNER_TRANSFER_CHUNK_BYTES, true],
+  ]);
+  const savedBig = JSON.parse(readFileSync(join(root, 'agent', 'tool-replies', `${bigToolId}.json`), 'utf8'));
+  assert.equal(savedBig.__bot_tool_content, true);
+  assert.deepEqual(savedBig.observation, { ok: true });
+  assert.equal(savedBig.content[1].data, bigImage.data);
+  assert.deepEqual(JSON.parse(readFileSync(join(root, 'agent', 'tool-replies', `${oversizedId}.json`), 'utf8')), { error: 'tool_request_too_large' });
+  assert.deepEqual(JSON.parse(readFileSync(join(root, 'agent', 'token-replies', `${tokId}.json`), 'utf8')), { error: 'github_read_token_not_allowed' });
+  const retryLogs = f1.logs.filter(e => e.type === 'manager_retry');
+  assert.equal(retryLogs.filter(e => e.operation === 'workspace_agent_tool').length, 2);
+  assert.equal(retryLogs.filter(e => e.operation === 'workspace_agent_token').length, 2);
+
+  // 2. Exceeding windowMs on workspace_agent_tool fails the session with execution_interrupted (waiting_environment).
+  const failToolId = '4'.repeat(48);
+  let inst2 = null;
+  const f2 = makeFixture(async req => {
+    if (req.type === 'workspace_harness_config') return { ok: true, result: { written: true } };
+    if (req.type === 'workspace_harness_start') { inst2 = req.instance_id; return { ok: true, result: { started: true, state: 'running', pid: 2234, instance_id: inst2 } }; }
+    if (req.type === 'workspace_harness_poll') {
+      const seen = (req.known_tool_ids ?? []).includes(failToolId);
+      return {
+        ok: true,
+        result: {
+          state: 'running', instance_id: inst2, pid: 2234, stdout_base64: '', next_offset: 0, stdout_size: 0, has_more: false,
+          token_requests: [],
+          tool_requests: [seen ? { id: failToolId, stub: true } : { id: failToolId, name: 'big_tool', arguments: {}, token: f2.runAccess.token }],
+        },
+      };
+    }
+    if (req.type === 'workspace_agent_tool') throw new HttpError(503, 'manager_unavailable');
+    return { ok: true, result: { written: true } };
+  }, { execute: async () => ({ ok: true }) });
+
+  await assert.rejects(
+    withContainerHarnessSession(
+      f2.spec,
+      { cli: 'codex', model: 'gpt-5-codex', pollWaitMs: 5, managerReadRetry: { windowMs: 80, delaysMs: [10, 15] }, executableOverride: { executable: '/bin/true', version: '0.166.0' } },
+      new AbortController().signal,
+      () => {},
+      session => session.waitExit(),
+    ),
+    err => err instanceof TaskError && err.code === 'execution_interrupted' && err.state === 'waiting_environment',
+  );
+
+  // 3. Aborting signal during a long backoff ends immediately without waiting out windowMs.
+  const cancelToolId = '5'.repeat(48);
+  const ac = new AbortController();
+  const cancelErr = new TaskError('harness_cancelled', 'cancelled');
+  let inst3 = null, cancelAttempts = 0;
+  const f3 = makeFixture(async req => {
+    if (req.type === 'workspace_harness_config') return { ok: true, result: { written: true } };
+    if (req.type === 'workspace_harness_start') { inst3 = req.instance_id; return { ok: true, result: { started: true, state: 'running', pid: 3234, instance_id: inst3 } }; }
+    if (req.type === 'workspace_harness_poll') {
+      const seen = (req.known_tool_ids ?? []).includes(cancelToolId);
+      return {
+        ok: true,
+        result: {
+          state: 'running', instance_id: inst3, pid: 3234, stdout_base64: '', next_offset: 0, stdout_size: 0, has_more: false,
+          token_requests: [],
+          tool_requests: [seen ? { id: cancelToolId, stub: true } : { id: cancelToolId, name: 'big_tool', arguments: {}, token: f3.runAccess.token }],
+        },
+      };
+    }
+    if (req.type === 'workspace_agent_tool') {
+      cancelAttempts++;
+      setTimeout(() => ac.abort(cancelErr), 25);
+      throw new HttpError(503, 'manager_unavailable');
+    }
+    return { ok: true, result: { written: true } };
+  }, { execute: async () => ({ ok: true }) });
+
+  const startCancel = Date.now();
+  await assert.rejects(
+    withContainerHarnessSession(
+      f3.spec,
+      { cli: 'codex', model: 'gpt-5-codex', pollWaitMs: 5, managerReadRetry: { windowMs: 60_000, delaysMs: [10_000] }, executableOverride: { executable: '/bin/true', version: '0.166.0' } },
+      ac.signal,
+      () => {},
+      session => session.waitExit(),
+    ),
+    err => err === cancelErr,
+  );
+  assert.equal(cancelAttempts, 1);
+  assert.ok(Date.now() - startCancel < 2000, `cancel waited ${Date.now() - startCancel} ms`);
+
+  // 4. Failing spec.guard() during backoff stops retry immediately, and token agent_request_changed finishes cleanly.
+  const guardToolId = '6'.repeat(48);
+  let inst4 = null, guardAlive = true, guardAttempts = 0;
+  const f4 = makeFixture(async req => {
+    if (req.type === 'workspace_harness_config') return { ok: true, result: { written: true } };
+    if (req.type === 'workspace_harness_start') { inst4 = req.instance_id; return { ok: true, result: { started: true, state: 'running', pid: 4234, instance_id: inst4 } }; }
+    if (req.type === 'workspace_harness_poll') {
+      const seen = (req.known_tool_ids ?? []).includes(guardToolId);
+      return {
+        ok: true,
+        result: {
+          state: 'running', instance_id: inst4, pid: 4234, stdout_base64: '', next_offset: 0, stdout_size: 0, has_more: false,
+          token_requests: [],
+          tool_requests: [seen ? { id: guardToolId, stub: true } : { id: guardToolId, name: 'big_tool', arguments: {}, token: f4.runAccess.token }],
+        },
+      };
+    }
+    if (req.type === 'workspace_agent_tool') {
+      guardAttempts++;
+      guardAlive = false;
+      throw new HttpError(503, 'manager_unavailable');
+    }
+    return { ok: true, result: { written: true } };
+  }, {
+    execute: async () => ({ ok: true }),
+    guard: async () => { if (!guardAlive) throw new TaskError('task_cancelled', 'cancelled'); },
+  });
+
+  const startGuard = Date.now();
+  await assert.rejects(
+    withContainerHarnessSession(
+      f4.spec,
+      { cli: 'codex', model: 'gpt-5-codex', pollWaitMs: 5, managerReadRetry: { windowMs: 60_000, delaysMs: [10_000] }, executableOverride: { executable: '/bin/true', version: '0.166.0' } },
+      new AbortController().signal,
+      () => {},
+      session => session.waitExit(),
+    ),
+    err => err instanceof TaskError && err.code === 'task_cancelled',
+  );
+  assert.equal(guardAttempts, 1);
+  assert.ok(Date.now() - startGuard < 2000, `guard failure waited ${Date.now() - startGuard} ms`);
 });

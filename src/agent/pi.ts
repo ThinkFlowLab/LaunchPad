@@ -6,7 +6,17 @@ import type { Workspace } from './workspace.js';
 import type { AgentModel } from './gateway.js';
 import type { Row, Store } from '../storage/database.js';
 import { finalizationReserve, hasImageContent, imageRequestLimit, requestLimit, textRequestBytes } from './tool-context.js';
-import { deliverMailboxToolReply } from '../roles/task-tools.js';
+import { deliverMailboxTokenReply, deliverMailboxToolReply } from '../roles/task-tools.js';
+import {
+  abortableDelay,
+  abortablePromise,
+  createManagerRetry,
+  isManagerUnavailable,
+  managerReadRetry,
+  retryManagerUnavailable,
+  type ManagerRetryOptions,
+  type ManagerRetryPolicy,
+} from './manager-retry.js';
 import { sshAccess, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { secretAccess, type AssistantSecretProvider, type SecretGrantPayload } from '../projects/secret-access.js';
 import { registerModelGatewaySession } from '../harness/model-gateway.js';
@@ -24,17 +34,7 @@ export const piRuntime = { agent: 'pi', package: '@earendil-works/pi-coding-agen
  * manager/project-runner-calls.mjs allow the same 3 s; their tests pin the three together.
  */
 const pollWait = 3000;
-/**
- * How the loop rides out a read the manager did not answer (#1460): a progress poll or the runtime query that
- * Workspace.deliver reports as manager_unavailable. ManagerClient gives up on a call after 90 s; a control-plane main thread
- * blocked longer than that by synchronous work fails a call whose answer was already on its way all the same (production,
- * 2026-12-01: one 95 s stall, and 134 s of stalls within 140 s, each time with the session still running). The read is
- * asked again after each delay in turn, the last repeating: soon at first, since a stall is usually over by the time its
- * call fails, then less often, so a manager that is really down is not flooded. No retry starts once windowMs has passed
- * since the first unanswered read: 3 minutes is twice the client timeout and outlasts the stalls seen, while a manager or
- * computer that is really gone still ends the session within minutes, as before.
- */
-export const managerReadRetry = { windowMs: 180_000, delaysMs: [1_000, 2_000, 5_000, 10_000, 15_000] } as const;
+export { managerReadRetry };
 
 /**
  * A review's conversation with its Pi session. The session itself lives in Pi's session files (#1040); the control plane
@@ -119,7 +119,7 @@ export interface PiSession<T> {
   /** The project secrets context (#1464): project role context, or management assistant controlled secrets provider. */
   secrets?: { role: string; trusted: boolean; live?: () => boolean } | { assistant: AssistantSecretProvider };
   /** Replaces managerReadRetry; tests shorten it. */
-  managerReadRetry?: { windowMs: number; delaysMs: readonly number[] };
+  managerReadRetry?: ManagerRetryPolicy;
   /** Safe shutdown (#1463): a run that can pause stops at its next main model request (src/maintenance/safe-shutdown.ts). */
   pause?: PiPause;
 }
@@ -161,44 +161,19 @@ export function piAdapter<T>(session: PiSession<T>) {
   // Every wait of the control plane ends as soon as the session is cancelled. A cancelled session is never reported as a
   // resumable interruption: the caller releases its workspace, and the next run starts from task records.
   const cancelled = () => signal?.reason ?? new TaskError('harness_cancelled', 'cancelled');
-  const abortable = <V>(work: Promise<V>): Promise<V> => !signal ? work : signal.aborted ? Promise.reject(cancelled()) : new Promise<V>((resolve, reject) => {
-    const abort = () => reject(cancelled()); signal.addEventListener('abort', abort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
+  const abortable = <V>(work: Promise<V>): Promise<V> => abortablePromise(work, signal);
   const deliver = (fallbackKey: string, request: any) => typeof (workspace as any).deliver === 'function'
     ? workspace.deliver(request)
     : workspace.call(fallbackKey, request);
-  const pause = (ms: number) => abortable(new Promise(resolve => setTimeout(resolve, ms)));
-  // A read-only call the manager did not answer (#1460): nothing came back from the runner, so asking again repeats nothing.
-  const unanswered = (answer: any) => answer?.error === 'manager_unavailable';
+  const pause = (ms: number) => abortableDelay(ms, signal);
   const retry = session.managerReadRetry ?? managerReadRetry;
-  // Consecutive unanswered reads of one operation. next() logs a retry and gives its delay, or null once the window is over;
-  // answered() starts the count again.
-  const rereads = (operation: string) => {
-    let since: number | null = null, failures = 0;
-    const seconds = () => Math.round((Date.now() - (since ?? Date.now())) / 1000);
-    return {
-      get failures() { return failures; },
-      seconds,
-      answered() { since = null; failures = 0; },
-      next(extra: Record<string, unknown> = {}): number | null {
-        since ??= Date.now(); failures++;
-        if (Date.now() - since >= retry.windowMs) return null;
-        const delay = retry.delaysMs[Math.min(failures, retry.delaysMs.length) - 1] ?? 0;
-        workspace.log({ type: 'manager_retry', operation, error: 'manager_unavailable', attempt: failures, delay_ms: delay, ...extra,
-          detail: `manager 没有回答 ${operation}（超时、连接中断或回答无法解析），${delay / 1000} 秒后第 ${failures} 次重试。` });
-        return delay;
-      },
-    };
-  };
   const readRuntime = async () => {
-    const reads = rereads('workspace_agent_runtime');
-    for (;;) {
-      const runtime = await deliver(key + ':runtime', { type: 'workspace_agent_runtime' });
-      const delay = unanswered(runtime) ? reads.next() : null;
-      if (delay === null) return runtime;
-      await pause(delay);
-    }
+    const { result } = await retryManagerUnavailable(
+      'workspace_agent_runtime',
+      () => deliver(key + ':runtime', { type: 'workspace_agent_runtime' }),
+      { policy: retry, log: entry => workspace.log(entry), guard, signal, wait: pause },
+    );
+    return result;
   };
   return async ({ model, outputTokens }: AgentServices): Promise<T> => {
     redactor.add(model.key);
@@ -215,7 +190,7 @@ export function piAdapter<T>(session: PiSession<T>) {
     // Revising an unpublished result continues this execution; later tasks choose a fresh model.
     if (conversation) conversation.model = model;
     const checkRuntime = (runtime: any) => {
-      if (runtime.error === 'runner_operation_failed' || unanswered(runtime)) stop('execution_interrupted', 'waiting_environment', '查询 Pi 运行时信息时中断。');
+      if (runtime.error === 'runner_operation_failed' || isManagerUnavailable(runtime)) stop('execution_interrupted', 'waiting_environment', '查询 Pi 运行时信息时中断。');
       if (runtime.error || runtime.agent !== 'pi') stop('pi_runtime_unavailable', 'waiting_environment', '项目电脑的 runner 不支持 Pi 运行时查询，请升级项目电脑镜像。');
       session.runtime!.report(runtime);
       if (runtime.version !== session.runtime!.version) stop('harness_version_mismatch', 'waiting_configuration', `项目电脑的 Pi 版本是 ${runtime.version}，角色配置固定的是 ${session.runtime!.version}；不会换用其他版本。`);
@@ -236,12 +211,28 @@ export function piAdapter<T>(session: PiSession<T>) {
     let offset = conversation?.offset || 0, publication: any, requests = 0, finalizing = false;
     const answered = new Set<string>(), inFlight = new Map<string, Promise<void>>();
     let backgroundError: unknown = null, wakePoll: (() => void) | null = null, wakePending = false, pollFailed: ((error: unknown) => void) | null = null;
+    // Cancels in-flight mailbox reply retries immediately when the session is aborted, fails, or enters teardown.
+    const replyStop = new AbortController();
+    const onExternalAbort = () => replyStop.abort(cancelled());
+    if (signal) {
+      if (signal.aborted) replyStop.abort(cancelled());
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const mailboxRetry: ManagerRetryOptions = {
+      policy: retry,
+      log: entry => workspace.log(entry),
+      guard,
+      signal: replyStop.signal,
+    };
+    const toolReplyKey = (prefix: string, requestId: string, chunkOffset: number, attempt: number) =>
+      attempt === 0 ? `${key}:${prefix}:${requestId}:${chunkOffset}` : `${key}:${prefix}:${requestId}:${chunkOffset}:retry:${attempt}`;
     const notifyWake = () => {
       if (wakePoll) { const fn = wakePoll; wakePoll = null; fn(); }
       else wakePending = true;
     };
     const failSession = (error: unknown) => {
       backgroundError ??= error;
+      if (!isPaused(error) && !replyStop.signal.aborted) replyStop.abort(error);
       pollFailed?.(backgroundError);
       notifyWake();
     };
@@ -556,7 +547,7 @@ export function piAdapter<T>(session: PiSession<T>) {
         inFlight.set(idKey, run);
       };
 
-      const polls = rereads('workspace_agent_poll');
+      const polls = createManagerRetry('workspace_agent_poll', { policy: retry, log: entry => workspace.log(entry) });
       for (;;) {
         if (backgroundError !== null) throw backgroundError;
         await guard();
@@ -568,7 +559,7 @@ export function piAdapter<T>(session: PiSession<T>) {
         if (backgroundError !== null) throw backgroundError;
         // An unanswered poll says nothing about the session: offset and the handled ids stay as they were, and the same
         // poll is asked again within managerReadRetry (#1460). Every answer of the runner, an error included, counts below.
-        if (unanswered(state)) {
+        if (isManagerUnavailable(state)) {
           const delay = polls.next({ offset });
           if (delay === null) return stop('execution_interrupted', 'waiting_environment', `轮询任务执行进程时中断：manager 连续 ${polls.failures} 次没有回答（${polls.seconds()} 秒），offset=${offset}。`);
           await waitNextPoll(delay); continue;
@@ -636,8 +627,8 @@ export function piAdapter<T>(session: PiSession<T>) {
               await guard();
               reply = { error: error instanceof TaskError ? error.code : 'github_read_token_unavailable' };
             }
-            const sent = await workspace.deliver({ type: 'workspace_agent_token', request_id: id, base64: Buffer.from(JSON.stringify(reply)).toString('base64') });
-            workspace.log({ type: 'github_read_token', ...(reply.error ? { error: reply.error } : { expires_at: reply.expires_at, permissions: reply.permissions }), ...(sent.error ? { delivered: false } : {}) });
+            const sent = await deliverMailboxTokenReply(reply, id, request => workspace.deliver(request), mailboxRetry);
+            workspace.log({ type: 'github_read_token', ...(reply.error ? { error: reply.error } : { expires_at: reply.expires_at, permissions: reply.permissions }), ...(sent?.error ? { delivered: false } : {}) });
           });
         }
 
@@ -653,7 +644,7 @@ export function piAdapter<T>(session: PiSession<T>) {
             // Not a model tool: the runner asks for the task's worktree before a file tool or command can run (#769).
             if (kind === 'workspace') {
               const reply = session.ensureWorkspace ? await abortable(session.ensureWorkspace()) : { error: 'workspace_unavailable' };
-              await deliverMailboxToolReply(redactor.clean(reply), id, chunk => workspace.deliver(chunk), '发送工作区结果时中断。');
+              await deliverMailboxToolReply(redactor.clean(reply), id, chunk => workspace.deliver(chunk), '发送工作区结果时中断。', mailboxRetry);
               return;
             }
             if (kind === 'repository' && ['store_command_result', 'store_tool_result', 'read_tool_result'].includes(name)) {
@@ -666,7 +657,7 @@ export function piAdapter<T>(session: PiSession<T>) {
                   offset => workspace.deliver({ type: 'workspace_agent_result', request_id: args.output_id, offset })), true);
               }
               await guard();
-              await deliverMailboxToolReply(redactor.clean(result), id, chunk => workspace.deliver(chunk), '发送完整工具结果时中断。');
+              await deliverMailboxToolReply(redactor.clean(result), id, chunk => workspace.deliver(chunk), '发送完整工具结果时中断。', mailboxRetry);
               return;
             }
             if (kind === 'control' || (config.control_tools || []).includes(name)) {
@@ -682,7 +673,8 @@ export function piAdapter<T>(session: PiSession<T>) {
                 : redactor.clean({ result: reply.result, ...(reply.finish ? { finish: true } : {}) });
               // Keep image bytes out of persisted operation logs/trajectories by using deliver() when images are attached.
               await deliverMailboxToolReply(payload, id,
-                chunk => hasImages ? workspace.deliver(chunk) : workspace.call(`${key}:control:${id}:${chunk.offset}`, chunk), '发送控制面工具结果时中断。');
+                (chunk, attempt) => hasImages ? workspace.deliver(chunk) : workspace.call(toolReplyKey('control', id, chunk.offset, attempt), chunk, { returnUnavailable: true }),
+                '发送控制面工具结果时中断。', mailboxRetry);
               return;
             }
             if (kind === 'pull_request' || name === 'create_pull_request') {
@@ -693,7 +685,9 @@ export function piAdapter<T>(session: PiSession<T>) {
               else if (!cleanedArgs || typeof cleanedArgs.summary !== 'string' || !cleanedArgs.summary.trim() || cleanedArgs.summary.length > 2000 || typeof cleanedArgs.test_command !== 'string' || !cleanedArgs.test_command.trim() || cleanedArgs.test_command.length > 2048) reply = { error: 'model_development_invalid' };
               else reply = await abortable(session.createPullRequest!(id, cleanedArgs));
               reply = redactor.clean(reply);
-              await deliverMailboxToolReply(reply, id, chunk => workspace.call(`${key}:pr-reply:${id}:${chunk.offset}`, chunk), '发送 PR 发布结果时中断。');
+              await deliverMailboxToolReply(reply, id,
+                (chunk, attempt) => workspace.call(toolReplyKey('pr-reply', id, chunk.offset, attempt), chunk, { returnUnavailable: true }),
+                '发送 PR 发布结果时中断。', mailboxRetry);
               if (reply.pr || reply.status === 'no_changes') publication = { ...cleanedArgs, ...reply };
               return;
             }
@@ -701,7 +695,7 @@ export function piAdapter<T>(session: PiSession<T>) {
             let result: any;
             if (session.platform && Object.hasOwn(session.platform, name)) result = offered ? await abortable(session.platform[name]!(id, args)) : { error: 'write_not_allowed' };
             else result = !offered || !session.repository ? { error: 'tool_not_allowed' } : await resultFiles.execute(name, args, () => abortable(session.repository!(name, args)));
-            await deliverMailboxToolReply(redactor.clean(result), id, chunk => workspace.deliver(chunk), '发送仓库读取结果时中断。');
+            await deliverMailboxToolReply(redactor.clean(result), id, chunk => workspace.deliver(chunk), '发送仓库读取结果时中断。', mailboxRetry);
           });
         }
 
@@ -713,6 +707,7 @@ export function piAdapter<T>(session: PiSession<T>) {
       offLimit?.();
       sshGrant?.close();
       secretGrant?.close();
+      signal?.removeEventListener('abort', onExternalAbort);
       // A paused session's Pi process is stopped while its request is still held, so it records neither an answer nor an
       // error for it; closing the gateway session afterwards ends the held request (#1463).
       if (isPaused(backgroundError)) {
@@ -720,6 +715,7 @@ export function piAdapter<T>(session: PiSession<T>) {
         const stopped = await workspace.deliver({ type: 'workspace_agent_stop' }).catch(() => null);
         workspace.log({ type: 'maintenance_paused', stopped: stopped?.stopped === true });
       }
+      if (!replyStop.signal.aborted) replyStop.abort(backgroundError ?? new TaskError('execution_interrupted', 'waiting_environment'));
       await modelGateway.close();
       if (inFlight.size) await Promise.allSettled([...inFlight.values()]);
     }

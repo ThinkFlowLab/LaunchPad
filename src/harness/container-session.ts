@@ -14,7 +14,8 @@ import type { Row } from '../storage/database.js';
 import { sameRepositoryName } from '../management/repository-name.js';
 import type { Workspace } from '../agent/workspace.js';
 import { useWorkspace } from '../projects/workspace-cleanup.js';
-import { createTaskToolDispatcher, handleMailboxToolRequest, type TaskToolDispatcher } from '../roles/task-tools.js';
+import { createTaskToolDispatcher, deliverMailboxTokenReply, deliverMailboxToolReply, handleMailboxToolRequest, type TaskToolDispatcher } from '../roles/task-tools.js';
+import { managerReadRetry, type ManagerRetryOptions, type ManagerRetryPolicy } from '../agent/manager-retry.js';
 import { recordConversationCliVersion, recordRunCliVersion } from '../roles/role-run.js';
 import { githubReadScopes, githubResources } from '../roles/permissions.js';
 import { liveRoleConfiguration } from '../roles/definition.js';
@@ -91,6 +92,8 @@ export interface ContainerHarnessLaunch {
   primaryModel?: RuntimeModel;
   gatewayTiming?: { firstByteMs: number; idleMs: number; keepaliveMs?: number };
   pollWaitMs?: number;
+  /** Replaces managerReadRetry for mailbox tool/token replies; tests shorten it. */
+  managerReadRetry?: ManagerRetryPolicy;
   manualCancel?: (reason: unknown) => void;
   onExit?: (exit: ContainerHarnessExit) => void;
 }
@@ -123,6 +126,7 @@ interface RunnerTransport {
   egress: boolean;
   deliver: (request: Record<string, unknown>, extra?: { ssh?: SshGrantPayload; secrets?: SecretGrantPayload }) => Promise<any>;
   deliverCleanup: (request: Record<string, unknown>) => Promise<any>;
+  log?: (entry: { type: string; [key: string]: unknown }) => void;
   reap: (instanceId: string, superseded: boolean) => Promise<void>;
   close?: () => void;
 }
@@ -170,6 +174,7 @@ async function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHa
       egress: launch.egress ?? spec.containerOptions?.egress ?? false,
       deliver: (request, extra) => space.deliver(request, extra),
       deliverCleanup: request => space.deliverCleanup(request, 15_000),
+      log: entry => space.log(entry),
       reap: async (instanceId, superseded) => {
         if (superseded) return;
         const intRes = await space.deliverCleanup({ type: 'workspace_harness_interrupt', mode: 'kill', instance_id: instanceId }, 15_000).catch(() => null);
@@ -201,6 +206,7 @@ async function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHa
       egress: launch.egress ?? spec.containerOptions?.egress ?? false,
       deliver: request => execLocal({ ...request, workspace_id: workspaceId }),
       deliverCleanup: request => execLocal({ ...request, workspace_id: workspaceId }, 15_000),
+      log: spec.onHarnessEvent ? entry => spec.onHarnessEvent!(entry) : undefined,
       reap: async (instanceId, superseded) => {
         if (superseded) return;
         const intRes = await execLocal({ type: 'workspace_harness_interrupt', mode: 'kill', instance_id: instanceId, workspace_id: workspaceId }, 15_000).catch(() => null);
@@ -634,6 +640,13 @@ export async function withContainerHarnessSession<T, R>(
   let cancelSignaled = false;
   let wakePoll: (() => void) | null = null;
   let wakePending = false;
+  const replyAbort = new AbortController();
+  const mailboxRetry: ManagerRetryOptions = {
+    policy: launch.managerReadRetry ?? managerReadRetry,
+    log: transport.log,
+    guard: spec.guard,
+    signal: replyAbort.signal,
+  };
 
   const notifyWake = () => {
     if (wakePoll) {
@@ -670,7 +683,11 @@ export async function withContainerHarnessSession<T, R>(
       if (oldest) answered.delete(oldest);
     }
     const job = work()
-      .then(() => { answered.add(idKey); }, err => { failed.add(idKey); backgroundError ??= err; })
+      .then(() => { answered.add(idKey); }, err => {
+        failed.add(idKey);
+        backgroundError ??= err;
+        if (!replyAbort.signal.aborted) replyAbort.abort(err);
+      })
       .finally(() => { inFlight.delete(idKey); notifyWake(); });
     inFlight.set(idKey, job);
   };
@@ -719,11 +736,7 @@ export async function withContainerHarnessSession<T, R>(
         spec.onDenied?.('github_read_token', code);
         reply = { error: 'github_read_token_not_allowed' };
       } else if (/^(?:run_token_|lease_epoch_stale$)/.test(code)) {
-        await transport.deliver({
-          type: 'workspace_agent_token',
-          request_id: id,
-          base64: Buffer.from(JSON.stringify({ error: code })).toString('base64'),
-        }).catch(() => {});
+        await deliverMailboxTokenReply({ error: code }, id, request => transport.deliver(request), mailboxRetry).catch(() => {});
         throw error;
       } else if (error instanceof TaskError && ['github_app_required', 'github_read_token_not_allowed', 'github_read_token_limit', 'github_read_token_not_read_only'].includes(error.code)) {
         reply = { error: error.code };
@@ -732,11 +745,7 @@ export async function withContainerHarnessSession<T, R>(
         reply = { error: error instanceof TaskError ? error.code : 'github_read_token_unavailable' };
       }
     }
-    await transport.deliver({
-      type: 'workspace_agent_token',
-      request_id: id,
-      base64: Buffer.from(JSON.stringify(reply)).toString('base64'),
-    });
+    await deliverMailboxTokenReply(reply, id, request => transport.deliver(request), mailboxRetry);
   };
 
   const drainStdoutFromPoll = (polled: any) => {
@@ -820,6 +829,7 @@ export async function withContainerHarnessSession<T, R>(
                 await spec.guard();
               } catch (guardErr) {
                 cancelSignaled = true;
+                if (!replyAbort.signal.aborted) replyAbort.abort(guardErr);
                 dispatcher.halt();
                 launch.manualCancel(guardErr);
               }
@@ -849,18 +859,18 @@ export async function withContainerHarnessSession<T, R>(
           hadNewRequests = true;
           if (toolReq?.oversized) {
             startBackground('tool:' + id, async () => {
-              await transport.deliver({
-                type: 'workspace_agent_tool',
-                request_id: id,
-                offset: 0,
-                final: true,
-                base64: Buffer.from(JSON.stringify({ error: 'tool_request_too_large' })).toString('base64'),
-              });
+              await deliverMailboxToolReply(
+                { error: 'tool_request_too_large' },
+                id,
+                chunk => transport.deliver(chunk),
+                '发送超大工具请求错误回执时中断。',
+                mailboxRetry,
+              );
             });
             continue;
           }
           startBackground('tool:' + id, async () => {
-            await handleMailboxToolRequest(dispatcher, spec.redactor, toolReq, chunk => transport.deliver(chunk));
+            await handleMailboxToolRequest(dispatcher, spec.redactor, toolReq, chunk => transport.deliver(chunk), mailboxRetry);
           });
         }
 
@@ -949,11 +959,13 @@ export async function withContainerHarnessSession<T, R>(
   };
 
   const onAbort = () => {
+    const reason = signal.reason ?? new TaskError('harness_cancelled', 'cancelled');
+    if (!replyAbort.signal.aborted) replyAbort.abort(reason);
     dispatcher.halt();
     if (launch.manualCancel) {
       if (!cancelSignaled) {
         cancelSignaled = true;
-        launch.manualCancel(signal.reason ?? new TaskError('harness_cancelled', 'cancelled'));
+        launch.manualCancel(reason);
       }
     } else {
       void interrupt('graceful', 1500);
@@ -981,6 +993,7 @@ export async function withContainerHarnessSession<T, R>(
   } finally {
     offLimit?.();
     stopPolling = true;
+    if (!replyAbort.signal.aborted) replyAbort.abort(paused ?? backgroundError ?? new TaskError('execution_interrupted', 'waiting_environment'));
     sshGrant?.close();
     secretGrant?.close();
     signal.removeEventListener('abort', onAbort);
@@ -990,6 +1003,7 @@ export async function withContainerHarnessSession<T, R>(
     if (paused) await interrupt('kill');
     await Promise.allSettled([
       pollLoop,
+      ...inFlight.values(),
       modelGateway?.close(),
       dispatcher.close(),
       readTokens?.revoke(),
