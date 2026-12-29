@@ -298,7 +298,7 @@ test('#479 computeAiTaskRoi joins tasks via covering model_requests index instea
   const at = (hoursAgo) => new Date(nowMs - hoursAgo * 3_600_000).toISOString();
   const sql = h.store.pg.sql;
 
-  // Seed 40 tasks across categories + 1 out-of-window task + 1 other-repo task to verify join scoping and math.
+  // Seed 21 matching tasks across categories + 1 out-of-window task + 1 other-repo task to verify join scoping and math.
   for (let i = 1; i <= 20; i++) {
     await sql`INSERT INTO tasks(id, repository_id, kind, status, summary, runtime_ms, runtime_complete, created_at, updated_at)
       VALUES (${`t-pr-${i}`}, '101', 'review.pr', 'succeeded', 'PR review', ${3_600_000}, true, ${at(24)}, ${at(22)})`;
@@ -319,6 +319,12 @@ test('#479 computeAiTaskRoi joins tasks via covering model_requests index instea
   await sql`INSERT INTO model_requests(id, task_id, repository_id, request_id, model_id, model_name, requested_at, state, input_tokens, cached_input_tokens, currency, cost)
     SELECT 'mr-noise-' || g, 't-other-1', '102', 'req-noise-' || g, 'm1', 'gpt-test', ${at(24 * 40)}::timestamptz + (g * interval '1 minute'), 'succeeded', 100, 0, 'USD', 0.01
     FROM generate_series(1, 400) AS g`;
+  // Without unrelated tasks, 21 of 23 rows match and a merge join can cheaply walk tasks_pkey.
+  // Keep the repository/date range selective on both sides of the join.
+  await sql`INSERT INTO tasks(id, repository_id, kind, status, summary, created_at, updated_at)
+    SELECT 'history-' || g, CASE WHEN g % 10 = 0 THEN '101' ELSE '102' END, 'review.pr', 'succeeded', 'Historical task',
+           ${at(24 * 40)}::timestamptz + g * interval '1 minute', ${at(24 * 39)}::timestamptz + g * interval '1 minute'
+    FROM generate_series(1, 2000) AS g`;
   await sql`VACUUM ANALYZE tasks`;
   await sql`VACUUM ANALYZE model_requests`;
 
