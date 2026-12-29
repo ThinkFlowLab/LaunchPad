@@ -697,6 +697,7 @@ test('Feishu conversation replay renders private turn error/detail without dupli
   assert.match(steps[1], /模型请求失败，等待后重试 · 第 1\/5 次 · model_unavailable/);
   assert.match(steps[2], /工具调用失败 · 执行管理操作 · .*config\.write.*（capability_forbidden）/);
   assert.match(steps[3], /本轮失败 · 宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。（assistant_computer_disk_full）/);
+  assert.match(page.run(`channelStepSummary({ type: 'tool_call', name: 'manage_background', created_at: ${now} })`), /调用工具 · 管理后台命令/);
 });
 
 test('web management assistant renders readable Chinese guidance for assistant_computer_unavailable and assistant_computer_disk_full', async () => {

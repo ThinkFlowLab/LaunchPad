@@ -320,6 +320,71 @@ test('normalizeNativeToolEvidence, extractCommandToolLog, and observation handle
     result: { content: [{ type: 'text', text: 'fail' }], details: { exit_code: 2 } }, isError: true,
   })).verified, false);
 
+  // Unfinished, signal-killed, stopped, and timed-out commands must never be marked verified.
+  assert.equal(observation('task_history:4', 'v', JSON.stringify({
+    name: 'run_command', arguments: { command: 'kill -9 $$' },
+    result: { exit_code: null, signal: 'SIGKILL', output: '' },
+  })).verified, false, 'run_command killed by SIGKILL must not be verified');
+  assert.equal(observation('task_history:5', 'v', JSON.stringify({
+    name: 'run_command', arguments: { command: 'kill -9 $$' },
+    result: { exit_code: null, output: '' },
+  })).verified, false, 'run_command with exit_code null must not be verified');
+  assert.equal(observation('task_history:6', 'v', JSON.stringify({
+    name: 'run_command', arguments: { command: 'sleep 60', keep_background: true },
+    result: { running: true, pid: 12345, log_path: '/tmp/bg.log', output: 'started' },
+  })).verified, false, 'run_command keep_background still running must not be verified');
+  const nativeBgRunning = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'bash',
+    arguments: { command: 'npm test', background: true },
+    result: { content: [{ type: 'text', text: 'running' }], details: { job_id: 'bg_1', pid: 12345, running: true, log_path: '/tmp/bg_1.log', output: '' } },
+    isError: false,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:7', nativeBgRunning.version, JSON.stringify(nativeBgRunning)).verified, false, 'native bash(background: true) still running must not be verified');
+  const manageRunning = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'manage_background',
+    arguments: { action: 'status', job_id: 'bg_1' },
+    result: { content: [{ type: 'text', text: 'running' }], details: { job_id: 'bg_1', status: 'running', running: true, exit_code: null, signal: null, timed_out: false } },
+    isError: false,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:8', manageRunning.version, JSON.stringify(manageRunning)).verified, false, 'manage_background status still running must not be verified');
+  const manageStoppedSigkill = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'manage_background',
+    arguments: { action: 'stop', job_id: 'bg_1' },
+    result: { content: [{ type: 'text', text: 'stopped' }], details: { job_id: 'bg_1', status: 'stopped', running: false, stopped: true, exit_code: null, signal: 'SIGKILL', timed_out: false } },
+    isError: false,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:9', manageStoppedSigkill.version, JSON.stringify(manageStoppedSigkill)).verified, false, 'manage_background stopped with SIGKILL must not be verified');
+  const manageTimedOut = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'manage_background',
+    arguments: { action: 'status', job_id: 'bg_1' },
+    result: { content: [{ type: 'text', text: 'timed out' }], details: { job_id: 'bg_1', status: 'timed_out', running: false, exit_code: null, signal: null, timed_out: true } },
+    isError: false,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:10', manageTimedOut.version, JSON.stringify(manageTimedOut)).verified, false, 'manage_background timed_out must not be verified');
+  const manageExitedOk = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'manage_background',
+    arguments: { action: 'wait', job_id: 'bg_1' },
+    result: { content: [{ type: 'text', text: 'done' }], details: { job_id: 'bg_1', status: 'exited', running: false, exit_code: 0, signal: null, timed_out: false } },
+    isError: false,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:11', manageExitedOk.version, JSON.stringify(manageExitedOk)).verified, true, 'manage_background exited 0 must be verified');
+
+  // Results without exit semantics (file reads/writes) keep verified=true unless errored.
+  const nativeRead = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'read',
+    arguments: { path: 'src/index.ts' },
+    result: { content: [{ type: 'text', text: 'export const x = 1;' }] },
+    isError: false,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:12', nativeRead.version, JSON.stringify(nativeRead)).verified, true, 'native read without exit_code remains verified');
+  const nativeReadErr = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'read',
+    arguments: { path: 'missing.ts' },
+    result: { content: [{ type: 'text', text: 'ENOENT' }] },
+    isError: true,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:13', nativeReadErr.version, JSON.stringify(nativeReadErr)).verified, false, 'errored native read must not be verified');
+
   const startedIgnored = normalizeNativeToolEvidence({ type: 'tool', phase: 'started', name: 'bash', arguments: { command: 'echo hi' } });
   assert.equal(startedIgnored, null);
 

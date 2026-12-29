@@ -159,7 +159,7 @@ cons of each (omit alternatives for a single-path blocker). An unchanged tree pu
 - Writable credentials stay in the control plane. For GitHub reads, prefer the platform's unified
   GitHub tools (`github_read`, `github_search`, `read_job_log`, `download_artifact`,
   `fetch_github_media`) so requests share the unified GitHub quota pool and rate-limit pacer; fall
-  back to shell `gh` / `github_read_token` only for read-only gaps. Never push to another author's
+  back to read-only shell `gh` only for read-only gaps. Never push to another author's
   branch or the default branch, never force-push non-bot branches (`force_with_lease: true` only on
   your own `bot/*` branch), and never merge the PR you deliver (auto-merge follows project policy).
 - Describe in the PR body what changed and why, how it satisfies the goal and user scenarios, exact

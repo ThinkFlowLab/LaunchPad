@@ -130,7 +130,7 @@ const channelToolLabels = { list_projects: '查看项目范围', list_project_ta
   start_own_task: '开始独立任务', continue_own_task: '继续独立任务', list_own_tasks: '查看独立任务', management_query: '查询管理信息', management_command: '执行管理操作', github_read: '读取 GitHub', github_write: '写入 GitHub', send_message: '发布进展消息',
   conversation_schedules: '管理定时任务', conversation_subscriptions: '管理事件订阅', set_feishu_card: '发送飞书卡片', stay_silent: '保持静默',
   // Pi's own tools on the assistant's computer (#1296).
-  bash: '在电脑上执行命令', read: '读取电脑文件', write: '写入电脑文件', edit: '修改电脑文件', grep: '在电脑上搜索', find: '在电脑上查找文件', ls: '查看电脑目录' };
+  bash: '在电脑上执行命令', manage_background: '管理后台命令', read: '读取电脑文件', write: '写入电脑文件', edit: '修改电脑文件', grep: '在电脑上搜索', find: '在电脑上查找文件', ls: '查看电脑目录' };
 const channelTime = value => timestamp(typeof value === 'number' ? value : Date.parse(value));
 // A tool call's own measured duration (#1313). A step without one — recorded before the timing columns existed — says so
 // instead of reading as zero, and a sub-millisecond call never renders as "0 秒".

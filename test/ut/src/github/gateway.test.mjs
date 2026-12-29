@@ -333,15 +333,21 @@ test('GithubProxyAccess on ModelGatewayHub authenticates rgh_ grants, enforces r
 
 test('built-in prompts, tool descriptions, and board skill instruct agents to prefer the unified GitHub interface', () => {
   assert.match(unifiedGithubAccessGuidance, /unified GitHub gateway and quota pool/i);
+  assert.doesNotMatch(unifiedGithubAccessGuidance, /github_read_token/i);
   assert.match(explorationInstructions, /unified GitHub gateway and quota pool/i);
+  assert.doesNotMatch(explorationInstructions, /call github_read_token first/i);
   for (const tool of repositoryTools) {
     assert.match(tool.function.description, /unified GitHub/i, tool.function.name);
+    assert.doesNotMatch(tool.function.description, /call github_read_token first/i, tool.function.name);
   }
   const readTokenTool = agentTools({ workspaceWrite: false, completion: 'review', github: true }).find(t => t.function.name === 'github_read_token');
   assert.match(readTokenTool.function.description, /unified GitHub quota pool/i);
 
   const reviewProfile = workspaceProfile('review.issue', {});
   assert.match(reviewProfile.system, /unified GitHub quota pool/i);
+  assert.doesNotMatch(reviewProfile.system, /call github_read_token first/i);
+  const observeProfile = workspaceProfile('release.observe', {});
+  assert.doesNotMatch(observeProfile.system, /call github_read_token first/i);
 
   for (const file of [
     'docs/prompts/issue-review.md',
@@ -353,6 +359,7 @@ test('built-in prompts, tool descriptions, and board skill instruct agents to pr
   ]) {
     const content = readFileSync(new URL(`../../../../${file}`, import.meta.url), 'utf8');
     assert.match(content, /unified GitHub/i, `${file} must instruct preferring unified GitHub interface`);
+    assert.doesNotMatch(content, /github_read_token/i, `${file} must not instruct calling removed github_read_token`);
   }
 
   const boardSkill = readFileSync(new URL('../../../../skills/public-board-customization/SKILL.md', import.meta.url), 'utf8');

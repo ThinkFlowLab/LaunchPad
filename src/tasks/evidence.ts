@@ -110,7 +110,13 @@ export function observation(source:string,version:string,raw:string):Evidence {
   const details=nativeResultDetails(rawResult);
   const result=details?{...(rawResult as Record<string, any>),...details}:rawResult;
   const preview=(value:any):any=>typeof value==='string'&&value.length>4000?value.slice(0,4000)+' [read_evidence for full observation]':Array.isArray(value)?value.map(preview):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k,preview(v)])):value;
-  return {source,version,verified:!data?.isError&&!result?.error&&!result?.timed_out&&(result?.exit_code===undefined||result?.exit_code===null||result.exit_code===0),result:{...preview(data),digest:sha(raw)}};
+  const commandTool=data?.name==='run_command'||data?.name==='bash';
+  const running=result?.running===true||result?.status==='running';
+  const stopped=result?.status==='stopped';
+  const signaled=typeof result?.signal==='string'&&result.signal.length>0;
+  const exitOk=commandTool?result?.exit_code===0:(result?.exit_code===undefined||result.exit_code===0);
+  const verified=!data?.isError&&!result?.error&&!result?.timed_out&&!running&&!stopped&&!signaled&&result?.ok!==false&&exitOk;
+  return {source,version,verified,result:{...preview(data),digest:sha(raw)}};
 }
 /** A candidate as agent input where its bodies matter (acceptance, a follow-up's parent delivery). Both grow with an
  * attempt: a files artifact lists every file of the workspace (1.5 MB for a 9,500-file repository) and evidence has one
