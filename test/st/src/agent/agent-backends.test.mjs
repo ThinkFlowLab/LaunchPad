@@ -28,7 +28,7 @@ import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 const tool = (name, properties = {}, required = []) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties, required, additionalProperties: false } } });
 const call = (name, args) => ({ role: 'assistant', content: null, tool_calls: [{ id: 'c_' + randomBytes(6).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 const text = value => typeof value === 'string' ? value : (value ?? []).map(v => v.text ?? '').join('');
-const observations = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(text(m.content)));
+const observations = body => body.messages.filter(m => m.role === 'tool').map(m => { const raw = text(m.content); try { return JSON.parse(raw); } catch { return { raw }; } });
 const called = (body, name) => body.messages.some(m => m.tool_calls?.some(c => c.function.name === name));
 const sdk = existsSync('runner/node_modules/@earendil-works/pi-coding-agent/package.json');
 const skip = !sdk && process.env.BOT_REQUIRE_PI !== '1' ? 'Pi SDK is not installed' : false;
@@ -102,17 +102,17 @@ test('non-entry Pi reserves four of sixteen requests and refuses closed explorat
   let requests=0;
   const f=await fixture(t,body=>{
     const turn=++requests,names=body.tools.map(t=>t.function.name);
-    if(turn<=12){assert.ok(names.includes('read_file'));return call('read_file',{path:'report.md'});}
+    if(turn<=12){assert.ok(names.includes('read_version_file'));return call('read_version_file',{path:'report.md'});}
     assert.deepEqual(names,['finish']);
     assert.ok(body.messages.some(message=>text(message.content).includes(`${17-turn} turns left`)));
-    if(turn===13)return call('read_file',{path:'report.md'});
+    if(turn===13)return call('read_version_file',{path:'report.md'});
     assert.ok(observations(body).some(result=>result.error==='tool_not_allowed'));
     return call('finish',{summary:'submitted within the reserved requests'});
   });
   t.after(()=>{if(requests!==14)t.diagnostic(`Expected 14 provider requests, observed ${requests}`);});
   await f.put({roles:[{role_id:'dev',harness_ref:{id:'pi'},budget_policy_ref:{id:'bounded',max_turns:16}}]});
   const result=await runRole({store:f.s,task:f.task,redactor:f.redactor,guard:f.guard,cancelSignal:t.signal,system:'Inspect the retained report',prompt:'Read the task, then submit',
-    tools:[tool('read_file',{path:{type:'string'}},['path']),tool('finish',{summary:{type:'string'}},['summary'])],execute:async()=>({content:'retained report'}),finish:{name:'finish',validate:value=>value},finalizationTools:['finish'],maxTurns:16},
+    tools:[tool('read_version_file',{path:{type:'string'}},['path']),tool('finish',{summary:{type:'string'}},['summary'])],execute:async()=>({content:'retained report'}),finish:{name:'finish',validate:value=>value},finalizationTools:['finish'],maxTurns:16},
     'dev',undefined,'pi',{prepare:controllerWorkspace(f.workspace)});
   assert.equal(requests,14);assert.equal(result.result.summary,'submitted within the reserved requests');
   assert.equal(copyGet(f.s, "SELECT status FROM task_runs WHERE role='dev'").status,'succeeded');
@@ -146,11 +146,13 @@ test('real Pi workers and fresh QA use controlled tools and a fixed candidate un
       return call('submit_acceptance', verdict);
     }
     if (names.includes('submit_role_result')) {
-      if (!called(body, 'read_file')) return call('read_file', { path: 'report.md' });
+      assert.ok(names.includes('read') && !names.includes('read_file'));
+      if (!called(body, 'read')) return call('read', { path: 'report.md' });
       return call('submit_role_result', { summary: 'Inspected fixed report', findings: [], inspected_scope: ['report.md'], unknowns: [] });
     }
-    if (!called(body, 'write_file')) return call('write_file', { path: 'report.md', content: 'baseline\n' });
-    if (!called(body, 'run_command')) return call('run_command', { command: "node -e \"if(require('fs').readFileSync('report.md','utf8').trim()!=='baseline')process.exit(1)\"" });
+    assert.ok(names.includes('write') && names.includes('bash') && !names.includes('write_file') && !names.includes('run_command'));
+    if (!called(body, 'write')) return call('write', { path: 'report.md', content: 'baseline\n' });
+    if (!called(body, 'bash')) return call('bash', { command: "node -e \"if(require('fs').readFileSync('report.md','utf8').trim()!=='baseline')process.exit(1)\"" });
     return call('finish', { summary: 'Report implemented' });
   });
   await f.put({ roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }] });

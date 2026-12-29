@@ -12,7 +12,7 @@ export type ServiceProgress =
  | {kind:'notice';notice:'compacting'|'compacted'|'compaction_failed'|'image_recovery'|'restarted'};
 
 /** Pi's native tools (src/roles/harness.ts forwards their events); every other tool is the platform's own and reports itself. */
-export const piNativeTools:readonly string[]=['read','edit','write','bash','grep','find','ls'];
+export const piNativeTools:readonly string[]=['read','edit','write','bash','manage_background','grep','find','ls'];
 const previewChars=160,tailChars=300,tailLines=5,scanChars=8192;
 const marker='[REDACTED]';
 
@@ -92,7 +92,8 @@ function preview(name:string,args:any,clean:(text:string)=>string):string|undefi
  if(name==='bash'){
   const lines=String(args?.command??'').split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
   text=lines.length?lines[0]+(lines.length>1?' …':''):undefined;
- }else if(name==='grep'||name==='find')text=str(args?.pattern)&&[args.pattern,path].filter(Boolean).join(' · ');
+ }else if(name==='manage_background')text=[str(args?.action),str(args?.job_id)].filter(Boolean).join(' ')||undefined;
+ else if(name==='grep'||name==='find')text=str(args?.pattern)&&[args.pattern,path].filter(Boolean).join(' · ');
  else text=path??(name==='ls'?'.':undefined);
  return text===undefined?undefined:cut(clean(text).replace(/\s+/g,' '),previewChars);
 }

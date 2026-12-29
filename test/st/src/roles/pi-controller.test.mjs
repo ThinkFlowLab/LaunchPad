@@ -197,7 +197,7 @@ test('a real Pi controller session delegates a role, reads its result by referen
   const session = logs.find(l => l.type === 'pi_session');
   assert.ok(logs.filter(l => l.type === 'model').length >= 4 && logs.filter(l => l.type === 'model').every(l => !('reasoning' in l)), 'model events are logged without private reasoning');
   assert.equal(session.version, installed); assert.equal(session.native,true);
-  assert.deepEqual(session.tools.filter(name=>!['read','edit','write','bash','grep','find','ls'].includes(name)).sort(), ['add_project_secrets', 'create_task', 'delegate_role', 'delegate_roles', 'finish', 'finish_coordination', 'grant_writes', 'list_managed_tasks', 'list_project_secrets', 'list_project_tasks', 'manage_task', 'nominate_delivery', 'read_child_tasks', 'read_managed_task', 'read_project_task', 'read_task_history', 'read_task_record', 'read_tool_result', 'record_progress', 'record_scope_difference', 'relate_task', 'set_task_priority', 'submit_feedback', 'wait_for_children', 'wait_for_tasks'].filter(name => session.tools.includes('delegate_roles') || name !== 'delegate_roles'));
+  assert.deepEqual(session.tools.filter(name=>!['read','edit','write','bash','manage_background','grep','find','ls'].includes(name)).sort(), ['add_project_secrets', 'create_task', 'delegate_role', 'delegate_roles', 'finish', 'finish_coordination', 'grant_writes', 'list_managed_tasks', 'list_project_secrets', 'list_project_tasks', 'manage_task', 'nominate_delivery', 'read_child_tasks', 'read_managed_task', 'read_project_task', 'read_task_history', 'read_task_record', 'read_tool_result', 'record_progress', 'record_scope_difference', 'relate_task', 'set_task_priority', 'submit_feedback', 'wait_for_children', 'wait_for_tasks'].filter(name => session.tools.includes('delegate_roles') || name !== 'delegate_roles'));
   const controllerDir = join(root, 'tasks', JSON.parse(copyGet(store, "SELECT runtime FROM role_instances WHERE role='manager'").runtime).workspace_id, 'agent');
   const state = JSON.parse(readFileSync(join(controllerDir, 'state.json'), 'utf8'));
   assert.deepEqual([state.state, state.agent, state.version], ['completed', 'pi', installed]);
@@ -250,8 +250,19 @@ test('configured code flow checks out the collected commit for both observers an
   const barrier=new Promise(r=>release=r);t.after(async()=>{await manager.recover();store.close();rmSync(root,{recursive:true,force:true});});
   const model=createServer(async(req,res)=>{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),tools=body.tools.map(t=>t.function.name);let message;
     if(tools.includes('nominate_delivery')){devRef??=results(body.messages).find(r=>r.result_ref)?.result_ref;message=[()=>call('delegate_role',{role:'dev',purpose:'Implement',refs:[]}),()=>call('delegate_roles',{assignments:[{role:'reviewer',purpose:'Inspect',refs:[devRef]},{role:'test',purpose:'Test',refs:[devRef]}]}),()=>call('nominate_delivery',{result_ref:devRef})][step++]();}
-    else if(tools.includes('submit_role_result')){workerBodies.push(body);const receipts=results(body.messages);if(!receipts.length){if(++readers===2)release();await barrier;message=call('read_project_memory',{id:'f:'+'0'.repeat(32),revision:1});}else if(!receipts.some(r=>r.body==='SHARED_PROJECT_NOTE'))message=call('read_project_memory',{id:sharedNoteId,revision:1});else if(!receipts.some(r=>r.content==='delivered\n'))message=call('read_file',{path:'result.txt'});else message=call('submit_role_result',{summary:'Read exact delivered files',findings:[],unknowns:[],inspected_scope:['result.txt']});}
-    else message=body.messages.at(-1).role==='tool'?call('submit_delivery',{summary:'implemented',test_command:'fixture check'}):call('write_file',{path:'result.txt',content:'delivered\n'});
+    else if(tools.includes('submit_role_result')){
+      assert.ok(tools.includes('read')&&!tools.includes('read_file'),'observer Pi sessions deduplicate read_file when native read is enabled');
+      workerBodies.push(body);
+      const receipts=results(body.messages);
+      const readDelivered=body.messages.some(m=>m.role==='tool'&&text(m.content).includes('delivered'));
+      if(!receipts.length){if(++readers===2)release();await barrier;message=call('read_project_memory',{id:'f:'+'0'.repeat(32),revision:1});}
+      else if(!receipts.some(r=>r.body==='SHARED_PROJECT_NOTE'))message=call('read_project_memory',{id:sharedNoteId,revision:1});
+      else if(!readDelivered)message=call('read',{path:'result.txt'});
+      else message=call('submit_role_result',{summary:'Read exact delivered files',findings:[],unknowns:[],inspected_scope:['result.txt']});
+    }else{
+      assert.ok(tools.includes('write')&&!tools.includes('write_file')&&!tools.includes('read_file'),'writer Pi sessions deduplicate write_file/read_file when native tools are enabled');
+      message=body.messages.at(-1).role==='tool'?call('submit_delivery',{summary:'implemented',test_command:'fixture check'}):call('write',{path:'result.txt',content:'delivered\n'});
+    }
     replyChatCompletion(res,message,{stream:Boolean(body.stream),usage:{prompt_tokens:10,completion_tokens:5}});
   });model.listen(0,'127.0.0.1');await once(model,'listening');t.after(()=>new Promise(r=>{model.close(r);model.closeAllConnections();}));
   await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',`http://127.0.0.1:${model.address().port}/v1`,'fixture',store.secrets.seal({value:'pi-code-fixture'},'model:m'),'now');await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");

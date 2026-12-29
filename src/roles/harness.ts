@@ -1,5 +1,5 @@
-import {resolveCommandTimeout} from '../agent/command.js';
-import {checkHarnessAccess} from '../harness/access.js';
+import {commandToolDefaultSeconds,resolveCommandTimeout} from '../agent/command.js';
+import {checkHarnessAccess,piNativeToolNames,piReplacedTools} from '../harness/access.js';
 import {githubHostFromApiUrl,persistentCliStateWorkspaceId,ScopedReadTokens} from '../harness/container-session.js';
 import {useWorkspace} from '../projects/workspace-cleanup.js';
 import { randomId } from '../core/security.js';
@@ -97,7 +97,12 @@ function validCapabilities(value:any){
  */
 function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
  const env=spec.pi;if(!env)return stop('pi_environment_required','waiting_configuration','Pi harness 需要项目电脑工作区；这个入口没有为角色准备 Pi 会话。');
- const base=env.session,tools=spec.tools??[],own=new Set((base?.config?.tools??[]).map((t:any)=>t.function.name)),finish=spec.finish;
+ const base=env.session,finish=spec.finish;
+ const finishNames=new Set((finish?(finish.names??[finish.name]):[]).filter((name):name is string=>typeof name==='string'));
+ const replaced=spec.harnessAccess&&!spec.containerOptions?.keepRawTools?piReplacedTools(spec.harnessAccess):new Set<string>();
+ const tools=(spec.tools??[]).filter(t=>{const name=t?.function?.name;return typeof name==='string'&&(finishNames.has(name)||!replaced.has(name));});
+ const nativeToolSet=new Set(piNativeToolNames(spec.harnessAccess));
+ const own=new Set((base?.config?.tools??[]).map((t:any)=>t.function.name));
  const control=tools.map(t=>t.function.name).filter(name=>!own.has(name)||(finish?.names??[finish?.name]).includes(name));
  const finishTools=finish?[...new Set((finish.names??[finish.name]).filter((name):name is string=>typeof name==='string'&&tools.some(t=>t.function.name===name)))]:(base?.config?.finish_tools??[]);
  // Pi manages its own sessions (#1040). A role instance's session files live in a task directory of their own, as
@@ -109,7 +114,7 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
  // The session store's registration and the configured command timeout are read from the database when the run starts.
  const configure=async()=>{
   if(sessionStore)await useWorkspace(spec.store,{...env.workspace.task,workspace_id:sessionStore},'workspace_harness_start');
-  const cmdBudget=await resolveCommandTimeout(spec.store,spec.task,spec.roleRun?.role,base?.config?.command_timeout?.default_seconds??null);
+  const cmdBudget=await resolveCommandTimeout(spec.store,spec.task,spec.roleRun?.role,base?.config?.command_timeout?.default_seconds??commandToolDefaultSeconds(spec.tools));
   const isLocalTransport=(env.workspace as any)?.manager instanceof LocalManager||(spec.roleWorkspace as any)?.manager instanceof LocalManager||spec.containerOptions?.manager instanceof LocalManager;
   const skillSetConfig=toHarnessSkillSetConfig(spec.harnessSkillSet,isLocalTransport);
   const config={...(base?.config??{capabilities:{workspace:{read:false,write:false,notes:false,shell:false},github:{permissions:{},publication:'none'},agents:false,writes:[]},finish_tools:[],finish_on_pull_request:false,review_session:false}),
@@ -143,7 +148,7 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
   if(spec.executionSignal){if(spec.executionSignal.aborted)onAbort();else spec.executionSignal.addEventListener('abort',onAbort,{once:true});}
   const sessionWorkspace={call:env.workspace.call.bind(env.workspace),deliver:env.workspace.deliver.bind(env.workspace),log:(event:any)=>{
    env.workspace.log(event);
-   if(event.type!=='tool'||event.phase&&['read','edit','write','bash','grep','find','ls'].includes(event.name))spec.onHarnessEvent?.(event);
+   if(event.type!=='tool'||event.phase&&nativeToolSet.has(event.name))spec.onHarnessEvent?.(event);
    if(event.type==='session_bound'){
     binding=true;spec.harnessState?.save({harness:'pi',sessionId:event.session_id,transcript:event.transcript,recoveryMode:event.recoveryMode,workspaceId:config.native_workspace_id??config.workspace_id,...(sessionStore?{stateWorkspaceId:sessionStore}:{})});
     // The run records what the session actually did, as Claude Code and Codex runs do: reopened, or rebuilt because the
@@ -164,7 +169,7 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
     offered:name=>tools.some(t=>t.function.name===name),ensureWorkspace:async()=>(spec.roleWorkspace??env.workspace).ensure?.()??{},resume:env.resume,key:env.key,signal:spec.executionSignal,pause:spec.pause,maxRequests:spec.harnessAccess?spec.harnessTurnLimit:base?undefined:spec.maxTurns??32,finalizationTools:spec.finalizationTools??(finish?.names??(finish?[finish.name]:[])),finalizationMessage:finish?.finalizationMessage,checkpoint:spec.checkpoint,runtime:env.runtime,service:env.service,
     // Pi may refuse a call itself (unknown tool, schema mismatch) before the control plane sees it; the model output always
     // passes through here, so every forbidden call is recorded whatever the runtime did with it.
-    inspect:message=>{for(const call of message?.tool_calls??[]){const name=String(call.function?.name);if(spec.harnessAccess&&['read','edit','write','bash','grep','find','ls'].includes(name))continue;if(!tools.some(t=>t.function.name===name)&&!(spec.harnessAccess&&['read','edit','write','bash','grep','find','ls'].includes(name))){spec.onDenied?.(name,'not_offered');continue;}let args:any=null;try{args=JSON.parse(call.function.arguments);}catch{}spec.screen?.(name,args);}},
+    inspect:message=>{for(const call of message?.tool_calls??[]){const name=String(call.function?.name);if(nativeToolSet.has(name))continue;if(!tools.some(t=>t.function.name===name)){spec.onDenied?.(name,'not_offered');continue;}let args:any=null;try{args=JSON.parse(call.function.arguments);}catch{}spec.screen?.(name,args);}},
     control:async(name,args,meta)=>{
      const out=await dispatcher.call(dispatcher.token,{id:meta?.id??randomId(),...(meta?.call_id?{call_id:meta.call_id}:{}),name,arguments:args,transport:'mailbox'});
      return {result:out.observation,...(out.submitted?{finish:true}:{}),...(out.images?.length?{images:out.images}:{})};

@@ -71,14 +71,28 @@ export async function resolveCommandTimeout(
 export function commandInstructions(defaultSeconds?: number | null, maxSeconds = commandTimeoutLimit()) {
   return `${defaultSeconds === undefined ? 'Default timeouts follow role/project command_timeout_seconds when configured, otherwise 120 seconds for stage observers and lightweight QA and 180 seconds for role development and request execution; ordinary workflow commands wait for completion without timeout_seconds. Check the run_command description for the current entry.' : defaultSeconds === null ? 'Without timeout_seconds, this entry waits for the command to finish.' : `The default timeout is ${Math.min(defaultSeconds, maxSeconds)} seconds.`} Explicit timeouts are capped at ${maxSeconds} seconds; larger values are reduced with a notice in the result. Use keep_background for servers and watchers; their output is automatically saved to the returned log_path, which later commands can read. Kept processes remain available until the task ends. Ordinary commands clean up their process group when the shell exits.`;
 }
+const commandDefaultKey = Symbol.for('launchpad.commandDefaultSeconds');
+
+export function commandToolDefaultSeconds(tools: readonly any[] | undefined): number | null {
+  const cmdTool = tools?.find(t => t?.function?.name === 'run_command');
+  if (!cmdTool) return null;
+  const tagged = cmdTool[commandDefaultKey];
+  if (tagged === null || (typeof tagged === 'number' && Number.isSafeInteger(tagged) && tagged >= 1)) return tagged;
+  const desc = String(cmdTool.function?.description ?? '');
+  const match = /(?:The default timeout is (\d+) seconds|\(default (\d+),)/.exec(desc);
+  return match ? Number(match[1] ?? match[2]) : null;
+}
+
 export function commandTool(defaultSeconds: number | null, description = 'Run a shell command in this task workspace inside the long-lived project container, with internet access for installing dependencies. Output is streamed to the console.', maxSeconds = commandTimeoutLimit()) {
-  return { type: 'function', function: { name: 'run_command', description: description + ' ' + commandInstructions(defaultSeconds, maxSeconds),
+  const tool = { type: 'function', function: { name: 'run_command', description: description + ' ' + commandInstructions(defaultSeconds, maxSeconds),
     parameters: { type: 'object', properties: {
       command: { type: 'string', description: commandLengthNotice },
       // The runtime clamps values above the limit, so the schema must allow them to reach it (including Pi validation).
       timeout_seconds: { type: 'integer', minimum: 1, description: `Optional timeout in seconds; configured maximum ${maxSeconds}. Larger values are reduced with a result notice.` },
       keep_background: { type: 'boolean', description: 'Run in background until task end (log_path). Pi reports first error keyword, exit or explicit timeout_seconds deadline in-session.' }
     }, required: ['command'], additionalProperties: false } } };
+  Object.defineProperty(tool, commandDefaultKey, { value: defaultSeconds === null ? null : Math.min(defaultSeconds, maxSeconds) });
+  return tool;
 }
 /**
  * The same run_command tool with other timeout fields (#1121 review): the entry's own description (for example QA's "do not

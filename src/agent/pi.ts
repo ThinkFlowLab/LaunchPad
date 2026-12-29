@@ -20,6 +20,7 @@ import {
 import { sshAccess, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { secretAccess, type AssistantSecretProvider, type SecretGrantPayload } from '../projects/secret-access.js';
 import { registerModelGatewaySession } from '../harness/model-gateway.js';
+import { piNativeToolNames } from '../harness/access.js';
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, type ModelInterfaceType } from '../models/catalog.js';
 import { consumePendingTaskUpdates } from '../review/bot-pr-wake.js';
 import { traceEvent } from '../tasks/trace.js';
@@ -249,8 +250,11 @@ export function piAdapter<T>(session: PiSession<T>) {
         // Streamed text comes directly from the control-plane model gateway; ignore any legacy text_delta events.
         if (event.type === 'text_delta') continue;
         if (event.type === 'background_command' && taskId && task.repository_id) {
-          const info = redactor.clean({ call_id: event.call_id, pid: event.pid, reason: event.reason,
-            exit_code: event.exit_code, signal: event.signal, timed_out: event.timed_out });
+          const info = redactor.clean({
+            ...(event.job_id ? { job_id: event.job_id } : {}),
+            call_id: event.call_id, pid: event.pid, reason: event.reason,
+            exit_code: event.exit_code, signal: event.signal, timed_out: event.timed_out,
+          });
           await traceEvent(store, taskId, 'background_command', info, task.trace_run_id);
           store.audit('framework', 'task.background_command', taskId, String(task.repository_id));
         }
@@ -650,9 +654,10 @@ export function piAdapter<T>(session: PiSession<T>) {
             if (kind === 'repository' && ['store_command_result', 'store_tool_result', 'read_tool_result'].includes(name)) {
               await guard();
               let result: any = { error: 'tool_not_allowed' };
+              const nativeOffered = new Set(piNativeToolNames(config.native_access));
               if (name === 'read_tool_result' && session.offered(name)) result = await resultFiles.read(args);
-              else if (name === 'store_tool_result' && session.offered(args?.name)) result = await resultFiles.preserve(args.value, args.name);
-              else if (name === 'store_command_result' && session.offered('run_command') && /^[a-f0-9]{48}$/.test(args?.output_id ?? '')) {
+              else if (name === 'store_tool_result' && (session.offered(args?.name) || nativeOffered.has(String(args?.name ?? '')))) result = await resultFiles.preserve(args.value, args.name);
+              else if (name === 'store_command_result' && (session.offered('run_command') || config.native_access?.commands === true) && /^[a-f0-9]{48}$/.test(args?.output_id ?? '')) {
                 result = await resultFiles.run(() => commandResult({ ...args.preview, truncated: true, output_file: 'journal' }, 'pi:' + args.output_id,
                   offset => workspace.deliver({ type: 'workspace_agent_result', request_id: args.output_id, offset })), true);
               }

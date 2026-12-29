@@ -54,12 +54,26 @@ const pass = { outcome: 'pass', reason: 'Verified command observations', gaps: [
 const review = { summary: 'Observed commands', findings: [], labels: [] };
 const findings = { summary: 'Observed commands', findings: [], unknowns: [], inspected_scope: ['fixture'] };
 const commandArgs = [{ command: 'printf default' }, { command: 'printf explicit', timeout_seconds: 400, keep_background: true }, { command: 'printf capped', timeout_seconds: 900 }];
-const receipts = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(typeof m.content === 'string' ? m.content : m.content.map(c => c.text ?? '').join('')));
+const bashCommandArgs = [{ command: 'printf default' }, { command: 'printf explicit', timeout: 400, background: true }, { command: 'printf capped', timeout: 900 }];
+const rawToolTexts = body => body.messages.filter(m => m.role === 'tool').map(m => typeof m.content === 'string' ? m.content : m.content.map(c => c.text ?? '').join(''));
+const receipts = body => rawToolTexts(body).map(text => { try { return JSON.parse(text); } catch { return { raw: text }; } });
 
 async function fixture(t, backend, kind, respond) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-command-policy-')), store = await openStore(':memory:', randomBytes(32)), manager = new LocalManager('101', root), commands = [], bodies = [], logs = [];
+  const root = mkdtempSync(join(tmpdir(), 'bot-command-policy-')), store = await openStore(':memory:', randomBytes(32)), manager = new LocalManager('101', root), commands = [], bodies = [], logs = [], piConfigs = [];
+  const configChunks = new Map();
   const original = manager.call.bind(manager);
-  manager.call = async (method, path, input, timeout) => { if (input?.request?.type === 'workspace_command') commands.push(input.request); return original(method, path, input, timeout); };
+  manager.call = async (method, path, input, timeout) => {
+    if (input?.request?.type === 'workspace_command') commands.push(input.request);
+    if (input?.request?.type === 'workspace_agent_config') {
+      const ws = input.request.workspace_id || 'default';
+      if (input.request.offset === 0) configChunks.set(ws, []);
+      configChunks.get(ws)?.push(Buffer.from(input.request.base64, 'base64'));
+      if (input.request.final) {
+        try { piConfigs.push(JSON.parse(Buffer.concat(configChunks.get(ws) ?? []).toString('utf8'))); } catch {}
+      }
+    }
+    return original(method, path, input, timeout);
+  };
   const model = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw); bodies.push(body);
@@ -82,13 +96,32 @@ async function fixture(t, backend, kind, respond) {
   await workspace.write('seed-write', 'fixture.txt', Buffer.from('baseline'));
   const seed = await workspace.call('seed-commit', { type: 'workspace_command', command: 'git init -q && git add fixture.txt && git -c user.name=Fixture -c user.email=fixture@example.test commit -qm baseline', timeout_ms: 10000 });
   assert.equal(seed.exit_code, 0);
-  return { store, task, records, manager, workspace, redactor, guard, commands, bodies, logs };
+  return { store, task, records, manager, workspace, redactor, guard, commands, bodies, logs, piConfigs };
 }
 function nextCommand(body) {
-  const count = body.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).filter(c => c.function.name === 'run_command').length;
-  return count < commandArgs.length ? call('run_command', commandArgs[count]) : null;
+  const usesBash = body.tools.some(t => t.function.name === 'bash') && !body.tools.some(t => t.function.name === 'run_command');
+  const toolName = usesBash ? 'bash' : 'run_command';
+  const argsList = usesBash ? bashCommandArgs : commandArgs;
+  const count = body.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).filter(c => c.function.name === toolName).length;
+  return count < argsList.length ? call(toolName, argsList[count]) : null;
 }
-function assertCommands(f, seconds) {
+function assertCommands(f, seconds, { nativeBash = false } = {}) {
+  if (nativeBash) {
+    assert.ok(f.piConfigs.some(cfg => cfg.command_timeout?.default_seconds === seconds && cfg.command_timeout?.max_seconds === 600), JSON.stringify(f.piConfigs.map(c => c.command_timeout)));
+    const devBodies = f.bodies.filter(body => body.tools.some(t => t.function.name === 'bash'));
+    assert.ok(devBodies.length >= 4);
+    for (const body of devBodies) {
+      assert.ok(!body.tools.some(t => t.function.name === 'run_command'), 'Pi worker deduplicates run_command');
+      assert.ok(body.tools.some(t => t.function.name === 'manage_background'), 'Pi worker offers manage_background');
+      const bash = body.tools.find(t => t.function.name === 'bash');
+      assert.equal(bash.function.parameters.properties.timeout.type, 'number');
+      assert.equal(bash.function.parameters.properties.background.type, 'boolean');
+    }
+    const texts = f.bodies.flatMap(rawToolTexts);
+    assert.ok(texts.some(t => t.includes('Command timeout reduced from 900 to 600 seconds')), JSON.stringify(texts));
+    assert.ok(texts.some(t => t.includes('explicit') && t.includes('"running":false')), JSON.stringify(texts));
+    return;
+  }
   const commands = f.commands.filter(c => /printf (default|explicit|capped)/.test(c.command));
   assert.deepEqual(commands.map(c => c.timeout_ms), [seconds * 1000, 400000, 600000]);
   assert.deepEqual(commands.map(c => c.keep_background), [false, true, false]);
@@ -142,7 +175,7 @@ for (const backend of ['scripted', 'pi']) {
       return nextCommand(body) ?? call('submit_delivery', { summary: 'Observed commands', test_command: 'printf verified' });
     });
     assert.equal((await runCommandTeam(f.workspace)).summary, 'Observed commands');
-    assertCommands(f, 180);
+    assertCommands(f, 180, { nativeBash: backend === 'pi' });
   });
 }
 test('request execution forwards timeout and background options (scripted driver)', { timeout: 90000 }, async t => {

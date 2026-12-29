@@ -714,7 +714,9 @@ test('legacy actions.failures tasks settle cleanly as legacy_work_retired while 
   const task = copyGet(h.store, "SELECT * FROM tasks WHERE id='analysis'");
   assert.equal(task.status, 'completed', JSON.stringify(copyAll(h.store, "SELECT content FROM task_logs WHERE task_id='analysis'")));
   assert.equal(JSON.parse(task.input).snapshot_sha, head); assert.match(context['run.json'], /"head_sha"/);
-  for (const name of ['submit_report', 'read_job_log', 'run_command']) assert.ok(config.tools.some(tool => tool.function.name === name), name);
+  for (const name of ['submit_report', 'read_job_log']) assert.ok(config.tools.some(tool => tool.function.name === name), name);
+  assert.equal(config.native_access?.commands, true, 'Pi Actions investigation enables native bash/manage_background');
+  assert.ok(!config.tools.some(tool => tool.function.name === 'run_command'), 'legacy run_command is deduplicated under native_access');
   assert.equal(JSON.parse(task.result).summary, 'One external, one code failure.');
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM github_effects').n, 0);
   // 3) The run.json written at dispatch is kept when the stored context files are a blob reference (#1403), instead of

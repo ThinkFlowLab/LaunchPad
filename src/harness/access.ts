@@ -40,3 +40,33 @@ export function checkHarnessAccess(backend:string,access:HarnessAccess|undefined
   if(access && ['pi','claude_code'].includes(backend) && access.commands && access.workspace!=='write')
     stop('harness_permission_mismatch','waiting_configuration',`${backend}: this runner cannot enforce read-only files with arbitrary shell commands. Use a read-only execution environment or disable commands; no session was started.`);
 }
+
+/** Native Pi tools registered inside `runner/pi-entry.mjs` for a given `HarnessAccess` capability set. */
+export function piNativeToolNames(access: HarnessAccess | undefined): string[] {
+  if (!access) return [];
+  const fileAccess = access.fileTools ?? access.workspace;
+  return [
+    ...(fileAccess !== 'none' ? ['read', 'grep', 'find', 'ls'] : []),
+    ...(fileAccess === 'write' ? ['edit', 'write'] : []),
+    ...(access.commands ? ['bash', 'manage_background'] : []),
+  ];
+}
+
+/**
+ * Low-level tools replaced by Pi's native tools and credential helpers when `native_access` is enabled.
+ * Mirrors `NATIVE_CLI_REPLACED_TOOLS` per capability bit so each legacy tool is suppressed only when the
+ * corresponding native capability is enabled (preserving `start_agent`, finishing tools, snapshot tools
+ * `read_version_file`/`compare_versions`, and platform/GitHub tools).
+ */
+export function piReplacedTools(access: HarnessAccess | undefined): Set<string> {
+  const replaced = new Set<string>();
+  if (!access) return replaced;
+  const fileAccess = access.fileTools ?? access.workspace;
+  if (fileAccess !== 'none') replaced.add('read_file');
+  if (fileAccess === 'write') replaced.add('write_file');
+  if (access.commands) {
+    replaced.add('run_command');
+    replaced.add('github_read_token');
+  }
+  return replaced;
+}

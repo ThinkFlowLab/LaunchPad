@@ -90,7 +90,7 @@ export async function decideLongExecution(spec:AgentSpec<any>,report:Row,isCurre
   if(match&&reportData.recent_tool_refs?.some((r:any)=>r.ref===source)){
    const [row]=await sql`SELECT type,data FROM task_history WHERE task_id=${taskId} AND id=${match[1]!}::bigint`;
    const data=row&&JSON.parse(await historyData(s,row));
-   if(row&&['tool_started','tool_observation'].includes(row.type)&&['run_command','read_file','write_file'].includes(data?.name))return traceClean(data);
+   if(row&&['tool_started','tool_observation'].includes(row.type)&&['run_command','read_file','write_file','bash','manage_background','read','edit','write','grep','find','ls'].includes(data?.name))return traceClean(data);
   }
   return traceSource(s,task.id,source,await taskTraceAccess(s,{...task,active_role:controller}));
  };

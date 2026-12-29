@@ -319,6 +319,10 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
           workspace: 'Shared task workspace: candidate files, generated artifacts/screenshots, installed dependencies and build caches are available in place.',
         }),
         tools,
+        // Independent QA keeps its control-plane `read_file` (pinned to immutable candidate `snapshot.local_sha`,
+        // preventing unaccepted working-tree edits from leaking into evaluation) and `run_command` (which records
+        // structured `acceptance_evidence` in `task_history` for `previousVerificationEvidence`).
+        containerOptions: { keepRawTools: true },
         requestPrefix: `acceptance:${evaluationId}:`,
         // Up to 3 inspection turns + submit_acceptance (+ 2 finalization reserve turns on Pi).
         maxTurns: 6,

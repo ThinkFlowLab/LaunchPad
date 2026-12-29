@@ -313,7 +313,7 @@ export async function agentOperation(input,root){
       if(previous?.state==='running'){try{process.kill(previous.pid,0);throw new Error('agent_session_busy');}catch(error){if(error.message==='agent_session_busy')throw error;}}
       // Pi's session files live in its session store; only the completed process's mailbox is reset, with the history
       // files that runners before #1040 left behind.
-      for(const name of ['state.json','events.jsonl','boundary.json','continue.json','restore.json','history.json','gateway.tmp'])await unlink(dir+'/'+name).catch(error=>{if(error.code!=='ENOENT')throw error;});
+      for(const name of ['state.json','events.jsonl','boundary.json','continue.json','restore.json','history.json','gateway.tmp','bg-pids.json'])await unlink(dir+'/'+name).catch(error=>{if(error.code!=='ENOENT')throw error;});
       // So are the requests it left unanswered (a session ended during a tool call or model request, #1253): the next
       // session's control plane would otherwise see them as its own and run them.
       await Promise.all(['tool-requests','tool-replies','token-requests','token-replies'].map(name=>rm(dir+'/'+name,{recursive:true,force:true})));
@@ -334,6 +334,15 @@ export async function agentOperation(input,root){
     const args=(await readFile(`/proc/${state.pid}/cmdline`,'utf8').catch(()=>'')).split('\0').filter(Boolean);
     if(args[1]!==runnerRoot+'/pi-entry.mjs'||args[2]!==root)return {stopped:false};
     try{process.kill(-state.pid,'SIGKILL');}catch{try{process.kill(state.pid,'SIGKILL');}catch{}}
+    const bgState=await readFile(dir+'/bg-pids.json','utf8').then(JSON.parse).catch(()=>null);
+    for(const entry of Array.isArray(bgState?.pids)?bgState.pids:[]){
+      const bgPid=Number(entry?.pid);
+      if(!Number.isSafeInteger(bgPid)||bgPid<=1)continue;
+      const proc=await readProcStat(bgPid);
+      if(proc&&entry?.proc_started&&proc.started!==entry.proc_started)continue;
+      try{process.kill(-bgPid,'SIGKILL');}catch{try{process.kill(bgPid,'SIGKILL');}catch{}}
+    }
+    await unlink(dir+'/bg-pids.json').catch(()=>{});
     for(const deadline=Date.now()+2000;Date.now()<deadline&&await readProcStat(state.pid);)await delay(25);
     await writeFile(dir+'/state.stop.tmp',JSON.stringify({state:'stopped',reason:'maintenance_paused',pid:state.pid,boot}),{mode:0o600});
     await rename(dir+'/state.stop.tmp',dir+'/state.json');

@@ -6,10 +6,12 @@ import { localCommandResult, prepareLocalResults } from './tool-results.mjs';
 import {readFile,writeFile,rename,unlink,appendFile,mkdir} from 'node:fs/promises';
 import {piSessionDirectory,dropOtherSessions,prepareSessionDirectory} from './session-store.mjs';
 import {randomBytes} from 'node:crypto';
-import {compact,createAgentSession,createExtensionRuntime,DefaultResourceLoader,createBashTool,createCodingTools,ModelRuntime,SessionManager,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent';
+import {compact,createAgentSession,createExtensionRuntime,DefaultResourceLoader,createCodingTools,ModelRuntime,SessionManager,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent';
+import {command as runShellCommand,environment as runnerEnvironment} from './command.mjs';
+import {clearBackgroundJobState,consumeInterruptedBackgroundNotice,createBackgroundJobManager,DEFAULT_MAX_BACKGROUND_JOBS} from './background-jobs.mjs';
 import {workspace as runnerWorkspace,notSelected} from './workspace.mjs';
 import {ephemeralNoteArtifact,extractProjectNoteRelativePath} from './note-path.mjs';
-import {commandOptions} from './command-policy.mjs';
+import {commandFailure,commandOptions,commandTooLong} from './command-policy.mjs';
 import {startModelBridge} from './model-relay.mjs';
 import {toolCapabilityError,platformWrites} from './capabilities.mjs';
 import {createRepositoryTool} from './repository-tool.mjs';
@@ -20,7 +22,7 @@ import {DEFAULT_MODEL_MAX_OUTPUT_TOKENS,computeCompactionSummaryReserve,installC
 import {runSubagent} from './subagent.mjs';
 import {local,assistant,homeDirectory} from './paths.mjs';
 import {noSpace,toolDiskFull} from './disk.mjs';
-import {Redactor} from './credential-redaction.mjs';
+import {publicText,Redactor} from './credential-redaction.mjs';
 import {TEXT_REQUEST_LIMIT,IMAGE_REQUEST_LIMIT,MAX_IMAGES_IN_CONTEXT,IMAGE_TOKEN_ESTIMATE,sanitizeImageEvents,analyzeModelPayload,enforceSessionImageBudget,isImageOrPayloadRejection,extractToolContentBlocks} from './image-budget.mjs';
 
 const root=process.argv[2],dir=root+'/agent',legacyCwd=root+'/repo',config=JSON.parse(await readFile(dir+'/input.json','utf8'));
@@ -43,12 +45,12 @@ const sessionsInHome=sessionDir!==join(nativeDir,'sessions');
 if(sessionsInHome)prepareSessionDirectory(sessionDir);
 let credentialHelper;
 
-if(local)config.system+='\nLocal execution: this is a host process, not a container. Stay inside your task workspace and project notes. Never search the host root filesystem or inspect unrelated projects or credentials. Never use pkill, killall or process-name-wide termination. Use keep_background for servers; the manager cleans your task processes when you finish. Read ../notes/environment.md for verified local tooling.';
+if(local)config.system+='\nLocal execution: this is a host process, not a container. Stay inside your task workspace and project notes. Never search the host root filesystem or inspect unrelated projects or credentials. Never use pkill, killall or process-name-wide termination. Use background: true (or keep_background) for servers; the manager cleans your task processes when you finish. Read ../notes/environment.md for verified local tooling.';
 const boot=(await readFile(dir+'/state.json','utf8').then(JSON.parse).catch(()=>({}))).boot;
 const save=async value=>{value={...value,pid:process.pid,boot};await writeFile(dir+'/state.tmp',JSON.stringify(value),{mode:0o600});await rename(dir+'/state.tmp',dir+'/state.json');};
 // recovery: how the main session began (openSession). lastModelError: the error of the latest failed model reply, the
 // reason a turn ended without its finishing call.
-let steps=0,session,nativeSessionId,recovery,finished,requestFailure,failureDetail,lastModelError,pendingImageRecovery=null;
+let steps=0,session,nativeSessionId,recovery,finished,requestFailure,failureDetail,lastModelError,pendingImageRecovery=null,interruptedBgNotice=null;
 // reserve: tokens a later request needs beyond raw, such as a compaction summary.
 const modelCapabilities=config.model??{context_window:128000,max_output_tokens:DEFAULT_MODEL_MAX_OUTPUT_TOKENS,reasoning:false,image_input:true};
 const modelSupportsImage=modelCapabilities.image_input!==false;
@@ -71,6 +73,7 @@ const secrets = new Redactor();
 let events = Promise.resolve();
 secrets.add(config.run_token);
 const clean = value => secrets.clean(value);
+const cleanBgText = value => publicText(String(value ?? ''), secrets);
 const modelFacing = result => Array.isArray(result?.content) ? { ...result, content: result.content.map(item =>
   item?.type === 'text' ? { ...item, text: clean(item.text) } : item) } : result;
 const writeEvent=value=>{const line=JSON.stringify(sanitizeImageEvents(clean(value)))+'\n';events=events.then(()=>appendFile(dir+'/events.jsonl',line,{mode:0o600}));return events;};
@@ -260,7 +263,20 @@ try{
     if(native)await loader.reload();
     const guard={check:async(_id,_name,value)=>value},tools=makeTools(cfg,agent,guard);
     const {manager:sessionManager,mode}=openSession(agent);
-    if(!agent){nativeSessionId=sessionManager.getSessionId();recovery=mode;}
+    const bgStatePath=!agent?join(sessionDir,'background-jobs.json'):null;
+    const bgPidsPath=!agent?join(dir,'bg-pids.json'):null;
+    if(!agent){
+      nativeSessionId=sessionManager.getSessionId();recovery=mode;
+      if(mode==='native_resume'){
+        const interrupted=consumeInterruptedBackgroundNotice(bgStatePath,bgPidsPath,nativeSessionId,cleanBgText);
+        if(interrupted){
+          interruptedBgNotice=interrupted.notice;
+          await writeEvent({type:'background_jobs_interrupted',jobs:interrupted.jobs});
+        }
+      }else{
+        clearBackgroundJobState(bgStatePath,bgPidsPath);
+      }
+    }
     if(native?.commands){
       const helperToken=currentRunToken();
       credentialHelper??=await startCredentialHelperServer({agentDir:dir,runToken:helperToken,addSecret:token=>secrets.add(token)});
@@ -271,14 +287,262 @@ try{
       const allowHttpGit=Boolean(local&&config.allow_http_git===true);
       const gitCredPath=new URL('./git-credential-bot.mjs',import.meta.url).pathname;
       const localSecretEnv=()=>{if(!local)return {};const gw=readGatewayOverride();return typeof gw?.secret_gateway_url==='string'&&typeof gw?.secret_grant==='string'?{BOT_SECRET_GATEWAY_URL:gw.secret_gateway_url,BOT_SECRET_GRANT:gw.secret_grant}:{};};
-      const bash=createBashTool(cwd,{spawnHook:ctx=>({...ctx,env:buildGitConfigEnv({...ctx.env,HOME:assistant?homeDirectory:nativeDir,PATH:bin+':'+(ctx.env.PATH??''),BOT_WRAPPER_BIN_DIR:bin,BOT_CREDENTIAL_HELPER_URL:credentialHelper.url,BOT_CREDENTIAL_HELPER_SECRET:credentialHelper.secret,BOT_GITHUB_HOST:githubHost,...(currentRunToken()?{BOT_RUN_TOKEN:currentRunToken()}:{}),...(allowHttpGit?{BOT_ALLOW_HTTP_GIT_CREDENTIAL:'true'}:{}),...(local&&process.env.BOT_REAL_GH_BIN?{BOT_REAL_GH_BIN:process.env.BOT_REAL_GH_BIN}:{}),...localSecretEnv()},gitCredPath,allowHttpGit)})});
-      tools.push({...bash,label:'bash'});
+      const buildBashEnv=()=>{
+        const base={...runnerEnvironment,...process.env};
+        const runToken=currentRunToken();
+        return buildGitConfigEnv({
+          ...base,
+          GIT_CONFIG_GLOBAL:'/dev/null',
+          GIT_CONFIG_NOSYSTEM:'1',
+          GIT_TERMINAL_PROMPT:'0',
+          HOME:assistant?homeDirectory:nativeDir,
+          PATH:bin+':'+(base.PATH??''),
+          BOT_WRAPPER_BIN_DIR:bin,
+          BOT_CREDENTIAL_HELPER_URL:credentialHelper.url,
+          BOT_CREDENTIAL_HELPER_SECRET:credentialHelper.secret,
+          BOT_GITHUB_HOST:githubHost,
+          ...(runToken?{BOT_RUN_TOKEN:runToken}:{}),
+          ...(allowHttpGit?{BOT_ALLOW_HTTP_GIT_CREDENTIAL:'true'}:{}),
+          ...(local&&process.env.BOT_REAL_GH_BIN?{BOT_REAL_GH_BIN:process.env.BOT_REAL_GH_BIN}:{}),
+          ...localSecretEnv(),
+        },gitCredPath,allowHttpGit);
+      };
+      const policy=cfg.command_timeout??{default_seconds:null,max_seconds:600};
+      const maxSeconds=Number.isFinite(policy.max_seconds)&&policy.max_seconds>0?policy.max_seconds:600;
+      const defaultSeconds=policy.default_seconds===null||policy.default_seconds===undefined?null:Math.min(policy.default_seconds,maxSeconds);
+      const maxBackgroundJobs=Number.isSafeInteger(cfg.max_background_jobs)&&cfg.max_background_jobs>0?cfg.max_background_jobs:DEFAULT_MAX_BACKGROUND_JOBS;
+      const bgJobs=createBackgroundJobManager({
+        maxActive:maxBackgroundJobs,
+        statePath:bgStatePath,
+        pidsPath:bgPidsPath,
+        sessionId:!agent?nativeSessionId:null,
+        cleanText:cleanBgText,
+      });
+      const bashWorkspaceId=/^[a-f0-9]{48}$/.test(process.env.BOT_WORKSPACE_ID||'')?process.env.BOT_WORKSPACE_ID:cfg.workspace_id;
+      const backgroundDirectory=assistant?join(local?runnerEnvironment.TMPDIR:'/tmp','.bot-bg'):join(root,'logs');
+      const who=agent?{agent}:{};
+      let activeLiveCallId=null;
+      const bashTool={
+        name:'bash',
+        label:'bash',
+        description:`Execute a non-interactive /bin/sh command in the workspace (command length limit: 1 MiB UTF-8). Optional timeout in seconds (capped at ${maxSeconds}s). Set background=true to run long-lived services, watchers, or builds in the background (up to ${bgJobs.maxActive} active background jobs per session; commands exiting within 500ms return synchronously, otherwise you receive job_id, pid, log_path and asynchronous steering updates on errors/exit/timeout). Inspect, wait for, or stop background jobs with manage_background.`,
+        promptSnippet:'Execute a shell command in the workspace (supports optional timeout and background execution)',
+        promptGuidelines:['Use bash with background: true for long-running servers, watchers, or builds, and inspect or control them with manage_background (list, status, wait, stop).'],
+        parameters:{
+          type:'object',
+          properties:{
+            command:{type:'string',description:'Shell command to execute via /bin/sh (at most 1 MiB UTF-8).'},
+            timeout:{type:'number',description:`Optional timeout in seconds (maximum ${maxSeconds}). For background commands, setting timeout enforces a hard lifetime limit; omit it for long-lived services.`},
+            background:{type:'boolean',description:`Run the command in the background (default false). Up to ${bgJobs.maxActive} concurrent background jobs per session; manage with manage_background.`},
+          },
+          required:['command'],
+          additionalProperties:false,
+        },
+        async execute(id,args,signal){
+          const cmd=typeof args?.command==='string'?args.command:'';
+          if(!cmd.trim()){
+            const err={error:'invalid_command',message:'command must be a non-empty string.'};
+            return {content:[{type:'text',text:JSON.stringify(err)}],details:err,structuredContent:err,isError:true};
+          }
+          const tooLong=commandTooLong(cmd);
+          if(tooLong){
+            const err=commandFailure(tooLong)??{error:'command_too_long',...tooLong};
+            return {content:[{type:'text',text:JSON.stringify(err)}],details:err,structuredContent:err,isError:true};
+          }
+          if(args?.background!==undefined&&typeof args.background!=='boolean'){
+            const err={error:'invalid_background',message:'background must be a boolean.'};
+            return {content:[{type:'text',text:JSON.stringify(err)}],details:err,structuredContent:err,isError:true};
+          }
+          if(args?.timeout!==undefined&&(typeof args.timeout!=='number'||!Number.isFinite(args.timeout)||args.timeout<=0)){
+            const err={error:'invalid_timeout',message:`timeout must be a positive number of seconds (maximum ${maxSeconds}).`};
+            return {content:[{type:'text',text:JSON.stringify(err)}],details:err,structuredContent:err,isError:true};
+          }
+          const isBackground=args?.background===true;
+          const requestedSeconds=args?.timeout!==undefined?args.timeout:defaultSeconds;
+          const effectiveSeconds=requestedSeconds===null?null:Math.min(requestedSeconds,maxSeconds);
+          const timeoutMs=effectiveSeconds===null?null:Math.max(100,Math.round(effectiveSeconds*1000));
+          const timeoutNotice=requestedSeconds!==null&&requestedSeconds>maxSeconds?{
+            requested_seconds:requestedSeconds,effective_seconds:effectiveSeconds,max_seconds:maxSeconds,
+            message:`Command timeout reduced from ${requestedSeconds} to ${effectiveSeconds} seconds by the configured limit.`,
+          }:null;
+          const maskSecrets=[currentRunToken(),config.run_token].filter(Boolean);
+          if(isBackground){
+            const acquired=bgJobs.acquireSlot();
+            if(acquired.error){
+              const payload=clean(acquired.error);
+              return {content:[{type:'text',text:JSON.stringify(payload)}],details:payload,structuredContent:payload,isError:true};
+            }
+            const slot=acquired.slot;
+            let jobId=null;
+            let registered=false;
+            const earlyEvents=[];
+            const deliverBgEvent=event=>{
+              const sanitizedTail=typeof event?.tail==='string'?cleanBgText(event.tail):event?.tail;
+              const cleanedEvent=clean({type:'background_command',job_id:jobId,call_id:id,...who,...event,...(sanitizedTail!==undefined?{tail:sanitizedTail}:{})});
+              const {suppressSteer}=bgJobs.onBackgroundEvent(jobId,cleanedEvent);
+              if(suppressSteer){void writeEvent(cleanedEvent);return;}
+              guard.background?.(cleanedEvent);
+            };
+            let result;
+            try{
+              result=await runShellCommand(cmd,cwd,timeoutMs,{
+                keepBackground:true,
+                env:buildBashEnv(),
+                workspaceId:bashWorkspaceId,
+                backgroundDirectory,
+                signal,
+                maskSecrets,
+                backgroundDeadline:args?.timeout!==undefined,
+                onBackground:event=>{
+                  if(!registered){earlyEvents.push(event);return;}
+                  deliverBgEvent(event);
+                },
+              });
+            }catch(error){
+              bgJobs.releaseSlot(slot);
+              if(error?.code==='ABORT_ERR'||error?.message==='command_aborted')throw error;
+              if(!noSpace(error))throw error;
+              result={error:String(error.message)};
+            }
+            const full=toolDiskFull(result);
+            if(full&&!requestFailure){
+              requestFailure='disk_full';
+              failureDetail=`bash ${cmd.slice(0,200)}: ${full}`;
+              if(agent)setTimeout(()=>void session.abort(),10);
+            }
+            if(result.running){
+              const entry=bgJobs.register({slot,pid:result.pid,command:cmd,log_path:result.log_path});
+              jobId=entry.job_id;
+              registered=true;
+              for(const pending of earlyEvents)deliverBgEvent(pending);
+              const payload=clean({
+                job_id:jobId,
+                pid:result.pid,
+                running:true,
+                log_path:result.log_path,
+                ...(result.truncated
+                  ?{head:cleanBgText(result.head),tail:cleanBgText(result.tail),output_bytes:result.output_bytes,truncated:true}
+                  :{output:cleanBgText(result.output??''),truncated:false}),
+                ...(timeoutNotice?{timeout_notice:timeoutNotice}:{}),
+                notice:`${result.notice??'Command is still running in the background.'} Use manage_background with job_id "${jobId}" (status, wait, stop) to inspect or control it.`,
+              });
+              return {content:[{type:'text',text:JSON.stringify(payload)}],details:payload,structuredContent:payload,isError:false};
+            }
+            bgJobs.releaseSlot(slot);
+            const payload=clean({
+              running:false,
+              exit_code:result.exit_code??null,
+              signal:result.signal??null,
+              timed_out:Boolean(result.timed_out),
+              ...(result.log_path?{log_path:result.log_path}:{}),
+              ...(result.truncated
+                ?{head:result.head,tail:result.tail,output_bytes:result.output_bytes,truncated:true}
+                :{output:result.output??'',truncated:false}),
+              ...(result.error?{error:result.error}:{}),
+              ...(result.disk_full?{disk_full:result.disk_full}:{}),
+              ...(timeoutNotice?{timeout_notice:timeoutNotice}:{}),
+            });
+            const failed=Boolean(full||result.error||result.timed_out||(result.exit_code!==null&&result.exit_code!==0)||result.signal);
+            return {content:[{type:'text',text:JSON.stringify(payload)}],details:payload,structuredContent:payload,isError:failed,...(full?{terminate:true}:{})};
+          }
+          const outputId=randomBytes(24).toString('hex'),outputDirectory=dir+'/results';
+          const outputFile=outputDirectory+'/'+outputId+'.utf8';
+          let result;
+          try{
+            await prepareLocalResults(outputDirectory);
+            activeLiveCallId=id;
+            await writeFile(dir+'/live.json',JSON.stringify(clean({operation_id:id,output_file:outputFile,type:'workspace_command',command:cmd,timeout_ms:timeoutMs,keep_background:false})),{mode:0o600});
+            result=await runShellCommand(cmd,cwd,timeoutMs,{
+              outputFile,
+              keepBackground:false,
+              env:buildBashEnv(),
+              workspaceId:bashWorkspaceId,
+              backgroundDirectory,
+              signal,
+              maskSecrets,
+            });
+            if(result.truncated){
+              const saved=await localCommandResult(outputId,result,saveArgs=>repositoryTool('store_command_result',saveArgs,signal));
+              result=saved?.error==='tool_not_allowed'?result:{...result,...saved};
+            }
+          }catch(error){
+            if(error?.code==='ABORT_ERR'||error?.message==='command_aborted')throw error;
+            if(!noSpace(error))throw error;
+            result={error:String(error.message)};
+          }finally{
+            if(activeLiveCallId===id){activeLiveCallId=null;await unlink(dir+'/live.json').catch(()=>{});}
+          }
+          const full=toolDiskFull(result);
+          if(full&&!requestFailure){
+            requestFailure='disk_full';
+            failureDetail=`bash ${cmd.slice(0,200)}: ${full}`;
+            if(agent)setTimeout(()=>void session.abort(),10);
+          }
+          let text='';
+          if(result.error&&result.exit_code===undefined&&!result.truncated){
+            text=String(result.error);
+          }else if(result.truncated){
+            const parts=[];
+            if(result.head)parts.push(String(result.head));
+            parts.push(`[... output truncated (${result.bytes??result.output_bytes??'unknown'} bytes total) ...]`);
+            if(result.tail)parts.push(String(result.tail));
+            const refParts=[];
+            if(result.file)refParts.push(`file: ${result.file}`);
+            if(result.path)refParts.push(`path: ${result.path}`);
+            if(result.notice)refParts.push(String(result.notice));
+            if(refParts.length)parts.push(refParts.join(' | '));
+            text=parts.join('\n\n');
+          }else{
+            text=typeof result.output==='string'?result.output:'';
+          }
+          if(timeoutNotice?.message)text=text?`${text}\n\n${timeoutNotice.message}`:timeoutNotice.message;
+          if(result.timed_out)text=(text?text+'\n\n':'')+`Command timed out after ${effectiveSeconds} seconds`;
+          else if(result.exit_code!==null&&result.exit_code!==undefined&&result.exit_code!==0)text=(text?text+'\n\n':'')+`Command exited with code ${result.exit_code}`;
+          else if(result.signal)text=(text?text+'\n\n':'')+`Command terminated by signal ${result.signal}`;
+          if(!text)text='(no output)';
+          const structured=clean({
+            exit_code:result.exit_code??null,
+            signal:result.signal??null,
+            timed_out:Boolean(result.timed_out),
+            truncated:Boolean(result.truncated),
+            ...(result.file?{file:result.file}:{}),
+            ...(result.path?{path:result.path}:{}),
+            ...(result.disk_full?{disk_full:result.disk_full}:{}),
+          });
+          const failed=Boolean(full||result.timed_out||(result.exit_code!==null&&result.exit_code!==undefined&&result.exit_code!==0)||result.signal||(result.error&&result.exit_code===undefined));
+          return {content:[{type:'text',text}],details:structured,structuredContent:structured,isError:failed,...(full?{terminate:true}:{})};
+        },
+      };
+      const manageBackgroundTool={
+        name:'manage_background',
+        label:'manage_background',
+        description:'Inspect, wait for, or stop background commands started with bash(background: true). Actions: list (active and recent jobs), status (live process state and redacted log tail), wait (block until job finishes or timeout_seconds elapses without killing it), stop (terminate process group with SIGTERM then SIGKILL).',
+        promptSnippet:'List, inspect status, wait for, or stop background commands started by bash',
+        parameters:{
+          type:'object',
+          properties:{
+            action:{type:'string',enum:['list','status','wait','stop'],description:'Operation to perform on background jobs.'},
+            job_id:{type:'string',description:'Background job id (for example bg_1). Required for status, wait, and stop.'},
+            timeout_seconds:{type:'number',description:'Maximum seconds to wait for action=wait (default 30, maximum 300). Does not kill the job if wait times out.'},
+            tail_bytes:{type:'integer',minimum:0,maximum:32768,description:'Maximum UTF-8 bytes of redacted log tail to return (default 8192, maximum 32768).'},
+          },
+          required:['action'],
+          additionalProperties:false,
+        },
+        async execute(_id,args,signal){
+          const outcome=clean(await bgJobs.handleTool(args,signal));
+          const isError=Boolean(outcome?.error);
+          return {content:[{type:'text',text:JSON.stringify(outcome)}],details:outcome,structuredContent:outcome,isError};
+        },
+      };
+      tools.push(bashTool,manageBackgroundTool);
     }
     const fileAccess=native?.fileTools??native?.workspace;
-    const builtin=native?[...(fileAccess!=='none'?['read','grep','find','ls']:[]),...(fileAccess==='write'?['edit','write']:[]),...(native.commands?['bash']:[])]:[];
+    const builtin=native?[...(fileAccess!=='none'?['read','grep','find','ls']:[]),...(fileAccess==='write'?['edit','write']:[]),...(native.commands?['bash','manage_background']:[])]:[];
+    const needsWorkspace=new Set(builtin.filter(name=>name!=='manage_background'));
     if(native){
-      tools.push(...createCodingTools(cwd).filter(tool=>builtin.includes(tool.name)&&tool.name!=='bash'));
-      for(let i=0;i<tools.length;i++)if(builtin.includes(tools[i].name)){
+      tools.push(...createCodingTools(cwd).filter(tool=>builtin.includes(tool.name)&&tool.name!=='bash'&&tool.name!=='manage_background'));
+      for(let i=0;i<tools.length;i++)if(needsWorkspace.has(tools[i].name)){
         const tool=tools[i];tools[i]={...tool,execute:async(...args)=>{
           const ready=await dispatchTool('ensure_workspace',{},{kind:'workspace',signal:args[2],cancelledError:'workspace_cancelled'});
           if(ready?.error)return {content:[{type:'text',text:JSON.stringify(ready)}],details:ready,isError:true};
@@ -445,6 +709,10 @@ try{
     prompt=config.resume.message;
   }
   if(config.review_session)prompt=(await boundary('start',{recovery})).prompt||prompt;
+  if(interruptedBgNotice){
+    if(config.resume?.message&&recovery==='native_resume')prompt=prompt+'\n\n'+interruptedBgNotice;
+    else await session.steer(interruptedBgNotice);
+  }
   // A JSON result written as the last answer, the older way to finish; undefined when there is none.
   const textResult=()=>{
     const text=session.getLastAssistantText();if(typeof text!=='string'||!text.trim())return undefined;

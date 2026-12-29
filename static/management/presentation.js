@@ -93,7 +93,7 @@ const managementCommandStates = {
 const managementCommandState = state => managementCommandStates[state] ?? [state, '当前状态：' + state];
 // A Pi turn's own tools on the assistant's computer (#1296): what the step does while it runs, and once it has ended.
 const managementNativeSteps = {
-  bash: ['正在电脑上执行', '在电脑上执行'], read: ['正在读取电脑文件', '读取电脑文件'], write: ['正在写入电脑文件', '写入电脑文件'],
+  bash: ['正在电脑上执行', '在电脑上执行'], manage_background: ['正在管理后台命令', '管理后台命令'], read: ['正在读取电脑文件', '读取电脑文件'], write: ['正在写入电脑文件', '写入电脑文件'],
   edit: ['正在修改电脑文件', '修改电脑文件'], grep: ['正在电脑上搜索', '在电脑上搜索'], find: ['正在电脑上查找文件', '在电脑上查找文件'],
   ls: ['正在查看电脑目录', '查看电脑目录']
 };

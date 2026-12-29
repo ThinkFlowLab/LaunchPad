@@ -60,9 +60,10 @@ export async function fixture(t,mode='clean',options={}){
     else message=toolCall('nominate_delivery',{result_ref:latest.result_ref});
    }else if(body.tools.some(t=>['submit_report','submit_delivery'].includes(t.function.name))){
     const submitName=body.tools.some(t=>t.function.name==='submit_report')?'submit_report':'submit_delivery';
+    const cmdTool=body.tools.some(t=>t.function.name==='bash')?'bash':'run_command';
     if(mode==='unchanged'){
      message=toolCall(submitName,{summary:'The recovered tree already satisfies the goal',artifacts:[],evidence:[],unknowns:[]});
-    }else if(!called.includes('run_command')){
+    }else if(!called.includes(cmdTool)){
      let cmd;
      if(!pr){
       cmd=mode==='qa-return'
@@ -77,7 +78,7 @@ export async function fixture(t,mode='clean',options={}){
      }else{
       cmd="if [ -f .git/MERGE_HEAD ] || ! git diff --cached --quiet; then git -c user.name=Fixture -c user.email=fixture@example.invalid commit --no-verify -m 'integrate latest base'; else git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -m 'investigate retry'; fi";
      }
-     message=toolCall('run_command',{command:cmd});
+     message=toolCall(cmdTool,{command:cmd});
     }else if(!called.includes('push_bot_branch')){
      message=toolCall('push_bot_branch',{force_with_lease:Boolean(pr),summary:pr?'Reconciled combined behavior':'feature a',test_command:'node check.cjs'});
     }else if(!pr&&!called.includes('github_write')){

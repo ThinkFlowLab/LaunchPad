@@ -38,7 +38,7 @@ const toolLabels: Record<string, string> = {
   wait_for_children: '等待子任务结果', finish: '提交结果', finish_analysis: '提交分析结论', finish_observation: '提交观察结论',
   finish_release_notes: '提交发布说明', finish_caretaking_evaluation: '提交维护评估', manage_task: '管理任务',
   create_task: '创建任务', grant_writes: '调整任务写入权限', list_project_tasks: '列出项目任务', read_project_task: '读取项目任务',
-  read: '读取文件', edit: '修改文件', write: '修改文件', bash: '运行命令', grep: '检索代码', find: '查找文件', ls: '查看目录',
+  read: '读取文件', edit: '修改文件', write: '修改文件', bash: '运行命令', manage_background: '管理后台命令', grep: '检索代码', find: '查找文件', ls: '查看目录',
 };
 const writeTools = new Set(['write_file', 'edit', 'write', 'apply_patch']);
 const readTools = new Set(['read_file', 'read_version_file', 'read', 'grep', 'find', 'ls', 'compare_versions', 'read_skill']);

@@ -70,21 +70,26 @@ export function openShellScriptFd(value, fallbackDir) {
 // On a project computer a command that fails while the work volume runs full is marked disk_full (runner/disk.mjs);
 // volume replaces the statfs reader in tests.
 // sshEnv is the SSH environment of a command the daemon registered with a grant (runner/ssh-agent.mjs).
-export function command(value, cwd, timeoutMs = 10000, { outputFile, keepBackground = false, secretEnv, workspaceId, operationId, backgroundDirectory, volume, onOutput, onSpawn, onBackground, backgroundDeadline, sshEnv } = {}) {
+export function command(value, cwd, timeoutMs = 10000, { outputFile, keepBackground = false, secretEnv, maskSecrets, env, signal, workspaceId, operationId, backgroundDirectory, volume, onOutput, onSpawn, onBackground, backgroundDeadline, sshEnv } = {}) {
   const tooLong = commandTooLong(value);
   if (tooLong) throw Object.assign(new Error('command_too_long'), tooLong);
   if (typeof value !== 'string' || !value) throw new Error('invalid_command');
+  if (signal?.aborted) return Promise.reject(Object.assign(new Error('command_aborted'), { code: 'ABORT_ERR' }));
   // Local mode shares the host process namespace: use task cleanup, never name-wide kills.
   if (local && /(?:^|[\s;&|])(?:pkill|killall)(?:\s|$)/.test(value)) {
     return Promise.resolve({ exit_code: 126, output: 'Name-wide process termination is disabled in local mode. Let the task manager clean up task processes, or stop a specific process you started.', timed_out: false, truncated: false });
   }
   const extra = Object.fromEntries(Object.entries(secretEnv || {}).filter(([key, secret]) => ['GH_TOKEN', 'GITHUB_TOKEN'].includes(key) && typeof secret === 'string' && secret.length >= 8));
-  const childEnv = { ...environment, ...(sshEnv || {}), ...operationTag(operationId), ...workspaceTag(workspaceId), ...extra };
+  const secretsToMask = [...new Set([...Object.values(extra), ...(Array.isArray(maskSecrets) ? maskSecrets.filter(secret => typeof secret === 'string' && secret.length >= 8) : [])])];
+  const envOverrides = env && typeof env === 'object'
+    ? Object.fromEntries(Object.entries(env).filter(([, item]) => item !== undefined))
+    : {};
+  const childEnv = { ...environment, ...envOverrides, ...(sshEnv || {}), ...operationTag(operationId), ...workspaceTag(workspaceId), ...extra };
   // Project computers watch only their data-disk work volume (never their RAM-backed /tmp tmpfs); assistant computers
   // mount both /workspace and /tmp as disk-backed volumes, so watch both by severity tier (#1279).
   const watch = watchVolume(volume ?? (assistant ? () => watchedVolume([workspaceRoot, '/tmp']) : readWorkspaceVolume));
   const run = keepBackground
-    ? backgroundCommand(value, cwd, timeoutMs, { outputFile, extra, childEnv, backgroundDirectory, onSpawn, onBackground, backgroundDeadline })
+    ? backgroundCommand(value, cwd, timeoutMs, { outputFile, secretsToMask, childEnv, backgroundDirectory, signal, onSpawn, onBackground, backgroundDeadline })
     : new Promise((resolve, reject) => {
       const output = new CommandOutput();
       let fd, logPath = outputFile;
@@ -110,7 +115,13 @@ export function command(value, cwd, timeoutMs = 10000, { outputFile, keepBackgro
       const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
       const timer = timeoutMs === null ? null : setTimeout(() => { timedOut = true; kill(); }, Math.max(100, Number(timeoutMs) || 10000));
       const close = () => { if (fd !== undefined) { closeSync(fd); fd = undefined; } };
-      const failed = error => { if (done) return; done = true; clearTimeout(timer); kill(); child.stdout.destroy(); child.stderr.destroy(); close(); reject(error); };
+      const cleanupSignal = () => { signal?.removeEventListener('abort', onAbort); };
+      const failed = error => { if (done) return; done = true; clearTimeout(timer); cleanupSignal(); kill(); child.stdout.destroy(); child.stderr.destroy(); close(); reject(error); };
+      const onAbort = () => failed(Object.assign(new Error('command_aborted'), { code: 'ABORT_ERR' }));
+      if (signal) {
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       const collect = text => {
         if (done) return;
         const offsetBefore = output.bytes;
@@ -125,13 +136,13 @@ export function command(value, cwd, timeoutMs = 10000, { outputFile, keepBackgro
         if (onOutput) try { onOutput(text, offsetBefore, output.bytes); } catch {}
       };
       const finish = (code, signal) => {
-        if (done) return; done = true; clearTimeout(timer);
+        if (done) return; done = true; clearTimeout(timer); cleanupSignal();
         kill(); close();
         const result = output.result();
         resolve({ exit_code: code, signal, ...result, timed_out: timedOut, ...(result.truncated ? { output_file: logPath } : {}) });
       };
       for (const stream of [child.stdout, child.stderr]) {
-        const masked = maskedStream(Object.values(extra), collect);
+        const masked = maskedStream(secretsToMask, collect);
         stream.on('data', data => { try { masked.data(data); } catch (error) { failed(error); } });
         stream.on('end', () => { try { masked.end(); } catch (error) { failed(error); } });
       }
@@ -145,7 +156,7 @@ export function command(value, cwd, timeoutMs = 10000, { outputFile, keepBackgro
 
 // A small detached logger owns the service's pipes after this request exits. Its stdout is a regular file, so neither
 // the runner's exit nor a full pipe buffer can terminate a service. Logs sit outside the candidate checkout.
-function backgroundCommand(value, cwd, timeoutMs, { outputFile, extra, childEnv, backgroundDirectory, onSpawn, onBackground, backgroundDeadline }) {
+function backgroundCommand(value, cwd, timeoutMs, { outputFile, secretsToMask, childEnv, backgroundDirectory, signal, onSpawn, onBackground, backgroundDeadline }) {
   const directory = backgroundDirectory || cwd; mkdirSync(directory, { recursive: true, mode: 0o700 });
   const logPath = join(mkdtempSync(join(directory, '.command-')), 'output.log'), fd = openSync(logPath, 'wx', 0o600);
   return new Promise((resolve, reject) => {
@@ -155,16 +166,30 @@ function backgroundCommand(value, cwd, timeoutMs, { outputFile, extra, childEnv,
         { cwd, detached: true, windowsHide: true, env: childEnv, stdio: ['ignore', fd, fd, 'ipc'] });
       if (child.pid) try { onSpawn?.(child.pid); } catch {}
     } finally { closeSync(fd); }
-    let done = false, code = null, signal = null, timedOut = false;
+    let done = false, code = null, exitSignal = null, timedOut = false;
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
+    const cleanupSignal = () => { signal?.removeEventListener('abort', onAbort); };
     const timer = timeoutMs === null ? null : setTimeout(() => { timedOut = true; kill(); finish(); }, Math.max(100, Number(timeoutMs) || 10000));
     const startup = setTimeout(() => finish(), 500);
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(startup);
+      cleanupSignal();
+      kill();
+      reject(Object.assign(new Error('command_aborted'), { code: 'ABORT_ERR' }));
+    };
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     let watching = false, warning;
     const notify = (reason, tail = '') => onBackground({
-      reason, pid: child.pid, exit_code: code, signal, timed_out: reason === 'timeout', tail,
+      reason, pid: child.pid, exit_code: code, signal: exitSignal, timed_out: reason === 'timeout', tail,
     });
     const finish = () => {
-      if (done) return; done = true; clearTimeout(timer); clearTimeout(startup);
+      if (done) return; done = true; clearTimeout(timer); clearTimeout(startup); cleanupSignal();
       let handle, mirror, size; const buffer = Buffer.alloc(65536), output = new CommandOutput();
       try {
         handle = openSync(logPath, 'r'); size = fstatSync(handle).size;
@@ -178,15 +203,15 @@ function backgroundCommand(value, cwd, timeoutMs, { outputFile, extra, childEnv,
         // A live logger may be in the middle of a UTF-8 write. This immutable snapshot ends at the last complete character.
       } catch (error) { kill(); reject(error); return; }
       finally { if (handle !== undefined) closeSync(handle); if (mirror !== undefined) closeSync(mirror); }
-      watching = typeof onBackground === 'function' && !timedOut && code === null && signal === null;
+      watching = typeof onBackground === 'function' && !timedOut && code === null && exitSignal === null;
       if (watching) {
         child.channel?.unref();
         if (warning) notify('keyword', warning);
       } else if (child.connected) child.disconnect();
       child.unref();
       const result = output.result();
-      resolve({ exit_code: code, signal, ...result, timed_out: timedOut, log_path: logPath, ...(result.truncated ? { output_file: outputFile || logPath } : {}),
-        ...(!timedOut && code === null && signal === null ? { running: true, pid: child.pid, notice: backgroundOutputNotice } : {}) });
+      resolve({ exit_code: code, signal: exitSignal, ...result, timed_out: timedOut, log_path: logPath, ...(result.truncated ? { output_file: outputFile || logPath } : {}),
+        ...(!timedOut && code === null && exitSignal === null ? { running: true, pid: child.pid, notice: backgroundOutputNotice } : {}) });
     };
     child.on('message', message => {
       if (message.type === 'keyword') {
@@ -195,21 +220,21 @@ function backgroundCommand(value, cwd, timeoutMs, { outputFile, extra, childEnv,
         return;
       }
       if (message.type === 'timeout') timedOut = true;
-      else if (message.type === 'exit') { code = message.code; signal = message.signal; }
+      else if (message.type === 'exit') { code = message.code; exitSignal = message.signal; }
       else return;
       if (watching) {
         watching = false;
         notify(message.type, message.tail);
       }
     });
-    child.on('exit', (exitCode, exitSignal) => {
-      if (!timedOut) { code ??= exitCode; signal ??= exitSignal; }
+    child.on('exit', (exitCode, sig) => {
+      if (!timedOut) { code ??= exitCode; exitSignal ??= sig; }
       if (watching) { watching = false; notify('exit'); }
       finish();
     });
-    child.on('error', error => { if (done) return; done = true; clearTimeout(timer); clearTimeout(startup); kill(); reject(error); });
+    child.on('error', error => { if (done) return; done = true; clearTimeout(timer); clearTimeout(startup); cleanupSignal(); kill(); reject(error); });
     const notifySession = typeof onBackground === 'function';
-    child.send({ command: value, secrets: Object.values(extra), notify: notifySession,
+    child.send({ command: value, secrets: secretsToMask, notify: notifySession,
       deadline: notifySession && backgroundDeadline && timeoutMs ? Date.now() + timeoutMs : null });
   });
 }

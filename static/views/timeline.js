@@ -55,6 +55,7 @@ const stepToolLabels = {
   edit: '修改文件',
   write: '修改文件',
   bash: '运行命令',
+  manage_background: '管理后台命令',
   grep: '检索代码',
   find: '查找文件',
   ls: '查看目录',

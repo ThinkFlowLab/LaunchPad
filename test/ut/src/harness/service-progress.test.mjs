@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Redactor } from '../../../../dist/agent/common.js';
+import { piNativeToolNames, piReplacedTools } from '../../../../dist/harness/access.js';
 import { CallIdentities, maskCommandCredentials, progressText, serviceProgressReader, ProgressBudget, unexpectedErrorSummary } from '../../../../dist/harness/service-progress.js';
 
 // A Pi turn's progress (#1296) is shown to people: credentials written out on a command line never reach it.
@@ -42,6 +43,12 @@ test('native tool events become bounded steps; other tools and events are not pr
   assert.equal(read({ type: 'tool', phase: 'started', name: 'grep', call_id: 'c3', arguments: { pattern: 'TODO', path: 'src' } }).preview, 'TODO · src');
   assert.equal(read({ type: 'tool', phase: 'started', name: 'ls', call_id: 'c4', arguments: {} }).preview, '.');
   assert.equal(read({ type: 'tool', phase: 'started', name: 'write', call_id: 'c5', arguments: { path: 'notes.md', content: 'private body' } }).preview, 'notes.md');
+  assert.deepEqual(read({ type: 'tool', phase: 'started', name: 'manage_background', call_id: 'c7', arguments: { action: 'status', job_id: 'bg_1' } }),
+    { kind: 'tool_started', call_id: 'c7', name: 'manage_background', preview: 'status bg_1' });
+  assert.deepEqual(read({ type: 'tool', phase: 'started', name: 'manage_background', call_id: 'c8', arguments: { action: 'list' } }),
+    { kind: 'tool_started', call_id: 'c8', name: 'manage_background', preview: 'list' });
+  assert.deepEqual(read({ type: 'tool', phase: 'completed', name: 'manage_background', call_id: 'c7', isError: false, duration_ms: 42, result: { content: [{ type: 'text', text: '{"running":true}' }] } }),
+    { kind: 'tool_finished', call_id: 'c7', name: 'manage_background', state: 'succeeded', duration_ms: 42 });
 
   // A failed command: its exit code, Pi's own duration, and only the last lines of its output.
   // Pi appends two blank lines and the status; a blank run takes one line of the tail.
@@ -134,4 +141,25 @@ test('unexpectedErrorSummary extracts name, short code and redacted message with
   const longSummary = unexpectedErrorSummary(new Error('a'.repeat(500)), [], 40);
   assert.ok(longSummary.startsWith('Error: '));
   assert.equal(Array.from(longSummary.slice('Error: '.length)).length, 40);
+});
+
+test('piNativeToolNames and piReplacedTools gate native tools and legacy tool deduplication per capability bit', () => {
+  assert.deepEqual(piNativeToolNames(undefined), []);
+  assert.deepEqual([...piReplacedTools(undefined)], []);
+
+  const readOnly = { workspace: 'read', fileTools: 'read', commands: false, network: false, github: { repository: null, scopes: [] } };
+  assert.deepEqual(piNativeToolNames(readOnly), ['read', 'grep', 'find', 'ls']);
+  assert.deepEqual([...piReplacedTools(readOnly)], ['read_file']);
+
+  const writeNoCmd = { workspace: 'write', fileTools: 'write', commands: false, network: false, github: { repository: null, scopes: [] } };
+  assert.deepEqual(piNativeToolNames(writeNoCmd), ['read', 'grep', 'find', 'ls', 'edit', 'write']);
+  assert.deepEqual([...piReplacedTools(writeNoCmd)].sort(), ['read_file', 'write_file']);
+
+  const full = { workspace: 'write', fileTools: 'write', commands: true, network: true, github: { repository: 'o/r', scopes: ['contents'] } };
+  assert.deepEqual(piNativeToolNames(full), ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'manage_background']);
+  assert.deepEqual([...piReplacedTools(full)].sort(), ['github_read_token', 'read_file', 'run_command', 'write_file']);
+
+  const commandsOnly = { workspace: 'write', fileTools: 'none', commands: true, network: false, github: { repository: null, scopes: [] } };
+  assert.deepEqual(piNativeToolNames(commandsOnly), ['bash', 'manage_background']);
+  assert.deepEqual([...piReplacedTools(commandsOnly)].sort(), ['github_read_token', 'run_command']);
 });

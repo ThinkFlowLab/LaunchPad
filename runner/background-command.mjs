@@ -23,6 +23,17 @@ function openScriptFd(command) {
 }
 
 // The detached logger must keep draining both streams even when the owning session disconnects.
+let activeChild = null;
+process.on('SIGTERM', () => {
+  // Stay alive while the child finishes draining shutdown output on SIGTERM; a follow-up SIGKILL terminates the group.
+  if (!activeChild) { process.exit(143); return; }
+  setTimeout(() => {
+    try {
+      if (activeChild && activeChild.exitCode === null && activeChild.signalCode === null) activeChild.kill('SIGTERM');
+    } catch {}
+  }, 50).unref();
+});
+
 process.once('message', ({ command, secrets, notify, deadline }) => {
   const send = message => { if (process.connected) process.send(message, () => {}); };
   let child;
@@ -42,6 +53,7 @@ process.once('message', ({ command, secrets, notify, deadline }) => {
       if (scriptFd !== undefined) closeSync(scriptFd);
     }
   }
+  activeChild = child;
   let tail = '', warned = false, reported = false;
   const report = (code, signal) => {
     if (reported) return;

@@ -10,6 +10,8 @@ test('native steps say what they do while running and how they ended', () => {
   const console = page();
   assert.equal(console.run(`managementNativeCaption('bash', true)`), '正在电脑上执行');
   assert.equal(console.run(`managementNativeCaption('bash', false)`), '在电脑上执行');
+  assert.equal(console.run(`managementNativeCaption('manage_background', true)`), '正在管理后台命令');
+  assert.equal(console.run(`managementNativeCaption('manage_background', false)`), '管理后台命令');
   assert.equal(console.run(`managementNativeCaption('grep', false)`), '在电脑上搜索');
   assert.equal(console.run(`managementNativeCaption('unknown_tool', true)`), '正在电脑上操作');
   assert.equal(console.run(`managementNativeStatus(null, 65000)`), '执行中 · 1 分 5 秒');
