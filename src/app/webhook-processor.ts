@@ -76,7 +76,6 @@ const CI_WEBHOOK_EVENTS = new Set([
   'workflow_job',
   'workflow_run',
   'check_suite',
-  'status',
 ]);
 
 export function webhookLane(event?: string | null): WebhookLane {
@@ -94,8 +93,8 @@ export function webhookQueueKey(repositoryId: string | null | undefined, account
 /**
  * Scheduling priority for a queue key (lower number = higher priority):
  * 0 = interactive (`*:interactive`) — human Issues, PRs, comments and reviews
- * 1 = default (`*:default`) — push, release, label, repository metadata/visibility
- * 2 = ci (`*:ci`) — high-frequency CI / check status events
+ * 1 = default (`*:default`) — status (commit status gates), push, release, label, repository metadata/visibility
+ * 2 = ci (`*:ci`) — high-frequency CI check_run / workflow_job / workflow_run / check_suite events
  * 3 = legacy un-laned keys (`repo:<id>`, `account:<id>`) left in webhook_inbox before upgrade
  */
 export function webhookQueuePriority(queueKey: string): number {

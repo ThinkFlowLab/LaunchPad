@@ -54,6 +54,7 @@ export interface AutomationScriptHostResponse {
 
 export interface AutomationScriptHostHandlers {
   githubRead: (args: { method: unknown; path: unknown }) => Promise<AutomationScriptHostResponse>;
+  githubGraphql?: (args: { query: unknown; variables?: unknown }) => Promise<AutomationScriptHostResponse>;
   githubWrite: (args: Record<string, unknown>) => Promise<AutomationScriptHostResponse>;
   workflowDispatch: (args: Record<string, unknown>) => Promise<AutomationScriptHostResponse>;
   boardWrite: (args: Record<string, unknown>) => Promise<AutomationScriptHostResponse>;
@@ -615,6 +616,16 @@ async function runOnWorker(
           mainReads++;
           response = await input.handlers.githubRead({ method: payload.method, path: payload.path });
         }
+      } else if (msg.op === 'github.graphql') {
+        if (mainReads >= maxReads) {
+          response = { ok: false, status: 429, error: 'read_limit_exceeded', detail: `Exceeded maximum ${maxReads} reads.` };
+        } else if (!input.handlers.githubGraphql) {
+          mainReads++;
+          response = { ok: false, status: 501, error: 'graphql_handler_unavailable', detail: 'ctx.github.graphql handler is not configured.' };
+        } else {
+          mainReads++;
+          response = await input.handlers.githubGraphql({ query: payload.query, variables: payload.variables });
+        }
       } else if (msg.op === 'github.write') {
         if (mainWrites >= maxWrites) {
           response = { ok: false, status: 429, error: 'write_limit_exceeded', detail: `Exceeded maximum ${maxWrites} writes.` };
@@ -651,7 +662,7 @@ async function runOnWorker(
     if (settled) return;
     const sanitized = publicContent(response as unknown as Json, redactor ?? new Redactor());
     let resultJson = JSON.stringify(sanitized);
-    if (msg.op === 'github.read' && Buffer.byteLength(resultJson, 'utf8') > AUTOMATION_SCRIPT_LIMITS.max_read_response_bytes) {
+    if ((msg.op === 'github.read' || msg.op === 'github.graphql') && Buffer.byteLength(resultJson, 'utf8') > AUTOMATION_SCRIPT_LIMITS.max_read_response_bytes) {
       resultJson = JSON.stringify({
         ok: false,
         status: 413,

@@ -16,6 +16,7 @@ import {
   classifyGithubRequest,
   GithubPacerBlockedError,
   GithubPacerDeferredError,
+  inspectGraphqlDocument,
   storeGithubPacer,
   type GithubPacingConfig,
   type GithubRequestSpec,
@@ -346,15 +347,37 @@ export async function revokeInstallationToken(
 // Unified Paced GitHub HTTP Proxy (loopback subprocess proxy + container UDS)
 // ---------------------------------------------------------------------------
 
-export interface GithubProxyPolicy {
+export interface GithubProxyTargetPolicy {
+  readOnly?: boolean;
+  allowedRepoFullName?: string | null;
+  allowedRepoId?: string | null;
+  /**
+   * Whether read-only `POST /graphql` is permitted (defaults to `true` for callers holding a single-repository
+   * GitHub App installation token). Callers backed by user-level / `bot_account` tokens MUST set `false` (fail-closed).
+   */
+  allowGraphql?: boolean;
+  /**
+   * When `true` and `allowedRepoFullName` is set, every root GraphQL selection must target either
+   * `repository(owner, name)` for `allowedRepoFullName` or `search(query)` scoped strictly to `repo:<allowedRepoFullName>`.
+   */
+  strictGraphqlRepoScope?: boolean;
+  /**
+   * Whether auxiliary non-repository endpoints (`/rate_limit`, `/users/<login>`) are permitted alongside
+   * single-repository REST, scoped `/search/*`, and `/graphql`. Defaults to `true` for HTTP proxy compatibility.
+   */
+  allowAuxiliaryPaths?: boolean;
+}
+
+export type GithubProxyTargetResult =
+  | { ok: true; cleanPath: string }
+  | { ok: false; status: number; error: string; message: string };
+
+export interface GithubProxyPolicy extends GithubProxyTargetPolicy {
   store?: Store | null;
   apiUrl: string;
   token: string;
   bucket?: Bucket;
-  readOnly?: boolean;
   priority?: GithubRequestPriority;
-  allowedRepoFullName?: string | null;
-  allowedRepoId?: string | null;
   pacingConfig?: GithubPacingConfig;
   fetcher?: typeof fetch;
   isLive?: () => boolean;
@@ -381,14 +404,360 @@ function hasUnsafePathSegments(pathname: string): boolean {
   return false;
 }
 
-function validateProxyTarget(
+/**
+ * Validates that a GitHub search query string `q` is strictly conjoined with `repo:<allowedFullLower>` at
+ * top-level (unquoted, outside parentheses) with no competing `repo:`/`org:`/`user:`/`owner:` qualifiers or top-level `OR`.
+ */
+export function validateScopedSearchQuery(q: string, allowedRepoFullName: string): boolean {
+  if (typeof q !== 'string' || !q.trim()) return false;
+  const allowedFullLower = allowedRepoFullName.trim().toLowerCase();
+  if (!allowedFullLower || !allowedFullLower.includes('/')) return false;
+
+  let i = 0;
+  const len = q.length;
+  let parenDepth = 0;
+  let hasAllowedRepo = false;
+
+  while (i < len) {
+    const ch = q[i]!;
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      let closed = false;
+      while (i < len) {
+        if (q[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (q[i] === '"') {
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) return false;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth--;
+      if (parenDepth < 0) return false;
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < len && !/[\s()"]/.test(q[i]!)) i++;
+    const token = q.slice(start, i);
+    const lower = token.toLowerCase();
+
+    if (/^[+-]?repo:/i.test(token)) {
+      if (parenDepth !== 0 || lower !== `repo:${allowedFullLower}`) {
+        return false;
+      }
+      hasAllowedRepo = true;
+      continue;
+    }
+    if (/^[+-]?(?:org|user|owner):/i.test(token)) {
+      return false;
+    }
+    if (token === 'OR' && parenDepth === 0) {
+      return false;
+    }
+  }
+
+  return parenDepth === 0 && hasAllowedRepo;
+}
+
+interface GraphqlToken {
+  type: 'name' | 'string' | 'punct';
+  value: string;
+}
+
+function tokenizeGraphqlQuery(query: string): GraphqlToken[] | null {
+  const tokens: GraphqlToken[] = [];
+  let i = 0;
+  const len = query.length;
+  while (i < len) {
+    const ch = query[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',' || ch === '\ufeff') {
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      i++;
+      while (i < len && query[i] !== '\n' && query[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '"' && query[i + 1] === '"' && query[i + 2] === '"') {
+      i += 3;
+      const start = i;
+      let closed = false;
+      while (i < len) {
+        if (query[i] === '\\' && query[i + 1] === '"' && query[i + 2] === '"' && query[i + 3] === '"') {
+          i += 4;
+          continue;
+        }
+        if (query[i] === '"' && query[i + 1] === '"' && query[i + 2] === '"') {
+          const raw = query.slice(start, i).replace(/\\"""/g, '"""');
+          tokens.push({ type: 'string', value: raw });
+          i += 3;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === '"') {
+      const start = i;
+      i++;
+      let closed = false;
+      while (i < len) {
+        const c = query[i]!;
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        if (c === '\n' || c === '\r') return null;
+        if (c === '"') {
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) return null;
+      const rawLiteral = query.slice(start, i);
+      try {
+        tokens.push({ type: 'string', value: String(JSON.parse(rawLiteral)) });
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    if (ch === '.' && query[i + 1] === '.' && query[i + 2] === '.') {
+      tokens.push({ type: 'punct', value: '...' });
+      i += 3;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < len && /[A-Za-z0-9_]/.test(query[i]!)) i++;
+      tokens.push({ type: 'name', value: query.slice(start, i) });
+      continue;
+    }
+    if (/[-0-9]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < len && /[0-9.eE+-]/.test(query[i]!)) i++;
+      tokens.push({ type: 'punct', value: query.slice(start, i) });
+      continue;
+    }
+    tokens.push({ type: 'punct', value: ch });
+    i++;
+  }
+  return tokens;
+}
+
+/**
+ * Enforces single-repository GraphQL root field scoping for `strictGraphqlRepoScope`:
+ * every query operation may only select `repository(owner, name)` matching `allowedRepoFullName` or
+ * `search(query)` passing `validateScopedSearchQuery` (plus harmless `__typename`), with zero root fragment spreads.
+ */
+function validateStrictGraphqlRepoScope(
+  query: string,
+  variables: Record<string, unknown>,
+  allowedRepoFullName: string,
+): boolean {
+  const tokens = tokenizeGraphqlQuery(query);
+  if (!tokens || tokens.length === 0) return false;
+  const allowedFullLower = allowedRepoFullName.trim().toLowerCase();
+  let pos = 0;
+
+  const skipBalanced = (open: string, close: string): boolean => {
+    if (tokens[pos]?.type !== 'punct' || tokens[pos]?.value !== open) return false;
+    let depth = 0;
+    while (pos < tokens.length) {
+      const tok = tokens[pos]!;
+      pos++;
+      if (tok.type === 'punct' && tok.value === open) depth++;
+      else if (tok.type === 'punct' && tok.value === close) {
+        depth--;
+        if (depth === 0) return true;
+      }
+    }
+    return false;
+  };
+
+  const skipDirectives = (): boolean => {
+    while (pos < tokens.length && tokens[pos]?.type === 'punct' && tokens[pos]?.value === '@') {
+      pos++;
+      if (tokens[pos]?.type !== 'name') return false;
+      pos++;
+      if (tokens[pos]?.type === 'punct' && tokens[pos]?.value === '(') {
+        if (!skipBalanced('(', ')')) return false;
+      }
+    }
+    return true;
+  };
+
+  const skipArgValue = (): boolean => {
+    const tok = tokens[pos];
+    if (!tok) return false;
+    if (tok.type === 'punct' && tok.value === '{') return skipBalanced('{', '}');
+    if (tok.type === 'punct' && tok.value === '[') return skipBalanced('[', ']');
+    if (tok.type === 'punct' && tok.value === '$') {
+      if (tokens[pos + 1]?.type !== 'name') return false;
+      pos += 2;
+      return true;
+    }
+    pos++;
+    return true;
+  };
+
+  const validateRootSelectionSet = (): boolean => {
+    if (tokens[pos]?.type !== 'punct' || tokens[pos]?.value !== '{') return false;
+    pos++;
+    let scopedFieldCount = 0;
+    while (pos < tokens.length && !(tokens[pos]?.type === 'punct' && tokens[pos]?.value === '}')) {
+      const tok = tokens[pos]!;
+      if (tok.type === 'punct' && tok.value === '...') return false;
+      if (tok.type !== 'name') return false;
+      let fieldName = tok.value;
+      pos++;
+      if (tokens[pos]?.type === 'punct' && tokens[pos]?.value === ':') {
+        pos++;
+        if (tokens[pos]?.type !== 'name') return false;
+        fieldName = tokens[pos]!.value;
+        pos++;
+      }
+
+      const args = new Map<string, { kind: 'string'; value: string } | { kind: 'var'; name: string } | { kind: 'other' }>();
+      if (tokens[pos]?.type === 'punct' && tokens[pos]?.value === '(') {
+        pos++;
+        while (pos < tokens.length && !(tokens[pos]?.type === 'punct' && tokens[pos]?.value === ')')) {
+          if (tokens[pos]?.type !== 'name') return false;
+          const argName = tokens[pos]!.value;
+          pos++;
+          if (args.has(argName)) return false;
+          if (tokens[pos]?.type !== 'punct' || tokens[pos]?.value !== ':') return false;
+          pos++;
+          const valTok = tokens[pos];
+          if (!valTok) return false;
+          if (valTok.type === 'string') {
+            args.set(argName, { kind: 'string', value: valTok.value });
+            pos++;
+          } else if (valTok.type === 'punct' && valTok.value === '$' && tokens[pos + 1]?.type === 'name') {
+            args.set(argName, { kind: 'var', name: tokens[pos + 1]!.value });
+            pos += 2;
+          } else {
+            if (!skipArgValue()) return false;
+            args.set(argName, { kind: 'other' });
+          }
+        }
+        if (tokens[pos]?.type !== 'punct' || tokens[pos]?.value !== ')') return false;
+        pos++;
+      }
+
+      const resolveStr = (name: string): string | null => {
+        const entry = args.get(name);
+        if (!entry) return null;
+        if (entry.kind === 'string') return entry.value;
+        if (entry.kind === 'var') {
+          const v = variables[entry.name];
+          return typeof v === 'string' ? v : null;
+        }
+        return null;
+      };
+
+      if (fieldName === 'repository') {
+        const owner = resolveStr('owner');
+        const name = resolveStr('name');
+        if (!owner || !name || `${owner}/${name}`.toLowerCase() !== allowedFullLower) {
+          return false;
+        }
+        scopedFieldCount++;
+      } else if (fieldName === 'search') {
+        const q = resolveStr('query');
+        if (!q || !validateScopedSearchQuery(q, allowedRepoFullName)) {
+          return false;
+        }
+        scopedFieldCount++;
+      } else if (fieldName === '__typename') {
+        // Allowed harmless introspection field alongside scoped fields.
+      } else {
+        return false;
+      }
+
+      if (!skipDirectives()) return false;
+      if (tokens[pos]?.type === 'punct' && tokens[pos]?.value === '{') {
+        if (!skipBalanced('{', '}')) return false;
+      }
+    }
+    if (tokens[pos]?.type !== 'punct' || tokens[pos]?.value !== '}') return false;
+    pos++;
+    return scopedFieldCount > 0;
+  };
+
+  let queryCount = 0;
+  while (pos < tokens.length) {
+    const tok = tokens[pos]!;
+    if (tok.type === 'punct' && tok.value === '{') {
+      if (!validateRootSelectionSet()) return false;
+      queryCount++;
+      continue;
+    }
+    if (tok.type === 'name' && tok.value === 'query') {
+      pos++;
+      if (tokens[pos]?.type === 'name') pos++;
+      if (tokens[pos]?.type === 'punct' && tokens[pos]?.value === '(') {
+        if (!skipBalanced('(', ')')) return false;
+      }
+      if (!skipDirectives()) return false;
+      if (!validateRootSelectionSet()) return false;
+      queryCount++;
+      continue;
+    }
+    if (tok.type === 'name' && tok.value === 'fragment') {
+      pos++;
+      while (pos < tokens.length && !(tokens[pos]?.type === 'punct' && tokens[pos]?.value === '{')) {
+        pos++;
+      }
+      if (!skipBalanced('{', '}')) return false;
+      continue;
+    }
+    return false;
+  }
+
+  return queryCount > 0;
+}
+
+/**
+ * Shared single-source-of-truth read-only / repository-scoped GitHub API target validator.
+ * Used by both `openGithubApiProxy` / `GithubProxyAccess` and deterministic automation script host (`src/triggers/script-host.ts`).
+ */
+export function validateProxyTarget(
   method: string,
   rawPath: string,
-  rawBody: Buffer,
-  policy: GithubProxyPolicy,
-): { ok: true; cleanPath: string } | { ok: false; status: number; error: string; message: string } {
-  if (!rawPath || !rawPath.startsWith('/') || rawPath.startsWith('//') || /[\\\r\n\0]/.test(rawPath)) {
+  rawBody: Buffer | string | Record<string, unknown> | null | undefined,
+  policy: GithubProxyTargetPolicy,
+): GithubProxyTargetResult {
+  if (!rawPath || !rawPath.startsWith('/') || rawPath.startsWith('//') || /[\\\r\n\x00-\x1f\x7f]/.test(rawPath)) {
     return { ok: false, status: 400, error: 'github_proxy_invalid_path', message: 'Invalid GitHub API request path.' };
+  }
+  const rawPathname = rawPath.split('?')[0] ?? '';
+  if (rawPathname.includes('#') || hasUnsafePathSegments(rawPathname)) {
+    return { ok: false, status: 400, error: 'github_proxy_invalid_path', message: 'Unsafe GitHub API path segments.' };
   }
   let parsed: URL;
   try {
@@ -396,13 +765,23 @@ function validateProxyTarget(
   } catch {
     return { ok: false, status: 400, error: 'github_proxy_invalid_path', message: 'Malformed GitHub API request path.' };
   }
-  if (parsed.origin !== 'https://api.github.invalid' || hasUnsafePathSegments(parsed.pathname)) {
+  if (parsed.origin !== 'https://api.github.invalid' || parsed.hash || hasUnsafePathSegments(parsed.pathname)) {
     return { ok: false, status: 400, error: 'github_proxy_invalid_path', message: 'Unsafe GitHub API path segments.' };
   }
 
   const cleanPath = parsed.pathname;
   const upper = method.toUpperCase();
   const readOnly = policy.readOnly !== false;
+  let parsedGraphqlBody: { query: string; variables: Record<string, unknown> } | null = null;
+
+  if (cleanPath === '/graphql' && policy.allowGraphql === false) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'github_proxy_graphql_forbidden',
+      message: 'Read-only GraphQL is disabled for this token type (requires a single-repository GitHub App installation token).',
+    };
+  }
 
   if (readOnly) {
     if (upper === 'POST') {
@@ -410,18 +789,41 @@ function validateProxyTarget(
         return { ok: false, status: 403, error: 'github_proxy_write_forbidden', message: 'Read-only GitHub gateway permits POST only on /graphql.' };
       }
       let parsedBody: unknown;
-      try {
-        parsedBody = JSON.parse(rawBody.toString('utf8'));
-      } catch {
-        return { ok: false, status: 400, error: 'github_proxy_invalid_graphql', message: 'GraphQL request body must be valid JSON.' };
+      if (Buffer.isBuffer(rawBody)) {
+        try {
+          parsedBody = JSON.parse(rawBody.toString('utf8'));
+        } catch {
+          return { ok: false, status: 400, error: 'github_proxy_invalid_graphql', message: 'GraphQL request body must be valid JSON.' };
+        }
+      } else if (typeof rawBody === 'string') {
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          return { ok: false, status: 400, error: 'github_proxy_invalid_graphql', message: 'GraphQL request body must be valid JSON.' };
+        }
+      } else {
+        parsedBody = rawBody;
       }
-      if (!parsedBody || typeof parsedBody !== 'object' || typeof (parsedBody as any).query !== 'string' || !(parsedBody as any).query.trim()) {
+      if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody) || typeof (parsedBody as any).query !== 'string' || !(parsedBody as any).query.trim()) {
         return { ok: false, status: 400, error: 'github_proxy_invalid_graphql', message: 'GraphQL request must contain a query string.' };
       }
+      const rawVars = (parsedBody as any).variables;
+      if (rawVars !== undefined && rawVars !== null && (typeof rawVars !== 'object' || Array.isArray(rawVars))) {
+        return { ok: false, status: 400, error: 'github_proxy_invalid_graphql', message: 'GraphQL variables must be a JSON object.' };
+      }
+      const queryText = String((parsedBody as any).query);
+      const inspected = inspectGraphqlDocument(queryText);
       const spec = classifyGithubRequest('POST', '/graphql', parsedBody);
-      if (spec.lane !== 'read') {
+      if (inspected.hasMutation || inspected.hasSubscription || spec.lane !== 'read') {
         return { ok: false, status: 403, error: 'github_proxy_write_forbidden', message: 'GraphQL mutations are forbidden on this read-only GitHub gateway.' };
       }
+      if (!inspected.valid || !inspected.hasQuery) {
+        return { ok: false, status: 400, error: 'github_proxy_invalid_graphql', message: 'GraphQL request must be a valid read-only query document.' };
+      }
+      parsedGraphqlBody = {
+        query: queryText,
+        variables: rawVars && typeof rawVars === 'object' ? (rawVars as Record<string, unknown>) : {},
+      };
     } else if (upper !== 'GET' && upper !== 'HEAD') {
       return { ok: false, status: 403, error: 'github_proxy_write_forbidden', message: `HTTP ${upper} is forbidden on this read-only GitHub gateway.` };
     }
@@ -461,23 +863,42 @@ function validateProxyTarget(
       };
     }
 
-    if (cleanPath === '/graphql' || cleanPath === '/rate_limit') {
+    if (cleanPath === '/graphql') {
+      if (upper !== 'POST') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'github_proxy_path_forbidden',
+          message: 'GraphQL endpoint requires POST /graphql.',
+        };
+      }
+      if (policy.strictGraphqlRepoScope) {
+        if (!parsedGraphqlBody || !validateStrictGraphqlRepoScope(parsedGraphqlBody.query, parsedGraphqlBody.variables, policy.allowedRepoFullName)) {
+          return {
+            ok: false,
+            status: 403,
+            error: 'github_proxy_repository_forbidden',
+            message: `GraphQL queries on this gateway must be scoped strictly to ${policy.allowedRepoFullName}.`,
+          };
+        }
+      }
       return { ok: true, cleanPath };
     }
-    if (/^\/users\/[^/]+$/.test(cleanPath)) {
-      return { ok: true, cleanPath };
+    if (policy.allowAuxiliaryPaths !== false) {
+      if (cleanPath === '/rate_limit' || /^\/users\/[^/]+$/.test(cleanPath)) {
+        return { ok: true, cleanPath };
+      }
     }
     if (cleanPath.startsWith('/search/')) {
-      const q = parsed.searchParams.get('q') || '';
-      const escaped = allowedFull.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`(?:^|\\s)repo:${escaped}(?:\\s|$)`, 'i').test(q)) {
+      const allQ = parsed.searchParams.getAll('q');
+      if (allQ.length === 1 && validateScopedSearchQuery(allQ[0]!, policy.allowedRepoFullName)) {
         return { ok: true, cleanPath };
       }
       return {
         ok: false,
         status: 403,
         error: 'github_proxy_repository_forbidden',
-        message: `Search queries on this gateway must include repo:${policy.allowedRepoFullName}.`,
+        message: `Search queries on this gateway must be scoped strictly with repo:${policy.allowedRepoFullName}.`,
       };
     }
 

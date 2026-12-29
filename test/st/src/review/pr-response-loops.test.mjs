@@ -108,7 +108,28 @@ async function createPrResponseFixture(t) {
       res.end(JSON.stringify(val));
     };
 
-    if (path === '/graphql' && method === 'POST') return send(botPrGraphql(body, { pulls: state.pulls, refs: state.refs, checkSuites: state.commitCheckSuites }));
+    if (path === '/graphql' && method === 'POST') {
+      if (String(body?.query || '').includes('pullRequests(')) {
+        return send({
+          data: {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: false },
+                nodes: [...state.pulls.values()].filter(p => p.state === 'open').map(p => ({
+                  number: p.number,
+                  state: 'OPEN',
+                  isDraft: p.draft === true,
+                  headRefOid: p.head.sha,
+                  baseRepository: { databaseId: p.base?.repo?.id ?? 101 },
+                  headRepository: { databaseId: p.head?.repo?.id ?? 101 },
+                })),
+              },
+            },
+          },
+        });
+      }
+      return send(botPrGraphql(body, { pulls: state.pulls, refs: state.refs, checkSuites: state.commitCheckSuites }));
+    }
     if (path === '/app') return send({ id: 77, slug: 'dept-bot', name: 'dept-bot', permissions: appPermissions, events: subscribedEvents });
     if (path === '/user' || path === '/users/dept-bot[bot]') return send(botActor);
     if (path === '/repos/fixture/project-101/installation') {
@@ -884,7 +905,22 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
   }, { 'X-GitHub-Event': 'check_suite' });
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'").n, 2);
 
-  // 6. Direct push to `main` (commit has no open PR in `/commits/:sha/pulls`) produces 0 wakeups.
+  // 5b. Real-world personal Fork PR behavior: `/commits/:sha/pulls` returns [] (unmerged fork commit),
+  //     and shared findOpenPullRequestsByCommit still discovers Fork PR #91 via GraphQL open PR fallback!
+  const pr91Head3 = shaOf('pr', 91, 3);
+  state.pulls.get(91).head.sha = pr91Head3;
+  state.commitPulls.delete(pr91Head3);
+  await h.hook(acc.path, acc.secret, 'empty-commit-pulls-fork-cr-91', {
+    action: 'completed',
+    repository: { id: 101 },
+    check_run: {
+      id: 9404, name: 'fork-build', status: 'completed', conclusion: 'failure', head_sha: pr91Head3,
+      check_suite: { id: 5409, head_branch: 'bob/fork-fix', run_attempt: 1 }, pull_requests: [],
+    },
+  }, { 'X-GitHub-Event': 'check_run' });
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'").n, 3);
+
+  // 6. Direct push to `main` (commit has no open PR in `/commits/:sha/pulls` or GraphQL) produces 0 wakeups.
   const mainDirectSha = shaOf('main', 'direct', 1);
   state.commitPulls.set(mainDirectSha, [{ ...state.pulls.get(90), state: 'closed', head: { sha: mainDirectSha, ref: 'alice/feat', repo: { id: 101 } } }]);
   await h.hook(acc.path, acc.secret, 'direct-main-cr', {
@@ -892,7 +928,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
     repository: { id: 101 },
     check_run: { id: 9405, name: 'ci', status: 'completed', conclusion: 'failure', head_sha: mainDirectSha, check_suite: { id: 5405, head_branch: 'main' }, pull_requests: [] },
   }, { 'X-GitHub-Event': 'check_run' });
-  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE type='pull_request.checks_failed'").n, 4);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE type='pull_request.checks_failed'").n, 5);
 
   // 7. Non-bot PR throttling (F2): a DIFFERENT suite (#5499) on the same head wakes even while #5401 is `pending`,
   //    whereas repeated Re-runs (`attempt: 2, 3`) of the SAME suite (#5401) on the unchanged head are throttled both

@@ -7,6 +7,7 @@ import { taskInput } from '../storage/payloads.js';
 import { dispatchUpdateDataPg, readReviewUpdates } from '../storage/dispatch-payloads.js';
 import { type Json, randomId } from '../core/security.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
+import { findOpenPullRequestsByCommit } from '../github/open-prs.js';
 import { sha as digest } from '../agent/common.js';
 import { publicContent, registeredRedactor } from '../core/redaction.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
@@ -1584,21 +1585,18 @@ export async function collectBotWakePreflight(
 
     const targetPrNumbers = [...plan.prNumbers];
     if (plan.kind === 'check_failure' && plan.lookupPullsByCommit && plan.headSha) {
-      const commitPulls = await github.request('GET', github.path(`/commits/${plan.headSha}/pulls?per_page=10`), undefined, true).catch(() => null);
+      const resolvedPrs = await findOpenPullRequestsByCommit(github, plan.headSha, {
+        requireHeadShaMatch: true,
+        includeDraft: false,
+        baseRepositoryId: repoId,
+        headRepositoryId: plan.headRepositoryId ?? null,
+      });
       const discovered: number[] = [];
-      if (Array.isArray(commitPulls)) {
-        for (const pr of commitPulls) {
-          if (!pr || typeof pr !== 'object') continue;
-          const n = Number(pr.number);
-          if (!Number.isSafeInteger(n) || n < 1) continue;
-          if (pr.state !== 'open' || pr.draft === true) continue;
-          if (pr.base?.repo?.id != null && String(pr.base.repo.id) !== repoId) continue;
-          if (normSha(pr.head?.sha) !== plan.headSha) continue;
-          if (plan.headRepositoryId && (pr.head?.repo?.id == null || String(pr.head.repo.id) !== plan.headRepositoryId)) continue;
-          out.pullRequests![n] = pr;
-          discovered.push(n);
-          if (!targetPrNumbers.includes(n)) targetPrNumbers.push(n);
-        }
+      for (const item of resolvedPrs) {
+        const n = item.number;
+        if (item.pullRequest) out.pullRequests![n] = item.pullRequest;
+        discovered.push(n);
+        if (!targetPrNumbers.includes(n)) targetPrNumbers.push(n);
       }
       if (discovered.length) out.discoveredPrNumbers = discovered;
       if (!targetPrNumbers.length) return out;

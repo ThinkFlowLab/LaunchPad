@@ -1362,3 +1362,102 @@ test('#479 CI intermediate filtering, Phase A fast-path, unregistered extension 
   }, { 'X-GitHub-Event': 'workflow_run' });
   assert.equal(unregProgMatch.value.queued, true, 'explicitly subscribed workflow_run.in_progress extension must enqueue');
 });
+
+test('#483 status webhook routes to default lane (priority 1) and bypasses large :ci backlog and :ci backoff', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false, concurrency: 1 } });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  await repository(admin, a.id, '202');
+  const sha = 'c'.repeat(40);
+  const now = Date.now();
+
+  await h.store.pg.sql.unsafe(`
+    CREATE TABLE status_lane_completion_log (id BIGSERIAL PRIMARY KEY, delivery_record_id TEXT NOT NULL, queue_key TEXT NOT NULL);
+    CREATE FUNCTION log_status_lane_complete() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      INSERT INTO status_lane_completion_log(delivery_record_id, queue_key) VALUES (NEW.delivery_record_id, NEW.queue_key);
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER log_status_lane_complete AFTER UPDATE OF state ON webhook_inbox FOR EACH ROW WHEN (NEW.state = 'completed')
+      EXECUTE FUNCTION log_status_lane_complete();
+  `);
+
+  // 1. Seed a 300-row pending :ci backlog on repo 101 (earliest seqs) simulating a CI burst.
+  await h.store.pg.transaction(async tx => {
+    await tx`INSERT INTO deliveries (id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status,
+        request_headers, payload, body_complete, response)
+      SELECT 'ci-burst-483-' || g, ${a.id}, ${a.endpoints[0].id}, '101', 'ci-burst-483-' || g, 'check_run', 'check_run.completed', 'accepted', 0, now(), 200,
+        '{}', ${Buffer.from(JSON.stringify({ action: 'completed', repository: { id: 101, full_name: 'fixture/project-101' }, check_run: { id: 9000, name: 'unit', head_sha: sha, status: 'completed', conclusion: 'success' } }))}, 1, '{"ok":true,"queued":true}'
+      FROM generate_series(1, 300) AS g`;
+    await tx`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, next_attempt_at, created_at, updated_at)
+      SELECT 'ci-burst-483-' || g, 'repo:101:ci', ${a.id}, ${a.endpoints[0].id}, '101', 'ci-burst-483-' || g, 'check_run', 'completed', 'pending', 0, ${now - 60_000}::bigint + g, ${now - 60_000}::bigint + g
+      FROM generate_series(1, 300) AS g`;
+  });
+
+  // 2. Enqueue a status (Gate / Merge) webhook LAST -> must enter repo:101:default, NOT repo:101:ci.
+  const statusHook = await h.hookAsync(a.path, a.secret, 'status-gate-483', {
+    id: 48301,
+    context: 'Gate / Merge',
+    state: 'success',
+    description: 'All required checks passed',
+    sha,
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    sender: { id: 99, login: 'gate-bot' },
+  }, { 'X-GitHub-Event': 'status' });
+  assert.equal(statusHook.status, 200);
+  assert.equal(statusHook.value.queued, true);
+  assert.equal(
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', statusHook.value.record_id).queue_key,
+    'repo:101:default',
+  );
+
+  // 3. With concurrency=1, the VERY FIRST tick() must claim and complete the status event ahead of all 300 queued :ci rows!
+  await h.webhooks.tick();
+  const statusSettled = await h.webhooks.waitFor(statusHook.value.record_id);
+  assert.equal(statusSettled.state, 'completed');
+  await h.webhooks.close();
+  const [firstCompleted] = await h.store.pg.sql`SELECT delivery_record_id, queue_key FROM status_lane_completion_log ORDER BY id LIMIT 1`;
+  assert.deepEqual(
+    [firstCompleted?.delivery_record_id, firstCompleted?.queue_key],
+    [statusHook.value.record_id, 'repo:101:default'],
+    'status (:default) must complete strictly first ahead of the entire 300-row :ci backlog',
+  );
+
+  // 4. With concurrency=2 and 2 ready :ci repos + 1 ready status event, status immediately uses the reserved high-priority slot!
+  await h.hookAsync(a.path, a.secret, 'ci-202-483', {
+    action: 'completed',
+    repository: { id: 202, full_name: 'fixture/project-202' },
+    check_run: { id: 9202, name: 'ci-202', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  const statusSlotHook = await h.hookAsync(a.path, a.secret, 'status-slot-483', {
+    id: 48302,
+    context: 'Gate / Merge',
+    state: 'success',
+    sha,
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    sender: { id: 99, login: 'gate-bot' },
+  }, { 'X-GitHub-Event': 'status' });
+  const proc2 = new WebhookProcessor(h.store, { concurrency: 2 });
+  t.after(() => proc2.close());
+  const started = await proc2.tick();
+  assert.equal(started, 2, 'status (:default) must claim the reserved high-priority slot alongside 1 :ci lane');
+  const slotSettled = await proc2.waitFor(statusSlotHook.value.record_id);
+  assert.equal(slotSettled.state, 'completed');
+
+  // 5. Same-repo :ci retry backoff NEVER blocks status on :default.
+  await proc2.close();
+  await seed(h.store, "UPDATE webhook_inbox SET next_attempt_at=? WHERE queue_key='repo:101:ci' AND state='pending'", Date.now() + 3_600_000);
+  const proc3 = new WebhookProcessor(h.store, { concurrency: 2 });
+  t.after(() => proc3.close());
+  const statusUnderBackoff = await h.hookAsync(a.path, a.secret, 'status-backoff-483', {
+    id: 48303,
+    context: 'Gate / Merge',
+    state: 'success',
+    sha,
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    sender: { id: 99, login: 'gate-bot' },
+  }, { 'X-GitHub-Event': 'status' });
+  await proc3.tick();
+  assert.equal((await proc3.waitFor(statusUnderBackoff.value.record_id)).state, 'completed');
+});

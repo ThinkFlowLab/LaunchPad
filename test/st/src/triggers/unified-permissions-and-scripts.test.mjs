@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -28,7 +29,12 @@ import { effectiveTaskGithubWriteTier, grantedPermission, setGrant } from '../..
 import { taskGithubWrite } from '../../../../dist/tasks/github-write.js';
 import { applyDecision, checkDecision, dispatchContext, recordEvent } from '../../../../dist/dispatch/store.js';
 import { claimDispatchEvent } from '../../../../dist/dispatch/repo.js';
-import { closeEventFilterSandbox } from '../../../../dist/events/index.js';
+import {
+  closeActionScriptSandbox,
+  closeEventFilterSandbox,
+  describeAutomationScriptSdk,
+} from '../../../../dist/events/index.js';
+import { createAutomationScriptHostHandlers } from '../../../../dist/triggers/script-host.js';
 import { taskInput } from '../../../../dist/storage/payloads.js';
 
 async function createFixture(t, ceiling = 'merge', extraPolicy = {}) {
@@ -36,6 +42,7 @@ async function createFixture(t, ceiling = 'merge', extraPolicy = {}) {
   t.after(() => rmSync(boardDir, { recursive: true, force: true }));
   const store = await openStore(':memory:', Buffer.alloc(32, 9));
   t.after(async () => {
+    await closeActionScriptSandbox();
     await closeEventFilterSandbox();
     await store.close();
   });
@@ -878,4 +885,274 @@ test('M1 script failure creates direct dev fallback task with write_receipts ded
     (await listEventTriggers(store, 'repo-1')).triggers.find(tr => tr.id === triggerId).script_revision,
     4,
   );
+});
+
+test('automation script read host reuses unified read-only proxy policy (REST, scoped /search/*, GraphQL, bot_account fail-closed) and pr_gate_auto_merge merges personal Fork PRs', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 23));
+  t.after(async () => {
+    await closeActionScriptSandbox();
+    await closeEventFilterSandbox();
+    await store.close();
+  });
+
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  await seed(
+    store,
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-app','app','github_app','501',?,'2026-12-01T00:00:00Z')",
+    store.secrets.seal({ private_key: pem }, 'account:acc-app'),
+  );
+  await seed(
+    store,
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-bot','pat','bot_account',NULL,?,'2026-12-01T00:00:00Z')",
+    store.secrets.seal({ token: 'ghp_botaccounttoken1234567890abcd' }, 'account:acc-bot'),
+  );
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('501','acme/app-repo','9501','acc-app')");
+  await seed(store, "INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc-app','501','7001','acme/app-repo','9501','acme',0,1,'2026-12-01T00:00:00Z')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling,auto_merge_policy) VALUES('501',1,1,'merge','allow_all')");
+  await seed(store, "INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('acc-app','88001','launchpad-app[bot]','2026-12-01T00:00:00Z')");
+
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('502','acme/pat-repo','9501','acc-bot')");
+  await seed(store, "INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc-bot','502',NULL,'acme/pat-repo','9501','acme',0,1,'2026-12-01T00:00:00Z')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling,auto_merge_policy) VALUES('502',1,1,'merge','allow_all')");
+  await seed(store, "INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('acc-bot','88002','acme-bot','2026-12-01T00:00:00Z')");
+
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-483','admin483','hash','super_admin',1)");
+  await seed(store, "INSERT INTO project_admin_assignments(user_id,repository_id) VALUES('u-483','501'),('u-483','502')");
+  const adminActor = resolvePrincipalActor(store, 'u-483', 'github.com:9501');
+
+  const forkShaApp = '1'.repeat(40);
+  const mainShaApp = '2'.repeat(40);
+  const forkShaPat = '3'.repeat(40);
+  const requests = [];
+  let injectCrossRepoSearchItem = false;
+
+  const ghServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const url = new URL(req.url, 'http://gh.local');
+    const body = raw ? JSON.parse(raw) : null;
+    requests.push({ method: req.method, path: url.pathname, query: url.search, body });
+    const send = (val, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(val));
+    };
+
+    if (url.pathname === '/app') return send({ id: 501, slug: 'launchpad-app', name: 'launchpad-app' });
+    if (url.pathname === '/users/launchpad-app%5Bbot%5D' || url.pathname === '/users/launchpad-app[bot]') return send({ id: 88001, login: 'launchpad-app[bot]' });
+    if (url.pathname === '/user') return send({ id: 88002, login: 'acme-bot' });
+    if (url.pathname === '/repos/acme/app-repo/installation') {
+      return send({ id: 7001, account: { id: 9501, login: 'acme' }, permissions: { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'read', checks: 'read', actions: 'read', metadata: 'read' } });
+    }
+    if (url.pathname === '/app/installations/7001/access_tokens') {
+      return send({ token: 'ghs_single_repo_app_tok', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: body.permissions }, 201);
+    }
+    if (url.pathname === '/installation/token' && req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (url.pathname === '/repositories/501') return send({ id: 501, full_name: 'acme/app-repo', owner: { id: 9501 }, default_branch: 'main' });
+    if (url.pathname === '/repositories/502') return send({ id: 502, full_name: 'acme/pat-repo', owner: { id: 9501 }, default_branch: 'main' });
+
+    // Simulate real GitHub behavior: /commits/:sha/pulls returns [] for unmerged personal Fork PRs!
+    if (/^\/repos\/acme\/(?:app-repo|pat-repo)\/commits\/[0-9a-f]{40}\/pulls$/.test(url.pathname)) {
+      return send([]);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/graphql') {
+      const q = String(body?.query || '');
+      if (q.includes('mergeQueue')) return send({ data: { repository: { mergeQueue: null } } });
+      if (q.includes('pullRequests(states: [OPEN]')) {
+        return send({
+          data: {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: false },
+                nodes: [
+                  { number: 41, state: 'OPEN', isDraft: false, headRefOid: forkShaApp },
+                  { number: 42, state: 'OPEN', isDraft: false, headRefOid: mainShaApp },
+                ],
+              },
+            },
+          },
+        });
+      }
+      return send({ data: { repository: { name: 'app-repo' } } });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/search/issues') {
+      const q = url.searchParams.get('q') || '';
+      if (injectCrossRepoSearchItem) {
+        return send({
+          total_count: 1,
+          items: [{ number: 99, repository_url: 'https://api.github.com/repos/evil/other' }],
+        });
+      }
+      if (q.includes('repo:acme/pat-repo') && q.includes(forkShaPat)) {
+        return send({
+          total_count: 1,
+          items: [{ number: 61, state: 'open', repository_url: 'https://api.github.com/repos/acme/pat-repo' }],
+        });
+      }
+      if (q.includes('repo:acme/app-repo')) {
+        return send({
+          total_count: 1,
+          items: [{ number: 41, state: 'open', repository_url: 'https://api.github.com/repos/acme/app-repo' }],
+        });
+      }
+      return send({ total_count: 0, items: [] });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/repos/acme/app-repo/pulls/41') {
+      return send({ number: 41, state: 'open', draft: false, head: { sha: forkShaApp, ref: 'fork-feat', repo: { id: 99001 } }, base: { ref: 'main', repo: { id: 501 } }, user: { id: 55, login: 'ext-user' } });
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/acme/app-repo/pulls/42') {
+      return send({ number: 42, state: 'open', draft: false, head: { sha: mainShaApp, ref: 'main-feat', repo: { id: 501 } }, base: { ref: 'main', repo: { id: 501 } }, user: { id: 56, login: 'core-dev' } });
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/acme/pat-repo/pulls/61') {
+      return send({ number: 61, state: 'open', draft: false, head: { sha: forkShaPat, ref: 'fork-pat', repo: { id: 99002 } }, base: { ref: 'main', repo: { id: 502 } }, user: { id: 57, login: 'ext-user-2' } });
+    }
+    if (req.method === 'GET' && /^\/repos\/acme\/(?:app-repo|pat-repo)\/pulls\/\d+\/files$/.test(url.pathname)) {
+      return send([{ filename: 'src/index.ts' }]);
+    }
+    if (req.method === 'GET' && /^\/repos\/acme\/(?:app-repo|pat-repo)\/rules\/branches\/main$/.test(url.pathname)) {
+      return send([]);
+    }
+    if (req.method === 'PUT' && /^\/repos\/acme\/(?:app-repo|pat-repo)\/pulls\/\d+\/merge$/.test(url.pathname)) {
+      return send({ sha: '9'.repeat(40), merged: true, message: 'Pull Request successfully merged' });
+    }
+    return send({ message: 'Not Found' }, 404);
+  });
+  ghServer.listen(0, '127.0.0.1');
+  await once(ghServer, 'listening');
+  t.after(() => ghServer.close());
+  const apiUrl = `http://127.0.0.1:${ghServer.address().port}`;
+
+  const appRepo = copyGet(store, "SELECT * FROM repositories WHERE id='501'");
+  const patRepo = copyGet(store, "SELECT * FROM repositories WHERE id='502'");
+
+  // 1. Direct script-host security & proxy policy verification on github_app repo.
+  const appCache = new Map();
+  const appHost = createAutomationScriptHostHandlers({
+    store,
+    repository: appRepo,
+    triggerId: 'et_sec_app',
+    scriptRevision: 1,
+    dedupKey: 'status:sec-app',
+    spec: { name: 'Sec', event: 'status', action_mode: 'script' },
+    permissions: { github_write_tier: 'merge', capabilities: [] },
+    dryRun: true,
+    githubUrl: apiUrl,
+    readCache: appCache,
+  });
+  t.after(() => appHost.dispose());
+
+  // Blocked targets MUST fail before any HTTP request is issued!
+  const beforeBlocked = requests.length;
+  assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/repos/evil/other/pulls/1' })).error, 'github_proxy_repository_forbidden');
+  assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=is:pr+is:open' })).error, 'github_proxy_repository_forbidden');
+  assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo:acme/app-repo+org:evil' })).error, 'github_proxy_repository_forbidden');
+  assert.equal((await appHost.handlers.githubRead({ method: 'GET', path: '/pulls/../secrets' })).error, 'github_proxy_invalid_path');
+  assert.equal((await appHost.handlers.githubGraphql({ query: 'mutation { mergePullRequest(input:{}) { clientMutationId } }' })).error, 'github_proxy_write_forbidden');
+  assert.equal((await appHost.handlers.githubGraphql({ query: 'fragment F on PullRequest { number } mutation Bad { deleteRef(input:{}) { clientMutationId } }' })).error, 'github_proxy_write_forbidden');
+  assert.equal((await appHost.handlers.githubGraphql({ query: 'query { repository(owner: "evil", name: "other") { name } }' })).error, 'github_proxy_repository_forbidden');
+  assert.equal((await appHost.handlers.githubGraphql({ query: 'query { viewer { login } }' })).error, 'github_proxy_repository_forbidden');
+  assert.equal(requests.length, beforeBlocked, 'rejected proxy targets must not send upstream HTTP requests');
+
+  // Allowed REST GET, scoped /search/*, and scoped GraphQL query succeed & cache!
+  const restOk = await appHost.handlers.githubRead({ method: 'GET', path: '/pulls/41' });
+  assert.equal(restOk.ok, true);
+  assert.equal(restOk.data.number, 41);
+
+  const searchOk = await appHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo%3Aacme%2Fapp-repo+is%3Apr+is%3Aopen' });
+  assert.equal(searchOk.ok, true);
+  assert.equal(searchOk.data.items[0].number, 41);
+
+  const gqlCallsBefore = requests.filter(r => r.path === '/graphql').length;
+  const gqlOk1 = await appHost.handlers.githubGraphql({
+    query: 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }',
+    variables: { owner: 'acme', name: 'app-repo' },
+  });
+  const gqlOk2 = await appHost.handlers.githubGraphql({
+    query: 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }',
+    variables: { owner: 'acme', name: 'app-repo' },
+  });
+  assert.equal(gqlOk1.ok, true);
+  assert.equal(gqlOk2.ok, true);
+  assert.equal(requests.filter(r => r.path === '/graphql').length, gqlCallsBefore + 1, 'identical GraphQL query+variables must hit session readCache');
+
+  // 2. Direct script-host security verification on bot_account repo: GraphQL is fail-closed; mismatched search items rejected!
+  const patHost = createAutomationScriptHostHandlers({
+    store,
+    repository: patRepo,
+    triggerId: 'et_sec_pat',
+    scriptRevision: 1,
+    dedupKey: 'status:sec-pat',
+    spec: { name: 'SecPat', event: 'status', action_mode: 'script' },
+    permissions: { github_write_tier: 'merge', capabilities: [] },
+    dryRun: true,
+    githubUrl: apiUrl,
+  });
+  t.after(() => patHost.dispose());
+
+  const beforeBotGql = requests.length;
+  const botGqlDenied = await patHost.handlers.githubGraphql({
+    query: 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }',
+    variables: { owner: 'acme', name: 'pat-repo' },
+  });
+  assert.equal(botGqlDenied.ok, false);
+  assert.equal(botGqlDenied.status, 403);
+  assert.equal(botGqlDenied.error, 'github_proxy_graphql_forbidden');
+  assert.equal(requests.length, beforeBotGql, 'bot_account GraphQL rejection must be fail-closed with 0 upstream HTTP calls');
+
+  injectCrossRepoSearchItem = true;
+  const badSearch = await patHost.handlers.githubRead({ method: 'GET', path: '/search/issues?q=repo%3Aacme%2Fpat-repo+is%3Apr' });
+  assert.equal(badSearch.ok, false);
+  assert.equal(badSearch.error, 'github_search_repository_mismatch');
+  injectCrossRepoSearchItem = false;
+
+  // 3. End-to-end official pr_gate_auto_merge template merges BOTH personal Fork PR (#41) and same-repo PR (#42) on github_app,
+  //    AND personal Fork PR (#61) on bot_account via /search/issues fallback — even though /commits/:sha/pulls returns []!
+  const officialTpl = describeAutomationScriptSdk({ include_templates: true }).templates.find(tpl => tpl.id === 'pr_gate_auto_merge');
+  assert.ok(officialTpl);
+
+  await saveEventTrigger(store, adminActor, '501', {
+    name: 'App Repo Gate Merge',
+    event: 'status',
+    action_mode: 'script',
+    actor_id: 'auto',
+    filters: { context: 'Gate / Merge', states: ['success'] },
+    permissions: { github_write_tier: 'merge', capabilities: [] },
+    guardrails: { cooldown_ms: 0, max_runs_per_day: 50 },
+    script: { code: officialTpl.code, self_heal_mode: 'disabled', fallback_role: 'dev' },
+  });
+  const now = Date.parse('2026-12-29T01:00:00Z');
+  for (const [id, sha, expectedPr] of [[7001, forkShaApp, 41], [7002, mainShaApp, 42]]) {
+    const out = await evaluateWebhookEventTriggers(store, '501', 'status', {
+      id, context: 'Gate / Merge', state: 'success', sha, branches: [], sender: { id: 99, login: 'ci-gate' },
+    }, `del-app-${id}`, { now: now + id, githubUrl: apiUrl });
+    assert.equal(out.matched, 1);
+    assert.equal(out.createdTaskIds.length, 0, `template must finish deterministically with 0 LLM tasks for PR #${expectedPr}`);
+    const mergeReq = requests.find(r => r.method === 'PUT' && r.path === `/repos/acme/app-repo/pulls/${expectedPr}/merge`);
+    assert.ok(mergeReq, `expected PUT /pulls/${expectedPr}/merge`);
+    assert.equal(mergeReq.body.sha, sha);
+  }
+
+  await saveEventTrigger(store, adminActor, '502', {
+    name: 'PAT Repo Gate Merge',
+    event: 'status',
+    action_mode: 'script',
+    actor_id: 'auto',
+    filters: { context: 'Gate / Merge', states: ['success'] },
+    permissions: { github_write_tier: 'merge', capabilities: [] },
+    guardrails: { cooldown_ms: 0, max_runs_per_day: 50 },
+    script: { code: officialTpl.code, self_heal_mode: 'disabled', fallback_role: 'dev' },
+  });
+  const patOut = await evaluateWebhookEventTriggers(store, '502', 'status', {
+    id: 7003, context: 'Gate / Merge', state: 'success', sha: forkShaPat, branches: [], sender: { id: 99, login: 'ci-gate' },
+  }, 'del-pat-7003', { now: now + 9000, githubUrl: apiUrl });
+  assert.equal(patOut.matched, 1);
+  assert.equal(patOut.createdTaskIds.length, 0, 'bot_account fallback must still finish deterministically with 0 LLM tasks');
+  const patMerge = requests.find(r => r.method === 'PUT' && r.path === '/repos/acme/pat-repo/pulls/61/merge');
+  assert.ok(patMerge, 'bot_account repo must resolve personal Fork PR #61 via /search/issues fallback and merge it');
+  assert.equal(patMerge.body.sha, forkShaPat);
 });

@@ -19,19 +19,21 @@ test('webhookLane classifies interactive, default, and CI events accurately', ()
   ]) {
     assert.equal(webhookLane(event), 'interactive', event);
   }
-  for (const event of ['check_run', 'workflow_job', 'workflow_run', 'check_suite', 'status']) {
+  for (const event of ['check_run', 'workflow_job', 'workflow_run', 'check_suite']) {
     assert.equal(webhookLane(event), 'ci', event);
   }
-  for (const event of ['push', 'release', 'label', 'repository', 'public', 'star', 'watch', 'fork', 'deployment_status', 'ping', '', undefined, null]) {
+  for (const event of ['status', 'push', 'release', 'label', 'repository', 'public', 'star', 'watch', 'fork', 'deployment_status', 'ping', '', undefined, null]) {
     assert.equal(webhookLane(event), 'default', String(event));
   }
 });
 
-test('webhookQueueKey and priority order interactive > default > ci > legacy un-laned keys', () => {
+test('webhookQueueKey and priority order interactive > default (including status) > ci > legacy un-laned keys', () => {
   assert.equal(webhookQueueKey('101', 'acc-1', 'issue_comment'), 'repo:101:interactive');
+  assert.equal(webhookQueueKey('101', 'acc-1', 'status'), 'repo:101:default');
   assert.equal(webhookQueueKey('101', 'acc-1', 'push'), 'repo:101:default');
   assert.equal(webhookQueueKey('101', 'acc-1', 'check_run'), 'repo:101:ci');
   assert.equal(webhookQueueKey(null, 'acc-1', 'issues'), 'account:acc-1:interactive');
+  assert.equal(webhookQueueKey(null, 'acc-1', 'status'), 'account:acc-1:default');
   assert.equal(webhookQueueKey(null, 'acc-1', 'workflow_run'), 'account:acc-1:ci');
   assert.equal(webhookQueueKey(null, 'acc-1'), 'account:acc-1:default');
 

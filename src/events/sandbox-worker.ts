@@ -117,7 +117,7 @@ export interface SandboxHostCallMessage {
   id: number;
   kind: 'host_call';
   call_id: number;
-  op: 'github.read' | 'github.write' | 'workflow.dispatch' | 'board.write';
+  op: 'github.read' | 'github.graphql' | 'github.write' | 'workflow.dispatch' | 'board.write';
   payload_json: string;
 }
 
@@ -921,6 +921,12 @@ const ACTION_HARNESS_CODE = `
           }
           return callHost('github.read', { method, path });
         },
+        graphql(query, variables) {
+          if (query && typeof query === 'object' && !Array.isArray(query) && variables === undefined) {
+            return callHost('github.graphql', { query: query.query, variables: query.variables });
+          }
+          return callHost('github.graphql', { query, variables });
+        },
         write(args) {
           return callHost('github.write', args);
         },
@@ -1452,13 +1458,13 @@ async function runActionInFreshContext(
     const hostCallFn = vm.newFunction('__lpHostCall', (opH, payloadH) => {
       const op = vm.getString(opH) as SandboxHostCallMessage['op'];
       const payloadJson = vm.getString(payloadH);
-      if (op === 'github.read') {
+      if (op === 'github.read' || op === 'github.graphql') {
         if (readsCount >= maxReads) {
           return vm.newString(JSON.stringify({
             ok: false,
             status: 429,
             error: 'read_limit_exceeded',
-            detail: `Exceeded maximum ${maxReads} ctx.github.read calls per script run.`,
+            detail: `Exceeded maximum ${maxReads} GitHub read calls (ctx.github.read / ctx.github.graphql) per script run.`,
           }));
         }
         readsCount++;

@@ -3,6 +3,7 @@ import { randomId, type Json } from '../core/security.js';
 import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { Redactor } from '../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
+import { findOpenPullRequestsByCommit } from '../github/open-prs.js';
 import { readAccount } from '../tasks/repo/reads.js';
 import {
   resolveCodeownersForPullRequest,
@@ -341,12 +342,12 @@ async function resolvePullRequestNumbersFromWebhook(
     const headSha = normalized?.head_sha ?? (typeof checkRun?.head_sha === 'string' ? checkRun.head_sha.trim() : '');
     if (headSha) {
       const discovered = await withReadOnlyRepoGitHub(store, repository, githubUrl, async github => {
-        const list = await github.request('GET', github.path(`/commits/${encodeURIComponent(headSha)}/pulls`)).catch(() => []);
-        if (!Array.isArray(list)) return [];
-        return list
-          .filter((p: any) => String(p?.state ?? '').toLowerCase() === 'open')
-          .map((p: any) => Number(p?.number))
-          .filter((n: number) => Number.isSafeInteger(n) && n >= 1);
+        const matched = await findOpenPullRequestsByCommit(github, headSha, {
+          requireHeadShaMatch: false,
+          includeDraft: true,
+          baseRepositoryId: String(repository.id),
+        });
+        return matched.map(item => item.number);
       }).catch(() => []);
       if (discovered.length) return [...new Set(discovered)];
     }

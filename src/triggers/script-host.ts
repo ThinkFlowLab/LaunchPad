@@ -5,6 +5,7 @@ import { Redactor, TaskError } from '../agent/common.js';
 import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { HttpError, randomId, type Json } from '../core/security.js';
 import { GitHub } from '../github/client.js';
+import { validateProxyTarget } from '../github/gateway.js';
 import { autoMergePolicy, directBranchWrites } from '../github/merge-policy.js';
 import {
   decodedPath,
@@ -34,6 +35,7 @@ import {
   WORKFLOW_DISPATCH_LIMITS,
 } from '../tasks/workflow-dispatch.js';
 import { oldSql } from '../db/old-sql.js';
+import { readAccount } from '../tasks/repo/reads.js';
 import {
   AUTOMATION_SCRIPT_LIMITS,
   type AutomationScriptHostHandlers,
@@ -78,25 +80,42 @@ export async function readTriggerWriteReceipts(
   }));
 }
 
-function validateScriptReadPath(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 1024 || !trimmed.startsWith('/') || trimmed.startsWith('//') || /[\\\r\n\u0000-\u001f]/.test(trimmed)) {
-    return null;
+const API_ROOT_PREFIX_RE = /^\/(?:search|repos|repositories|graphql|orgs|users|user|app|installation)(?:\/|$)/i;
+
+/**
+ * Adapts a script read path to the GitHub API root path validated by the shared `validateProxyTarget`.
+ * Preserves existing repository-relative REST GET paths (`/pulls/123`, `/commits/<sha>/pulls`, ...) while passing
+ * `/search/*` and explicit API-root paths (`/repos/...`, `/repositories/...`, `/orgs/...`, `/graphql`, etc.) directly
+ * to `validateProxyTarget` so cross-repo paths and unscoped searches are rejected fail-closed without prefixing.
+ */
+export function resolveScriptReadApiPath(rawPath: string, repoFullName: string): string {
+  const pathname = rawPath.split('?')[0] ?? '';
+  if (API_ROOT_PREFIX_RE.test(pathname)) {
+    return rawPath;
   }
-  const qIndex = trimmed.indexOf('?');
-  const pathPart = qIndex >= 0 ? trimmed.slice(0, qIndex) : trimmed;
-  if (pathPart.includes('#')) return null;
-  for (const seg of pathPart.slice(1).split('/')) {
-    if (!seg || seg === '.' || seg === '..') return null;
-    try {
-      const dec = decodeURIComponent(seg);
-      if (dec === '.' || dec === '..' || /[\\/\u0000-\u001f]/.test(dec)) return null;
-    } catch {
-      return null;
+  const encodedRepo = repoFullName.split('/').map(encodeURIComponent).join('/');
+  return `/repos/${encodedRepo}${rawPath}`;
+}
+
+function searchItemsMatchRepository(data: unknown, repoFullName: string): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return true;
+  const items = (data as Record<string, unknown>).items;
+  if (!Array.isArray(items)) return true;
+  const expectedLower = repoFullName.toLowerCase();
+  const expectedSuffix = `/repos/${expectedLower}`;
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.repository_url === 'string' && rec.repository_url.trim()) {
+      const normalized = rec.repository_url.trim().replace(/\/+$/, '').toLowerCase();
+      if (!normalized.endsWith(expectedSuffix)) return false;
+    }
+    const repoObj = rec.repository;
+    if (repoObj && typeof repoObj === 'object' && typeof (repoObj as any).full_name === 'string') {
+      if (String((repoObj as any).full_name).toLowerCase() !== expectedLower) return false;
     }
   }
-  return trimmed;
+  return true;
 }
 
 function normalizeScriptWorkflowPath(raw: unknown): string | null {
@@ -155,7 +174,8 @@ export interface AutomationScriptHostSession {
 
 /**
  * Creates the controlled Host Capability Bridge for a QuickJS deterministic automation script:
- * - `ctx.github.read`: scoped read-only GitHub GET (revoked in `dispose()`), <= 256 KiB, redacted.
+ * - `ctx.github.read`: single-repo REST GET + strictly `repo:<owner>/<repo>` scoped `/search/*`, validated by shared `src/github/gateway.ts` `validateProxyTarget`, <= 256 KiB, redacted.
+ * - `ctx.github.graphql`: single-repo read-only GraphQL (`github_app` single-repo installation tokens only; `bot_account` user tokens fail-closed), validated by shared `validateProxyTarget` (no mutations, strict repo root scoping), <= 256 KiB, redacted.
  * - `ctx.github.write`: 100% delegates to `src/github/write.ts` (same tier/ceiling/auto_merge_policy/workflows/mergeQueue/idempotency).
  * - `ctx.workflow.dispatch`: enforces `workflow_dispatch` capability + policy whitelist + ceiling >= issue + anti-self-recursion recording.
  * - `ctx.board.write`: enforces `board_data` capability + rule whitelist + path/ext/size/secret scan.
@@ -166,6 +186,7 @@ export function createAutomationScriptHostHandlers(
 ): AutomationScriptHostSession {
   const { store, repository, triggerId, scriptRevision, dedupKey, spec, permissions, dryRun } = opts;
   const projectId = String(repository.id);
+  const repoFullName = String(repository.full_name || '');
   const redactor = new Redactor();
   for (const val of configuredRedactor(store, projectId).values) redactor.add(val);
   const plannedWrites: AutomationScriptPlannedWrite[] = [];
@@ -203,27 +224,64 @@ export function createAutomationScriptHostHandlers(
     if (method !== 'GET') {
       return { ok: false, status: 400, error: 'invalid_arguments', detail: 'ctx.github.read supports only method "GET".' };
     }
-    const cleanPath = validateScriptReadPath(args?.path);
-    if (!cleanPath) {
-      return { ok: false, status: 400, error: 'invalid_arguments', detail: 'ctx.github.read requires a repository-relative path starting with "/".' };
+    const rawInput = typeof args?.path === 'string' ? args.path.trim() : '';
+    if (!rawInput || rawInput.length > 2048 || !rawInput.startsWith('/')) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'invalid_arguments',
+        detail: 'ctx.github.read requires a repository-relative or /search/* path starting with "/".',
+      };
     }
-    const cacheKey = `${projectId}:${cleanPath}`;
+    const apiPath = resolveScriptReadApiPath(rawInput, repoFullName);
+    const checked = validateProxyTarget('GET', apiPath, Buffer.alloc(0), {
+      readOnly: true,
+      allowedRepoFullName: repoFullName,
+      allowedRepoId: projectId,
+      allowGraphql: false,
+      allowAuxiliaryPaths: false,
+    });
+    if (!checked.ok) {
+      return { ok: false, status: checked.status, error: checked.error, detail: checked.message };
+    }
+
+    const cacheKey = `${projectId}:GET:${apiPath}`;
     const cached = opts.readCache?.get(cacheKey);
     if (cached) return cached;
 
     try {
       const gh = await getReadClient();
-      const data = await gh.request('GET', gh.path(cleanPath), undefined, true);
+      const liveApiPath = resolveScriptReadApiPath(rawInput, gh.fullName);
+      const liveChecked = validateProxyTarget('GET', liveApiPath, Buffer.alloc(0), {
+        readOnly: true,
+        allowedRepoFullName: gh.fullName,
+        allowedRepoId: projectId,
+        allowGraphql: false,
+        allowAuxiliaryPaths: false,
+      });
+      if (!liveChecked.ok) {
+        return { ok: false, status: liveChecked.status, error: liveChecked.error, detail: liveChecked.message };
+      }
+
+      const data = await gh.request('GET', liveApiPath, undefined, true);
       const status = gh.status || (data === null ? 404 : 200);
       if (data === null && status === 404) {
         const res: AutomationScriptHostResponse = {
           ok: false,
           status: 404,
           error: 'github_http_404',
-          detail: `GitHub resource not found: ${cleanPath}`,
+          detail: `GitHub resource not found: ${rawInput}`,
         };
         opts.readCache?.set(cacheKey, res);
         return res;
+      }
+      if (liveChecked.cleanPath.startsWith('/search/') && !searchItemsMatchRepository(data, gh.fullName)) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'github_search_repository_mismatch',
+          detail: `GitHub search response contained items outside ${gh.fullName}.`,
+        };
       }
       const cleanData = publicContent(data as Json, redactor);
       if (Buffer.byteLength(JSON.stringify(cleanData ?? null), 'utf8') > AUTOMATION_SCRIPT_LIMITS.max_read_response_bytes) {
@@ -239,7 +297,7 @@ export function createAutomationScriptHostHandlers(
       return res;
     } catch (error) {
       if (error instanceof TaskError) {
-        const status = Number(/^github_(?:http|permission)_(\d+)$/.exec(error.code)?.[1]) || 502;
+        const status = Number(/^github_(?:http|permission)_(\d+)$/.exec(error.code)?.[1]) || (error.code === 'github_rate_limited' ? 429 : 502);
         return { ok: false, status, error: error.code, detail: redactor.text(error.detail || error.message) };
       }
       return {
@@ -247,6 +305,89 @@ export function createAutomationScriptHostHandlers(
         status: 502,
         error: 'github_read_failed',
         detail: redactor.text(error instanceof Error ? error.message : 'GitHub read failed'),
+      };
+    }
+  };
+
+  const githubGraphql = async (args: { query: unknown; variables?: unknown }): Promise<AutomationScriptHostResponse> => {
+    const query = typeof args?.query === 'string' ? args.query.trim() : '';
+    if (!query) {
+      return { ok: false, status: 400, error: 'invalid_arguments', detail: 'ctx.github.graphql requires a non-empty GraphQL query string.' };
+    }
+    if (Buffer.byteLength(query, 'utf8') > 32 * 1024) {
+      return { ok: false, status: 400, error: 'invalid_arguments', detail: 'GraphQL query exceeds 32 KiB limit.' };
+    }
+    let variables: Record<string, unknown> = {};
+    if (args?.variables !== undefined && args?.variables !== null) {
+      if (typeof args.variables !== 'object' || Array.isArray(args.variables)) {
+        return { ok: false, status: 400, error: 'invalid_arguments', detail: 'ctx.github.graphql variables must be a plain JSON object.' };
+      }
+      variables = args.variables as Record<string, unknown>;
+    }
+    const payloadBuf = Buffer.from(JSON.stringify({ query, variables }), 'utf8');
+    if (payloadBuf.length > 64 * 1024) {
+      return { ok: false, status: 400, error: 'invalid_arguments', detail: 'GraphQL request payload exceeds 64 KiB limit.' };
+    }
+
+    // Fail-closed: GraphQL single-repository isolation depends on a single-repository GitHub App installation token.
+    // bot_account user tokens can read other repositories visible to that user and are explicitly refused.
+    const account = await readAccount(store, String(repository.account_id), true);
+    const isGithubApp = account?.type === 'github_app';
+    const checked = validateProxyTarget('POST', '/graphql', payloadBuf, {
+      readOnly: true,
+      allowedRepoFullName: repoFullName,
+      allowedRepoId: projectId,
+      allowGraphql: isGithubApp,
+      strictGraphqlRepoScope: true,
+      allowAuxiliaryPaths: false,
+    });
+    if (!checked.ok) {
+      return { ok: false, status: checked.status, error: checked.error, detail: checked.message };
+    }
+
+    const cacheDigest = createHash('sha256').update(payloadBuf).digest('hex');
+    const cacheKey = `${projectId}:GRAPHQL:${cacheDigest}`;
+    const cached = opts.readCache?.get(cacheKey);
+    if (cached) return cached;
+
+    try {
+      const gh = await getReadClient();
+      const liveChecked = validateProxyTarget('POST', '/graphql', payloadBuf, {
+        readOnly: true,
+        allowedRepoFullName: gh.fullName,
+        allowedRepoId: projectId,
+        allowGraphql: gh.isAppInstallation,
+        strictGraphqlRepoScope: true,
+        allowAuxiliaryPaths: false,
+      });
+      if (!liveChecked.ok) {
+        return { ok: false, status: liveChecked.status, error: liveChecked.error, detail: liveChecked.message };
+      }
+
+      const data = await gh.graphql(query, variables);
+      const cleanData = publicContent((data ?? null) as Json, redactor);
+      if (Buffer.byteLength(JSON.stringify(cleanData ?? null), 'utf8') > AUTOMATION_SCRIPT_LIMITS.max_read_response_bytes) {
+        return {
+          ok: false,
+          status: 413,
+          error: 'github_response_too_large',
+          detail: `GitHub GraphQL response exceeded ${AUTOMATION_SCRIPT_LIMITS.max_read_response_bytes} bytes.`,
+        };
+      }
+      const res: AutomationScriptHostResponse = { ok: true, status: gh.status || 200, data: cleanData };
+      opts.readCache?.set(cacheKey, res);
+      return res;
+    } catch (error) {
+      if (error instanceof TaskError) {
+        const status = Number(/^github_(?:http|permission)_(\d+)$/.exec(error.code)?.[1])
+          || (error.code === 'github_permission_graphql' ? 403 : error.code === 'github_rate_limited' ? 429 : 502);
+        return { ok: false, status, error: error.code, detail: redactor.text(error.detail || error.message) };
+      }
+      return {
+        ok: false,
+        status: 502,
+        error: 'github_graphql_failed',
+        detail: redactor.text(error instanceof Error ? error.message : 'GitHub GraphQL failed'),
       };
     }
   };
@@ -715,6 +856,7 @@ export function createAutomationScriptHostHandlers(
 
   const handlers: AutomationScriptHostHandlers = {
     githubRead,
+    githubGraphql,
     githubWrite: githubWriteHandler,
     workflowDispatch,
     boardWrite,

@@ -328,3 +328,170 @@ export async function executeListOpenPullRequests(
     pull_requests: pullRequests,
   };
 }
+
+const FIND_OPEN_PRS_BY_COMMIT_QUERY = `
+query LaunchpadFindOpenPrsByCommit($owner: String!, $name: String!, $first: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(
+      states: [OPEN]
+      first: $first
+      orderBy: { field: UPDATED_AT, direction: DESC }
+    ) {
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        number
+        state
+        isDraft
+        headRefOid
+        baseRepository {
+          databaseId
+        }
+        headRepository {
+          databaseId
+        }
+      }
+    }
+  }
+}
+`;
+
+export interface FindOpenPullRequestsByCommitOptions {
+  /** Require the PR's current head commit SHA to equal `headSha` (default `true`). */
+  requireHeadShaMatch?: boolean;
+  /** Include draft pull requests (default `false`). */
+  includeDraft?: boolean;
+  /** Optional expected base repository numeric/string ID. */
+  baseRepositoryId?: string | null;
+  /** Optional expected head repository numeric/string ID (for example a fork repository ID). */
+  headRepositoryId?: string | null;
+  /** Maximum open PRs inspected via GraphQL before falling back to Search API (default `100`). */
+  graphqlLimit?: number;
+}
+
+export interface DiscoveredOpenPullRequest {
+  number: number;
+  /** Full REST pull request object when already retrieved from REST endpoints. */
+  pullRequest?: any;
+}
+
+/**
+ * Resolves open pull requests associated with a commit SHA in the connected repository, covering both
+ * same-repository PRs and personal Fork PRs.
+ *
+ * GitHub REST `GET /repos/{owner}/{repo}/commits/{sha}/pulls` returns `[]` for unmerged personal Fork PRs,
+ * so when it yields no matching open PRs we fall back to:
+ * 1. Read-only GraphQL `repository.pullRequests(states: [OPEN])` (strongly consistent, zero search-index lag, covers forks);
+ * 2. Repository-scoped Search API `GET /search/issues?q=repo:<owner>/<repo>+is:pr+is:open+<sha>` verified via `GET /pulls/<N>`
+ *    when the repository has more open PRs than the GraphQL window or GraphQL is unavailable.
+ */
+export async function findOpenPullRequestsByCommit(
+  github: Pick<GitHub, 'request' | 'graphql' | 'path' | 'fullName'>,
+  headSha: string,
+  options: FindOpenPullRequestsByCommitOptions = {},
+): Promise<DiscoveredOpenPullRequest[]> {
+  const sha = String(headSha || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{7,40}$/.test(sha)) return [];
+
+  const requireHeadShaMatch = options.requireHeadShaMatch !== false;
+  const includeDraft = options.includeDraft === true;
+  const baseRepoId = options.baseRepositoryId != null && String(options.baseRepositoryId).trim()
+    ? String(options.baseRepositoryId).trim()
+    : null;
+  const headRepoId = options.headRepositoryId != null && String(options.headRepositoryId).trim()
+    ? String(options.headRepositoryId).trim()
+    : null;
+  const graphqlLimit = Math.max(1, Math.min(100, Math.floor(options.graphqlLimit ?? 100)));
+
+  const matchesRestPr = (pr: any): boolean => {
+    if (!pr || typeof pr !== 'object') return false;
+    const n = Number(pr.number);
+    if (!Number.isSafeInteger(n) || n < 1) return false;
+    if (String(pr.state ?? '').toLowerCase() !== 'open') return false;
+    if (!includeDraft && pr.draft === true) return false;
+    if (baseRepoId && pr.base?.repo?.id != null && String(pr.base.repo.id) !== baseRepoId) return false;
+    if (requireHeadShaMatch && String(pr.head?.sha ?? '').trim().toLowerCase() !== sha) return false;
+    if (headRepoId && (pr.head?.repo?.id == null || String(pr.head.repo.id) !== headRepoId)) return false;
+    return true;
+  };
+
+  // 1. Fast path: REST `/commits/:sha/pulls` (handles same-repo PRs in 1 call with full REST payload).
+  const commitPulls = await github
+    .request('GET', github.path(`/commits/${encodeURIComponent(sha)}/pulls?per_page=10`), undefined, true)
+    .catch(() => null);
+  if (Array.isArray(commitPulls)) {
+    const seen = new Set<number>();
+    const matched: DiscoveredOpenPullRequest[] = [];
+    for (const pr of commitPulls) {
+      if (!matchesRestPr(pr)) continue;
+      const n = Number(pr.number);
+      if (seen.has(n)) continue;
+      seen.add(n);
+      matched.push({ number: n, pullRequest: pr });
+    }
+    if (matched.length > 0) return matched;
+  }
+
+  // 2. Strongly consistent GraphQL open PR lookup (discovers unmerged personal Fork PRs with zero search lag).
+  const fullName = String(github.fullName || '').trim();
+  const parts = fullName.split('/');
+  const hasOwnerRepo = parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
+  let graphqlExhaustive = false;
+
+  if (hasOwnerRepo) {
+    const [owner, name] = parts;
+    const gqlData = await github
+      .graphql(FIND_OPEN_PRS_BY_COMMIT_QUERY, { owner, name, first: graphqlLimit })
+      .catch(() => null);
+    const prConn = gqlData?.repository?.pullRequests;
+    if (Array.isArray(prConn?.nodes)) {
+      const seen = new Set<number>();
+      const matched: DiscoveredOpenPullRequest[] = [];
+      for (const node of prConn.nodes) {
+        if (!node || typeof node !== 'object') continue;
+        const n = Number(node.number);
+        if (!Number.isSafeInteger(n) || n < 1 || seen.has(n)) continue;
+        if (String(node.state ?? '').toUpperCase() !== 'OPEN') continue;
+        if (!includeDraft && node.isDraft === true) continue;
+        if (baseRepoId && node.baseRepository?.databaseId != null && String(node.baseRepository.databaseId) !== baseRepoId) continue;
+        if (String(node.headRefOid ?? '').trim().toLowerCase() !== sha) continue;
+        if (headRepoId && (node.headRepository?.databaseId == null || String(node.headRepository.databaseId) !== headRepoId)) continue;
+        seen.add(n);
+        matched.push({ number: n });
+      }
+      if (matched.length > 0) return matched;
+      if (prConn.pageInfo?.hasNextPage === false && requireHeadShaMatch) {
+        graphqlExhaustive = true;
+      }
+    }
+  }
+
+  if (graphqlExhaustive || !hasOwnerRepo) return [];
+
+  // 3. Repository-scoped Search API fallback (covers repositories with >100 open PRs or GraphQL unavailable).
+  const query = `repo:${fullName} is:pr is:open ${sha}`;
+  const searchRes = await github
+    .request('GET', `/search/issues?q=${encodeURIComponent(query)}&per_page=10`, undefined, true)
+    .catch(() => null);
+  const items = Array.isArray(searchRes?.items) ? searchRes.items : [];
+  if (!items.length) return [];
+
+  const expectedRepoSuffix = `/repos/${fullName.toLowerCase()}`;
+  const seen = new Set<number>();
+  const matched: DiscoveredOpenPullRequest[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (typeof item.repository_url === 'string' && item.repository_url.trim()) {
+      const normalizedUrl = item.repository_url.trim().replace(/\/+$/, '').toLowerCase();
+      if (!normalizedUrl.endsWith(expectedRepoSuffix)) continue;
+    }
+    const n = Number(item.number);
+    if (!Number.isSafeInteger(n) || n < 1 || seen.has(n)) continue;
+    seen.add(n);
+    const pr = await github.request('GET', github.path(`/pulls/${n}`), undefined, true).catch(() => null);
+    if (!matchesRestPr(pr)) continue;
+    matched.push({ number: n, pullRequest: pr });
+  }
+  return matched;
+}

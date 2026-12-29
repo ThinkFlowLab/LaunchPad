@@ -221,13 +221,184 @@ export function resetGithubPacingConfig(): void {
   globalConfig = initialGithubPacingConfig();
 }
 
+export interface GraphqlDocumentInspection {
+  valid: boolean;
+  hasQuery: boolean;
+  hasMutation: boolean;
+  hasSubscription: boolean;
+}
+
+/**
+ * Lexically scans a GraphQL executable document (handling `#` comments, `"..."` strings, and `"""..."""` block strings)
+ * to inspect every top-level definition keyword. Used by both `classifyGithubRequest` and `validateProxyTarget` so
+ * fragment-preceded or multi-operation mutations/subscriptions cannot bypass read-only classification.
+ */
+export function inspectGraphqlDocument(query: string): GraphqlDocumentInspection {
+  let i = 0;
+  const len = query.length;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let expectDefStart = true;
+  let hasQuery = false;
+  let hasMutation = false;
+  let hasSubscription = false;
+  let valid = true;
+
+  while (i < len) {
+    const ch = query[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',' || ch === '\ufeff') {
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      i++;
+      while (i < len && query[i] !== '\n' && query[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '"' && query[i + 1] === '"' && query[i + 2] === '"') {
+      i += 3;
+      let closed = false;
+      while (i < len) {
+        if (query[i] === '\\' && query[i + 1] === '"' && query[i + 2] === '"' && query[i + 3] === '"') {
+          i += 4;
+          continue;
+        }
+        if (query[i] === '"' && query[i + 1] === '"' && query[i + 2] === '"') {
+          i += 3;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        valid = false;
+        break;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      let closed = false;
+      while (i < len) {
+        const c = query[i]!;
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        if (c === '\n' || c === '\r') {
+          valid = false;
+          break;
+        }
+        if (c === '"') {
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        valid = false;
+        break;
+      }
+      continue;
+    }
+
+    if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && expectDefStart) {
+      if (ch === '{') {
+        hasQuery = true;
+        braceDepth = 1;
+        expectDefStart = false;
+        i++;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        const start = i;
+        i++;
+        while (i < len && /[A-Za-z0-9_]/.test(query[i]!)) i++;
+        const word = query.slice(start, i).toLowerCase();
+        if (word === 'query') {
+          hasQuery = true;
+          expectDefStart = false;
+        } else if (word === 'mutation') {
+          hasMutation = true;
+          expectDefStart = false;
+        } else if (word === 'subscription') {
+          hasSubscription = true;
+          expectDefStart = false;
+        } else if (word === 'fragment') {
+          expectDefStart = false;
+        } else {
+          valid = false;
+          expectDefStart = false;
+        }
+        continue;
+      }
+      valid = false;
+      i++;
+      continue;
+    }
+
+    if (ch === '{') {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth--;
+      if (braceDepth < 0) {
+        valid = false;
+        break;
+      }
+      if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        expectDefStart = true;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth--;
+      if (parenDepth < 0) {
+        valid = false;
+        break;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth--;
+      if (bracketDepth < 0) {
+        valid = false;
+        break;
+      }
+      i++;
+      continue;
+    }
+    i++;
+  }
+
+  if (braceDepth !== 0 || parenDepth !== 0 || bracketDepth !== 0 || !expectDefStart) {
+    valid = false;
+  }
+  return { valid, hasQuery, hasMutation, hasSubscription };
+}
+
 function isGraphqlMutation(body: unknown): boolean {
   if (!body || typeof body !== 'object') return false;
   const query = typeof (body as any).query === 'string' ? (body as any).query : '';
   if (!query) return false;
-  // Strip leading comments (`# ...`) and whitespace before inspecting operation keyword.
-  const stripped = query.replace(/^(?:\s|#[^\n]*\n?)*/g, '');
-  return /^mutation\b/i.test(stripped);
+  const inspected = inspectGraphqlDocument(query);
+  return inspected.hasMutation || inspected.hasSubscription;
 }
 
 /** Classifies a GitHub REST or GraphQL request into read/write pacing lanes and point weight. */

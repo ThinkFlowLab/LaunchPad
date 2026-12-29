@@ -517,6 +517,7 @@ test('event triggers UI supports status/check_run, action_mode script, explicit 
   assert.match(structuredSdkText, /脚本入口签名/);
   assert.match(structuredSdkText, /async function run\(event, ctx\)/);
   assert.match(structuredSdkText, /await ctx\.github\.read\(method, path\)/);
+  assert.match(structuredSdkText, /await ctx\.github\.graphql\(query, variables\?\)/);
   assert.match(structuredSdkText, /await ctx\.github\.write/);
   assert.match(structuredSdkText, /await ctx\.workflow\.dispatch/);
   assert.match(structuredSdkText, /await ctx\.board\.write/);
@@ -527,6 +528,25 @@ test('event triggers UI supports status/check_run, action_mode script, explicit 
   const formTxt = textOf(page.run(`$('project-page')`));
   assert.match(formTxt, /PUT \/pulls\/7\/merge/);
   assert.match(formTxt, /完整权限清单/);
+
+  // Clicking "插入脚本模板" on a status rule populates the single-source server pr_gate_auto_merge template (Fork-PR-safe GraphQL + /search/issues).
+  page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    all(host).find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-insert-action-template-btn').click();
+  })()`);
+  await settle();
+  await settle();
+  const insertedCode = page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    const ta = all(host).find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-action-script-input');
+    return ta ? ta.value : '';
+  })()`);
+  const expectedTpl = realSdkDoc.templates.find(t => t.id === 'pr_gate_auto_merge').code;
+  assert.equal(insertedCode, expectedTpl, 'console status template button must reuse single-source server pr_gate_auto_merge template');
+  assert.match(insertedCode, /ctx\.github\.graphql/);
+  assert.match(insertedCode, /\/search\/issues\?q=/);
 });
 
 test('automationSection renders offline suggestions with double-cap blocking, discuss handoff with suggestionId, anti-duplicate state, and permission boundaries', async () => {

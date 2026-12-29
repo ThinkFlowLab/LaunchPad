@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { executeListOpenPullRequests } from '../../../../dist/github/open-prs.js';
+import { executeListOpenPullRequests, findOpenPullRequestsByCommit } from '../../../../dist/github/open-prs.js';
 
 test('executeListOpenPullRequests fetches open PRs in a single GraphQL query and filters cleanly', async () => {
   const graphqlCalls = [];
@@ -135,4 +135,117 @@ test('executeListOpenPullRequests fetches open PRs in a single GraphQL query and
   const badLimit = await executeListOpenPullRequests(fakeGitHub, 'acme/repo', { limit: 99 });
   assert.equal(badLimit.error, 'invalid_arguments');
   assert.equal(graphqlCalls.length, callsBefore);
+});
+
+test('findOpenPullRequestsByCommit resolves same-repo PRs via REST and personal Fork PRs via GraphQL / Search fallbacks', async () => {
+  const forkSha = 'f'.repeat(40);
+  const sameRepoSha = '1'.repeat(40);
+  const deepSha = '2'.repeat(40);
+  const directPushSha = '3'.repeat(40);
+
+  // 1. Same-repo PR fast path via /commits/:sha/pulls.
+  let gqlCalls = 0;
+  let searchCalls = 0;
+  const sameRepoRes = await findOpenPullRequestsByCommit(
+    {
+      fullName: 'acme/repo',
+      path: (s = '') => `/repos/acme/repo${s}`,
+      async request(method, path) {
+        if (path.includes(`/commits/${sameRepoSha}/pulls`)) {
+          return [{ number: 12, state: 'open', draft: false, head: { sha: sameRepoSha, repo: { id: 101 } }, base: { repo: { id: 101 } } }];
+        }
+        return [];
+      },
+      async graphql() { gqlCalls++; return {}; },
+    },
+    sameRepoSha,
+    { baseRepositoryId: '101' },
+  );
+  assert.equal(sameRepoRes.length, 1);
+  assert.equal(sameRepoRes[0].number, 12);
+  assert.ok(sameRepoRes[0].pullRequest);
+  assert.equal(gqlCalls, 0, 'fast path must skip GraphQL');
+
+  // 2. Personal Fork PR: /commits/:sha/pulls returns [], GraphQL discovers open non-draft fork PR cleanly.
+  const forkRes = await findOpenPullRequestsByCommit(
+    {
+      fullName: 'acme/repo',
+      path: (s = '') => `/repos/acme/repo${s}`,
+      async request(method, path) {
+        if (path.startsWith('/search/')) searchCalls++;
+        return [];
+      },
+      async graphql() {
+        gqlCalls++;
+        return {
+          repository: {
+            pullRequests: {
+              pageInfo: { hasNextPage: false },
+              nodes: [
+                { number: 40, state: 'OPEN', isDraft: true, headRefOid: forkSha, baseRepository: { databaseId: 101 }, headRepository: { databaseId: 999 } },
+                { number: 41, state: 'OPEN', isDraft: false, headRefOid: forkSha, baseRepository: { databaseId: 101 }, headRepository: { databaseId: 999 } },
+              ],
+            },
+          },
+        };
+      },
+    },
+    forkSha,
+    { baseRepositoryId: '101', headRepositoryId: '999' },
+  );
+  assert.deepEqual(forkRes.map(r => r.number), [41]);
+  assert.equal(gqlCalls, 1);
+  assert.equal(searchCalls, 0);
+
+  // 3. Repository with >100 open PRs (`hasNextPage: true`) falls back to scoped /search/issues + /pulls/<N> verification, skipping cross-repo items.
+  const deepRes = await findOpenPullRequestsByCommit(
+    {
+      fullName: 'acme/repo',
+      path: (s = '') => `/repos/acme/repo${s}`,
+      async request(method, path) {
+        if (path.includes(`/commits/${deepSha}/pulls`)) return [];
+        if (path.startsWith('/search/issues?')) {
+          searchCalls++;
+          assert.ok(decodeURIComponent(path).includes('repo:acme/repo'));
+          return {
+            items: [
+              { number: 88, repository_url: 'https://api.github.com/repos/other/repo' },
+              { number: 77, repository_url: 'https://api.github.com/repos/acme/repo' },
+            ],
+          };
+        }
+        if (path === '/repos/acme/repo/pulls/77') {
+          return { number: 77, state: 'open', draft: false, head: { sha: deepSha, repo: { id: 888 } }, base: { repo: { id: 101 } } };
+        }
+        return null;
+      },
+      async graphql() {
+        return { repository: { pullRequests: { pageInfo: { hasNextPage: true }, nodes: [] } } };
+      },
+    },
+    deepSha,
+    { baseRepositoryId: '101', headRepositoryId: '888' },
+  );
+  assert.deepEqual(deepRes.map(r => r.number), [77]);
+  assert.equal(searchCalls, 1);
+
+  // 4. Direct push to main (`hasNextPage: false`, no matching open PR) skips Search API.
+  const searchBefore = searchCalls;
+  const directRes = await findOpenPullRequestsByCommit(
+    {
+      fullName: 'acme/repo',
+      path: (s = '') => `/repos/acme/repo${s}`,
+      async request(method, path) {
+        if (path.startsWith('/search/')) searchCalls++;
+        return [];
+      },
+      async graphql() {
+        return { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [] } } };
+      },
+    },
+    directPushSha,
+    { baseRepositoryId: '101' },
+  );
+  assert.deepEqual(directRes, []);
+  assert.equal(searchCalls, searchBefore, 'exhaustive GraphQL miss must not call /search/issues');
 });

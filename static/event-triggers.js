@@ -418,15 +418,74 @@ function eventTriggerActionScriptTemplate(ev) {
       'async function run(event, ctx) {',
       '  const d = event.data || {};',
       '  if (d.state !== "success") {',
-      '    return { outcome: "skip", reason: "Commit Status 非 success：" + String(d.state || "") };',
+      '    return { outcome: "skip", reason: "Commit status state is " + String(d.state || "unknown") + ", not success." };',
       '  }',
       '  const sha = ctx.helpers.str(d.head_sha || d.sha);',
-      '  if (!sha) return { outcome: "skip", reason: "缺少 head_sha" };',
-      '  const prsRes = await ctx.github.read("GET", "/commits/" + sha + "/pulls");',
-      '  if (!prsRes.ok) return { outcome: "escalate", reason: "读取关联 PR 失败：" + String(prsRes.detail || prsRes.error) };',
-      '  const openPrs = ctx.helpers.arr(prsRes.data).filter(pr => pr && pr.state === "open" && !pr.draft);',
-      '  if (openPrs.length === 0) return { outcome: "skip", reason: "无开放非草稿 PR" };',
-      '  if (openPrs.length > 1) return { outcome: "escalate", reason: "存在多个开放 PR 共享同一提交，转 dev 确认" };',
+      '  if (!sha) return { outcome: "skip", reason: "Missing commit SHA on status event." };',
+      '  const repoFull = ctx.helpers.str(ctx.rule && ctx.rule.repository);',
+      '  const slashIdx = repoFull.indexOf("/");',
+      '  if (slashIdx <= 0 || slashIdx === repoFull.length - 1) {',
+      '    return { outcome: "escalate", reason: "Invalid rule repository name: " + repoFull };',
+      '  }',
+      '  const owner = repoFull.slice(0, slashIdx);',
+      '  const name = repoFull.slice(slashIdx + 1);',
+      '  let openPrs = [];',
+      '  let needSearchFallback = false;',
+      '  const gqlQuery = [',
+      '    "query($owner: String!, $name: String!) {",',
+      '    "  repository(owner: $owner, name: $name) {",',
+      '    "    pullRequests(states: [OPEN], first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {",',
+      '    "      pageInfo { hasNextPage }",',
+      '    "      nodes { number state isDraft headRefOid }",',
+      '    "    }",',
+      '    "  }",',
+      '    "}",',
+      '  ].join("\\n");',
+      '  const gqlRes = await ctx.github.graphql(gqlQuery, { owner, name });',
+      '  if (gqlRes.ok) {',
+      '    const prConn = gqlRes.data && gqlRes.data.repository && gqlRes.data.repository.pullRequests;',
+      '    const nodes = ctx.helpers.arr(prConn && prConn.nodes);',
+      '    openPrs = nodes',
+      '      .filter(pr => pr && pr.state === "OPEN" && !pr.isDraft && ctx.helpers.lower(pr.headRefOid) === ctx.helpers.lower(sha))',
+      '      .map(pr => ({ number: pr.number, headSha: pr.headRefOid }));',
+      '    if (openPrs.length === 0 && prConn && prConn.pageInfo && prConn.pageInfo.hasNextPage) {',
+      '      needSearchFallback = true;',
+      '    }',
+      '  } else if (gqlRes.error === "github_proxy_graphql_forbidden") {',
+      '    needSearchFallback = true;',
+      '  } else {',
+      '    return { outcome: "escalate", reason: "Failed to query open PRs for commit " + sha.slice(0, 8) + ": " + String(gqlRes.detail || gqlRes.error), hints: { sha, status: gqlRes.status, error: gqlRes.error } };',
+      '  }',
+      '  if (needSearchFallback) {',
+      '    const searchQuery = "repo:" + repoFull + " is:pr is:open " + sha;',
+      '    const searchRes = await ctx.github.read("GET", "/search/issues?q=" + encodeURIComponent(searchQuery) + "&per_page=10");',
+      '    if (!searchRes.ok) {',
+      '      return { outcome: "escalate", reason: "Failed to search open PRs for commit " + sha.slice(0, 8) + ": " + String(searchRes.detail || searchRes.error), hints: { sha, status: searchRes.status, error: searchRes.error } };',
+      '    }',
+      '    const items = ctx.helpers.arr(searchRes.data && searchRes.data.items);',
+      '    const seen = {};',
+      '    for (let i = 0; i < items.length; i++) {',
+      '      const num = items[i] && Number(items[i].number);',
+      '      if (!num || seen[num]) continue;',
+      '      seen[num] = true;',
+      '      const detailRes = await ctx.github.read("GET", "/pulls/" + num);',
+      '      if (!detailRes.ok) return { outcome: "escalate", reason: "Failed to read PR #" + num + ": " + String(detailRes.detail || detailRes.error) };',
+      '      const detail = detailRes.data || {};',
+      '      const headSha = ctx.helpers.str(detail.head && detail.head.sha);',
+      '      if (detail.state === "open" && !detail.draft && ctx.helpers.lower(headSha) === ctx.helpers.lower(sha)) {',
+      '        openPrs.push({ number: num, headSha });',
+      '      }',
+      '    }',
+      '    if (openPrs.length === 0 && items.length === 0) {',
+      '      const prsRes = await ctx.github.read("GET", "/commits/" + sha + "/pulls?per_page=10");',
+      '      if (!prsRes.ok) return { outcome: "escalate", reason: "Failed to list PRs for commit " + sha.slice(0, 8) + ": " + String(prsRes.detail || prsRes.error), hints: { sha, status: prsRes.status } };',
+      '      openPrs = ctx.helpers.arr(prsRes.data)',
+      '        .filter(pr => pr && pr.state === "open" && !pr.draft && ctx.helpers.lower(pr.head && pr.head.sha) === ctx.helpers.lower(sha))',
+      '        .map(pr => ({ number: pr.number, headSha: pr.head && pr.head.sha }));',
+      '    }',
+      '  }',
+      '  if (openPrs.length === 0) return { outcome: "skip", reason: "No open non-draft PR found for commit " + sha.slice(0, 8) + "." };',
+      '  if (openPrs.length > 1) return { outcome: "escalate", reason: "Multiple open PRs share commit " + sha.slice(0, 8) + "; needs human or dev inspection.", hints: { pr_numbers: openPrs.map(p => p.number) } };',
       '  const pr = openPrs[0];',
       '  const mergeRes = await ctx.github.write({',
       '    method: "PUT",',
@@ -434,8 +493,8 @@ function eventTriggerActionScriptTemplate(ev) {
       '    key: "gate-merge-pr-" + pr.number + "-" + sha,',
       '    body: { sha, merge_method: "squash" },',
       '  });',
-      '  if (!mergeRes.ok) return { outcome: "escalate", reason: "合并失败：" + String(mergeRes.detail || mergeRes.error), hints: { pr_number: pr.number, sha } };',
-      '  return { outcome: "done", summary: "已锁 SHA 合入 PR #" + pr.number, data: { pr_number: pr.number, sha } };',
+      '  if (!mergeRes.ok) return { outcome: "escalate", reason: "Merge failed for PR #" + pr.number + ": " + String(mergeRes.detail || mergeRes.error), hints: { pr_number: pr.number, sha, error: mergeRes.error } };',
+      '  return { outcome: "done", summary: (mergeRes.dry_run ? "[dry-run] Would merge PR #" : "Merged/enqueued PR #") + pr.number + " at " + sha.slice(0, 8), data: { pr_number: pr.number, sha, via: mergeRes.data && mergeRes.data.via ? mergeRes.data.via : "merge", dry_run: !!mergeRes.dry_run } };',
       '}',
     ].join('\n');
   }
@@ -588,6 +647,23 @@ function renderUnifiedAutomationRules(panel, ctx) {
   let flash = '';
   let loadErr = '';
   let seq = 0;
+  let sdkDocCache = null;
+  let sdkDocInflight = null;
+
+  const loadAutomationScriptSdk = async () => {
+    if (sdkDocCache) return sdkDocCache;
+    if (!sdkDocInflight) {
+      sdkDocInflight = api('/api/events/automation-script-sdk')
+        .then(doc => {
+          sdkDocCache = doc;
+          return doc;
+        })
+        .finally(() => {
+          sdkDocInflight = null;
+        });
+    }
+    return sdkDocInflight;
+  };
 
   const parseCsv = raw => String(raw || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
 
@@ -1620,8 +1696,20 @@ function renderUnifiedAutomationRules(panel, ctx) {
       maxAutoHealsIn.disabled = isReadOnly;
 
       const actionScriptBar = element('div', '', 'actions');
-      const insertActionTplBtn = button('插入脚本模板', () => {
-        actionScriptIn.value = eventTriggerActionScriptTemplate(eventSel.value);
+      const insertActionTplBtn = button('插入脚本模板', async () => {
+        const ev = eventSel.value;
+        let code = eventTriggerActionScriptTemplate(ev);
+        try {
+          const doc = await loadAutomationScriptSdk();
+          if (!active()) return;
+          const serverTpl = Array.isArray(doc?.templates)
+            ? doc.templates.find(t => t && t.recommended_event === ev && typeof t.code === 'string' && t.code.trim())
+            : null;
+          if (serverTpl) code = serverTpl.code;
+        } catch {
+          // Keep synchronous fallback template when SDK fetch is unavailable.
+        }
+        actionScriptIn.value = code;
         updateActionScriptCounter();
       }, 'quiet');
       insertActionTplBtn.type = 'button';
@@ -1716,7 +1804,7 @@ function renderUnifiedAutomationRules(panel, ctx) {
         if (!sdkFold.open || sdkBody.dataset.loaded === '1') return;
         sdkBody.replaceChildren(element('p', '正在加载 SDK 契约文档…', 'muted'));
         try {
-          const doc = await api('/api/events/automation-script-sdk?templates=0');
+          const doc = await loadAutomationScriptSdk();
           if (!active()) return;
           sdkBody.dataset.loaded = '1';
           sdkBody.replaceChildren(renderSdkContractView(doc));

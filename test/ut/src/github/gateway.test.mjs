@@ -9,9 +9,12 @@ import {
   githubProxyAccess,
   openGithubApiProxy,
   storeGithubGateway,
+  validateProxyTarget,
+  validateScopedSearchQuery,
 } from '../../../../dist/github/gateway.js';
 import {
   GithubPacerBlockedError,
+  inspectGraphqlDocument,
   storeGithubPacer,
 } from '../../../../dist/github/pacer.js';
 import {
@@ -373,4 +376,90 @@ test('GithubGateway throws GithubGatewayNetworkError on network failure without 
   } finally {
     store.close();
   }
+});
+
+test('validateProxyTarget enforces shared single-repo REST, scoped /search/*, GraphQL mutation/bot_account fail-closed, and strict GraphQL repo scope', () => {
+  const basePolicy = {
+    readOnly: true,
+    allowedRepoFullName: 'octo/hello',
+    allowedRepoId: '101',
+    allowGraphql: true,
+    strictGraphqlRepoScope: true,
+    allowAuxiliaryPaths: false,
+  };
+
+  // Single-repo REST GET allowed; cross-repo, traversal, and write methods rejected.
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/pulls/7', Buffer.alloc(0), basePolicy).ok, true);
+  assert.equal(validateProxyTarget('GET', '/repos/evil/other/pulls/7', Buffer.alloc(0), basePolicy).error, 'github_proxy_repository_forbidden');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/../other/pulls', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/%2e%2e/other', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('GET', '/repos/octo/hello/pulls/7#frag', Buffer.alloc(0), basePolicy).error, 'github_proxy_invalid_path');
+  assert.equal(validateProxyTarget('POST', '/repos/octo/hello/issues', Buffer.from('{}'), basePolicy).error, 'github_proxy_write_forbidden');
+  assert.equal(validateProxyTarget('GET', '/users/octocat', Buffer.alloc(0), basePolicy).error, 'github_proxy_path_forbidden');
+  assert.equal(validateProxyTarget('GET', '/graphql', Buffer.alloc(0), basePolicy).error, 'github_proxy_path_forbidden');
+
+  // Scoped /search/* validation.
+  assert.equal(validateScopedSearchQuery('repo:octo/hello is:pr is:open abc1234', 'octo/hello'), true);
+  assert.equal(validateScopedSearchQuery('is:pr repo:Octo/Hello (label:bug OR label:fix)', 'octo/hello'), true);
+  assert.equal(validateScopedSearchQuery('is:pr is:open abc1234', 'octo/hello'), false);
+  assert.equal(validateScopedSearchQuery('repo:evil/other is:pr', 'octo/hello'), false);
+  assert.equal(validateScopedSearchQuery('repo:octo/hello repo:evil/other is:pr', 'octo/hello'), false);
+  assert.equal(validateScopedSearchQuery('repo:octo/hello org:evil is:pr', 'octo/hello'), false);
+  assert.equal(validateScopedSearchQuery('repo:octo/hello user:evil is:pr', 'octo/hello'), false);
+  assert.equal(validateScopedSearchQuery('repo:octo/hello OR is:pr', 'octo/hello'), false);
+  assert.equal(validateScopedSearchQuery('"repo:octo/hello" is:pr', 'octo/hello'), false);
+  assert.equal(validateScopedSearchQuery('-repo:octo/hello is:pr', 'octo/hello'), false);
+
+  assert.equal(validateProxyTarget('GET', '/search/issues?q=repo%3Aocto%2Fhello+is%3Apr+is%3Aopen', Buffer.alloc(0), basePolicy).ok, true);
+  assert.equal(validateProxyTarget('GET', '/search/issues?q=is%3Apr+is%3Aopen', Buffer.alloc(0), basePolicy).error, 'github_proxy_repository_forbidden');
+  assert.equal(validateProxyTarget('GET', '/search/issues?q=repo%3Aocto%2Fhello&q=is%3Aopen', Buffer.alloc(0), basePolicy).error, 'github_proxy_repository_forbidden');
+
+  // GraphQL document inspection blocks mutations/subscriptions including fragment-preceded and multi-operation documents.
+  assert.equal(inspectGraphqlDocument('query { repository(owner:"octo",name:"hello"){ name } }').hasMutation, false);
+  assert.equal(inspectGraphqlDocument('fragment F on PullRequest { number } mutation Bad { addComment(input:{}) { clientMutationId } }').hasMutation, true);
+  assert.equal(inspectGraphqlDocument('query A { viewer { login } } mutation B { deleteRef(input:{}) { clientMutationId } }').hasMutation, true);
+  assert.equal(inspectGraphqlDocument('subscription { pullRequest { number } }').hasSubscription, true);
+
+  // Strict GraphQL single-repo scoping: literal & variable repository/search allowed, cross-repo & viewer & root spreads blocked.
+  const okRepoGql = Buffer.from(JSON.stringify({
+    query: 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequests(states: [OPEN], first: 50) { nodes { number headRefOid } } } }',
+    variables: { owner: 'octo', name: 'hello' },
+  }));
+  assert.equal(validateProxyTarget('POST', '/graphql', okRepoGql, basePolicy).ok, true);
+
+  const okSearchGql = Buffer.from(JSON.stringify({
+    query: 'query($q: String!) { search(type: ISSUE, query: $q, first: 10) { nodes { ... on PullRequest { number } } } }',
+    variables: { q: 'repo:octo/hello is:pr is:open abc1234' },
+  }));
+  assert.equal(validateProxyTarget('POST', '/graphql', okSearchGql, basePolicy).ok, true);
+
+  const crossRepoGql = Buffer.from(JSON.stringify({
+    query: 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }',
+    variables: { owner: 'evil', name: 'secret' },
+  }));
+  assert.equal(validateProxyTarget('POST', '/graphql', crossRepoGql, basePolicy).error, 'github_proxy_repository_forbidden');
+
+  const unscopedSearchGql = Buffer.from(JSON.stringify({
+    query: 'query { search(type: ISSUE, query: "is:pr is:open", first: 5) { nodes { __typename } } }',
+  }));
+  assert.equal(validateProxyTarget('POST', '/graphql', unscopedSearchGql, basePolicy).error, 'github_proxy_repository_forbidden');
+
+  const viewerGql = Buffer.from(JSON.stringify({ query: 'query { viewer { login } }' }));
+  assert.equal(validateProxyTarget('POST', '/graphql', viewerGql, basePolicy).error, 'github_proxy_repository_forbidden');
+
+  const rootSpreadGql = Buffer.from(JSON.stringify({
+    query: 'fragment Leak on Query { repository(owner: "evil", name: "secret") { name } } query { ...Leak }',
+  }));
+  assert.equal(validateProxyTarget('POST', '/graphql', rootSpreadGql, basePolicy).error, 'github_proxy_repository_forbidden');
+
+  const fragMutationGql = Buffer.from(JSON.stringify({
+    query: 'fragment F on PullRequest { number } mutation { mergePullRequest(input:{}) { clientMutationId } }',
+  }));
+  assert.equal(validateProxyTarget('POST', '/graphql', fragMutationGql, basePolicy).error, 'github_proxy_write_forbidden');
+
+  // bot_account fail-closed (`allowGraphql: false`) refuses all GraphQL calls regardless of query.
+  const botAccountRes = validateProxyTarget('POST', '/graphql', okRepoGql, { ...basePolicy, allowGraphql: false });
+  assert.equal(botAccountRes.ok, false);
+  assert.equal(botAccountRes.status, 403);
+  assert.equal(botAccountRes.error, 'github_proxy_graphql_forbidden');
 });

@@ -229,12 +229,56 @@ test('QuickJS WASM action sandbox runs async Host Capability Bridge, enforces re
   assert.equal(handled.ok, true, `${handled.error_code}: ${handled.reason}`);
   assert.equal(handled.outcome, 'skip');
 
-  // 3. Read cap (> 20 reads) and Write cap (> 5 writes) enforced by host bridge.
+  // 2b. ctx.github.graphql works over the host bridge, shares read quota with ctx.github.read, and enforces unhandled_api_error.
+  const gqlOk = await runAutomationScript({
+    script: `
+      async function run(event, ctx) {
+        const res = await ctx.github.graphql('query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ name } }', { owner: 'acme', name: 'app' });
+        if (!res.ok) return { outcome: 'escalate', reason: res.error };
+        return { outcome: 'done', summary: 'repo=' + res.data.repository.name };
+      }
+    `,
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: {
+      githubRead: async () => ({ ok: true, status: 200, data: {} }),
+      githubGraphql: async (req) => {
+        assert.match(String(req.query), /repository/);
+        assert.deepEqual(req.variables, { owner: 'acme', name: 'app' });
+        return { ok: true, status: 200, data: { repository: { name: 'app' } } };
+      },
+    },
+  });
+  assert.equal(gqlOk.ok, true, `${gqlOk.error_code}: ${gqlOk.reason}`);
+  assert.equal(gqlOk.outcome, 'done');
+  assert.equal(gqlOk.summary, 'repo=app');
+  assert.equal(gqlOk.reads_count, 1);
+
+  const gqlUnhandled = await runAutomationScript({
+    script: `
+      async function run(event, ctx) {
+        await ctx.github.graphql('query { repository(owner:"acme",name:"app"){ name } }');
+        return { outcome: 'done', summary: 'ignored graphql error' };
+      }
+    `,
+    envelope: statusEnvelope,
+    rule: defaultRuleContext,
+    handlers: {
+      githubRead: async () => ({ ok: true, status: 200, data: {} }),
+      githubGraphql: async () => ({ ok: false, status: 403, error: 'github_proxy_graphql_forbidden', detail: 'forbidden' }),
+    },
+  });
+  assert.equal(gqlUnhandled.ok, false);
+  assert.equal(gqlUnhandled.error_code, 'unhandled_api_error');
+
+  // 3. Read cap (> 20 combined ctx.github.read + ctx.github.graphql reads) and Write cap (> 5 writes) enforced by host bridge.
   const tooManyReads = await runAutomationScript({
     script: `
       async function run(event, ctx) {
         for (let i = 0; i < 25; i++) {
-          const r = await ctx.github.read('GET', '/pulls/' + i);
+          const r = i % 2 === 0
+            ? await ctx.github.read('GET', '/pulls/' + i)
+            : await ctx.github.graphql('query { repository(owner:"acme",name:"app"){ name } }');
           if (!r.ok) return { outcome: 'escalate', reason: r.error };
         }
         return { outcome: 'done', summary: 'unreachable' };
@@ -244,6 +288,7 @@ test('QuickJS WASM action sandbox runs async Host Capability Bridge, enforces re
     rule: defaultRuleContext,
     handlers: {
       githubRead: async () => ({ ok: true, status: 200, data: {} }),
+      githubGraphql: async () => ({ ok: true, status: 200, data: { repository: { name: 'app' } } }),
     },
   });
   assert.equal(tooManyReads.ok, true);
@@ -339,6 +384,8 @@ test('describeAutomationScriptSdk single-source contract is complete and built-i
   assert.equal(sdk.limits.max_writes, 5);
   assert.ok(sdk.forbidden_apis.includes('fetch'));
   assert.ok(sdk.forbidden_apis.includes('setTimeout'));
+  assert.ok(sdk.ctx_sdk.github.read);
+  assert.ok(sdk.ctx_sdk.github.graphql);
   assert.ok(sdk.ctx_sdk.github.write);
   assert.ok(sdk.ctx_sdk.workflow.dispatch);
   assert.ok(sdk.ctx_sdk.board.write);
@@ -348,7 +395,7 @@ test('describeAutomationScriptSdk single-source contract is complete and built-i
   const valid = await validateAutomationScript(mergeTpl.code);
   assert.equal(valid.valid, true, valid.reason);
 
-  // Run the official template on a green Gate / Merge status event + matching PR SHA!
+  // 1. Run official template on a green Gate / Merge status event for a personal Fork PR via read-only GraphQL!
   const sha = 'a'.repeat(40);
   const env = {
     ...statusEnvelope,
@@ -360,33 +407,40 @@ test('describeAutomationScriptSdk single-source contract is complete and built-i
       sha,
     },
   };
+  const rule = {
+    id: 'et_tpl_1',
+    name: 'PR Gate Auto Merge',
+    revision: 1,
+    project_id: '101',
+    repository: 'acme/app',
+    script_revision: 1,
+    dry_run: true,
+    permissions: {
+      github_write_tier: 'merge',
+      capabilities: [],
+    },
+  };
   const mergedWrites = [];
   const dryRun = await dryRunAutomationScript({
     script: mergeTpl.code,
     envelopes: [env],
-    rule: {
-      id: 'et_tpl_1',
-      name: 'PR Gate Auto Merge',
-      revision: 1,
-      project_id: '101',
-      repository: 'acme/app',
-      script_revision: 1,
-      dry_run: true,
-      permissions: {
-        github_write_tier: 'merge',
-        capabilities: [],
-      },
-    },
+    rule,
     createHandlers: () => ({
-      githubRead: async (req) => {
-        const path = String(req?.path || '');
-        if (path.includes(`/commits/${sha}/pulls`)) {
-          return { ok: true, status: 200, data: [{ number: 18, state: 'open', draft: false, head: { sha }, base: { ref: 'main' } }] };
-        }
-        if (path === '/pulls/18') {
-          return { ok: true, status: 200, data: { number: 18, state: 'open', draft: false, mergeable: true, mergeable_state: 'clean', head: { sha }, base: { ref: 'main' } } };
-        }
-        return { ok: false, status: 404, error: 'not_found' };
+      githubRead: async () => ({ ok: false, status: 404, error: 'not_found' }),
+      githubGraphql: async (req) => {
+        assert.deepEqual(req.variables, { owner: 'acme', name: 'app' });
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: false },
+                nodes: [{ number: 18, state: 'OPEN', isDraft: false, headRefOid: sha }],
+              },
+            },
+          },
+        };
       },
       githubWrite: async (req) => {
         mergedWrites.push(req);
@@ -400,6 +454,41 @@ test('describeAutomationScriptSdk single-source contract is complete and built-i
   assert.equal(mergedWrites[0].method, 'PUT');
   assert.equal(mergedWrites[0].path, '/pulls/18/merge');
   assert.equal(mergedWrites[0].body.sha, sha);
+
+  // 2. When GraphQL is fail-closed disabled (bot_account), template falls back cleanly to scoped /search/issues + /pulls/<N> for personal Fork PRs!
+  const fallbackWrites = [];
+  const fallbackRun = await dryRunAutomationScript({
+    script: mergeTpl.code,
+    envelopes: [env],
+    rule,
+    createHandlers: () => ({
+      githubGraphql: async () => ({
+        ok: false,
+        status: 403,
+        error: 'github_proxy_graphql_forbidden',
+        detail: 'bot_account cannot use GraphQL',
+      }),
+      githubRead: async (req) => {
+        const path = String(req?.path || '');
+        if (path.startsWith('/search/issues?')) {
+          assert.ok(decodeURIComponent(path).includes('repo:acme/app'), `expected repo-scoped search query, got ${path}`);
+          return { ok: true, status: 200, data: { total_count: 1, items: [{ number: 27, state: 'open' }] } };
+        }
+        if (path === '/pulls/27') {
+          return { ok: true, status: 200, data: { number: 27, state: 'open', draft: false, head: { sha, repo: { id: 99999 } }, base: { ref: 'main' } } };
+        }
+        return { ok: false, status: 404, error: 'not_found' };
+      },
+      githubWrite: async (req) => {
+        fallbackWrites.push(req);
+        return { ok: true, status: 200, dry_run: true, data: { dry_run: true, merged: true } };
+      },
+    }),
+  });
+  assert.equal(fallbackRun.counts.done, 1, JSON.stringify(fallbackRun.results));
+  assert.equal(fallbackWrites.length, 1);
+  assert.equal(fallbackWrites[0].path, '/pulls/27/merge');
+  assert.equal(fallbackWrites[0].body.sha, sha);
 });
 
 test('ActionScriptSandboxPool reuses bounded workers, enforces queue cap, recycles on idle/maxReuses, and terminates on timeout', async t => {
