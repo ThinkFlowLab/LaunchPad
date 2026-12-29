@@ -16,7 +16,7 @@ const AGENT_SCOPE_COPY = {
   tasks: {
     short: '任务与派单',
     label: '任务与派单（tasks）',
-    desc: '创建与控制受控任务、管理仓库概览目标与看护评估，以及领取和回写个人派单',
+    desc: '创建与控制受控任务、管理仓库概览目标与看护评估、领取和回写个人派单，以及上传可贴进 Issue/PR 的图片（拿到链接的人都能查看）',
   },
   knowledge: {
     short: '项目知识',

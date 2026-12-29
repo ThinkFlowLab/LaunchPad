@@ -154,6 +154,9 @@ test('#/identity/agent-tokens displays repositories and scopes when creating and
   const createScopeCheckboxes = page.run(`$('identity-panel').querySelector('[data-testid=agent-token-create-scopes]').querySelectorAll('input').filter(i => i.type === 'checkbox')`);
   assert.equal(createScopeCheckboxes.length, 5);
   assert.ok(createScopeCheckboxes.every(cb => cb.checked === true));
+  // Image upload has no scope of its own, so the `tasks` option must name it and say links are public.
+  const tasksScopeText = textOf(page.run(`$('identity-panel').querySelector('[data-testid=agent-token-create-scopes] [data-scope-option=tasks]')`));
+  assert.match(tasksScopeText, /上传可贴进 Issue\/PR 的图片（拿到链接的人都能查看）/);
   const createRepoPreview = textOf(page.run(`$('identity-panel').querySelector('[data-testid=agent-token-create-projects]')`));
   assert.match(createRepoPreview, /owner\/alpha/);
   assert.match(createRepoPreview, /owner\/beta/);
