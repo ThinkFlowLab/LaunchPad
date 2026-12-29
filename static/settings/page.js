@@ -93,6 +93,7 @@ const settingsCards = {
     }
     const runtimeAlertCard = view.runtime ? storageRuntimeAlertsCard(view.runtime, count, time) : null;
     if (runtimeAlertCard) cards.push(runtimeAlertCard);
+    if (view.runtime) cards.push(storageAlertPushCard(await api('/api/channels/platform-alerts').catch(() => null)));
     if (view.overview) cards.push(...storageCapacity(view.overview, view.host, time), storageProjects(view.overview));
     if (view.totals) cards.push(retained ?? await retentionCard(size, count, time, async section => {
       const next = await settingsCards.storage(request, null, section);

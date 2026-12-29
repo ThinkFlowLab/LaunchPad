@@ -540,7 +540,7 @@ describe('storage-retention-labels', () => {
     const shown = textOf(page.$('settings-panel'));
     assert.match(shown, /运行时健康告警（2 项活跃）/);
     assert.match(shown, /进程内存高水位告警/);
-    assert.match(shown, /已提醒 2 次/);
+    assert.match(shown, /已记录 2 次/);
     assert.match(shown, /Webhook 收件队列积压告警/);
     assert.match(shown, /运行时健康与内存水位/);
     assert.match(shown, /80\.1%/);
@@ -569,4 +569,43 @@ describe('storage-retention-labels', () => {
     const memberShown = textOf(memberPage.$('settings-panel'));
     assert.doesNotMatch(memberShown, /运行时健康告警|运行时健康与内存水位|进程内队列与缓存水位/);
   });
+});
+
+test('#506 the platform alert push switch saves at once, goes back when saving fails, and links to binding when no push can arrive', async () => {
+  let saved = { receive: true, reachable: true, interval_ms: 4 * 3_600_000 }, refuse = false;
+  const puts = [];
+  const page = loadConsole(scripts, (method, path, body) => {
+    if (method === 'GET' && path === '/api/storage') return [200, { refreshed_at: '2026-12-29T01:00:00.000Z', alerts: [], projects: [], runtime: { stalls: null, slow_sql: null } }];
+    if (path === '/api/channels/platform-alerts') {
+      if (method === 'PUT') { puts.push(body); if (refuse) return [503, { error: 'unavailable' }]; saved = { ...saved, ...body }; }
+      return [200, saved];
+    }
+    throw new Error('Unexpected request: ' + method + ' ' + path);
+  });
+  page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  const card = async () => {
+    await page.run('renderSettings(renderVersion)');
+    return byTag(page.$('settings-panel'), 'section').find(section => section.dataset.testid === 'platform-alert-push');
+  };
+  const toggleOf = section => byTag(section, 'input')[0];
+  const change = async section => { const toggle = toggleOf(section); toggle.checked = !toggle.checked; for (const listener of toggle.listeners.change) await listener({ target: toggle }); };
+
+  let section = await card();
+  assert.equal(toggleOf(section).checked, true);
+  assert.match(textOf(section), /每 4 小时最多推送一次/);
+  assert.match(textOf(section), /推送会发到你与平台飞书应用的私聊/);
+  assert.equal(byTag(section, 'a').length, 0);
+  await change(section);
+  assert.deepEqual(puts.map(body => body.receive), [false]);
+  assert.match(textOf(section), /你不会收到平台告警和恢复通知，已排队但未发出的也不会再发给你/);
+
+  refuse = true;
+  await change(section);
+  assert.equal(toggleOf(section).checked, false, 'a refused save leaves the switch where it was');
+  assert.equal(toggleOf(section).disabled, false);
+
+  saved = { receive: true, reachable: false, interval_ms: 4 * 3_600_000 };
+  section = await card();
+  assert.match(textOf(section), /现在收不到推送/);
+  assert.equal(byTag(section, 'a')[0].href, '#/identity/feishu');
 });

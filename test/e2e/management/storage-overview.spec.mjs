@@ -270,6 +270,16 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     await expect(healthCard).toContainText('公开看板内存缓存');
     await expect(panel.getByTestId('runtime-health-alerts')).toHaveCount(0);
 
+    // The administrator's own switch for alert pushes (#506) is saved at once and still off after a reload. This account
+    // has no private chat with a platform application, so the card says so and leads to the binding page.
+    const pushCard = panel.getByTestId('platform-alert-push'), pushSwitch = pushCard.getByRole('checkbox', { name: '接收平台告警' });
+    await expect(pushSwitch).toBeChecked();
+    await expect(pushCard.getByRole('link', { name: '去绑定飞书' })).toHaveAttribute('href', '#/identity/feishu');
+    await pushSwitch.click();
+    await expect(pushCard.getByRole('status')).toContainText('已关闭接收');
+    await page.reload();
+    await expect(pushSwitch).not.toBeChecked();
+
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
       await nextFrames(page, 2);

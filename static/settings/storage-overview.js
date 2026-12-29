@@ -121,7 +121,7 @@ function storageRuntimeAlertsCard(runtime, count, time) {
         element('span', '告警中', 'status status-danger'),
         element('strong', item.title || item.alert_key || '运行时告警'),
       );
-      if (item.alert_count > 1) head.append(element('span', `已提醒 ${count(item.alert_count)} 次`, 'muted'));
+      if (item.alert_count > 1) head.append(element('span', `已记录 ${count(item.alert_count)} 次`, 'muted'));
       li.append(head);
       const detailParts = [];
       if (item.summary) detailParts.push(item.summary);
@@ -146,6 +146,39 @@ function storageRuntimeAlertsCard(runtime, count, time) {
     return alert;
   }
   return null;
+}
+// The signed-in super administrator's own switch for platform alert pushes (#506). It changes no alert shown on this page.
+function storageAlertPushCard(settings) {
+  const section = settingsCard('平台告警推送', 'h2');
+  section.dataset.testid = 'platform-alert-push';
+  if (!settings) {
+    section.append(element('p', '读取本人的接收设置失败，请刷新页面重试。', 'view-error'));
+    return section;
+  }
+  const hours = (settings.interval_ms / 3_600_000).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  const toggle = document.createElement('input'), label = element('label', '', 'check');
+  toggle.type = 'checkbox'; toggle.checked = settings.receive;
+  label.append(toggle, ' 接收平台告警');
+  const reach = element('div'), status = note('');
+  status.setAttribute('role', 'status');
+  const renderReach = state => {
+    if (state.reachable) { reach.replaceChildren(note(state.receive ? '推送会发到你与平台飞书应用的私聊。' : '你不会收到平台告警和恢复通知，已排队但未发出的也不会再发给你。')); return; }
+    const link = element('a', '去绑定飞书', 'button-link quiet'), row = element('p'); link.href = '#/identity/feishu'; row.append(link);
+    reach.replaceChildren(element('p', '你还没有可用的平台飞书私聊，现在收不到推送。请先绑定全平台共用的飞书应用，并给机器人发一条私聊消息。', 'view-error'), row);
+  };
+  renderReach(settings);
+  toggle.addEventListener('change', async () => {
+    const receive = toggle.checked;
+    toggle.disabled = true; announceSave(status, '', false);
+    try {
+      const saved = await api('/api/channels/platform-alerts', 'PUT', { receive });
+      toggle.checked = saved.receive; renderReach(saved);
+      announceSave(status, saved.receive ? '已开启接收。' : '已关闭接收。', false);
+    } catch (err) { toggle.checked = !receive; announceSave(status, readErrorText(err), true); }
+    finally { toggle.disabled = false; }
+  });
+  section.append(note(`运行时健康告警和分派队列积压告警通过飞书私聊推送，同一类告警每 ${hours} 小时最多推送一次。这个开关只影响你自己，不影响本页显示的告警状态。`), label, reach, status);
+  return section;
 }
 function storageMemoryTrendChart(hours, thresholdRatio) {
   const ordered = [...hours].sort((a, b) => String(a.hour).localeCompare(String(b.hour)));
@@ -380,7 +413,7 @@ function storageRuntimeHealthCard(runtime, count, time) {
     section.append(gaugeSection);
   }
 
-  section.append(note('上述进程内存、多队列健康与内部数据结构水位均由后台周期采样，读取本页不增加额外扫描或数据库负担。告警去重、冷却提醒与恢复通知自动推送给绑定平台飞书私聊的超级管理员。'));
+  section.append(note('上述进程内存、多队列健康与内部数据结构水位均由后台周期采样，读取本页不增加额外扫描或数据库负担。告警与恢复通知会推送给已绑定平台飞书私聊、并开启了「接收平台告警」的超级管理员。'));
   return section;
 }
 function storageRuntimeCard(runtime, count, time) {

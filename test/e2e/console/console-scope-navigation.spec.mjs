@@ -170,7 +170,7 @@ test.describe('console-addresses', () => {
         ['工作电脑与工具', 'computers', null, '#/settings/computers', ['同时运行的任务', '项目工具卷默认配额', '默认资源', '当前运行版本']],
         ['计算节点与 SSH', 'nodes', null, '#/settings/nodes', ['计算节点总览', '接入远端 Linux Docker 节点', '已注册计算节点']],
         ['计算节点与 SSH', 'nodes', 'settings-tab-nodes-ssh', '#/settings/nodes?tab=ssh', ['全局 SSH 远程主机池', '反向中转节点管理']],
-        ['存储与清理', 'storage', null, '#/settings/storage', ['整机磁盘', 'Launchpad 用量', '项目空间占比', '空间回收', '磁盘扫描计划', '预编译镜像缓存', '运行时健康与内存水位', '运行阻塞与慢查询']],
+        ['存储与清理', 'storage', null, '#/settings/storage', ['平台告警推送', '整机磁盘', 'Launchpad 用量', '项目空间占比', '空间回收', '磁盘扫描计划', '预编译镜像缓存', '运行时健康与内存水位', '运行阻塞与慢查询']],
         ['角色意见箱', 'feedback', null, '#/settings/feedback', ['角色意见箱']],
         ['组织与用户', 'organizations', 'settings-tab-organizations-users', '#/settings/organizations?tab=users', ['用户']],
       ]) {
