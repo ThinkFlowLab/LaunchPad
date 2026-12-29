@@ -137,7 +137,7 @@ export async function fixture(t,mode='clean',options={}){
  await seed(s, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)','account','fixture','bot_account',null,s.secrets.seal({token:'fixture-token-for-GitHub'},'account:account'),'');await seed(s, "INSERT INTO repositories VALUES('101','fixture/project','10','account')");
  await seed(s, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',endpoint+'/v1','fixture',s.secrets.seal({value:'fixture-model-key'},'model:m'),'');
  await seed(s, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
- await seedRoleHead(s, '101', {enabled:true,harnesses:scriptedHarnesses(),roles:[]});
+ await seedRoleHead(s, '101', {enabled:true,harnesses:options.harnesses??scriptedHarnesses(),roles:[]});
  const workspaceId=randomWorkspaceId(),input={object_hash:null,base_branch:'main',snapshot_sha:base,snapshot_tree:treeA,source_tree:treeA,request:'Keep bounded totals and preserve all features.',context:{implementation_goal:'Keep bounded totals and preserve all features.'}};
  await seed(s, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,head_sha,created_at) VALUES('t','101','task.request',7,'queued','model','fixture',?,?,1,?,?)",JSON.stringify(input),workspaceId,base,new Date().toISOString());
  const records=new TaskRecords(s);await records.contract('t',{goal:'Keep bounded totals and preserve all features.',scope:['fixture'],criteria:['No feature lost; bounded total'],endpoint:'reviewable_pull_request'});

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Redactor } from '../../../../dist/agent/common.js';
@@ -16,12 +16,16 @@ import { roleHarness } from '../../../../dist/roles/harness.js';
 import { controllerWorkspace } from '../../../../dist/roles/workspace.js';
 import { serviceHarnessTurn } from '../../../../dist/harness/service-session.js';
 import { serviceRole, serviceRoleModel, managementAssistant, updateServiceRole } from '../../../../dist/service-roles/roles.js';
-import { assistantComputerTools } from '../../../../dist/service-roles/assistant-computers.js';
+import { AssistantComputerService, assistantComputerTools, assistantSessionCwd } from '../../../../dist/service-roles/assistant-computers.js';
+import { ProjectService } from '../../../../dist/projects/service.js';
+import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { saveModelMetadata } from '../../../../dist/models/catalog.js';
 import { safeShutdown, maintenanceResumeMessage } from '../../../../dist/maintenance/safe-shutdown.js';
 import { openStore, seed } from '../../../fixtures/store.mjs';
+import { assistantManager } from '../../../fixtures/assistant-computer-fixture.mjs';
+import { fixture as integrationFixture } from '../../../fixtures/integration-engine.mjs';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
-import { copyAll } from '../../../fixtures/identity-copies.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import {
   skip,
   text,
@@ -451,4 +455,357 @@ test('assistant computer Pi session deduplicates computer tools, runs bash(backg
   assert.ok(bgPid > 1);
   await new Promise(r => setTimeout(r, 150));
   assert.equal(alive(bgPid), false, 'assistant turn teardown must reap remaining background jobs');
+});
+
+test('real AssistantComputer aligns Pi native bash/write cwd with defaultCwd so list_files, exportFile, and delete_file see relative files', { skip, timeout: 120000 }, async t => {
+  const m = await assistantManager(t);
+  const store = await openStore(':memory:', randomBytes(32));
+  const localRunners = new Map();
+  const baseRunner = m.docker.runner;
+  m.docker.runner = async (name, input) => {
+    if (input.type === 'workspace_init' || input.type?.startsWith('workspace_agent_')) {
+      const wsRoot = join(m.directory, 'containers', name, 'workspace');
+      mkdirSync(wsRoot, { recursive: true });
+      let localMgr = localRunners.get(name);
+      if (!localMgr) {
+        localMgr = new LocalManager('101', wsRoot);
+        await localMgr.call('PUT', '/v1/projects/101');
+        localRunners.set(name, localMgr);
+      }
+      const res = await localMgr.call('POST', '/v1/projects/101/execute', {
+        generation: 1,
+        operation_id: input.operation_id || randomBytes(24).toString('hex'),
+        request: input,
+      });
+      return res;
+    }
+    return baseRunner(name, input);
+  };
+
+  let stage = 0;
+  let observedPwd = '';
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const toolObs = results(body.messages);
+    stage++;
+    if (stage === 1) {
+      return replyChatCompletion(res, call('bash', { command: 'pwd && printf "from-bash" > chart.txt' }), { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    }
+    if (stage === 2) {
+      observedPwd = String(toolObs.at(-1)?.raw ?? '').trim();
+      return replyChatCompletion(res, call('write', { path: 'note.txt', content: 'from-native-write' }), { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    }
+    return replyChatCompletion(res, { role: 'assistant', content: 'Relative files created in session directory.' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(async () => {
+    for (const localMgr of localRunners.values()) await localMgr.recover();
+    model.closeAllConnections();
+    await new Promise(r => model.close(r));
+    store.close();
+  });
+
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture',?,'now')", `http://127.0.0.1:${model.address().port}/v1`, store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await saveModelMetadata(store, 'm', { interface_type: 'openai-chat-completions' });
+  const before = serviceRole(store, managementAssistant);
+  await updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
+  const role = serviceRole(store, managementAssistant);
+  const runtimeModel = await serviceRoleModel(store, role.id);
+
+  const service = new AssistantComputerService(store, m.manager, m.homes);
+  const sessionKey = 'mgmt-conv-cwd-check';
+  const expectedCwdSuffix = assistantSessionCwd(sessionKey).slice('/workspace'.length);
+  const computer = service.turn({
+    owner: { kind: 'person', subject: 'user-cwd', tenant: 't' },
+    turn: 'turn-cwd-1',
+    session: sessionKey,
+    fence: () => 'f'.repeat(64),
+    facts: () => ({ role: role.id, repositories: [] }),
+    check: () => {},
+    commands: () => true,
+    eligible: () => {},
+  });
+  t.after(() => computer.close());
+
+  const full = {
+    store,
+    task: { id: randomBytes(24).toString('hex'), kind: 'management.agent', repository_id: null, service_role_id: role.id, conversation_id: sessionKey, source_message: 'create files' },
+    redactor: new Redactor(),
+    guard: async () => {},
+    system: 'Use assistant computer.',
+    model: runtimeModel,
+    prompt: 'Create chart.txt and note.txt in cwd.',
+    tools: assistantComputerTools,
+    execute: (name, args) => computer.execute(name, args),
+  };
+  const answer = await runAgent({
+    ...full,
+    adapter: services => serviceHarnessTurn(full, services, role, computer, 'owner:cwd-check', undefined, {}),
+  });
+  assert.equal(answer, 'Relative files created in session directory.');
+  assert.ok(observedPwd.endsWith(expectedCwdSuffix), `native bash pwd (${observedPwd}) must end with ${expectedCwdSuffix}`);
+
+  // Real AssistantComputer relative-path operations must see the exact files written by native bash & write.
+  const listed = await computer.execute('list_files', { path: '.' });
+  assert.equal(listed.exists, true);
+  const names = listed.entries.map(e => e.path).sort();
+  assert.deepEqual(names, ['chart.txt', 'note.txt']);
+
+  const exportedChart = await computer.exportFile('chart.txt', 1024);
+  assert.equal(exportedChart.name, 'chart.txt');
+  assert.equal(exportedChart.data.toString('utf8'), 'from-bash');
+
+  const exportedNote = await computer.exportFile('note.txt', 1024);
+  assert.equal(exportedNote.name, 'note.txt');
+  assert.equal(exportedNote.data.toString('utf8'), 'from-native-write');
+
+  const deleted = await computer.execute('delete_file', { path: 'chart.txt' });
+  assert.equal(deleted.deleted, true);
+});
+
+test('Pi native write/edit enforce project-note safeguards, redact secrets, and trigger disk_full on ENOSPC', { skip, timeout: 120000 }, async t => {
+  const token1 = 'ghp_' + 'A'.repeat(36);
+  const token2 = 'ghp_' + 'B'.repeat(36);
+  const seen = [];
+  let stage = 0;
+
+  const f = await entryFixture(t, 'task.request', async body => {
+    const toolObs = results(body.messages);
+    if (toolObs.length) seen.push(toolObs.at(-1));
+    stage++;
+    if (stage === 1) return call('write', { path: '../notes/pr-522-body.md', content: 'ephemeral draft' });
+    if (stage === 2) return call('write', { path: '../notes/durable-note.md', content: `remember ${token1}\nline2` });
+    if (stage === 3) return call('edit', { path: '../notes/durable-note.md', edits: [{ oldText: 'line2', newText: `updated ${token2}` }] });
+    return call('finish_review', { summary: 'notes safeguards verified', findings: [] });
+  });
+
+  // Ensure project-notes link exists inside the task workspace as in production.
+  const noteWriteInit = await f.workspace.call('note-init', { type: 'workspace_write', path: '../notes/seed.md', base64: Buffer.from('seed').toString('base64'), offset: 0, final: true, mode: '100644' });
+  assert.equal(noteWriteInit.error, undefined);
+
+  const baseSpec = {
+    store: f.store, task: f.task, redactor: f.redactor, guard: f.guard,
+    system: 'Write notes.', prompt: '{}',
+    tools: [
+      fnTool('read_file', { path: { type: 'string' } }, ['path']),
+      fnTool('write_file', { path: { type: 'string' }, content: { type: 'string' } }, ['path', 'content']),
+      commandTool(30, 'cmd', 300),
+      finishReviewTool,
+    ],
+    finish: { name: 'finish_review', validate: validateReviewSubmission },
+    execute: async () => ({ ok: true }),
+  };
+
+  const { result } = await runRole(baseSpec, 'dev', undefined, undefined, { prepare: controllerWorkspace(f.workspace) });
+  assert.equal(result.summary, 'notes safeguards verified');
+  assert.equal(seen[0].error, 'ephemeral_note_artifact_forbidden');
+
+  const ephemeralPath = join(f.root, 'project-notes', 'pr-522-body.md');
+  assert.equal(existsSync(ephemeralPath), false, 'ephemeral note draft must not be created');
+
+  const durableContent = readFileSync(join(f.root, 'project-notes', 'durable-note.md'), 'utf8');
+  assert.ok(!durableContent.includes(token1), 'native write to ../notes/ must redact credentials');
+  assert.ok(!durableContent.includes(token2), 'native edit to ../notes/ must redact credentials');
+  assert.match(durableContent, /remember \[REDACTED\]/);
+  assert.match(durableContent, /updated \[REDACTED\]/);
+
+  // Real kernel ENOSPC via /dev/full triggers disk_full on native write.
+  if (existsSync('/dev/full')) {
+    const fFull = await entryFixture(t, 'task.request', async () => call('write', { path: '/dev/full', content: 'trigger enospc' }));
+    await assert.rejects(
+      runRole(
+        { ...baseSpec, store: fFull.store, task: fFull.task, redactor: fFull.redactor, guard: fFull.guard },
+        'dev', undefined, undefined, { prepare: controllerWorkspace(fFull.workspace) },
+      ),
+      err => err.code === 'disk_full',
+      'native write hitting ENOSPC must terminate the task as disk_full',
+    );
+  }
+});
+
+test('Pi sub-agents share session background-job cap (4) and bg-pids.json cleanup on workspace_agent_stop', { skip, timeout: 120000 }, async t => {
+  t.after(() => safeShutdown.reset());
+  const bgPids = [];
+  let mainStage = 0;
+  let subStage = 0;
+  let subDeniedResult = null;
+
+  const f = await entryFixture(t, 'task.request', async body => {
+    const isSub = body.messages.some(m => m.role === 'system' && text(m.content).includes('You are a sub-agent.'));
+    const toolObs = results(body.messages);
+    if (isSub) {
+      subStage++;
+      if (subStage === 1) return call('bash', { command: 'echo "sub-bg4"; sleep 60', background: true });
+      if (subStage === 2) {
+        const sub4 = toolObs.at(-1);
+        if (sub4?.pid) bgPids.push(sub4.pid);
+        return call('bash', { command: 'echo "sub-bg5"; sleep 60', background: true });
+      }
+      subDeniedResult = toolObs.at(-1);
+      return { role: 'assistant', content: JSON.stringify({ sub4_pid: bgPids.at(-1), denied: subDeniedResult?.error }) };
+    }
+    mainStage++;
+    if (mainStage <= 3) return call('bash', { command: `echo "main-bg${mainStage}"; sleep 60`, background: true });
+    if (mainStage === 4) {
+      for (const obs of toolObs.slice(-3)) if (obs?.pid) bgPids.push(obs.pid);
+      return call('start_agent', { name: 'helper', instructions: 'Start two background commands.', task: 'Run bg4 and bg5.' });
+    }
+    if (mainStage === 5) {
+      // Trigger safeShutdown before returning a non-finishing tool so the next model request pauses cleanly.
+      safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+      return call('bash', { command: 'echo checkpoint-before-pause' });
+    }
+    return call('finish_review', { summary: 'should have paused before this', findings: [] });
+  });
+  t.after(() => {
+    for (const pid of bgPids) try { process.kill(-pid, 'SIGKILL'); } catch {}
+  });
+
+  const { executionModel } = await import('../../../../dist/tasks/configuration.js');
+  const runtimeModel = await executionModel(f.store, f.task);
+  const startAgentTool = fnTool('start_agent', {
+    name: { type: 'string' },
+    instructions: { type: 'string' },
+    task: { type: 'string' },
+  }, ['name', 'instructions', 'task']);
+  const sessionConfig = {
+    capabilities: { workspace: { read: true, write: true, notes: false, shell: true }, github: { permissions: {}, publication: 'none' }, agents: true, writes: [] },
+    subagent_system: 'You are a sub-agent.',
+    tools: [startAgentTool, finishReviewTool],
+    finish_tools: ['finish_review'],
+    finish_on_pull_request: false,
+    review_session: false,
+  };
+  const spec = {
+    store: f.store, task: f.task, redactor: f.redactor, guard: f.guard, model: runtimeModel,
+    system: 'Use bash and start_agent.', prompt: '{}',
+    tools: [startAgentTool, finishReviewTool],
+    roleWorkspace: f.workspace,
+    harnessAccess: { workspace: 'write', fileTools: 'write', commands: true, network: false, github: { repository: null, scopes: [] } },
+    pause: { requested: () => safeShutdown.pausing, onLimit: cut => safeShutdown.onLimit(cut), onPause: listener => safeShutdown.onPause(listener) },
+    pi: { workspace: f.workspace, session: { config: sessionConfig }, key: 'pi-subagent-bg', resume: false },
+    finish: { name: 'finish_review', validate: validateReviewSubmission },
+  };
+  await assert.rejects(runAgent({ ...spec, adapter: roleHarness('pi').adapter(spec) }), err => err.code === 'maintenance_paused');
+
+  assert.equal(bgPids.length, 4, `expected 3 main + 1 sub-agent pids, got ${JSON.stringify(bgPids)}`);
+  assert.equal(subDeniedResult?.error, 'background_job_limit_reached', 'sub-agent must share the session 4-job cap');
+  assert.equal(subDeniedResult?.limit, 4);
+  await new Promise(r => setTimeout(r, 150));
+  for (const pid of bgPids) assert.equal(alive(pid), false, `workspace_agent_stop must kill main & sub-agent pid ${pid}`);
+});
+
+test('Pi safe shutdown immediately interrupts a blocking manage_background(wait) call and pauses cleanly', { skip, timeout: 120000 }, async t => {
+  t.after(() => safeShutdown.reset());
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-pause-wait-'));
+  const store = await openStore(':memory:', randomBytes(32));
+  const manager = new LocalManager('101', root);
+  const bodies = [];
+  let bgPid = null;
+  let waitStartedAt = 0;
+
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    bodies.push(body);
+    const n = bodies.length;
+    if (n === 1) {
+      return replyChatCompletion(res, call('bash', { command: 'echo "wait-bg-up"; sleep 60', background: true }), { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    }
+    if (n === 2) {
+      const bg = results(body.messages).at(-1);
+      bgPid = bg.pid;
+      waitStartedAt = Date.now();
+      setTimeout(() => safeShutdown.begin({ waitMs: 60_000, by: 'test' }), 300);
+      return replyChatCompletion(res, call('manage_background', { action: 'wait', job_id: bg.job_id, timeout_seconds: 120 }), { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    }
+    return replyChatCompletion(res, { role: 'assistant', content: 'Resumed after interrupted wait.' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(async () => {
+    if (bgPid) try { process.kill(-bgPid, 'SIGKILL'); } catch {}
+    await manager.recover();
+    model.closeAllConnections();
+    await new Promise(r => model.close(r));
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture',?,'now')", `http://127.0.0.1:${model.address().port}/v1`, store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await saveModelMetadata(store, 'm', { interface_type: 'openai-chat-completions' });
+  const before = serviceRole(store, managementAssistant);
+  await updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
+  const role = serviceRole(store, managementAssistant);
+  const runtimeModel = await serviceRoleModel(store, role.id);
+  await manager.call('PUT', '/v1/projects/101');
+  const computer = {
+    egress: true,
+    defaultCwd: '/workspace',
+    async sessionWorkspace(task, workspaceId, redactor, log) {
+      const workspace = new Workspace(store, manager, { ...task, repository_id: '101', workspace_id: workspaceId, generation: 1 }, redactor, async () => {}, log, 'service_role_operations');
+      await workspace.call('init', { type: 'workspace_init' });
+      return workspace;
+    },
+  };
+
+  const runTurn = (prompt, control) => {
+    const full = {
+      store,
+      task: { id: randomBytes(24).toString('hex'), kind: 'management.agent', repository_id: null, service_role_id: role.id, conversation_id: 'pi-pause-wait', source_message: 'wait' },
+      redactor: new Redactor(),
+      guard: async () => {},
+      system: 'Use bash and manage_background.',
+      model: runtimeModel,
+      prompt,
+      tools: assistantComputerTools,
+      execute: async () => ({ ok: true }),
+    };
+    return runAgent({ ...full, adapter: services => serviceHarnessTurn(full, services, role, computer, 'owner:pause-wait', undefined, control) });
+  };
+
+  await assert.rejects(runTurn('Start and wait.', {}), err => err.code === 'maintenance_paused');
+  const elapsedMs = Date.now() - waitStartedAt;
+  assert.ok(elapsedMs < 15_000, `safe shutdown must interrupt 120s manage_background(wait) promptly, took ${elapsedMs}ms`);
+  assert.ok(bgPid > 1);
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(alive(bgPid), false, 'workspace_agent_stop must kill bg_1 after wait wakes and pauses');
+
+  safeShutdown.reset();
+  const resumed = await runTurn('Start and wait.', { resume: true });
+  assert.equal(resumed, 'Resumed after interrupted wait.');
+  const waitResultMsg = results(bodies[2].messages).find(r => r?.wait_interrupted === true);
+  assert.equal(waitResultMsg?.interrupt_reason, 'maintenance_paused');
+  assert.equal(waitResultMsg?.running, true);
+});
+
+test('default Pi TaskEngine run records native bash execution_evidence for QA and exposes recent commands in ProjectService', { skip, timeout: 120000 }, async t => {
+  const h = await integrationFixture(t, 'clean', {
+    harnesses: { manager: 'pi', dev: 'pi', test: 'pi', reviewer: 'pi', ux: 'pi', qa: 'pi' },
+  });
+  await h.engine.tick();
+  await Promise.all(h.engine.active.values());
+  const task = copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
+  assert.equal(task.status, 'pr_opened', JSON.stringify({ status: task.status, error_code: task.error_code }));
+
+  const evidenceRows = copyAll(h.s, "SELECT data FROM task_history WHERE task_id='t' AND type='execution_evidence' ORDER BY id")
+    .map(r => JSON.parse(r.data));
+  assert.ok(
+    evidenceRows.some(e => e.name === 'bash' && typeof e.arguments?.command === 'string' && e.result?.exit_code === 0),
+    `default Pi dev execution must record bash execution_evidence: ${JSON.stringify(evidenceRows.map(e => e.name))}`,
+  );
+  const cand = (await new TaskRecords(h.s).get('t')).candidate;
+  assert.ok(
+    cand?.evidence?.some(e => e.verified === true && e.result?.name === 'bash' && e.result?.result?.exit_code === 0),
+    `QA candidate evidence must include verified native bash run: ${JSON.stringify(cand?.evidence?.map(e => ({ v: e.verified, name: e.result?.name })))}`,
+  );
+  const detail = await new ProjectService(h.s, h.manager).detail('101');
+  assert.ok(
+    Array.isArray(detail.commands) && detail.commands.some(c => typeof c.command === 'string' && c.exit_code === 0),
+    `project detail commands must include native Pi bash runs: ${JSON.stringify(detail.commands)}`,
+  );
 });

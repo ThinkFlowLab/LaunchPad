@@ -405,9 +405,11 @@ export function createBackgroundJobManager({
 
     let waitTimedOut = false;
     let aborted = false;
+    let interruptReason = null;
     if (job.status === 'running') {
       if (signal?.aborted) {
-        aborted = true;
+        if (signal.reason === 'maintenance_paused') interruptReason = 'maintenance_paused';
+        else aborted = true;
       } else {
         await new Promise(resolve => {
           let settled = false;
@@ -420,7 +422,11 @@ export function createBackgroundJobManager({
             signal?.removeEventListener('abort', onAbort);
             resolve();
           };
-          const onAbort = () => { aborted = true; finish(); };
+          const onAbort = () => {
+            if (signal?.reason === 'maintenance_paused') interruptReason = 'maintenance_paused';
+            else aborted = true;
+            finish();
+          };
           const timer = setTimeout(() => { waitTimedOut = true; finish(); }, waitMs);
           const liveness = setInterval(() => {
             reconcile(job);
@@ -437,6 +443,7 @@ export function createBackgroundJobManager({
     return {
       ...summary(job),
       wait_timed_out: Boolean(waitTimedOut && job.status === 'running'),
+      ...(interruptReason && job.status === 'running' ? { wait_interrupted: true, interrupt_reason: interruptReason } : {}),
       ...(aborted ? { aborted: true } : {}),
       ...(timeoutSeconds !== undefined && timeoutSeconds > maxWaitSeconds
         ? { timeout_notice: { requested_seconds: timeoutSeconds, effective_seconds: effective, max_seconds: maxWaitSeconds } }

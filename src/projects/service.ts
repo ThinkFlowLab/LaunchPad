@@ -5,6 +5,7 @@ import { historyData, logContent, unreadable } from '../storage/payloads.js';
 import { request as httpsRequest } from 'node:https';
 import { type Store, type Row } from '../storage/database.js';
 import { oldRows } from '../tasks/repo/shape.js';
+import { extractCommandToolLog } from '../tasks/evidence.js';
 import { type Actor, pgScope, repository, superAdmin } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { fail, fields, randomId, HttpError, type Json } from '../core/security.js';
@@ -637,8 +638,9 @@ export class ProjectService {
     for (const row of logs) {
       let entry: Json; try { entry = JSON.parse(row.content); } catch { continue; }
       // Only command logs are read whole: the header of a large one keeps its type and name, not its arguments.
-      if (row.content_ref && (entry.type === 'command' || entry.type === 'tool' && entry.name === 'run_command')) try { entry = JSON.parse(await logContent(this.store, row)); } catch { continue; }
-      const command = entry.type === 'command' ? entry : entry.type === 'tool' && entry.name === 'run_command' ? { command: (entry.arguments as Json)?.command, ...(entry.result as Json) } : null;
+      const isCommandTool = entry.type === 'tool' && (entry.name === 'run_command' || entry.name === 'bash') && entry.phase !== 'started';
+      if (row.content_ref && (entry.type === 'command' || isCommandTool)) try { entry = JSON.parse(await logContent(this.store, row)); } catch { continue; }
+      const command = entry.type === 'command' ? entry : isCommandTool ? extractCommandToolLog(entry) : null;
       if (!command) continue;
       commands.push({ task_id: row.task_id, kind: row.kind, object_number: row.object_number, created_at: row.created_at, command: command.command,
         exit_code: command.exit_code ?? null, timed_out: !!command.timed_out, error: command.error ?? null });

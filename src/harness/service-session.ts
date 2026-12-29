@@ -166,7 +166,7 @@ export async function serviceHarnessTurn(
     if(result.error)throw new SubmissionError(String(result.error),{detail:result.detail});
     silenced=true;return '';
    }}:undefined):{name:'finish',validate:args=>{if(typeof args?.message!=='string')throw new Error('invalid_reply');return args.message;}},onTurnEnd:turn=>turn.text,
-   roleWorkspace:workspace,containerOptions:{...spec.containerOptions,manager:workspace.manager,egress},onHarnessEvent,
+   roleWorkspace:workspace,containerOptions:{...spec.containerOptions,manager:workspace.manager,egress,...(typeof computer.defaultCwd==='string'&&computer.defaultCwd?{nativeCwd:computer.defaultCwd}:{})},onHarnessEvent,
    harnessSessionKey:binding,
    harnessAccess:harnessAccess(JSON.parse(role.permissions??'{}'),egress,null,{read:!!spec.tools?.some(t=>t.function.name==='read_file'),write:!!spec.tools?.some(t=>t.function.name==='write_file'),commands:!!spec.tools?.some(t=>t.function.name==='run_command')}),
    harnessState:{value:state,save:value=>{
@@ -184,7 +184,7 @@ export async function serviceHarnessTurn(
    }},
    runContext:()=>({protocol:'bot.role-run/1',candidate_ref:null,task_id:null,conversation_id:binding,assignment_id:binding,run_id:String(spec.task.trace_run_id??spec.task.id),tenant_id:'service',project_id:'service',principal_ref:'service:'+role.id,source_ref:'conversation:'+binding,configuration_snapshot_ref:'service:'+role.revision,lease_epoch:1,contract_revision:0,policy_revision:'service:'+role.revision,role_revision:String(role.revision),harness_revision:driver.version,skill_revisions:spec.harnessSkillRevisions??[],...(spec.harnessSkillSet?{skill_set_hash:spec.harnessSkillSet.setHash}:{}),model_revision:String(spec.model?.version??1),budget:{policy_ref:'entry-default',accounting:'per_run',max_turns:null,max_output_tokens:null,max_total_tokens:null,max_model_requests:null,max_tool_calls:null,max_wall_ms:null,max_concurrency:1},execution_context:{role_instance_id:binding,role:String(role.id),kind:'controller',environment_profile:'assistant'}}),
    // Safe shutdown (#1463): a Pi turn pauses at its next model request; continued, it reopens its session with a short message.
-   ...(steered&&steered.pausable!==false?{pause:{requested:()=>safeShutdown.pausing,onLimit:(cut:()=>void)=>safeShutdown.onLimit(cut)}}:{}),
+   ...(steered&&steered.pausable!==false?{pause:{requested:()=>safeShutdown.pausing,onLimit:(cut:()=>void)=>safeShutdown.onLimit(cut),onPause:(listener:()=>void)=>safeShutdown.onPause(listener)}}:{}),
    ...(resumingNative?{resumeMessage:maintenanceResumeMessage}:{}),
    pi:{workspace,key:'service:'+binding+':'+randomId(),resume:false,runtime:{version:driver.version,report:event=>record({type:'runtime',...event})},...(service?{service}:{})},
   };

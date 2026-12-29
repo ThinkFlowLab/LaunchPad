@@ -567,7 +567,7 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
     revision_continuation:continuation?{ref:continuation.ref,ended_run:continuation.from_run,instruction:'Your previous run ended at a safe checkpoint for a new role revision. Continue the same assignment from task records and your transcript; do not repeat completed actions.'}:undefined,
     prior_submission:shared.priorSubmission?{ref:'task_history:'+shared.priorSubmission.id,run_id:shared.priorRun!.id,instruction:'A previous submission failed formatting. Read this original record and correct its structure; reuse observations only if the candidate is still applicable. Do not repeat checks merely to fix formatting.'}:null}}),
    // Safe shutdown (#1463): task role runs pause at their next model request; the next run continues the session.
-   pause:{requested:()=>safeShutdown.pausing,onLimit:cut=>safeShutdown.onLimit(cut)},
+   pause:{requested:()=>safeShutdown.pausing,onLimit:cut=>safeShutdown.onLimit(cut),onPause:listener=>safeShutdown.onPause(listener)},
    ...(resumePaused&&(qaState.sessionId||persistence==='external_session')?{resumeMessage:maintenanceResumeMessage}:{}),
    requestPrefix:`role:${instance.id}:${instance.sequence}:`,roleRun:{instance_id:instance.id,role,version:definition.version,harness,harness_version:driver.version,assignment_id:assignment,recovery_mode:recover,snapshot_id:resolved.id,...(controlSession?{ephemeral:true}:{})},
    session:{messages:messages.length&&messages[0]?.role==='system'?[{role:'system',content:roleSystemPrompt},...messages.slice(1)]:messages,save:controlSession?()=>{}:msgs=>saveInstance({session:JSON.stringify(cleanRoleMessages(spec.redactor.clean(msgs)))})}};
@@ -582,6 +582,7 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
   wrapped.onExternalUsage=usage=>{const b=live.bound,at=new Date();if(!b)return;writes.write(stopping(async()=>{await assertLease(s,b.run_id,b.epoch);await traceEvent(s,task.id,'external_model_usage',usage,b.run_id,'harness',[],at);await budgetGuard();}));};
   // Public harness events also enter the run's normalized stream; session_bound settles a pending recovery mode.
   wrapped.onHarnessEvent=event=>{
+   spec.onHarnessEvent?.(event);
    const replyText=event.type==='model'&&!event.agent&&typeof event.content==='string'?event.content:event.type==='message'&&typeof event.text==='string'?event.text:undefined;
    if(!controlSession&&replyText&&replyText.trim()&&steeringReplyExpected(s,String(task.id),role))writes.write(()=>acknowledgeSteeringFromReply(s,task,role,replyText));
    const b=live.bound,mapped=event.type==='tool'&&event.phase==='completed'?['tool_result','observation'] as [RunEvent['type'],RunEvent['category']]:harnessEventType[event.type];if(!b||!mapped)return;const recorder=ledger();if(recorder)writes.write(()=>recorder.event(event));

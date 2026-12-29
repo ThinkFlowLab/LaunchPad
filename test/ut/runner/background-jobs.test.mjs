@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { command } from '../../../runner/command.mjs';
+import { resolveWorkspaceCwd } from '../../../runner/paths.mjs';
+import { extractCommandToolLog, normalizeNativeToolEvidence, observation } from '../../../dist/tasks/evidence.js';
 import { publicText, Redactor } from '../../../runner/credential-redaction.mjs';
 import {
   DEFAULT_MAX_BACKGROUND_JOBS,
@@ -258,10 +260,79 @@ test('createBackgroundJobManager enforces concurrency limit 4, event-driven wait
   assert.match(notice.notice, /bash\(background: true\)/);
   assert.equal(consumeInterruptedBackgroundNotice(statePath, pidsPath, 'sess-1'), null, 'resume notice is consumed once');
 
+  // wait aborted with 'maintenance_paused' wakes immediately with wait_interrupted=true and does NOT kill the job.
+  const pauseAbort = new AbortController();
+  setTimeout(() => pauseAbort.abort('maintenance_paused'), 80);
+  const pauseWaitStart = Date.now();
+  const pausedWait = await mgr.wait(j4.job_id, { timeoutSeconds: 60, signal: pauseAbort.signal });
+  assert.ok(Date.now() - pauseWaitStart < 3000, 'maintenance_paused must wake wait immediately');
+  assert.equal(pausedWait.running, true);
+  assert.equal(pausedWait.wait_timed_out, false);
+  assert.equal(pausedWait.wait_interrupted, true);
+  assert.equal(pausedWait.interrupt_reason, 'maintenance_paused');
+  assert.equal(isProcessGroupAlive(j4.pid), true, 'maintenance_paused interrupt must not kill the background job');
+
   // Clean up remaining j4.
   await mgr.stop(j4.job_id);
   assert.equal(mgr.list().active_count, 0);
   clearBackgroundJobState(statePath, pidsPath);
+});
+
+test('resolveWorkspaceCwd creates valid /workspace subdirectories and rejects traversal or symlinks', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'bot-cwd-test-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const outside = mkdtempSync(join(tmpdir(), 'bot-cwd-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+
+  const resolvedRoot = await resolveWorkspaceCwd('/workspace', base);
+  assert.equal(resolvedRoot, await resolveWorkspaceCwd(base, base));
+  const sessionDir = await resolveWorkspaceCwd('/workspace/sessions/0123456789abcdef', base);
+  assert.equal(sessionDir, join(resolvedRoot, 'sessions', '0123456789abcdef'));
+
+  symlinkSync(outside, join(base, 'escape'));
+  for (const bad of ['/etc', '/tmp', '/workspace/../etc', '/workspace/.runner-journal', '/workspace/.bot-bg', '/workspace/escape/sub']) {
+    await assert.rejects(resolveWorkspaceCwd(bad, base), /invalid_path/, `must reject ${bad}`);
+  }
+});
+
+test('normalizeNativeToolEvidence, extractCommandToolLog, and observation handle Pi native bash and file events accurately', () => {
+  const bashOk = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'bash',
+    arguments: { command: 'npm test' },
+    result: { content: [{ type: 'text', text: 'ok' }], details: { exit_code: 0, signal: null, timed_out: false, truncated: false } },
+    isError: false,
+  }, 'a'.repeat(40));
+  assert.equal(bashOk.name, 'bash');
+  assert.equal(bashOk.version, 'a'.repeat(40));
+  assert.equal(bashOk.result.exit_code, 0);
+  assert.equal(bashOk.result.output, 'ok');
+  assert.equal(observation('task_history:1', bashOk.version, JSON.stringify(bashOk)).verified, true);
+
+  const bashFail = normalizeNativeToolEvidence({
+    type: 'tool', phase: 'completed', name: 'bash',
+    arguments: { command: 'exit 2' },
+    result: { content: [{ type: 'text', text: 'Command exited with code 2' }], details: { exit_code: 2, signal: null, timed_out: false } },
+    isError: true,
+  }, 'a'.repeat(40));
+  assert.equal(observation('task_history:2', bashFail.version, JSON.stringify(bashFail)).verified, false);
+  assert.equal(observation('task_log:3', 'v', JSON.stringify({
+    type: 'tool', phase: 'completed', name: 'bash', arguments: { command: 'exit 2' },
+    result: { content: [{ type: 'text', text: 'fail' }], details: { exit_code: 2 } }, isError: true,
+  })).verified, false);
+
+  const startedIgnored = normalizeNativeToolEvidence({ type: 'tool', phase: 'started', name: 'bash', arguments: { command: 'echo hi' } });
+  assert.equal(startedIgnored, null);
+
+  assert.equal(extractCommandToolLog({ type: 'tool', phase: 'started', name: 'bash', arguments: { command: 'echo hi' } }), null);
+  const cmdLog = extractCommandToolLog({
+    type: 'tool', phase: 'completed', name: 'bash',
+    arguments: { command: 'echo hi' },
+    result: { content: [{ type: 'text', text: 'hi' }], details: { exit_code: 0, timed_out: false } },
+    isError: false,
+  });
+  assert.deepEqual({ command: cmdLog.command, exit_code: cmdLog.exit_code, timed_out: cmdLog.timed_out, error: cmdLog.error }, {
+    command: 'echo hi', exit_code: 0, timed_out: false, error: null,
+  });
 });
 
 test('pi-entry native bash triggers disk_full failure and terminates session when volume runs full', async t => {

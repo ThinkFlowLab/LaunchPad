@@ -22,7 +22,9 @@ import { memoryTool, memoryTools } from '../memory/project.js';
 import { ephemeralNoteArtifact, extractProjectNoteRelativePath } from '../../runner/note-path.mjs';
 import { taskTraceAccess } from '../memory/access.js';
 import { runTeam } from '../roles/team.js';
+import { callbackWrites } from '../roles/role-run.js';
 import { roleWorkspaces } from '../roles/workspace.js';
+import { normalizeNativeToolEvidence } from './evidence.js';
 
 const validNotesPath = (path: unknown) =>
   typeof path === 'string' && /^\.\.\/notes\/[A-Za-z0-9._-]+$/.test(path);
@@ -160,11 +162,24 @@ export async function runEventTeam(options: {
     return { ...redactor.clean(args), read_logs: redactor.clean(explorer.logs) };
   };
 
+  const evidenceWrites = callbackWrites(store);
   const spec: AgentSpec<any> = {
     store,
     task,
     redactor,
     guard,
+    onHarnessEvent: event => {
+      const normalized = normalizeNativeToolEvidence(event, typeof task.head_sha === 'string' ? task.head_sha : null);
+      if (!normalized) return;
+      const runId = spaces.runId;
+      evidenceWrites.write(() => records.history(task.id, 'execution_evidence', {
+        execution,
+        name: normalized.name,
+        version: normalized.version,
+        arguments: redactor.clean(normalized.arguments),
+        result: redactor.clean(normalized.result),
+      }, runId));
+    },
     system,
     prompt: JSON.stringify(promptPayload),
     tools: specTools,
@@ -249,7 +264,7 @@ export async function runEventTeam(options: {
   };
 
   try {
-    return await runTeam(spec, {
+    const out = await runTeam(spec, {
       entry: adapterId,
       workspace,
       withRole: spaces.withRole,
@@ -260,7 +275,10 @@ export async function runEventTeam(options: {
       controller: spaces.controller,
       worker: spaces.worker,
     });
+    await evidenceWrites.flush();
+    return out;
   } finally {
+    await evidenceWrites.settle();
     await tokens.revoke();
   }
 }

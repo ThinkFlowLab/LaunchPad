@@ -128,6 +128,8 @@ export interface AgentSpec<T> {
     executableOverride?: { executable: string; args?: string[]; nodeExecutable?: string; version?: string };
     fileProvider?: import('../harness/model-gateway.js').FileBackedModelProvider;
     keepRawTools?: boolean;
+    /** Explicit working directory inside `/workspace` for native Pi tools (e.g. assistant session directory). */
+    nativeCwd?: string;
   };
   session?: { messages:any[]; save:(messages:any[])=>void };
   onRun?: (id:string)=>void|Promise<void>;

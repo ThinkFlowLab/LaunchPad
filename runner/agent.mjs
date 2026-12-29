@@ -313,7 +313,7 @@ export async function agentOperation(input,root){
       if(previous?.state==='running'){try{process.kill(previous.pid,0);throw new Error('agent_session_busy');}catch(error){if(error.message==='agent_session_busy')throw error;}}
       // Pi's session files live in its session store; only the completed process's mailbox is reset, with the history
       // files that runners before #1040 left behind.
-      for(const name of ['state.json','events.jsonl','boundary.json','continue.json','restore.json','history.json','gateway.tmp','bg-pids.json'])await unlink(dir+'/'+name).catch(error=>{if(error.code!=='ENOENT')throw error;});
+      for(const name of ['state.json','events.jsonl','boundary.json','continue.json','restore.json','history.json','gateway.tmp','bg-pids.json','pause.json','pause.tmp'])await unlink(dir+'/'+name).catch(error=>{if(error.code!=='ENOENT')throw error;});
       // So are the requests it left unanswered (a session ended during a tool call or model request, #1253): the next
       // session's control plane would otherwise see them as its own and run them.
       await Promise.all(['tool-requests','tool-replies','token-requests','token-replies'].map(name=>rm(dir+'/'+name,{recursive:true,force:true})));
@@ -325,6 +325,13 @@ export async function agentOperation(input,root){
     return launch?{written:true,...await startAgent(dir,root,boot,input.workspace_id,{onSpawn:input._onSpawn,onAttach:input._onAttach,env:input._sshEnv}),runtime}:{written:true};
   }
   if(input.type==='workspace_agent_start')return startAgent(dir,root,boot,input.workspace_id,{onSpawn:input._onSpawn,onAttach:input._onAttach,env:input._sshEnv});
+  // Safe shutdown (#1463, #521): signals a running Pi process to break out of long manage_background(wait) calls
+  // without killing the background job, so the session promptly reaches its next model-request pause boundary.
+  if(input.type==='workspace_agent_pause'){
+    await writeFile(dir+'/pause.tmp',JSON.stringify({reason:'maintenance_paused',at:Date.now()}),{mode:0o600});
+    await rename(dir+'/pause.tmp',dir+'/pause.json');
+    return {paused:true};
+  }
   // Safe shutdown (#1463): the control plane stops a session it holds at a model request, so every tool result is already
   // in its session file. Only this workspace's own Pi process group goes; the session file stays for the next run, and the
   // stopped state lets the next configuration start a new process that reopens it.

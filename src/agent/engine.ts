@@ -811,7 +811,9 @@ export class TaskEngine {
         const sql = this.store.pg.sql;
         const evidence = [
           ...await Promise.all(oldRows(await sql`SELECT id,content,content_ref FROM task_logs WHERE task_id=${id} AND task_history_json(content)->>'type'='tool'
-            AND task_history_json(content)->>'name' IN ('run_command','read_file') AND task_history_json(content)->>'attempt'=${String(task.attempt)} ORDER BY seq`).map(async row => {
+            AND task_history_json(content)->>'name' IN ('run_command','read_file','bash','manage_background','read','write','edit','grep','find','ls')
+            AND COALESCE(task_history_json(content)->>'phase','completed') <> 'started'
+            AND task_history_json(content)->>'attempt'=${String(task.attempt)} ORDER BY seq`).map(async row => {
             const content = await logContent(this.store, row);
             return observation('task_log:' + row.id, sha(content), content);
           })),

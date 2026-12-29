@@ -1,5 +1,5 @@
-import {dirname,isAbsolute,join,resolve} from 'node:path';
-import {existsSync,readFileSync} from 'node:fs';
+import {basename,dirname,isAbsolute,join,resolve} from 'node:path';
+import {existsSync,readFileSync,realpathSync} from 'node:fs';
 import {startCredentialHelperServer} from './credential-helper.mjs';
 import {buildGitConfigEnv} from './git-credential-bot.mjs';
 import { localCommandResult, prepareLocalResults } from './tool-results.mjs';
@@ -20,21 +20,24 @@ import {createTokenExchange,createReadGrant} from './token-exchange.mjs';
 import {createToolResultGuard} from './repository-context.mjs';
 import {DEFAULT_MODEL_MAX_OUTPUT_TOKENS,computeCompactionSummaryReserve,installCompactionSafeguard} from './compaction-fallback.mjs';
 import {runSubagent} from './subagent.mjs';
-import {local,assistant,homeDirectory} from './paths.mjs';
-import {noSpace,toolDiskFull} from './disk.mjs';
+import {local,assistant,homeDirectory,workspaceRoot,resolveWorkspaceCwd} from './paths.mjs';
+import {describeVolume,noSpace,toolDiskFull,volume} from './disk.mjs';
+import {watchMailbox} from './mailbox-watch.mjs';
 import {publicText,Redactor} from './credential-redaction.mjs';
 import {TEXT_REQUEST_LIMIT,IMAGE_REQUEST_LIMIT,MAX_IMAGES_IN_CONTEXT,IMAGE_TOKEN_ESTIMATE,sanitizeImageEvents,analyzeModelPayload,enforceSessionImageBudget,isImageOrPayloadRejection,extractToolContentBlocks} from './image-budget.mjs';
 
 const root=process.argv[2],dir=root+'/agent',legacyCwd=root+'/repo',config=JSON.parse(await readFile(dir+'/input.json','utf8'));
 if(config.run_token){const scrubbed={...config};delete scrubbed.run_token;await writeFile(dir+'/input.json.tmp',JSON.stringify(scrubbed),{mode:0o600});await rename(dir+'/input.json.tmp',dir+'/input.json');}
 const native=config.native_access;
-const cwd=native&&/^[a-f0-9]{48}$/.test(config.native_workspace_id??'')?join(dirname(root),config.native_workspace_id,'repo'):legacyCwd;
+const defaultRepoCwd=native&&/^[a-f0-9]{48}$/.test(config.native_workspace_id??'')?join(dirname(root),config.native_workspace_id,'repo'):legacyCwd;
+const hasNativeCwd=Boolean(native&&typeof config.native_cwd==='string'&&config.native_cwd.trim());
+const cwd=hasNativeCwd?await resolveWorkspaceCwd(config.native_cwd):defaultRepoCwd;
 // Pi keeps its session files and its own state (settings, staged skills, and for project computers the HOME of its shell)
 // in the task directory the control plane names for one task and role instance (session_store); inside assistant computers,
 // the bash tool uses persistent /home/assistant as HOME so ~ aligns with ~/memory/ and other HOME paths. That directory is
 // no checkout, so a later round or a retry in another workspace or worktree finds the session again (#1040); it is removed
 // with the task's other directories. Without one, the state stays next to the checkout.
-const sessionStore=/^[a-f0-9]{48}$/.test(config.session_store??'')?join(dirname(root),config.session_store):dirname(cwd);
+const sessionStore=/^[a-f0-9]{48}$/.test(config.session_store??'')?join(dirname(root),config.session_store):dirname(defaultRepoCwd);
 const sessionKey=String(config.session_key??'session').replace(/[^a-zA-Z0-9_-]/g,'');
 const nativeDir=join(sessionStore,'cli-state','pi',sessionKey);
 const sessionDir=await piSessionDirectory({assistant,home:homeDirectory,nativeDir,key:sessionKey});
@@ -44,6 +47,7 @@ const sessionsInHome=sessionDir!==join(nativeDir,'sessions');
 // change with fences and own tasks).
 if(sessionsInHome)prepareSessionDirectory(sessionDir);
 let credentialHelper;
+let sharedBgJobs=null;
 
 if(local)config.system+='\nLocal execution: this is a host process, not a container. Stay inside your task workspace and project notes. Never search the host root filesystem or inspect unrelated projects or credentials. Never use pkill, killall or process-name-wide termination. Use background: true (or keep_background) for servers; the manager cleans your task processes when you finish. Read ../notes/environment.md for verified local tooling.';
 const boot=(await readFile(dir+'/state.json','utf8').then(JSON.parse).catch(()=>({}))).boot;
@@ -277,7 +281,8 @@ try{
         clearBackgroundJobState(bgStatePath,bgPidsPath);
       }
     }
-    if(native?.commands){
+    const canCommands=Boolean(native?.commands&&(!agent||cfg.capabilities?.workspace?.shell!==false));
+    if(canCommands){
       const helperToken=currentRunToken();
       credentialHelper??=await startCredentialHelperServer({agentDir:dir,runToken:helperToken,addSecret:token=>secrets.add(token)});
       const bin=nativeDir+'/bin';await mkdir(bin,{recursive:true,mode:0o700});
@@ -311,13 +316,15 @@ try{
       const maxSeconds=Number.isFinite(policy.max_seconds)&&policy.max_seconds>0?policy.max_seconds:600;
       const defaultSeconds=policy.default_seconds===null||policy.default_seconds===undefined?null:Math.min(policy.default_seconds,maxSeconds);
       const maxBackgroundJobs=Number.isSafeInteger(cfg.max_background_jobs)&&cfg.max_background_jobs>0?cfg.max_background_jobs:DEFAULT_MAX_BACKGROUND_JOBS;
-      const bgJobs=createBackgroundJobManager({
+      // Share one background-job registry and concurrency cap across the main session and its sub-agents so
+      // workspace_agent_stop cleans up sub-agent detached groups and sub-agents cannot bypass the session cap.
+      const bgJobs=sharedBgJobs??=(createBackgroundJobManager({
         maxActive:maxBackgroundJobs,
-        statePath:bgStatePath,
-        pidsPath:bgPidsPath,
-        sessionId:!agent?nativeSessionId:null,
+        statePath:join(sessionDir,'background-jobs.json'),
+        pidsPath:join(dir,'bg-pids.json'),
+        sessionId:nativeSessionId??null,
         cleanText:cleanBgText,
-      });
+      }));
       const bashWorkspaceId=/^[a-f0-9]{48}$/.test(process.env.BOT_WORKSPACE_ID||'')?process.env.BOT_WORKSPACE_ID:cfg.workspace_id;
       const backgroundDirectory=assistant?join(local?runnerEnvironment.TMPDIR:'/tmp','.bot-bg'):join(root,'logs');
       const who=agent?{agent}:{};
@@ -513,6 +520,7 @@ try{
           return {content:[{type:'text',text}],details:structured,structuredContent:structured,isError:failed,...(full?{terminate:true}:{})};
         },
       };
+      const pauseFile=join(dir,'pause.json');
       const manageBackgroundTool={
         name:'manage_background',
         label:'manage_background',
@@ -530,7 +538,24 @@ try{
           additionalProperties:false,
         },
         async execute(_id,args,signal){
-          const outcome=clean(await bgJobs.handleTool(args,signal));
+          let outcome;
+          if(args?.action==='wait'){
+            const waitController=new AbortController();
+            const onAbort=()=>waitController.abort(signal?.reason);
+            if(signal?.aborted)waitController.abort(signal.reason);
+            else signal?.addEventListener('abort',onAbort,{once:true});
+            const checkPause=()=>{
+              if(!waitController.signal.aborted&&existsSync(pauseFile))waitController.abort('maintenance_paused');
+            };
+            const unwatch=watchMailbox(dir,checkPause);
+            const fallbackTick=setInterval(checkPause,250);
+            fallbackTick.unref?.();
+            checkPause();
+            try{outcome=clean(await bgJobs.handleTool(args,waitController.signal));}
+            finally{clearInterval(fallbackTick);unwatch();signal?.removeEventListener('abort',onAbort);}
+          }else{
+            outcome=clean(await bgJobs.handleTool(args,signal));
+          }
           const isError=Boolean(outcome?.error);
           return {content:[{type:'text',text:JSON.stringify(outcome)}],details:outcome,structuredContent:outcome,isError};
         },
@@ -538,10 +563,99 @@ try{
       tools.push(bashTool,manageBackgroundTool);
     }
     const fileAccess=native?.fileTools??native?.workspace;
-    const builtin=native?[...(fileAccess!=='none'?['read','grep','find','ls']:[]),...(fileAccess==='write'?['edit','write']:[]),...(native.commands?['bash','manage_background']:[])]:[];
-    const needsWorkspace=new Set(builtin.filter(name=>name!=='manage_background'));
+    const builtin=native?[...(fileAccess!=='none'?['read','grep','find','ls']:[]),...(fileAccess==='write'&&(!agent||cfg.capabilities?.workspace?.write!==false)?['edit','write']:[]),...(canCommands?['bash','manage_background']:[])]:[];
+    const needsWorkspace=new Set(hasNativeCwd?[]:builtin.filter(name=>name!=='manage_background'));
+    const projectNotesRoots=[join(workspaceRoot,'project-notes'),join(root,'notes'),...(dirname(defaultRepoCwd)!==root?[join(dirname(defaultRepoCwd),'notes')]:[])];
+    const resolveNativeNoteRel=rawPath=>{
+      if(typeof rawPath!=='string'||!rawPath)return null;
+      const direct=extractProjectNoteRelativePath(rawPath);
+      if(direct!==null)return direct;
+      const resolved=resolve(cwd,rawPath);
+      for(const notesBase of projectNotesRoots){
+        if(resolved===notesBase)return '';
+        if(resolved.startsWith(notesBase+'/'))return resolved.slice(notesBase.length+1);
+      }
+      try{
+        const realNotes=realpathSync(join(workspaceRoot,'project-notes'));
+        const realParent=realpathSync(dirname(resolved));
+        if(realParent===realNotes)return basename(resolved);
+        if(realParent.startsWith(realNotes+'/'))return realParent.slice(realNotes.length+1)+'/'+basename(resolved);
+      }catch{}
+      return null;
+    };
+    const isAssistantMemoryTarget=rawPath=>{
+      if(!assistant||typeof rawPath!=='string'||!rawPath)return false;
+      const expanded=rawPath==='~'?homeDirectory:rawPath.startsWith('~/')?join(homeDirectory,rawPath.slice(2)):resolve(cwd,rawPath);
+      const memoryBase=join(homeDirectory,'memory');
+      return expanded.startsWith(memoryBase+'/');
+    };
+    const checkNativeWriteDiskFull=(toolName,targetPath,errOrResult)=>{
+      const state=volume();
+      let msg=null;
+      if(errOrResult instanceof Error){
+        if(noSpace(errOrResult))msg=errOrResult.message;
+        else if(state?.full)msg=`${errOrResult.message} (${describeVolume(state)})`;
+      }else{
+        const direct=toolDiskFull(errOrResult);
+        if(direct)msg=direct;
+        else{
+          const textOut=Array.isArray(errOrResult?.content)?errOrResult.content.filter(c=>c?.type==='text').map(c=>String(c.text??'')).join('\n'):'';
+          if(noSpace({message:textOut}))msg=textOut.slice(0,500);
+          else if(errOrResult?.isError&&state?.full)msg=`${textOut.slice(0,200)||'write failed'} (${describeVolume(state)})`;
+        }
+      }
+      if(!msg)return null;
+      if(!requestFailure){
+        requestFailure='disk_full';
+        failureDetail=`${toolName} ${String(targetPath??'')}: ${msg}`;
+        if(agent)setTimeout(()=>void session.abort(),10);
+      }
+      return msg;
+    };
     if(native){
-      tools.push(...createCodingTools(cwd).filter(tool=>builtin.includes(tool.name)&&tool.name!=='bash'&&tool.name!=='manage_background'));
+      const nativeFileTools=createCodingTools(cwd).filter(tool=>builtin.includes(tool.name)&&tool.name!=='bash'&&tool.name!=='manage_background').map(tool=>{
+        if(!['write','edit'].includes(tool.name))return tool;
+        return {
+          ...tool,
+          execute:async(id,args,signal,...rest)=>{
+            const targetPath=args?.path;
+            const noteRel=resolveNativeNoteRel(targetPath);
+            if(noteRel!==null){
+              const blocked=ephemeralNoteArtifact(noteRel);
+              if(blocked){
+                const err={error:blocked.code,reason:blocked.reason,message:blocked.message};
+                return {content:[{type:'text',text:JSON.stringify(err)}],details:err,structuredContent:err,isError:true};
+              }
+            }
+            let effectiveArgs=args;
+            if((noteRel!==null||isAssistantMemoryTarget(targetPath))&&args&&typeof args==='object'){
+              if(tool.name==='write'&&typeof args.content==='string'){
+                effectiveArgs={...args,content:publicText(args.content,secrets)};
+              }else if(tool.name==='edit'){
+                effectiveArgs={
+                  ...args,
+                  ...(Array.isArray(args.edits)?{edits:args.edits.map(e=>e&&typeof e==='object'&&typeof e.newText==='string'?{...e,newText:publicText(e.newText,secrets)}:e)}:{}),
+                  ...(typeof args.newText==='string'?{newText:publicText(args.newText,secrets)}:{}),
+                };
+              }
+            }
+            let outcome;
+            try{
+              outcome=await tool.execute(id,effectiveArgs,signal,...rest);
+            }catch(error){
+              const full=checkNativeWriteDiskFull(tool.name,targetPath,error);
+              if(full){
+                const err={error:full,disk_full:true};
+                return {content:[{type:'text',text:JSON.stringify(err)}],details:err,structuredContent:err,isError:true,terminate:true};
+              }
+              throw error;
+            }
+            const full=checkNativeWriteDiskFull(tool.name,targetPath,outcome);
+            return full?{...outcome,isError:true,terminate:true}:outcome;
+          },
+        };
+      });
+      tools.push(...nativeFileTools);
       for(let i=0;i<tools.length;i++)if(needsWorkspace.has(tools[i].name)){
         const tool=tools[i];tools[i]={...tool,execute:async(...args)=>{
           const ready=await dispatchTool('ensure_workspace',{},{kind:'workspace',signal:args[2],cancelledError:'workspace_cancelled'});
@@ -594,11 +708,20 @@ try{
       return budgeted.messages;
     };
     let own=0;
+    const nativeCallArgs=new Map();
     created.subscribe(event=>{
       if(serviceTurn&&!agent&&event.type==='auto_retry_start'){
         void writeEvent({type:'model_retry',retry:event.attempt,retries:event.maxAttempts,delay_ms:event.delayMs,error:String(event.errorMessage??'').slice(0,300)});
       }
-      if(native&&['tool_execution_start','tool_execution_end'].includes(event.type))void writeEvent({type:'tool',phase:event.type==='tool_execution_start'?'started':'completed',name:event.toolName,call_id:event.toolCallId,...(event.args?{arguments:event.args}:{}),...(event.result?{result:event.result}:{}),isError:event.isError,...(Number.isFinite(event.durationMs)?{duration_ms:event.durationMs}:{})});
+      if(native&&event.type==='tool_execution_start'){
+        if(event.toolCallId&&event.args!==undefined)nativeCallArgs.set(event.toolCallId,event.args);
+        void writeEvent({type:'tool',phase:'started',name:event.toolName,call_id:event.toolCallId,...(event.args!==undefined?{arguments:event.args}:{})});
+      }
+      if(native&&event.type==='tool_execution_end'){
+        const callArgs=event.args!==undefined?event.args:(event.toolCallId?nativeCallArgs.get(event.toolCallId):undefined);
+        if(event.toolCallId)nativeCallArgs.delete(event.toolCallId);
+        void writeEvent({type:'tool',phase:'completed',name:event.toolName,call_id:event.toolCallId,...(callArgs!==undefined?{arguments:callArgs}:{}),...(event.result?{result:event.result}:{}),isError:event.isError,...(Number.isFinite(event.durationMs)?{duration_ms:event.durationMs}:{})});
+      }
       // A service turn's conversation shows its progress (#1296): each model step as it starts, and Pi's own compaction.
       if(serviceTurn&&!agent){
         if(event.type==='turn_start')void writeEvent({type:'model_start',step:steps+1});

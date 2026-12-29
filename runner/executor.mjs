@@ -10,7 +10,7 @@ import { pruneJournal } from './journal.mjs';
 import { storeOperation, pruneStore } from './store.mjs';
 import { listTaskDirectories, removeTaskDirectories } from './task-dirs.mjs';
 import { storageScan } from './storage-scan.mjs';
-import { local, workspaceRoot, assistant, worktreesDirectory } from './paths.mjs';
+import { local, workspaceRoot, assistant, worktreesDirectory, resolveWorkspaceCwd } from './paths.mjs';
 import { assistantFile } from './assistant-files.mjs';
 import { deleteCliConfig, inspectCliConfigs, writeCliConfig } from './cli-config.mjs';
 import { refuseFull, failedFull } from './disk.mjs';
@@ -71,45 +71,7 @@ export function healthResult(daemon = false) {
 }
 
 async function resolveCommandCwd(rawCwd) {
-  if (rawCwd === undefined || rawCwd === null || rawCwd === '') return workspace;
-  if (typeof rawCwd !== 'string' || rawCwd.length > 4096 || rawCwd.includes('\0') || rawCwd.includes('\\')) {
-    throw new Error('invalid_path');
-  }
-  let rel = '';
-  if (rawCwd === '/workspace' || rawCwd === workspace) {
-    rel = '';
-  } else if (rawCwd.startsWith('/workspace/')) {
-    rel = rawCwd.slice('/workspace/'.length);
-  } else if (workspace !== '/workspace' && rawCwd.startsWith(workspace + '/')) {
-    rel = rawCwd.slice(workspace.length + 1);
-  } else {
-    throw new Error('invalid_path');
-  }
-  const realWorkspace = await realpath(workspace);
-  if (!rel) return realWorkspace;
-  const segments = rel.split('/');
-  if (!segments.length || segments.some(seg => !seg || seg === '.' || seg === '..' || seg === '.runner-journal' || seg === '.bot-bg')) {
-    throw new Error('invalid_path');
-  }
-  let current = realWorkspace;
-  for (const seg of segments) {
-    current = resolve(current, seg);
-    let info = await lstat(current).catch(err => (err?.code === 'ENOENT' ? null : Promise.reject(err)));
-    if (!info) {
-      try {
-        await mkdir(current, { mode: 0o700 });
-      } catch (err) {
-        if (err?.code !== 'EEXIST') throw err;
-      }
-      info = await lstat(current);
-    }
-    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('invalid_path');
-  }
-  const realTarget = await realpath(current);
-  if (realTarget !== realWorkspace && !realTarget.startsWith(realWorkspace + sep)) {
-    throw new Error('invalid_path');
-  }
-  return realTarget;
+  return resolveWorkspaceCwd(rawCwd, workspace);
 }
 
 async function executeInner(input, options = {}) {

@@ -1,15 +1,116 @@
 import type { MemoryAccess } from '../memory/access.js';
 import { historyData, logContent, unreadable } from '../storage/payloads.js';
 import type { Store } from '../storage/database.js';
-import { sha } from '../agent/common.js';
+import { blobSha, sha } from '../agent/common.js';
 import type { Candidate, Evidence } from './service.js';
 import { oldRows } from './repo/shape.js';
 
+/** Native Pi command and file tools that record execution_evidence when replacing legacy run_command/read_file/write_file. */
+export const NATIVE_EVIDENCE_TOOL_NAMES = new Set(['bash', 'manage_background', 'read', 'write', 'edit', 'grep', 'find', 'ls']);
+
+function nativeResultDetails(rawResult: unknown): Record<string, any> | null {
+  if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) return null;
+  const obj = rawResult as Record<string, any>;
+  const candidate = obj.structuredContent ?? obj.details;
+  return candidate && typeof candidate === 'object' && !Array.isArray(candidate) ? candidate as Record<string, any> : null;
+}
+
+function nativeResultText(rawResult: unknown): string {
+  if (typeof rawResult === 'string') return rawResult;
+  if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) return '';
+  const content = (rawResult as Record<string, any>).content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((item: any) => item && item.type === 'text' && typeof item.text === 'string')
+      .map((item: any) => item.text)
+      .join('\n');
+  }
+  return '';
+}
+
+/** Extracts normalized command metadata from a legacy `run_command` or native Pi `bash` completed task log entry. */
+export function extractCommandToolLog(entry: Record<string, any>): Record<string, any> | null {
+  if (entry?.type !== 'tool') return null;
+  if (entry.name !== 'run_command' && entry.name !== 'bash') return null;
+  if (entry.phase === 'started') return null;
+  const args = entry.arguments && typeof entry.arguments === 'object' && !Array.isArray(entry.arguments) ? entry.arguments as Record<string, any> : null;
+  const rawResult = entry.result && typeof entry.result === 'object' && !Array.isArray(entry.result) ? entry.result as Record<string, any> : null;
+  const details = nativeResultDetails(rawResult);
+  const fields = details ?? rawResult ?? {};
+  const error = fields.error ?? (entry.isError === true && !fields.timed_out && (fields.exit_code === undefined || fields.exit_code === null || fields.exit_code === 0) ? (nativeResultText(rawResult).slice(0, 300) || 'command_failed') : null);
+  return {
+    command: args?.command,
+    ...fields,
+    exit_code: fields.exit_code ?? null,
+    timed_out: !!fields.timed_out,
+    error,
+  };
+}
+
+/** Normalizes a completed native Pi tool event into the bounded `execution_evidence` payload consumed by QA and task records. */
+export function normalizeNativeToolEvidence(
+  event: Record<string, any>,
+  fallbackVersion: string | null = null,
+): { name: string; version: string | null; arguments: unknown; result: Record<string, any> } | null {
+  if (event?.type !== 'tool' || event.phase !== 'completed') return null;
+  const name = typeof event.name === 'string' ? event.name : '';
+  if (!NATIVE_EVIDENCE_TOOL_NAMES.has(name)) return null;
+  const args = event.arguments && typeof event.arguments === 'object' && !Array.isArray(event.arguments)
+    ? event.arguments as Record<string, any>
+    : event.arguments ?? {};
+  const details = nativeResultDetails(event.result);
+  const text = nativeResultText(event.result);
+  const isError = event.isError === true;
+
+  let result: Record<string, any>;
+  let version: string | null = fallbackVersion;
+  if (name === 'bash') {
+    result = {
+      ...(details ?? {}),
+      ...(typeof details?.output === 'string' || details?.truncated ? {} : { output: text }),
+      ...(isError && !details?.error && !details?.timed_out && (details?.exit_code === undefined || details?.exit_code === null || details?.exit_code === 0)
+        ? { error: text.slice(0, 500) || 'command_failed' }
+        : {}),
+    };
+  } else if (name === 'manage_background') {
+    result = details
+      ? { ...details }
+      : { output: text, ...(isError ? { error: text.slice(0, 500) || 'manage_background_failed' } : {}) };
+  } else if (name === 'read') {
+    result = {
+      content: text,
+      ...(details ?? {}),
+      ...(isError ? { error: text.slice(0, 500) || 'read_failed' } : {}),
+    };
+    if (!isError && text) version = blobSha(Buffer.from(text));
+  } else if (name === 'write' || name === 'edit') {
+    result = {
+      ok: !isError,
+      ...(text ? { output: text } : {}),
+      ...(details ?? {}),
+      ...(isError ? { error: text.slice(0, 500) || `${name}_failed` } : {}),
+    };
+    if (name === 'write' && typeof (args as any)?.content === 'string') {
+      version = blobSha(Buffer.from((args as any).content));
+    }
+  } else {
+    result = {
+      output: text,
+      ...(details ?? {}),
+      ...(isError ? { error: text.slice(0, 500) || `${name}_failed` } : {}),
+    };
+  }
+  return { name, version, arguments: args, result };
+}
+
 /** Keep prompts bounded while the original observation remains addressable and hash-bound. */
 export function observation(source:string,version:string,raw:string):Evidence {
-  const data=JSON.parse(raw),result=data.result??data;
+  const data=JSON.parse(raw),rawResult=data.result??data;
+  const details=nativeResultDetails(rawResult);
+  const result=details?{...(rawResult as Record<string, any>),...details}:rawResult;
   const preview=(value:any):any=>typeof value==='string'&&value.length>4000?value.slice(0,4000)+' [read_evidence for full observation]':Array.isArray(value)?value.map(preview):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k,preview(v)])):value;
-  return {source,version,verified:!result?.error&&!result?.timed_out&&(result?.exit_code===undefined||result.exit_code===0),result:{...preview(data),digest:sha(raw)}};
+  return {source,version,verified:!data?.isError&&!result?.error&&!result?.timed_out&&(result?.exit_code===undefined||result?.exit_code===null||result.exit_code===0),result:{...preview(data),digest:sha(raw)}};
 }
 /** A candidate as agent input where its bodies matter (acceptance, a follow-up's parent delivery). Both grow with an
  * attempt: a files artifact lists every file of the workspace (1.5 MB for a 9,500-file repository) and evidence has one

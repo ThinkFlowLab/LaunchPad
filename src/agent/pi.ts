@@ -124,8 +124,8 @@ export interface PiSession<T> {
   /** Safe shutdown (#1463): a run that can pause stops at its next main model request (src/maintenance/safe-shutdown.ts). */
   pause?: PiPause;
 }
-/** What a pausable Pi run reads from the safe shutdown: whether to pause, and the cut of a waiting request at the limit. */
-export interface PiPause { requested(): boolean; onLimit(cut: () => void): () => void }
+/** What a pausable Pi run reads from the safe shutdown: whether to pause, the pause-start hook, and the cut of a waiting request at the limit. */
+export interface PiPause { requested(): boolean; onLimit(cut: () => void): () => void; onPause?(listener: () => void): () => void }
 
 function toolNameOf(tool: any): string {
   if (!tool || typeof tool !== 'object') return '';
@@ -402,6 +402,7 @@ export function piAdapter<T>(session: PiSession<T>) {
     });
     // At the limit a session that only waits for its model reply pauses too: the reply is stopped before Pi sees it.
     const offLimit = session.pause?.onLimit(() => { if (modelGateway.freeze()) failSession(pausedError('Paused for maintenance while waiting for a model reply; the request is sent again after the update.')); });
+    let offPause: (() => void) | undefined;
 
     // The SSH grant lives as long as the run: commands of the Pi process (#1379, #1436) may use the targets authorized
     // for this role or assistant turn, until the run ends, is cancelled or a target/permission is revoked. The call
@@ -516,6 +517,13 @@ export function piAdapter<T>(session: PiSession<T>) {
       // with the configuration can be such a receipt too: the first poll checks the saved process the same way.
       const started = launched ?? await workspace.call(key + ':' + (conversation?.resume ? 'continue:' : 'start:') + randomId(), { type: conversation?.resume ? 'workspace_agent_continue' : 'workspace_agent_start' }, starting);
       if (started.error || launched && started.started !== true) stop('execution_interrupted', 'waiting_environment', '启动任务执行进程时中断。');
+      // Register after the process starts and mailbox resets so pause.json is never cleared by workspace_agent_config.
+      let pauseNotified = false;
+      offPause = session.pause?.onPause?.(() => {
+        if (pauseNotified || replyStop.signal.aborted) return;
+        pauseNotified = true;
+        void deliver(`${key}:pause:${randomId()}`, { type: 'workspace_agent_pause' }).catch(() => {});
+      });
 
       // What the last poll showed that this loop already handles, so a long poll waits past it (#1277): tool and token
       // requests answered or still running in the background, and the turn boundary already answered.
@@ -710,6 +718,7 @@ export function piAdapter<T>(session: PiSession<T>) {
       }
     } finally {
       offLimit?.();
+      offPause?.();
       sshGrant?.close();
       secretGrant?.close();
       signal?.removeEventListener('abort', onExternalAbort);
