@@ -559,7 +559,7 @@ test('M1 supports status & check_run triggers, 4 action_modes (ignore/dispatch_a
         sha: headSha,
         branches: ['bot/fix-7'],
       })},
-      ${Date.now() - 60_000}
+      ${now - 60_000}
     )
   `;
   const writesBeforeDryRun = gh.requests.filter(r => r.method !== 'GET').length;
@@ -570,7 +570,7 @@ test('M1 supports status & check_run triggers, 4 action_modes (ignore/dispatch_a
     permissions: { github_write_tier: 'merge', capabilities: [] },
     script: { code: mergeScript },
     window_days: 7,
-  }, Date.now, { githubUrl: gh.apiUrl });
+  }, () => now + 60_000, { githubUrl: gh.apiUrl });
   assert.equal(gh.requests.filter(r => r.method !== 'GET').length, writesBeforeDryRun, 'dry-run must perform ZERO write HTTP calls');
   assert.ok(dryPreview.action_script_counts.done >= 1, JSON.stringify(dryPreview));
   assert.ok(dryPreview.samples.some(s => s.planned_writes?.some(w => w.method === 'PUT' && w.path === '/pulls/7/merge' && w.allowed === true)));

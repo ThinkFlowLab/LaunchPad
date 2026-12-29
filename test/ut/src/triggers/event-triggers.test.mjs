@@ -1552,7 +1552,7 @@ test('event triggers execute QuickJS WASM four-state filter_script with schema e
           branch: 'bench-nullius',
           conclusion: 'failure',
         })},
-        ${Date.now() - idx * 60_000}
+        ${now - idx * 60_000}
       )
     `;
   }
@@ -1561,7 +1561,7 @@ test('event triggers execute QuickJS WASM four-state filter_script with schema e
     filters: { workflow: 'bench.yml', conclusions: ['failure'] },
     filter_script: script,
     window_days: 7,
-  });
+  }, () => now + 60_000);
   // 4 from channel_event_feed (conclusion=failure) + 6 from project_event_trigger_runs above (conclusion=success)
   assert.equal(preview.scanned_events, 10);
   assert.equal(preview.structured_matched, 4);
