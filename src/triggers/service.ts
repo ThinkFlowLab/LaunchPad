@@ -1633,6 +1633,7 @@ export async function controlEventTrigger(
       );
     }
     await invalidateProjectRuleSuggestions(store, projectId, `automation_rule_${action}`, { sql, nowMs });
+    await store.notifications.notify('dispatch', 'rules');
     store.audit(actor.principal_id, `event_trigger.${action}`, `${id}:${spec.event}:${spec.name}`, projectId);
     const updated = (await readTrigger(store, projectId, id))!;
     const preflight = await computeEventTriggerWebhookPreflight(

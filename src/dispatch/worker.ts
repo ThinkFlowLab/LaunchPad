@@ -169,7 +169,11 @@ export class Dispatcher {
     while (!this.closing && !safeShutdown.pausing && this.llmOccupied() < this.concurrency && normalClaimed < this.concurrency) {
       const pendingNowMs = this.now?.();
       const event = await claimDispatchEvent(this.store, [...this.inFlight.keys()], pendingNowMs);
-      if (!event) return;
+      if (!event) {
+        // Queue drained completely; clear any stale deferred IDs (e.g. closed out-of-band by closeObjectDispatches).
+        if (this.inFlight.size === 0) this.deferredLlmIds.clear();
+        return;
+      }
       normalClaimed++;
       this.launch(event, 'normal');
     }
@@ -269,6 +273,7 @@ export class Dispatcher {
   private launch(event: Row, lane: 'normal' | 'fast'): void {
     const id = String(event.id);
     const lease = String(event.lease);
+    this.deferredLlmIds.delete(id);
     if (lane === 'normal') this.normalProbing.add(id);
     else this.fastRunning.add(id);
     const work = this.run(event, lease)
@@ -280,8 +285,14 @@ export class Dispatcher {
         const releasedLlm = this.llmRunning.delete(id) || this.normalProbing.delete(id);
         this.fastRunning.delete(id);
         this.inFlight.delete(id);
+        if (outcome !== 'deferred_llm') {
+          this.deferredLlmIds.delete(id);
+        }
         if (releasedLlm) {
-          this.markFastPassDirty(true);
+          // Keep unrelated deferredLlmIds intact so freeing one LLM slot does not trigger O(N^2) re-prechecks
+          // across an LLM backlog; the normal lane claims deferred heads directly without excluding deferredLlmIds,
+          // and markFastPassDirty(false) lets any newly unblocked same-object successor enter the fast lane.
+          this.markFastPassDirty(false);
           // Yield to timers and I/O between events, so a large backlog cannot starve heartbeats or HTTP callbacks.
           this.scheduleTick();
         } else if (outcome !== 'deferred_llm') {
@@ -314,9 +325,14 @@ export class Dispatcher {
   }
 
   private releaseLlmReservationToFastLane(eventId: string): void {
+    // Enforce fastConcurrency on the normal-claim handoff path as well: when fastRunning is
+    // already at capacity, keep the normal slot until applyDecision finishes so slow or blocked
+    // transactions can never push total in-flight work past `concurrency + fastConcurrency` or
+    // exhaust the PostgreSQL connection pool.
+    if (this.fastRunning.size >= this.fastConcurrency) return;
     if (!this.normalProbing.delete(eventId)) return;
     this.fastRunning.add(eventId);
-    this.markFastPassDirty(true);
+    this.markFastPassDirty(false);
     this.scheduleTick();
   }
 

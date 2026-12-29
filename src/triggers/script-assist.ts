@@ -1017,6 +1017,7 @@ export async function executeAutomationScriptAssist(
                updated_at = ${nowMs}
          WHERE id = ${sourceRuleId} AND project_id = ${projectId}
       `;
+      await store.notifications.notify('dispatch', 'rules');
       const notification = buildScriptSelfHealNotification({
         ruleId: sourceRuleId,
         ruleName: lockedSpec.name,
@@ -1182,6 +1183,7 @@ export async function rollbackEventTriggerScript(
              updated_at = ${nowMs}
        WHERE id = ${id} AND project_id = ${projectId}
     `;
+    await store.notifications.notify('dispatch', 'rules');
     store.audit(actor.principal_id, 'event_trigger.script_rolled_back', `${id}: v${currentRev} -> v${nextRev} (rollback to v${targetRev})`, projectId);
     return {
       spec: updatedSpec,
@@ -1303,6 +1305,7 @@ export async function applyEventTriggerScriptProposal(
              updated_at = ${nowMs}
        WHERE id = ${id} AND project_id = ${projectId}
     `;
+    await store.notifications.notify('dispatch', 'rules');
     store.audit(actor.principal_id, 'event_trigger.script_proposal_applied', `${id}: ${proposalId} -> v${nextRev}`, projectId);
     return {
       spec: updatedSpec,

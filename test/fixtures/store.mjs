@@ -74,8 +74,9 @@ if (process.env.NODE_TEST_CONTEXT || /\.test\.m?js$/.test(process.argv[1] ?? '')
   });
 }
 
-/** `options` are the Store options other than the database. */
+/** `options` are the Store options other than the database (plus optional `poolMax`, default 4). */
 export async function openStore(path, key, options = {}) {
+  const { poolMax = 4, ...storeOptions } = options;
   if (path !== ':memory:') await Promise.all(releasing.get(path) ?? []);
   let target = path === ':memory:' ? null : files.get(path);
   if (!target) {
@@ -85,10 +86,10 @@ export async function openStore(path, key, options = {}) {
   }
   openPaths.set(path, (openPaths.get(path) ?? 0) + 1);
   let recorder = null;
-  const database = new Database({ url: target.url, applicationName: 'bot-test', max: 4, log: () => {}, onStatement: (statement, parameters) => recorder?.(statement, parameters) });
+  const database = new Database({ url: target.url, applicationName: 'bot-test', max: poolMax, log: () => {}, onStatement: (statement, parameters) => recorder?.(statement, parameters) });
   let store;
   const closed = () => { const left = openPaths.get(path) - 1; if (left) openPaths.set(path, left); else openPaths.delete(path); };
-  try { store = await Store.open(path, key, { ...options, database }); }
+  try { store = await Store.open(path, key, { ...storeOptions, database }); }
   catch (error) { closed(); await database.close(); if (path === ':memory:') await target.drop(); throw error; }
   registerStoreDatabase(store, target.url);
   statementRecorders.set(store, fn => { recorder = fn; });

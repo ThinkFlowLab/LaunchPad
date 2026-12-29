@@ -47,6 +47,40 @@ export interface DispatchHeadCandidate {
   object_number: number | null;
 }
 
+/**
+ * Shared single-pass MATERIALIZED CTE that scans active events (`pending` / `dispatching`) once via the
+ * `dispatch_events_thread_head` partial index, computes per-thread and per-object head sequences via window
+ * functions in O(N log N) regardless of ANALYZE freshness, and filters to due/non-excluded heads in arrival order.
+ */
+const dueDispatchHeadsCte = (sql: Queryable, excluded: string[], pendingNowMs?: number, limit = 200) => {
+  const pgNow = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
+  const pendingNow = pendingNowMs !== undefined ? sql`${pendingNowMs}` : pgNow;
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  return sql`
+    WITH active AS MATERIALIZED (
+      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until
+      FROM dispatch_events
+      WHERE state IN ('pending', 'dispatching')
+    ),
+    ranked AS (
+      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until,
+        min(seq) OVER (PARTITION BY thread_key) AS thread_head_seq,
+        CASE WHEN object_number IS NULL OR object_type IS NULL THEN seq
+             ELSE min(seq) OVER (PARTITION BY repository_id, object_type, object_number) END AS object_head_seq
+      FROM active
+    ),
+    due_heads AS (
+      SELECT id, seq, thread_key, repository_id, object_type, object_number
+      FROM ranked
+      WHERE seq = thread_head_seq
+        AND seq = object_head_seq
+        AND ((state = 'pending' AND next_run_at <= ${pendingNow}) OR (state = 'dispatching' AND lease_until <= ${pgNow}))
+        AND NOT (id = ANY(${excluded}::text[]))
+      ORDER BY seq
+      LIMIT ${safeLimit}
+    )`;
+};
+
 async function claimCandidateRow(
   store: Store,
   candidate: DispatchHeadCandidate,
@@ -71,32 +105,8 @@ export async function listDueDispatchHeads(
   limit = 50,
 ): Promise<Row[]> {
   const sql = store.pg.sql;
-  const pgNow = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
-  const pendingNow = pendingNowMs !== undefined ? sql`${pendingNowMs}` : pgNow;
-  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   return sql<Row[]>`
-    WITH active AS MATERIALIZED (
-      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until
-      FROM dispatch_events
-      WHERE state IN ('pending', 'dispatching')
-    ),
-    ranked AS (
-      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until,
-        min(seq) OVER (PARTITION BY thread_key) AS thread_head_seq,
-        CASE WHEN object_number IS NULL OR object_type IS NULL THEN seq
-             ELSE min(seq) OVER (PARTITION BY repository_id, object_type, object_number) END AS object_head_seq
-      FROM active
-    ),
-    due_heads AS (
-      SELECT id, seq
-      FROM ranked
-      WHERE seq = thread_head_seq
-        AND seq = object_head_seq
-        AND ((state = 'pending' AND next_run_at <= ${pendingNow}) OR (state = 'dispatching' AND lease_until <= ${pgNow}))
-        AND NOT (id = ANY(${excluded}::text[]))
-      ORDER BY seq
-      LIMIT ${safeLimit}
-    )
+    ${dueDispatchHeadsCte(sql, excluded, pendingNowMs, limit)}
     SELECT e.*
     FROM due_heads h
     JOIN dispatch_events e ON e.id = h.id
@@ -117,32 +127,11 @@ export async function claimDispatchEvent(store: Store, excluded: string[] = [], 
   const instance = engineInstance(store);
   await instance.start(store.pg);
   const sql = store.pg.sql;
-  const pgNow = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
-  const pendingNow = pendingNowMs !== undefined ? sql`${pendingNowMs}` : pgNow;
-  // Scan active events (`pending` / `dispatching`) once via the `dispatch_events_thread_head` partial index inside a
-  // MATERIALIZED CTE, compute per-thread and per-object head sequences via window functions in O(N log N) regardless
-  // of ANALYZE freshness, then filter to due/non-excluded heads in arrival order in a single query.
   const candidates = await sql<Row[]>`
-    WITH active AS MATERIALIZED (
-      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until
-      FROM dispatch_events
-      WHERE state IN ('pending', 'dispatching')
-    ),
-    ranked AS (
-      SELECT id, seq, state, thread_key, repository_id, object_type, object_number, next_run_at, lease_until,
-        min(seq) OVER (PARTITION BY thread_key) AS thread_head_seq,
-        CASE WHEN object_number IS NULL OR object_type IS NULL THEN seq
-             ELSE min(seq) OVER (PARTITION BY repository_id, object_type, object_number) END AS object_head_seq
-      FROM active
-    )
+    ${dueDispatchHeadsCte(sql, excluded, pendingNowMs, 200)}
     SELECT id, thread_key, repository_id, object_type, object_number
-    FROM ranked
-    WHERE seq = thread_head_seq
-      AND seq = object_head_seq
-      AND ((state = 'pending' AND next_run_at <= ${pendingNow}) OR (state = 'dispatching' AND lease_until <= ${pgNow}))
-      AND NOT (id = ANY(${excluded}::text[]))
-    ORDER BY seq
-    LIMIT 200`;
+    FROM due_heads
+    ORDER BY seq`;
   for (const candidate of candidates) {
     const claimed = await claimCandidateRow(store, candidate as unknown as DispatchHeadCandidate, instance.id, pendingNowMs);
     if (claimed) return claimed;

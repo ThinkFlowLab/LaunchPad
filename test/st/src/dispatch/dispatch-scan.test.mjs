@@ -1,4 +1,5 @@
-import { pgStatements, seed } from '../../../fixtures/store.mjs';
+import { openStore, pgStatements, seed } from '../../../fixtures/store.mjs';
+import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
@@ -8,6 +9,8 @@ import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import { saveAutomationRule } from '../../../../dist/triggers/automation-rules.js';
+import { controlEventTrigger } from '../../../../dist/triggers/service.js';
+import { lockProjectConfiguration } from '../../../../dist/projects/repo/configuration.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 
@@ -600,6 +603,192 @@ test('fast lane runs action_mode=script only under a valid lease without duplica
   } finally {
     safeShutdown.reset();
     decider.releaseAll();
+    await dispatcher.close();
+  }
+});
+
+test('deferredLlmIds avoids O(N^2) re-prechecks across sequential LLM completions and re-evaluates immediately when a rule is resumed (#519)', async t => {
+  const { h, admin, a } = await projects(t);
+  await repository(admin, a.id, '1003');
+  await scriptedRoles(h.store, '1003');
+  const policyRes = await admin('/api/repositories/1003/policy', 'PATCH', {
+    enabled: true,
+    capability_ceiling: 'develop',
+    review_pull_requests: true,
+    review_issues: true,
+  });
+  assert.equal(policyRes.status, 200, JSON.stringify(policyRes));
+  const adminUser = copyGet(h.store, "SELECT id FROM users WHERE role='super_admin'");
+  const adminActor = resolvePrincipalActor(h.store, adminUser.id);
+  const managerState = (await admin('/api/repositories/1003/manager')).value.manager;
+  const mgrPutRes = await admin('/api/repositories/1003/manager', 'PUT', {
+    expected_revision: managerState.prompt.revision,
+    events: { 'issue.labels': ['pause-resume-ignore'] },
+  });
+  assert.equal(mgrPutRes.status, 200, JSON.stringify(mgrPutRes));
+
+  // Create a standing ignore rule and pause it immediately so matching events initially defer as LLM heads.
+  const createdRule = (await saveAutomationRule(h.store, adminActor, '1003', {
+    name: 'Paused ignore rule',
+    event: 'issue.labeled',
+    priority: 10,
+    filters: { labels_any: ['pause-resume-ignore'] },
+    action_mode: 'ignore',
+    reason: 'resumed standing ignore rule',
+  })).rule;
+  const pausedRule = (await controlEventTrigger(h.store, adminActor, '1003', 'pause', createdRule.id, createdRule.revision)).trigger;
+  assert.equal(pausedRule.state, 'paused');
+
+  const alice = { type: 'User', login: 'alice', id: 5 };
+  // Enqueue 8 LLM-requiring events on distinct Issues: 2 will run concurrently, 6 will be classified into deferredLlmIds.
+  for (let i = 1; i <= 7; i++) {
+    await queueWebhook(h.store, '1003', 'issue_comment', {
+      action: 'created',
+      sender: alice,
+      issue: { number: 100 + i, state: 'open', title: `Issue ${100 + i}`, body: '', user: alice, labels: [] },
+      comment: { id: 6000 + i, body: `@bot analyze ${i}`, author_association: 'MEMBER' },
+    }, `deliv-backlog-${i}`);
+  }
+  // 8th event matches the currently-paused ignore rule -> initially classified into deferredLlmIds.
+  await queueWebhook(h.store, '1003', 'issues', {
+    action: 'labeled',
+    label: { name: 'pause-resume-ignore' },
+    issue: { number: 199, state: 'open', title: 'Paused rule target', body: '', user: alice, labels: [{ name: 'pause-resume-ignore' }] },
+    sender: alice,
+  }, 'deliv-paused-rule-199');
+
+  const decider = controllableDecider();
+  const dispatcher = new Dispatcher(h.store, decider.decide, () => {}, 2);
+  try {
+    dispatcher.start();
+    await decider.reached(2);
+    // Wait until initial fast-lane pass has classified all 6 remaining pending heads into deferredLlmIds.
+    await waitUntil(async () => {
+      const { seen } = await pgStatements(h.store, () => dispatcher.tick());
+      return seen.filter(s => /FROM dispatch_events\b/.test(s)).length === 0;
+    }, 5_000, 'initial fast-lane pass must finish classifying the 6 deferred heads');
+
+    // Release 2 LLM events sequentially while 4+ deferred LLM events remain in backlog:
+    // each LLM completion must NOT re-precheck the remaining still-deferred heads (only 1 rule lookup per newly
+    // claimed event inside run(), NOT O(N) fast-lane prechecks across the remaining backlog!).
+    const { seen: step1Sql } = await pgStatements(h.store, async () => {
+      decider.release(decider.seen[0].id);
+      await decider.reached(3);
+      await dispatcher.tick();
+    });
+    const ruleQueries1 = step1Sql.filter(s => /FROM project_event_triggers[\s\S]*AND event_type =/.test(s)).length;
+    assert.ok(ruleQueries1 <= 1, `releasing 1st LLM event must not re-precheck the 5 still-deferred heads (got ${ruleQueries1} rule queries)`);
+
+    const { seen: step2Sql } = await pgStatements(h.store, async () => {
+      decider.release(decider.seen[1].id);
+      await decider.reached(4);
+      await dispatcher.tick();
+    });
+    const ruleQueries2 = step2Sql.filter(s => /FROM project_event_triggers[\s\S]*AND event_type =/.test(s)).length;
+    assert.ok(ruleQueries2 <= 1, `releasing 2nd LLM event must not re-precheck the 4 still-deferred heads (got ${ruleQueries2} rule queries)`);
+
+    // Now resume the paused ignore rule via controlEventTrigger: the 'dispatch' ('rules') notification must
+    // clear deferredLlmIds and settle Issue #199 immediately in the fast lane while both LLM slots stay occupied!
+    const resumed = (await controlEventTrigger(h.store, adminActor, '1003', 'resume', pausedRule.id, pausedRule.revision)).trigger;
+    assert.equal(resumed.state, 'active');
+    await waitUntil(async () => {
+      const [row] = await h.store.pg.sql`SELECT state, decision, model FROM dispatch_events WHERE delivery_id='deliv-paused-rule-199'`;
+      return row?.state === 'decided' && row?.decision === 'ignore' && row?.model === null;
+    }, 10_000, 'resuming a rule via controlEventTrigger must invalidate deferredLlmIds and settle Issue #199 in fast lane');
+
+    assert.equal(decider.maxInFlight, 2, 'LLM concurrency must stay capped at 2');
+    // Drain remaining events cleanly.
+    for (let safety = 0; safety < 20; safety++) {
+      decider.releaseAll();
+      const [{ n }] = await h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE repository_id='1003' AND state IN ('pending','dispatching')`;
+      if (n === 0) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    const [{ left }] = await h.store.pg.sql`SELECT count(*)::int AS left FROM dispatch_events WHERE repository_id='1003' AND state IN ('pending','dispatching')`;
+    assert.equal(left, 0, 'all backlog events must drain cleanly');
+  } finally {
+    decider.releaseAll();
+    await dispatcher.close();
+  }
+});
+
+test('normal-path fast-lane handoff enforces fastConcurrency bound and never exhausts a 20-connection PostgreSQL pool when applyDecision blocks (#519)', async t => {
+  const store = await openStore(':memory:', randomBytes(32), { poolMax: 20 });
+  t.after(() => store.closeAsync());
+  const nowIso = '2026-12-29T00:00:00.000Z';
+  await seed(store, "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc','Account','bot_account','{}',?)", nowIso);
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('1004','fixture/project-1004','10','acc')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,review_enabled,capability_ceiling) VALUES('1004',1,1,'comment')");
+
+  // Seed 40 empty-option deterministic events across distinct threads in repo 1004.
+  await store.pg.sql`
+    INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+    SELECT 'blocked-' || n, '1004', 'key-blocked-' || n, 'issue.updated', 'github', NULL, NULL, 'blocked ' || n, '{}', '[]', '1004:blocked:' || n, 'pending', 0, ${nowIso}
+    FROM generate_series(1, 40) n
+  `;
+
+  // Hold the project-configuration lock that applyDecision() acquires, simulating a slow/blocked DB write path.
+  let releaseLock;
+  const lockReleased = new Promise(resolve => { releaseLock = resolve; });
+  let lockHeld;
+  const lockReady = new Promise(resolve => { lockHeld = resolve; });
+  const holder = store.pg.transaction(async tx => {
+    await lockProjectConfiguration(tx, '1004');
+    lockHeld();
+    await lockReleased;
+  });
+  await lockReady;
+
+  const concurrency = 4;
+  const fastConcurrency = Math.max(concurrency * 2, 8);
+  const maxInFlight = concurrency + fastConcurrency; // 12 < 20 pool connections
+  const dispatcher = new Dispatcher(store, async () => assert.fail('empty-option events must never call LLM'), () => {}, concurrency);
+  try {
+    dispatcher.start();
+    // Wait until the dispatcher saturates its bounded in-flight cap (normal + fast lane), then let several ticks run.
+    await waitUntil(async () => {
+      const [{ n }] = await store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE repository_id='1004' AND state='dispatching'`;
+      return n >= maxInFlight;
+    }, 10_000, 'dispatcher must claim up to bounded concurrency + fastConcurrency');
+
+    // Run extra ticks to confirm no runaway claims occur past the cap.
+    for (let i = 0; i < 4; i++) {
+      await dispatcher.tick();
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+
+    const [{ dispatching, pending }] = await store.pg.sql`
+      SELECT count(*) FILTER (WHERE state = 'dispatching')::int AS dispatching,
+             count(*) FILTER (WHERE state = 'pending')::int AS pending
+        FROM dispatch_events
+       WHERE repository_id = '1004'
+    `;
+    assert.ok(
+      dispatching <= maxInFlight,
+      `in-flight dispatching count (${dispatching}) must stay <= concurrency + fastConcurrency (${maxInFlight})`,
+    );
+    assert.equal(dispatching, maxInFlight, 'exact bounded cap reached (4 normal + 8 fast)');
+    assert.equal(pending, 40 - maxInFlight);
+
+    // An unrelated query on the same 20-connection pool must still respond promptly (never starved!).
+    const started = performance.now();
+    const [{ ok }] = await store.pg.sql`SELECT 1 AS ok`;
+    const elapsedMs = performance.now() - started;
+    assert.equal(ok, 1);
+    assert.ok(elapsedMs < 500, `unrelated SELECT 1 must not be starved by blocked fast-lane applyDecision (took ${elapsedMs.toFixed(1)} ms)`);
+
+    // Release the project-configuration lock and verify all 40 events drain cleanly.
+    releaseLock();
+    await holder;
+    await waitUntil(async () => {
+      const [{ n }] = await store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE repository_id='1004' AND state IN ('pending','dispatching')`;
+      return n === 0;
+    }, 10_000, 'all 40 events must drain once the configuration lock releases');
+    const [{ decided }] = await store.pg.sql`SELECT count(*)::int AS decided FROM dispatch_events WHERE repository_id='1004' AND state='decided' AND decision='ignore'`;
+    assert.equal(decided, 40);
+  } finally {
+    releaseLock();
+    await holder.catch(() => {});
     await dispatcher.close();
   }
 });
