@@ -371,7 +371,10 @@ test('p2p all_accessible + personal_filters (direct_template): mentions, review 
 });
 
 test('p2p all_accessible + personal_filters (assistant_readonly): persists match_reasons, hands labels to read-only DM turn, and blocks write tools', async t => {
-  const f = await channelFixture(t);
+  // Hold the delivery inside its aggregation window while the subscription is renamed.
+  let now = Date.now();
+  const aggregateMs = 60_000;
+  const f = await channelFixture(t, { channels: { clock: () => now } });
   await repositoryAssistant(f);
   const dm = await privateChat(f);
   await bindGitHub(f.h.store, f.principal, '1001', 'admin-gh');
@@ -379,6 +382,7 @@ test('p2p all_accessible + personal_filters (assistant_readonly): persists match
   const created = await f.admin(`/api/channels/chats/${dm.id}/event-subscriptions`, 'POST', {
     name: '全仓 @我 助手整理',
     delivery_mode: 'assistant_readonly',
+    aggregate_ms: aggregateMs,
     project_scope: 'all_accessible',
     prompt: '总结提及我的评论并附上直达链接。',
     events: ['issue.commented'],
@@ -405,7 +409,7 @@ test('p2p all_accessible + personal_filters (assistant_readonly): persists match
       user: { id: 3001, login: 'bob' },
       html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/50#issuecomment-9501',
     },
-  }, 'del-ro-mention');
+  }, 'del-ro-mention', { now });
 
   let capturedPrompt = '';
   let capturedTools = [];
@@ -418,6 +422,7 @@ test('p2p all_accessible + personal_filters (assistant_readonly): persists match
   ]);
 
   await f.service.eventSubscriptions.fanOut();
+  await f.service.eventSubscriptions.tick();
   const [deliveryRow] = await f.h.store.pg.sql`SELECT state, match_reasons FROM channel_event_deliveries WHERE subscription_id=${sub.id}`;
   assert.ok(deliveryRow);
   assert.equal(deliveryRow.state, 'pending');
@@ -433,6 +438,7 @@ test('p2p all_accessible + personal_filters (assistant_readonly): persists match
   const [afterEditDelivery] = await f.h.store.pg.sql`SELECT state FROM channel_event_deliveries WHERE subscription_id=${sub.id}`;
   assert.equal(afterEditDelivery.state, 'pending', 'editing all_accessible assistant subscription must keep valid pending delivery');
 
+  now += aggregateMs;
   await f.service.eventSubscriptions.tick();
   await until(async () => {
     const [d] = await f.h.store.pg.sql`SELECT state FROM channel_event_deliveries WHERE subscription_id=${sub.id}`;

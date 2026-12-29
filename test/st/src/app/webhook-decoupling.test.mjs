@@ -7,7 +7,8 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { channelFixture, envelope, post as postFeishu } from '../../../fixtures/channel-fixture.mjs';
-import { openStore, pgPlan, pgStatements, seed } from '../../../fixtures/store.mjs';
+import { openStore, pgPlan, pgStatements, seed, storeDatabaseUrl } from '../../../fixtures/store.mjs';
+import { Database } from '../../../../dist/db/database.js';
 import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
@@ -1120,7 +1121,15 @@ test('#454 private repo webhooks skip installed_repositories FOR UPDATE / UPDATE
   //    and reuses caller's txSql without creating a SAVEPOINT.
   const orderedIds = [a1.id, a2.id].sort();
   changedEvents.length = 0;
-  const { result: noopBefore, seen: noopSql } = await pgStatements(h.store, () => setRepositoryPrivacy(h.store, '101', true));
+  // The harness pool can also BEGIN a directory refresh after the webhooks above.
+  // Observe every statement on a dedicated pool against the same rows, including any unexpected BEGIN.
+  const noopSql = [];
+  const pg = new Database({
+    url: storeDatabaseUrl(h.database), applicationName: 'privacy-noop', max: 1,
+    log: () => {}, onStatement: statement => noopSql.push(statement),
+  });
+  const noopBefore = await setRepositoryPrivacy({ pg, changes: h.store.changes }, '101', true).finally(() => pg.close());
+  assert.ok(noopSql.some(s => /FROM\s+installed_repositories/i.test(s)), noopSql.join('\n'));
   assert.deepEqual(noopBefore, orderedIds.map(account_id => ({ account_id, private: true })));
   assert.equal(noopSql.some(s => /\bBEGIN\b|FOR UPDATE|UPDATE\s+installed_repositories/i.test(s)), false, noopSql.join('\n'));
   assert.equal(changedEvents.length, 0);
