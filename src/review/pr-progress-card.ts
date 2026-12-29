@@ -30,9 +30,9 @@ const words = {
     stopped: '已停止', paused: '已暂停', ended: '已结束', done: '完成', stage: '阶段', elapsed: '已耗时', plan: '方案要点', conclusion: '结论',
     decisions: '自动做的决定', changes: '主要改动', acceptance: '验收', scope: '已改范围', changed: '已改', proposed: '拟改', none: '暂无',
     verification: '验证态', passed: '通过', failed: '失败', running: '运行中', tests: '测试', stoppedReason: '停止原因', action: '需要人做的',
-    pr: 'PR', delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐 closing keyword）', deliveryPartial: '部分交付（分步开发中）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
+    pr: 'PR', delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐 closing keyword）', deliveryPartial: '部分交付（分步开发中）', deliveryUndeclared: '未声明交付完整度（按不完整处理）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `缺少 Closes #${i}`,
-    nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`, nextBlocked: '等待前置依赖合入后自动继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`,
+    nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`, nextBlocked: '等待前置依赖合入后再继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`, nextUndeclared: (i: number) => `补充 completed 里程碑的 delivery_status（完整交付需 PR 正文含 Closes #${i}，部分交付需 remaining_items）`,
     console: '控制台过程', openConsole: '查看任务过程', footer: 'bot 只在这一条卡片里节流更新这次开发的进展。', frozen: (n: number) => `本卡已冻结并交接至 [PR #${n} 进度卡]` },
   en: { title: 'Development progress card', status: 'Status', working: 'In development', opened: (n: number) => `Pull request #${n} opened`, updated: (n: number) => `Pull request #${n} updated`,
     partialOpened: (n: number) => `Partial pull request #${n} opened`, partialUpdated: (n: number) => `Partial pull request #${n} updated`,
@@ -40,9 +40,9 @@ const words = {
     stopped: 'Stopped', paused: 'Paused', ended: 'Ended', done: 'Completed', stage: 'Stage', elapsed: 'Elapsed', plan: 'Plan', conclusion: 'Conclusion',
     decisions: 'Decisions made on its own', changes: 'Main changes', acceptance: 'Acceptance', scope: 'Changed scope', changed: 'changed', proposed: 'planned', none: 'None yet',
     verification: 'Verification', passed: 'passed', failed: 'failed', running: 'running', tests: 'Tests', stoppedReason: 'Reason', action: 'What a person needs to do',
-    pr: 'Pull request', delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
+    pr: 'Pull request', delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', deliveryUndeclared: 'Delivery declaration missing (treated as incomplete)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `Missing Closes #${i}`,
-    nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`, nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`,
+    nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`, nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`, nextUndeclared: (i: number) => `Add delivery_status to the completed milestone (complete needs a valid Closes #${i} in the PR body; partial needs remaining_items)`,
     console: 'Console', openConsole: 'Open task progress', footer: 'The bot updates this development only in this single throttled card.', frozen: (n: number) => `This card is frozen and handed off to the [pull request #${n} progress card]` },
 } as const;
 
@@ -141,19 +141,22 @@ export function renderProgressCard(input: ProgressCardInput): string {
   if (planLines.length) parts.push([`#### ${w.plan}`, ...planLines].join('\n\n'));
 
   const completed = parseObject(input.milestones.completed), completedChanges = strings(completed.changes);
+  const taskResult = parseObject(input.task?.result);
+  const hasPr = Number(input.prNumber ?? 0) > 0 || Number(input.pr?.number ?? 0) > 0
+    || (['pr_opened', 'completed'].includes(String(input.task?.status ?? '')) && !!taskResult.pr_url);
   if (completedChanges.length) parts.push([`#### ${w.done}`, `**${w.changes}**\n${completedChanges.map(item => `- ${clip(item, 240, redactor)}`).join('\n')}`].join('\n\n'));
-  if (completed && (completed.delivery_status !== undefined || delivery.remaining_items.length || delivery.blocked_by.length)) {
+  if (completed && Object.keys(completed).length > 0 && (hasPr || completed.delivery_status !== undefined || delivery.remaining_items.length || delivery.blocked_by.length)) {
     const issue = Number(input.issueNumber ?? input.prNumber ?? 0);
     const nextStep = delivery.status === 'complete'
       ? (input.closingKeywordOk === false ? w.nextFixKeyword(issue) : w.nextComplete(issue))
-      : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issue));
+      : (!delivery.declared ? w.nextUndeclared(issue) : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issue)));
     const linkState = Number(input.prNumber ?? 0) > 0 && issue > 0
       ? `#${input.prNumber} · ${delivery.status === 'complete'
         ? (input.closingKeywordOk === false ? w.missingClosing(issue) : w.closes(issue))
         : w.refs(issue)}`
       : null;
     const deliveryLines: string[] = [
-      `**${w.delivery}**${colon}${delivery.status === 'complete' ? (input.closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial}`,
+      `**${w.delivery}**${colon}${!delivery.declared ? w.deliveryUndeclared : (delivery.status === 'complete' ? (input.closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial)}`,
       ...(linkState ? [`**${w.pr}**${colon}${linkState}`] : []),
       ...(delivery.remaining_items.length ? [`**${w.remaining}**\n${delivery.remaining_items.map(item => `- ${clip(item, 240, redactor)}`).join('\n')}`] : []),
       ...(delivery.blocked_by.length ? [`**${w.blockedBy}**${colon}${delivery.blocked_by.map(item => clip(item, 120, redactor)).join(', ')}`] : []),

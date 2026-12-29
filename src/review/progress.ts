@@ -309,10 +309,10 @@ const words = {
     stopped: '已停止', paused: '已暂停', endedNoPr: '已结束（未开出 PR）', ended: '已结束', endedNoPrReason: '任务已正常结束，未开出 PR。', baseBranch: '基线分支',
     basis: '开始依据', goal: '目标', criteria: '验收标准', plan: '分析与计划', conclusion: '结论', decisions: '自动做的决定', changes: '主要改动', acceptance: '验收',
     done: '完成', delivered: '已交付', pr: 'PR', highlights: '修改重点', tests: '测试', stop: '停止', reason: '原因', options: '备选方案', recommended: '推荐', pros: '优点', cons: '缺点', action: '需要人做的',
-    delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐 closing keyword）', deliveryPartial: '部分交付（分步开发中）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
+    delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐 closing keyword）', deliveryPartial: '部分交付（分步开发中）', deliveryUndeclared: '未声明交付完整度（按不完整处理）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `缺少 Closes #${i}`,
     nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`,
-    nextBlocked: '等待前置依赖合入后自动继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`,
+    nextBlocked: '等待前置依赖合入后再继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`, nextUndeclared: (i: number) => `补充 completed 里程碑的 delivery_status（完整交付需 PR 正文含 Closes #${i}，部分交付需 remaining_items）`,
     footer: 'bot 只在这一条评论里更新这次开发的进展。',
     label: (who: string, label: string) => `${who} 加了开发标签「${label}」`, request: (who: string, url: string | null) => `维护者 ${who} 在${url ? `[评论](${url})` : '评论'}里要求开发`,
     rule: '项目 Manager 提示词里的规则允许 bot 自行开发', own: 'bot 从 Actions 失败提报的 Issue' },
@@ -323,10 +323,10 @@ const words = {
     basis: 'Started on', goal: 'Goal', criteria: 'Acceptance criteria', plan: 'Analysis and plan', conclusion: 'Conclusion',
     decisions: 'Decisions made on its own', changes: 'Main changes', acceptance: 'Acceptance', done: 'Done', delivered: 'Delivered', pr: 'Pull request', highlights: 'Key changes', tests: 'Tests',
     stop: 'Stopped', reason: 'Reason', options: 'Candidate options', recommended: 'Recommended', pros: 'Pros', cons: 'Cons', action: 'What a person needs to do',
-    delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
+    delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', deliveryUndeclared: 'Delivery declaration missing (treated as incomplete)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `Missing Closes #${i}`,
     nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`,
-    nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`,
+    nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`, nextUndeclared: (i: number) => `Add delivery_status to the completed milestone (complete needs a valid Closes #${i} in the PR body; partial needs remaining_items)`,
     footer: 'The bot reports this development only in this comment.',
     label: (who: string, label: string) => `${who} added the development label "${label}"`, request: (who: string, url: string | null) => `maintainer ${who} asked for it in ${url ? `[a comment](${url})` : 'a comment'}`,
     rule: 'a rule of the project\'s Manager prompt lets the bot develop it on its own', own: 'the bot filed this Issue from an Actions failure' } };
@@ -394,10 +394,10 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
       : w.refs(issueNumber);
     const nextStep = delivery.status === 'complete'
       ? (closingKeywordOk === false ? w.nextFixKeyword(issueNumber) : w.nextComplete(issueNumber))
-      : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issueNumber));
+      : (!delivery.declared ? w.nextUndeclared(issueNumber) : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issueNumber)));
     parts.push([`#### ${delivery.status === 'complete' ? w.done : w.delivered}`,
       field(w.pr, `[#${now.pr.number}](${now.pr.url}) · ${linkState}`),
-      field(w.delivery, delivery.status === 'complete' ? (closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial),
+      field(w.delivery, !delivery.declared ? w.deliveryUndeclared : (delivery.status === 'complete' ? (closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial)),
       ...(highlights.length ? [`**${w.highlights}**\n${bullets(highlights)}`] : []),
       ...(tests.length ? [`**${w.tests}**\n${bullets(tests)}`] : []),
       ...(delivery.remaining_items.length ? [`**${w.remaining}**\n${bullets(delivery.remaining_items)}`] : []),
@@ -446,6 +446,8 @@ async function addIssueLabel(github: GitHub, number: number, label: typeof devel
 }
 const maxFailures = 12;
 const progressLeaseMs = 5 * 60_000;
+/** Installation-token permissions every Issue progress settlement client needs (labels/comments + PR body check). */
+export const progressGithubPermissions = { issues: 'write', pull_requests: 'read', metadata: 'read' };
 const closingKeywordHoldMs = 60_000;
 function closingKeywordReminderBody(language: CardLanguage, taskId: string, issueNumber: number, prNumber: number): string {
   const marker = `<!-- dept-bot:closing-keyword:${taskId}:${prNumber} -->`;
@@ -601,10 +603,10 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     let closingKeywordOk: boolean | null = null, holdForKeyword = false;
     if (now.pr && completeDelivery) {
       const pr = await write('GET', github.path('/pulls/' + now.pr.number), undefined, true);
-      if (!pr || typeof pr.body !== 'string') throw new TaskError('github_pull_request_unreadable');
+      if (!pr || typeof pr !== 'object') throw new TaskError('github_pull_request_unreadable');
       const repoFullName = String(github.fullName || '').trim()
         || String((await sql`SELECT full_name FROM repositories WHERE id=${String(row.repository_id)}`)[0]?.full_name || '');
-      closingKeywordOk = hasClosingKeywordForIssue(pr.body, repoFullName, number, now.pr.number);
+      closingKeywordOk = hasClosingKeywordForIssue(typeof pr.body === 'string' ? pr.body : '', repoFullName, number, now.pr.number);
       holdForKeyword = !closingKeywordOk;
     }
     const keywordFields = now.pr
@@ -613,8 +615,8 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
         : { closing_keyword_pr: null, closing_keyword_ok: 0, closing_keyword_checked_at: new Date(nowMs).toISOString() })
       : {};
     const qualified = !!now.pr && completeDelivery && !!closingKeywordOk;
-    const markDeveloped = qualified && (Number(row.developed_on) !== 1 || row.settled_status !== now.status || !!row.needs_human_on);
-    const removeDeveloped = !!now.pr && !qualified && (Number(row.developed_on) === 1 || row.settled_status !== now.status || !!row.needs_human_on);
+    const markDeveloped = !supersededByNewer && qualified && (Number(row.developed_on) !== 1 || row.settled_status !== now.status || !!row.needs_human_on);
+    const removeDeveloped = !supersededByNewer && !!now.pr && !qualified && (Number(row.developed_on) === 1 || row.settled_status !== now.status || !!row.needs_human_on);
     const handoffNeeded = !handedOff && !!now.pr && !holdForKeyword;
     const settled = async () => {
       await renew();

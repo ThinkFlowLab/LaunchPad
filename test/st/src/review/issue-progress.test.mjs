@@ -33,7 +33,7 @@ async function fixture(t) {
     if (named) return state.repositoryLabels.includes(named[1]) ? send({ name: named[1] }) : send({ message: 'Not Found' }, 404);
     if (path === repo + '/issues/5' && req.method === 'GET') return send({ number: 5, title: 'parsePairs', body: 'body', state: 'open', labels: state.labels.map(name => ({ name })) });
     const pullMatch = /^\/repos\/fixture\/project-101\/pulls\/(\d+)$/.exec(path);
-    if (pullMatch && req.method === 'GET') return send({ number: Number(pullMatch[1]), body: state.pullBodies[pullMatch[1]] ?? '' });
+    if (pullMatch && req.method === 'GET') return send({ number: Number(pullMatch[1]), body: Object.prototype.hasOwnProperty.call(state.pullBodies, pullMatch[1]) ? state.pullBodies[pullMatch[1]] : '' });
     if (path === repo + '/labels' && req.method === 'GET') return send(state.repositoryLabels.map(name => ({ name, description: '' })));
     if (path === repo + '/labels' && req.method === 'POST') { state.created.push(body); state.repositoryLabels.push(body.name); return send(body, 201); }
     if (path === repo + '/issues/5/labels' && req.method === 'POST') { for (const name of body.labels) if (!state.labels.includes(name)) state.labels.push(name); return send(state.labels.map(name => ({ name }))); }
@@ -748,6 +748,21 @@ test('a complete delivery without a closing keyword holds bot-developed, cleans 
   assert.equal((await dueProgress(f.h.store, Number(row.next_at) + 120_000)).length, 0);
 });
 
+test('a complete delivery with a null PR body is normalized to empty and takes the fail-safe hold/reminder path', async t => {
+  const f = await fixture(t), task = await f.task();
+  await startProgress(f.h.store, task, f.issue);
+  await settleProgress(f.h.store, task.id, f.github);
+  f.state.labels.push('bot-developed');
+  await reportMilestone(f.h.store, task.id, { milestone: 'completed', delivery_status: 'complete', changes: ['Implemented fix'], tests: ['npm test: 4 passed'] });
+  f.setPrBody(12, null);
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
+  assert.equal(await settleProgress(f.h.store, task.id, f.github), true);
+  const row = await f.row(task.id);
+  assert.deepEqual(f.state.labels, []);
+  assert.deepEqual([row.pending, row.final, row.error, row.developed_on, row.closing_keyword_ok], [1, 0, 'pr_body_missing_closing_keyword', 0, 0]);
+  assert.equal(prReminders(f.state, 12), 1);
+});
+
 test('a partial delivery renders remaining items, blocked dependencies and next step, never labels bot-developed and removes a misapplied label', async t => {
   const f = await fixture(t), task = await f.task();
   await startProgress(f.h.store, task, f.issue);
@@ -793,6 +808,33 @@ test('a missing delivery declaration is treated as incomplete and never labels b
   const issueComment = f.state.comments.find(c => c.issue === 5).body;
   assert.match(issueComment, /Partial pull request #12 opened/);
   assert.match(issueComment, /Refs #5/);
+  assert.match(issueComment, /Delivery declaration missing \(treated as incomplete\)/);
+  assert.match(issueComment, /Add delivery_status to the completed milestone/);
+});
+
+test('an older PR-producing row superseded by a newer complete development does not remove or re-add the newer bot-developed label', async t => {
+  const f = await fixture(t);
+  const older = await f.task();
+  await startProgress(f.h.store, older, f.issue);
+  await settleProgress(f.h.store, older.id, f.github);
+  const newer = await f.task();
+  await startProgress(f.h.store, newer, f.issue);
+  await settleProgress(f.h.store, newer.id, f.github);
+  await reportMilestone(f.h.store, newer.id, { milestone: 'completed', delivery_status: 'complete', changes: ['Newer fix'], tests: ['npm test'] });
+  f.setPrBody(18, 'Closes #5');
+  await f.set(newer.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 18, pr_url: 'https://github.invalid/fixture/project-101/pull/18' }) });
+  assert.equal(await settleProgress(f.h.store, newer.id, f.github), true);
+  assert.deepEqual(f.state.labels, ['bot-developed']);
+  // The older row settles later as a partial PR; without the superseded guard it would DELETE the newer task's label.
+  await reportMilestone(f.h.store, older.id, { milestone: 'completed', delivery_status: 'partial', remaining_items: ['Old leftover'], changes: ['Older fix'], tests: ['npm test'] });
+  f.setPrBody(12, 'Refs #5');
+  await f.set(older.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/fixture/project-101/pull/12' }) });
+  const labelRequestsBefore = f.state.requests.filter(r => r.includes('/labels')).length;
+  assert.equal(await settleProgress(f.h.store, older.id, f.github), true);
+  assert.deepEqual(f.state.labels, ['bot-developed']);
+  const labelRequestsAfter = f.state.requests.filter(r => r.includes('/labels')).length;
+  assert.equal(labelRequestsAfter, labelRequestsBefore, 'superseded older row must not mutate bot-developed');
+  assert.equal((await f.row(older.id)).developed_on, 0);
 });
 
 test('round > 1 settlement re-checks the PR closing keyword and reconciles bot-developed when it is removed and restored', async t => {

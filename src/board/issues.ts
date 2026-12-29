@@ -141,6 +141,11 @@ export function deriveIssueRow(
         reason = `已完整开出 PR #${effectivePr.number}（合入关单 · ${stateLabel}${checkLabel}）`;
         nextStep = 'PR 合入后自动关闭本 Issue';
       }
+    } else if (!deliveryDeclarationValue.declared) {
+      // Legacy/undeclared PRs fail safe as incomplete and are not implied to be intentional partial deliveries.
+      status = 'developing';
+      reason = `已开出 PR #${effectivePr.number}（未声明交付完整度，按不完整处理 · ${stateLabel}${checkLabel}）`;
+      nextStep = `补充 completed 里程碑的 delivery_status（完整交付需 PR 正文含 Closes #${number}，部分交付需 remaining_items）`;
     } else {
       // A partial delivery is still in progress: it is not the green terminal "PR opened" state.
       status = 'developing';
@@ -427,7 +432,7 @@ export async function listBoardIssues(store: Store, user: Actor, url: URL): Prom
     counts.all = (counts.all ?? 0) + 1;
     counts[st] = (counts[st] ?? 0) + 1;
     if (needsHumanSet.has(st)) counts.needs_human = (counts.needs_human ?? 0) + 1;
-    if ((item.delivery as any)?.status === 'partial' && (item.delivery as any)?.pr_number != null) counts.partial_pr = (counts.partial_pr ?? 0) + 1;
+    if (st === 'developing' && (item.delivery as any)?.declared === true && (item.delivery as any)?.status === 'partial' && (item.delivery as any)?.pr_number != null) counts.partial_pr = (counts.partial_pr ?? 0) + 1;
     return item;
   });
 

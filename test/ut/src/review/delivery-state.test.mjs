@@ -36,4 +36,7 @@ test('renderProgress renders partial PR state with Refs, remaining items, blocke
   assert.match(body, /- Stage 2 mount/);
   assert.match(body, /\*\*Blocked by\*\*: #77/);
   assert.match(body, /\*\*Next step\*\*: Wait for the blocking dependency to merge/);
+  const zhBody = renderProgress({ ...row, language: 'zh' }, task);
+  assert.match(zhBody, /\*\*下一步\*\*：等待前置依赖合入后再继续剩余开发/);
+  assert.doesNotMatch(zhBody, /自动继续/);
 });

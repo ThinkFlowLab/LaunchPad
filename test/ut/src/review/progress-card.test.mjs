@@ -65,6 +65,13 @@ test('progress card shows partial delivery remaining items, blocked dependencies
   assert.match(complete, /Pull request #12 opened \(missing Closes #5\)/);
   assert.match(complete, /#12 · Missing Closes #5/);
   assert.match(complete, /\*\*Next step\*\*: Add Closes #5 to the pull request body/);
+  // Legacy completed milestones without delivery_status still render the fail-safe delivery section on a PR card.
+  const undeclared = renderProgressCard({ ...base, milestones: { ...base.milestones, completed: { changes: ['fix'], tests: ['npm test'] } },
+    prNumber: 12, issueNumber: 5, closingKeywordOk: null, pr: { number: 12, updated: false } });
+  assert.match(undeclared, /\*\*Status\*\*: Partial pull request #12 opened/);
+  assert.match(undeclared, /\*\*Delivery\*\*: Delivery declaration missing \(treated as incomplete\)/);
+  assert.match(undeclared, /\*\*Pull request\*\*: #12 · Refs #5/);
+  assert.match(undeclared, /\*\*Next step\*\*: Add delivery_status to the completed milestone/);
 });
 
 test('marked card sections replace in place without disturbing other blocks and never duplicate', () => {

@@ -25,7 +25,10 @@ import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('Plan B1 end-to-end: native git commit without manual config, push_bot_branch real git push (0 POST /git/trees), scoped github_write PR creation with hosted media + auto-registration, QA reuse, and bot PR close state sync', { timeout: 240000 }, async t => {
-  const fx = await createRealGitHubFixture(t);
+  const fx = await createRealGitHubFixture(t, {
+    app: true,
+    installationPermissions: { contents: 'write', issues: 'write', pull_requests: 'write', checks: 'write', metadata: 'read' },
+  });
   await fx.store.settings.set('onboarding.public', { origin: 'https://bot.example.test' });
 
   let qaCalls = 0;
@@ -216,6 +219,10 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   const progressComment = fx.state.comments.find(c => c.issue === 7);
   assert.ok(progressComment && progressComment.body.includes('#10'), 'Issue progress comment must reference PR #10');
   assert.ok(fx.state.labels.some(l => l.number === 7 && l.labels.includes('bot-developed')));
+  // Progress settlement clients must mint pull_requests:read so GET /pulls/{n} can validate the closing keyword.
+  const progressTokens = fx.state.mintedTokens.filter(tok => tok.requested?.issues === 'write' && tok.requested?.pull_requests === 'read');
+  assert.ok(progressTokens.length >= 2, `both engine and task progress settlement clients must request pull_requests:read: ${JSON.stringify(fx.state.mintedTokens)}`);
+  assert.ok(progressTokens.every(tok => tok.granted?.pull_requests === 'read'), 'minted progress tokens must receive pull_requests:read');
 
   // Closing bot PR via github_write PATCH /pulls/10 automatically updates bot_pr_states to closed
   const gw = grantedTaskWrite(fx.store, task, new Redactor(), async () => {}, fx.apiUrl);

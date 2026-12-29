@@ -151,8 +151,10 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
   const sub = element('div', '', 'issue-row-sub');
   if (item.github_state === 'closed') sub.append(badge('已关闭', ''));
   const delivery = item.delivery || null;
+  const partialPr = item.status === 'developing' && !!item.pr && delivery?.status === 'partial';
+  const undeclaredDelivery = partialPr && delivery?.declared === false;
   if (item.pr) {
-    const prText = delivery?.status === 'partial' ? `→ 部分 PR #${item.pr.number}` : `→ PR #${item.pr.number}`;
+    const prText = partialPr && !undeclaredDelivery ? `→ 部分 PR #${item.pr.number}` : `→ PR #${item.pr.number}`;
     const prNode = item.pr.url ? link(item.pr.url, prText, 'issue-pr-link') : element('span', prText, 'issue-pr-link');
     sub.append(prNode);
     if (item.pr.checks && item.pr.checks.total > 0) {
@@ -166,9 +168,9 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
 
   // Col 2: Auto-development status badge
   const statusCol = element('div', '', 'issue-col issue-col-status');
-  const [stLabel, stTone] = delivery?.status === 'partial' && item.pr
-    ? ['已开部分 PR', 'info']
-    : delivery?.status === 'complete' && delivery.closing_keyword === false
+  const [stLabel, stTone] = partialPr
+    ? (undeclaredDelivery ? ['未声明交付完整度', 'warning'] : ['已开部分 PR', 'info'])
+    : item.status === 'pr_opened' && delivery?.status === 'complete' && delivery.closing_keyword === false
       ? ['待补关单关键词', 'warning']
       : (issueStatusMeta[item.status] || [item.status, '']);
   statusCol.append(badge(stLabel, stTone));

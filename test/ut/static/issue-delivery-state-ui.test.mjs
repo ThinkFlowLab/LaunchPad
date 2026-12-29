@@ -44,6 +44,27 @@ test('complete PR and partial delivery rows use distinct badges and show remaini
   assert.match(missingKeyword.text, /补充 Closes #23/);
 });
 
+test('undeclared legacy PRs and blocked rows do not get partial-delivery badges that override the resolved status', () => {
+  const legacy = render({
+    number: 24, title: 'Legacy PR issue', status: 'developing', pr: { number: 124, url: 'https://github.invalid/pull/124' },
+    delivery: { status: 'partial', declared: false, remaining_items: [], blocked_by: [], pr_number: 124, closing_keyword: null },
+    reason: '已开出 PR #124（未声明交付完整度，按不完整处理 · 开放中）',
+    next_step: '补充 completed 里程碑的 delivery_status（完整交付需 PR 正文含 Closes #24，部分交付需 remaining_items）',
+  });
+  assert.match(legacy.text, /未声明交付完整度/);
+  assert.doesNotMatch(legacy.text, /已开部分 PR|已完整开 PR/);
+  assert.match(legacy.text, /→ PR #124/);
+  assert.match(legacy.text, /下一步：补充 completed 里程碑的 delivery_status/);
+
+  const blocked = render({
+    number: 25, title: 'Blocked issue with old PR', status: 'blocked', pr: { number: 125, url: 'https://github.invalid/pull/125' },
+    delivery: { status: 'partial', declared: true, remaining_items: ['Stage 2'], blocked_by: [], pr_number: 125, closing_keyword: null },
+    reason: '开发受阻（failed）', next_step: '打开开发任务查看原因并决定是否重试',
+  });
+  assert.match(blocked.text, /开发受阻/);
+  assert.doesNotMatch(blocked.text, /已开部分 PR/);
+});
+
 test('Issue progress group captions keep stable status ids while splitting complete PR from partial delivery', () => {
   const page = loadConsole(scripts, () => [200, {}]);
   assert.deepEqual(JSON.parse(page.run('JSON.stringify(workspaceIssueGroups)')).map(([id, caption]) => [id, caption]), [

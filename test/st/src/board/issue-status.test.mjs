@@ -244,6 +244,47 @@ test('board issues splits complete PR (pr_opened) from partial delivery in progr
   assert.deepEqual((await admin('/api/board/issues?repository_id=101&status=developing')).value.issues.map(i => i.number), [22]);
 });
 
+test('board issues shows legacy undeclared PRs explicitly and keeps blocked rows out of partial_pr counts/badges source', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+  // Legacy undeclared PR (no completed delivery_status) fails safe as incomplete without implying unfinished items.
+  await seedIssue(store, '101', 31, 'Legacy PR issue', 'open', '2026-11-22T10:00:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-legacy-31', '101', 'task.request', 'pr_opened', '开发 Issue #31',
+    JSON.stringify({ target: { type: 'issue', number: 31 }, executor_role: 'dev' }),
+    JSON.stringify({ pr_number: 131, pr_url: 'https://github.com/org/repo/pull/131' }),
+    31, '2026-11-22T10:00:00.000Z', '2026-11-22T10:30:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-legacy-31', JSON.stringify(['pull_request']), '2026-11-22T10:00:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',131,'pr-131','999','101','bot/issue-31','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','t-legacy-31',0)`);
+
+  // A blocked development that still has an older partial PR must stay blocked and not be counted as a partial delivery in progress.
+  await seedIssue(store, '101', 32, 'Blocked with old partial PR', 'open', '2026-11-22T10:00:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-blocked-32', '101', 'task.request', 'failed', '开发 Issue #32',
+    JSON.stringify({ target: { type: 'issue', number: 32 }, executor_role: 'dev' }),
+    JSON.stringify({ pr_number: 132, pr_url: 'https://github.com/org/repo/pull/132' }),
+    32, '2026-11-22T10:00:00.000Z', '2026-11-22T10:30:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-blocked-32', JSON.stringify(['pull_request']), '2026-11-22T10:00:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',132,'pr-132','999','101','bot/issue-32','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','t-blocked-32',0)`);
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,created_at,updated_at)
+    VALUES('t-blocked-32','101',32,'zh',${JSON.stringify({ completed: { changes: ['Stage 1'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Stage 2'] } })},'2026-11-22T10:00:00.000Z','2026-11-22T10:30:00.000Z')`;
+
+  const list = await admin('/api/board/issues?repository_id=101');
+  assert.equal(list.status, 200);
+  assert.deepEqual({ pr_opened: list.value.counts.pr_opened, partial_pr: list.value.counts.partial_pr, developing: list.value.counts.developing, blocked: list.value.counts.blocked },
+    { pr_opened: 0, partial_pr: 0, developing: 1, blocked: 1 });
+  const byNum = new Map(list.value.issues.map(item => [item.number, item]));
+  const legacy = byNum.get(31), blocked = byNum.get(32);
+  assert.equal(legacy.status, 'developing');
+  assert.deepEqual([legacy.delivery.declared, legacy.delivery.status, legacy.delivery.remaining_items], [false, 'partial', []]);
+  assert.match(legacy.reason, /未声明交付完整度，按不完整处理/);
+  assert.match(legacy.next_step, /补充 completed 里程碑的 delivery_status/);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.delivery.status, 'partial');
+  assert.equal(blocked.delivery.pr_number, 132);
+  assert.deepEqual((await admin('/api/board/issues?repository_id=101&status=developing')).value.issues.map(item => item.number), [31]);
+});
+
 test('board issues ignores unrelated reviewer reply tasks, ignored comments, and treats user_cancel as skipped (#1215)', async t => {
   const { h, admin } = await fixture(t);
   const store = h.store;

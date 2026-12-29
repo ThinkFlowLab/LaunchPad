@@ -87,7 +87,7 @@ import { HttpError, randomId } from '../core/security.js';
 import { covers, currentCeiling } from '../projects/ceiling.js';
 import { actionsFailurePrompt } from '../actions/analysis.js';
 import { lateSchedules } from '../actions/late-schedules.js';
-import { milestoneTool, milestoneToolName, reportMilestone, settleProgress, startProgress } from '../review/progress.js';
+import { milestoneTool, milestoneToolName, progressGithubPermissions, reportMilestone, settleProgress, startProgress } from '../review/progress.js';
 import { repositoryLabels } from '../review/labels.js';
 import { continuationContext, continuationUpdates, developmentContinuationContext } from '../review/continuation.js';
 import { claimWorktree, heldBy, releaseWorktrees, taskWorktree, worktreeMoved } from '../projects/worktrees.js';
@@ -386,7 +386,7 @@ export async function runRequest(
 
   const connectProgressClient = async () => {
     const gh = new GitHub(store, repo, redactor, guard, githubUrl);
-    await gh.connect(true, undefined, { issues: 'write' }, false);
+    await gh.connect(true, undefined, progressGithubPermissions, false);
     return gh;
   };
   let progressStarted = false;

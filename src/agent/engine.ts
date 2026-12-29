@@ -41,7 +41,7 @@ import { GitHub } from '../github/client.js';
 import { repositoryExecutionDenied } from '../installations/archive.js';
 import { assigneesOf } from '../review/queue.js';
 import { issueClaims } from '../review/claims.js';
-import { dueProgress, settleProgress, settleStuckMultiRoundProgress } from '../review/progress.js';
+import { dueProgress, progressGithubPermissions, settleProgress, settleStuckMultiRoundProgress } from '../review/progress.js';
 import { developmentApproved, developmentStopped, ownedPullRequest, developmentLabelForTask, queueDevelopment, type DevelopmentOffer, type GoAhead } from '../review/development.js';
 import { BotPrWakeScanner, carryUnconsumedTaskUpdates } from '../review/bot-pr-wake.js';
 import { emitReviewOverlapEvents } from '../review/pr-overlap.js';
@@ -537,7 +537,7 @@ export class TaskEngine {
           if (!repo) throw new Error('repository_missing');
           const github = new GitHub(this.store, repo!, new Redactor(), async () => {}, this.githubUrl);
           github.purpose = 'task';
-          await github.connect(false, undefined, { issues: 'write', metadata: 'read' });
+          await github.connect(false, undefined, progressGithubPermissions);
           return github;
         })();
         for (const row of due.filter(row => row.repository_id === repositoryId)) {
@@ -1125,7 +1125,7 @@ export class TaskEngine {
           await settleProgress(this.store, id, async () => {
             const gh = new GitHub(this.store, progressRepo, new Redactor(), async () => {}, this.githubUrl);
             gh.purpose = 'task';
-            await gh.connect(false, undefined, { issues: 'write', metadata: 'read' });
+            await gh.connect(false, undefined, progressGithubPermissions);
             return gh;
           }).catch(() => false);
         }
