@@ -577,47 +577,47 @@ test('PR review prompts, reviewer role, continuation context, and task request b
     const normalized = flat(content);
     assert.match(normalized, /only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*replayed changes.*affected call sites/i, `${label}: must scope pure base-branch merge/conflict commits to conflict surface and affected call sites`);
     assert.match(normalized, /do not re-scan unaffected older files or re-run full test suites for unchanged modules/i, `${label}: must forbid re-scanning unaffected older files or re-running full suites for unchanged modules`);
-    assert.match(normalized, /standard test suites are covered by official CI gates \(whether CI on this head is running or has passed\).*do not blindly re-run entire CI-covered suites locally/i, `${label}: must avoid blindly re-running CI-covered suites whether CI is running or passed`);
-    assert.match(normalized, /run relevant targeted tests when needed.*verifying this round's specific changes.*reproducing suspected defects.*missing negative\/counterexample cases.*CI does not cover or failed/i, `${label}: must allow and focus local runs on relevant targeted tests, suspected defects, negative cases, or uncovered/failed CI checks`);
+    assert.match(normalized, /repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*do NOT run those full suites locally/i, `${label}: must skip full repo-wide CI-covered suites whether CI is running or passed`);
+    assert.match(normalized, /only run relevant targeted test files or narrow reproduction checks when needed.*verifying this round's specific changes.*reproducing suspected defects.*missing negative\/counterexample cases.*CI does not cover or failed/i, `${label}: must allow and focus local runs on relevant targeted tests, suspected defects, negative cases, or uncovered/failed CI checks`);
     assert.match(normalized, /verify disputed claims and UI screenshot authenticity rigorously/i, `${label}: must preserve claim and UI screenshot verification rigor`);
-    assert.match(normalized, /batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i, `${label}: must guide parallel batching of independent read-only exploration calls`);
+    assert.match(normalized, /batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i, `${label}: must guide parallel batching of independent read-only exploration calls`);
   }
 
   // Legacy/workspace PR profile carries the same incremental merge-conflict, CI-gate-aware testing, and parallel read-only guidance.
   const reviewProfile = flat(workspaceProfile('review.pr', {}).system);
   assert.match(reviewProfile, /only merge or rebase the base branch or resolve merge conflicts.*conflict-resolution files.*affected call sites.*unchanged modules/i);
-  assert.match(reviewProfile, /standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*avoid blindly re-running entire CI-covered suites locally/i);
-  assert.match(reviewProfile, /batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(reviewProfile, /repository-wide test, lint, typecheck, build, or E2E suites are already covered by official CI on this head \(whether CI is still running or has already passed\), do NOT run those full suites locally/i);
+  assert.match(reviewProfile, /batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
 
   // Moved-head PR continuation includes changed_since merge/conflict scoping, CI-gate-aware testing, and parallel read-only calls.
   const movedPrContinuation = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'b'.repeat(40), true, false);
   assert.ok(movedPrContinuation.changed_since, 'moved PR continuation must include changed_since');
   assert.match(movedPrContinuation.instruction, /new commits in changed_since only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*affected call sites.*open prior blockers/i);
   assert.match(movedPrContinuation.instruction, /do not re-scan unaffected older files or re-run full test suites for unchanged modules/i);
-  assert.match(movedPrContinuation.instruction, /standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*avoid blindly re-running entire CI-covered suites locally.*run relevant targeted tests when needed/i);
-  assert.match(movedPrContinuation.instruction, /batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(movedPrContinuation.instruction, /repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*do NOT run those full suites locally.*only run relevant targeted test files or narrow reproduction checks when needed/i);
+  assert.match(movedPrContinuation.instruction, /batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
 
   // Same-head PR continuation omits changed_since wording while keeping CI-gate-aware targeted local testing and parallel read-only calls.
   const sameHeadPrContinuation = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'a'.repeat(40), true, false);
   assert.equal(sameHeadPrContinuation.changed_since, undefined);
   assert.doesNotMatch(sameHeadPrContinuation.instruction, /changed_since/i);
-  assert.match(sameHeadPrContinuation.instruction, /standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*avoid blindly re-running entire CI-covered suites locally/i);
-  assert.match(sameHeadPrContinuation.instruction, /batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(sameHeadPrContinuation.instruction, /repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*do NOT run those full suites locally/i);
+  assert.match(sameHeadPrContinuation.instruction, /batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
 
   // Issue continuation omits PR-only merge-conflict and CI-suite wording.
   const issueContinuation = continuationContext({ round: 2, previous_result: {} }, 'b'.repeat(40), false, false);
   assert.doesNotMatch(issueContinuation.instruction, /merge or rebase the base branch/i);
-  assert.doesNotMatch(issueContinuation.instruction, /official CI gates/i);
+  assert.doesNotMatch(issueContinuation.instruction, /official CI/i);
 
   // Exported runtime builders assemble round-1 CI/parallel guidance, round-2+ merge/conflict scoping, and mid-run head-change instructions.
   const round1Note = prReviewRoundNote(1);
-  assert.match(round1Note, /first review round of this pull request.*standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*avoid blindly re-running entire CI-covered suites locally.*run relevant targeted tests when needed/i);
-  assert.match(round1Note, /batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(round1Note, /first review round of this pull request.*repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*do NOT run those full suites locally.*only run relevant targeted test files or narrow reproduction checks when needed/i);
+  assert.match(round1Note, /batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
   assert.doesNotMatch(round1Note, /only merge or rebase the base branch/i);
 
   const round3Note = prReviewRoundNote(3);
-  assert.match(round3Note, /follow-up review round 3.*only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*unchanged modules.*standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\)/i);
-  assert.match(round3Note, /batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(round3Note, /follow-up review round 3.*only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*unchanged modules.*repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed/i);
+  assert.match(round3Note, /batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
 
   const [headChangedMsg, commentMsg] = updateMessages(
     [
@@ -629,7 +629,7 @@ test('PR review prompts, reviewer role, continuation context, and task request b
   );
   const headChangedPayload = JSON.parse(headChangedMsg);
   const commentPayload = JSON.parse(commentMsg);
-  assert.match(headChangedPayload.instruction, /verify each earlier blocking finding against the new head first.*only merge or rebase the base branch or resolve merge conflicts.*standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(headChangedPayload.instruction, /verify each earlier blocking finding against the new head first.*only merge or rebase the base branch or resolve merge conflicts.*repository-wide test, lint, typecheck, build, or E2E suites are already covered by official CI on this head \(whether CI is still running or has already passed\), do NOT run those full suites locally.*batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
   assert.doesNotMatch(commentPayload.instruction, /only merge or rebase the base branch/i);
 });
 

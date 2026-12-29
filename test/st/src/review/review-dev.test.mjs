@@ -587,17 +587,17 @@ test('PR review round-1 and moved-head follow-up deliver runtime-loaded rules, r
   const round1=await runPrReviewConfig(1,headA);
   assert.match(round1.system,/Pull request review \(Manager section `review\.pr`, builtin\)/);
   assert.match(round1.system,/only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*affected call sites/i);
-  assert.match(round1.system,/standard test suites are covered by official CI gates \(whether CI on this head is running or has passed\).*do not blindly re-run entire CI-covered suites locally/i);
-  assert.match(round1.system,/batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
-  assert.match(String(round1.prompt.review_round_guidance||''),/first review round of this pull request.*standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(round1.system,/repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*do NOT run those full suites locally/i);
+  assert.match(round1.system,/batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
+  assert.match(String(round1.prompt.review_round_guidance||''),/first review round of this pull request.*repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
   assert.doesNotMatch(String(round1.prompt.review_round_guidance||''),/only merge or rebase the base branch/i);
   assert.equal(round1.prompt.continuation,undefined);
 
   const round2=await runPrReviewConfig(2,headB,{previous_result:{round:1,reviewed_sha:headA,summary:'One finding.',findings:[],published:[]}});
   assert.match(round2.system,/Pull request review \(Manager section `review\.pr`, builtin\)/);
-  assert.match(String(round2.prompt.review_round_guidance||''),/follow-up review round 2.*only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*unchanged modules.*standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(String(round2.prompt.review_round_guidance||''),/follow-up review round 2.*only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*unchanged modules.*repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
   assert.equal(round2.prompt.continuation?.round,2);
   assert.deepEqual(round2.prompt.continuation?.changed_since,{from:headA,to:headB,log:`git log --oneline ${headA}..${headB}`,diff:`git diff ${headA} ${headB}`});
   assert.match(String(round2.prompt.continuation?.instruction||''),/new commits in changed_since only merge or rebase the base branch.*resolve merge conflicts.*conflict-resolution files.*affected call sites.*open prior blockers/i);
-  assert.match(String(round2.prompt.continuation?.instruction||''),/standard test suites are covered by official CI gates \(whether CI for the current head is running or has passed\).*avoid blindly re-running entire CI-covered suites locally.*batch independent read-only file reads, searches, and GitHub read queries in parallel in one turn/i);
+  assert.match(String(round2.prompt.continuation?.instruction||''),/repository-wide test, lint, typecheck, build, or E2E suites.*covered by official CI on this head.*still running or has already passed.*do NOT run those full suites locally.*batch independent read-only tool calls \(file reads, searches, git inspection, and GitHub read queries\) in parallel in a single turn/i);
 });
