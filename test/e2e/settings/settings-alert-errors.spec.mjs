@@ -28,14 +28,14 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
   try {
     const { password } = await setup(h);
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.goto(h.admin + '/#/settings/storage');
+    await page.goto(h.admin + '/#/settings/storage?tab=storage');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.locator('body.console-ready')).toHaveCount(1);
 
     // 1. 按天数清理 — the failure never reached the service, so the sentence is readErrorText's network wording.
-    await page.goto(h.admin + '/#/settings/storage');
+    await page.goto(h.admin + '/#/settings/storage?tab=storage');
     await page.getByText('保留天数与项目设置', { exact: true }).click();
     const retention = page.locator('form').filter({ has: page.getByRole('button', { name: '保存清理设置', exact: true }) });
     await expect(retention).toBeVisible();
@@ -144,8 +144,8 @@ test.describe('settings-load-error', () => {
       });
 
       await readFailureRecovers(page, h.admin, {
-        hash: '#/settings/storage', patterns: [/\/api\/storage(\?|$)/],
-        heading: '存储与清理读取失败', recovered: '这里统计'
+        hash: '#/settings/storage?tab=storage', patterns: [/\/api\/storage(\?|$)/],
+        heading: '监控与存储读取失败', recovered: '这里统计'
       });
       await expect(page.locator('.storage-share-table')).toContainText('fixture/project-101');
       await page.getByText('查看采集、回收与项目明细', { exact: true }).click();

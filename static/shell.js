@@ -48,7 +48,7 @@ function renderDispatchBacklogBanner() {
     element('span', `当前待处理 ${pendingCount} 条，最老滞留 ${ageMin} 分钟${topHint}。`),
   );
   main.append(icon, copy);
-  const link = element('a', '查看存储与清理', 'button-link btn-secondary dispatch-backlog-banner-link');
+  const link = element('a', '查看监控与存储', 'button-link btn-secondary dispatch-backlog-banner-link');
   link.href = '#/settings/storage';
   link.dataset.testid = 'dispatch-backlog-storage-link';
   banner.replaceChildren(main, link);

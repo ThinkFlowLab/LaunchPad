@@ -160,7 +160,7 @@ test.describe('console-addresses', () => {
       // System settings: 10 consolidated pages across 3 groups, each with its own address + in-page subtabs; a reload keeps it.
       await tab('系统设置').click(); await expect(page).toHaveURL(/#\/settings\/access$/);
       const nav = page.locator('#console-secondary-nav .project-nav'), cards = () => page.locator('#settings-panel .side-card > :is(h2,h3):visible').allInnerTexts();
-      await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '存储与清理', '角色意见箱']);
+      await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '监控与存储', '角色意见箱']);
       for (const [caption, key, tabTestId, expectedHash, shown] of [
         ['公网与外部接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']],
         ['GitHub 接入', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 登录', '平台排队限流状态', 'GitHub 请求额度']],
@@ -170,7 +170,8 @@ test.describe('console-addresses', () => {
         ['工作电脑与工具', 'computers', null, '#/settings/computers', ['同时运行的任务', '项目工具卷默认配额', '默认资源', '当前运行版本']],
         ['计算节点与 SSH', 'nodes', null, '#/settings/nodes', ['计算节点总览', '接入远端 Linux Docker 节点', '已注册计算节点']],
         ['计算节点与 SSH', 'nodes', 'settings-tab-nodes-ssh', '#/settings/nodes?tab=ssh', ['全局 SSH 远程主机池', '反向中转节点管理']],
-        ['存储与清理', 'storage', null, '#/settings/storage', ['平台告警推送', '整机磁盘', 'Launchpad 用量', '项目空间占比', '空间回收', '磁盘扫描计划', '预编译镜像缓存', '运行时健康与内存水位', '运行阻塞与慢查询']],
+        ['监控与存储', 'storage', 'settings-tab-storage-health', '#/settings/storage?tab=health', ['运行时健康与内存水位', '运行阻塞与慢查询', '平台告警推送']],
+        ['监控与存储', 'storage', 'settings-tab-storage-storage', '#/settings/storage?tab=storage', ['整机磁盘', 'Launchpad 用量', '项目空间占比', '空间回收', '磁盘扫描计划', '预编译镜像缓存']],
         ['角色意见箱', 'feedback', null, '#/settings/feedback', ['角色意见箱']],
         ['组织与用户', 'organizations', 'settings-tab-organizations-users', '#/settings/organizations?tab=users', ['用户']],
       ]) {
@@ -205,11 +206,11 @@ test.describe('console-addresses', () => {
       await member.getByLabel('用户名', { exact: true }).fill('member'); await member.getByLabel('密码', { exact: true }).fill(memberPassword); await member.getByRole('button', { name: '登录', exact: true }).click();
       await expect(member.getByTestId('settings-forbidden')).toBeVisible();
       await expect(member.locator('.project-nav')).toHaveAccessibleName('系统设置类别');
-      await expect(member.locator('.project-nav').getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '存储与清理']);
+      await expect(member.locator('.project-nav').getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '监控与存储']);
       await member.goto(h.admin + '/#/storage');
       await expect(member).toHaveURL(/#\/settings\/storage$/);
       await expect(member.locator('#settings-panel')).toBeVisible();
-      await expect(member.locator('.project-nav').getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(member.locator('.project-nav').getByRole('link', { name: '监控与存储', exact: true })).toHaveAttribute('aria-current', 'page');
       // A project administrator sees its projects' trajectories and computers, nothing of the host (#671).
       await expect.poll(() => member.locator('#settings-panel .side-card > :is(h2,h3)').allInnerTexts()).toEqual(['存储', '按项目', '项目电脑']);
       await expect(member.locator('#settings-panel')).toContainText('fixture/project-101'); await context.close();

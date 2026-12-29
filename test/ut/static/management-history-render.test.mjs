@@ -579,7 +579,7 @@ test('an orphan paused turn settled to interrupted via management_resume_unclaim
 test('Feishu conversation replay renders private turn error/detail without duplicating reply and shows error reasons in execution steps', async () => {
   const chatId = 'b'.repeat(48);
   const now = Date.parse('2026-12-24T12:00:00.000Z');
-  const diskReply = '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。';
+  const diskReply = '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 监控与存储」查看占用并清理磁盘后重试。';
   const diskDetail = '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。';
   const cfgNotice = '管理助手尚未配置模型，请超级管理员在控制台「系统设置 → 平台助手与记忆」中为它选择共享模型。';
   const page = loadConsole([
@@ -724,7 +724,7 @@ test('web management assistant renders readable Chinese guidance for assistant_c
   await page.run('view');
   await waitUntil(page, `panel.querySelector('.management-status').textContent.startsWith('就绪')`, 'computer error conversation ready');
   const notices = JSON.parse(page.run(`JSON.stringify(panel.querySelectorAll('.management-run-notice').map(n => n.textContent))`));
-  assert.match(notices[0], /助手电脑暂不可用.*系统设置 → 存储与清理.*（assistant_computer_unavailable）/);
+  assert.match(notices[0], /助手电脑暂不可用.*系统设置 → 监控与存储.*（assistant_computer_unavailable）/);
   assert.match(notices[1], /宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。（assistant_computer_disk_full）/);
   await (await page.run('view')).dispose();
 });

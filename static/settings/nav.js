@@ -2,7 +2,7 @@
 // Categories are filtered by backend capability flags so users never see empty or forbidden sections, while
 // eliminating dual-track duplicates between Personal Settings and Global Settings.
 titles.settings = '系统设置';
-titles.storage = '存储与清理';
+titles.storage = '监控与存储';
 // waiting_token with a saved token means this deployment has no tunnel status endpoint to read.
 const tunnelStates = { waiting_token: '读不到状态', not_running: 'tunnel 服务未运行', connecting: '正在连接', connected: '已连接' };
 
@@ -20,7 +20,7 @@ const settingsGroups = [
   ]],
   ['governance', '治理与运维', [
     ['organizations', '组织与用户'],
-    ['storage', '存储与清理'],
+    ['storage', '监控与存储'],
     ['feedback', '角色意见箱'],
   ]],
 ];
@@ -144,6 +144,20 @@ const settingsSubTabDefs = {
       ['trusted', t('settings.subtabs.organizations_trusted'), '#/settings/organizations'],
       ['users', t('settings.subtabs.organizations_users'), '#/settings/organizations?tab=users'],
     ],
+  },
+  storage: {
+    ariaLabel: () => t('settings.subtabs.storage_aria'),
+    defaultTab: () => (isSuperAdminUser() ? 'resources' : 'storage'),
+    items: () => isSuperAdminUser()
+      ? [
+        ['resources', t('settings.subtabs.storage_resources'), '#/settings/storage'],
+        ['queues', t('settings.subtabs.storage_queues'), '#/settings/storage?tab=queues'],
+        ['health', t('settings.subtabs.storage_health'), '#/settings/storage?tab=health'],
+        ['storage', t('settings.subtabs.storage_storage'), '#/settings/storage?tab=storage'],
+      ]
+      : [
+        ['storage', t('settings.subtabs.storage_storage'), '#/settings/storage'],
+      ],
   },
 };
 
@@ -290,12 +304,12 @@ function settingsRoute(rawHash = location.hash) {
   if (key === 'users') return { section: 'organizations', subtab: 'users', id };
   if (key === 'projects') return { section: 'organizations', subtab: resolveTab('organizations', requestedTab === 'users' ? 'users' : 'trusted'), id: null };
   if (key === 'organizations') return { section: 'organizations', subtab: resolveTab('organizations'), id: null };
-  if (key === 'storage') return { section: 'storage', subtab: null, id: null };
+  if (key === 'storage') return { section: 'storage', subtab: resolveTab('storage'), id: null };
   if (key === 'feedback') return { section: 'feedback', subtab: null, id };
   if (key === 'operations') {
     return requestedTab === 'feedback'
       ? { section: 'feedback', subtab: null, id: null }
-      : { section: 'storage', subtab: null, id: null };
+      : { section: 'storage', subtab: resolveTab('storage'), id: null };
   }
   const first = visibleSettingsSections()[0]?.[0] || settingsSections[0][0];
   return { section: first, subtab: resolveTab(first), id: null };
@@ -304,7 +318,7 @@ function settingsRoute(rawHash = location.hash) {
 function settingsErrorCaption(address) {
   if (address.section === 'organizations' && address.subtab === 'users') return '用户与授权';
   if (address.section === 'organizations') return '受信任的组织';
-  if (address.section === 'storage') return '存储与清理';
+  if (address.section === 'storage') return '监控与存储';
   if (address.section === 'feedback') return '角色意见箱';
   if (address.section === 'models') return '共享模型';
   if (address.section === 'onboarding') return '系统初始化';

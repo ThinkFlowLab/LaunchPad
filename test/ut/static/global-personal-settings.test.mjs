@@ -27,19 +27,19 @@ test('System Settings exposes 10 pages across 3 groups for super_admin and filte
     [
       ['连接与接入', [['access', '公网与外部接入'], ['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
       ['模型、助手与算力', [['models', '共享模型'], ['assistant', '平台助手与记忆'], ['computers', '工作电脑与工具'], ['nodes', '计算节点与 SSH']]],
-      ['治理与运维', [['organizations', '组织与用户'], ['storage', '存储与清理'], ['feedback', '角色意见箱']]],
+      ['治理与运维', [['organizations', '组织与用户'], ['storage', '监控与存储'], ['feedback', '角色意见箱']]],
     ],
   );
   assert.equal(page.run('visibleSettingsSections().length'), 10);
   assert.equal(page.run("visibleSettingsSections().some(([k]) => k === 'onboarding')"), false);
 
-  // Regular project_admin without org app capabilities sees only 公网与外部接入 + 存储与清理 (2 groups, 2 pages).
+  // Regular project_admin without org app capabilities sees only 公网与外部接入 + 监控与存储 (2 groups, 2 pages).
   page.run("resetPersonalApps(); me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf', can_manage_org_github_apps: false, can_manage_feishu_apps: false };");
   assert.deepEqual(
     clone(page.run('visibleSettingsGroups()')),
     [
       ['连接与接入', [['access', '公网与外部接入']]],
-      ['治理与运维', [['storage', '存储与清理']]],
+      ['治理与运维', [['storage', '监控与存储']]],
     ],
   );
   assert.equal(page.run('hasAccessibleSystemSettings()'), true);
@@ -50,7 +50,7 @@ test('System Settings exposes 10 pages across 3 groups for super_admin and filte
     clone(page.run('visibleSettingsGroups()')),
     [
       ['连接与接入', [['access', '公网与外部接入'], ['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
-      ['治理与运维', [['storage', '存储与清理']]],
+      ['治理与运维', [['storage', '监控与存储']]],
     ],
   );
 });
@@ -117,13 +117,22 @@ test('normalizeSettingsHash and settingsRoute preserve full backward compatibili
     ['#/settings/projects', '#/settings/organizations', { section: 'organizations', subtab: 'trusted', id: null }],
     ['#/settings/projects?tab=users', '#/settings/organizations?tab=users', { section: 'organizations', subtab: 'users', id: null }],
     ['#/settings/users', '#/settings/organizations?tab=users', { section: 'organizations', subtab: 'users', id: null }],
-    ['#/settings/operations', '#/settings/storage', { section: 'storage', subtab: null, id: null }],
+    ['#/settings/operations', '#/settings/storage', { section: 'storage', subtab: 'resources', id: null }],
+    ['#/settings/storage?tab=resources', '#/settings/storage', { section: 'storage', subtab: 'resources', id: null }],
     ['#/settings/operations?tab=feedback', '#/settings/feedback', { section: 'feedback', subtab: null, id: null }],
   ];
   for (const [legacy, canonical, resolved] of expected) {
     assert.equal(page.run(`normalizeSettingsHash(${JSON.stringify(legacy)})`), canonical, legacy);
     assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(legacy)})`)), resolved, legacy);
     assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(canonical)})`)), resolved, canonical);
+  }
+  for (const [tabbed, resolved] of [
+    ['#/settings/storage?tab=queues', { section: 'storage', subtab: 'queues', id: null }],
+    ['#/settings/storage?tab=health', { section: 'storage', subtab: 'health', id: null }],
+    ['#/settings/storage?tab=storage', { section: 'storage', subtab: 'storage', id: null }],
+  ]) {
+    assert.equal(page.run(`normalizeSettingsHash(${JSON.stringify(tabbed)})`), null, tabbed);
+    assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(tabbed)})`)), resolved, tabbed);
   }
   // Detail addresses and onboarding steps remain intact without losing their id or step.
   for (const [detail, resolved] of [

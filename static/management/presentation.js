@@ -119,9 +119,9 @@ const managementProgressNotices = {
 const managementProgressNotice = data => data.notice === 'skipped' ? `另有 ${data.count} 个电脑步骤未逐条显示（步骤较密时会合并）`
   : managementProgressNotices[data.notice] ?? null;
 const managementTurnErrorHints = {
-  assistant_computer_disk_full: '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。',
-  disk_full: '宿主机或工作卷数据盘剩余空间低于安全预留，本次执行已停止以保护持久化数据；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。',
-  assistant_computer_unavailable: '助手电脑暂不可用（服务异常、容器创建失败或暂无可用计算节点），请管理员在控制台「系统设置 → 平台助手与记忆 → 助手电脑」或「系统设置 → 存储与清理」检查状态后重试。',
+  assistant_computer_disk_full: '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 监控与存储」查看占用并清理磁盘后重试。',
+  disk_full: '宿主机或工作卷数据盘剩余空间低于安全预留，本次执行已停止以保护持久化数据；请管理员在控制台「系统设置 → 监控与存储」查看占用并清理磁盘后重试。',
+  assistant_computer_unavailable: '助手电脑暂不可用（服务异常、容器创建失败或暂无可用计算节点），请管理员在控制台「系统设置 → 平台助手与记忆 → 助手电脑」或「系统设置 → 监控与存储」检查状态后重试。',
   computer_not_configured: '当前部署尚未配置助手电脑，请联系超级管理员检查 manager 与助手电脑配置。',
   conversation_workspace_unavailable: '助手电脑会话工作区初始化失败，请管理员检查助手电脑与容器服务状态后重试。',
 };

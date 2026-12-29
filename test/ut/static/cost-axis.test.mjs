@@ -120,7 +120,7 @@ describe('cost-table-scroll', () => {
       if (method === 'GET' && path === '/api/storage') return [200, view];
       throw new Error('Unexpected request: ' + method + ' ' + path);
     });
-    page.run("me = { role: 'super_admin', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+    page.run("me = { role: 'super_admin', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=storage';");
     await page.run('renderSettings(renderVersion)');
     const panel = page.$('settings-panel');
     const boxes = namedScrollBoxes(panel);

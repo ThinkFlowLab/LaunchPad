@@ -180,11 +180,11 @@ test.describe('admin-area', () => {
       await page.locator('.console-settings-nav').getByRole('link', { name: '系统设置', exact: true }).click();
       await expect(page).toHaveURL(/#\/settings\/access$/);
       const platformNav = page.getByRole('navigation', { name: '系统设置类别' });
-      await expect(platformNav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '存储与清理', '角色意见箱']);
+      await expect(platformNav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '监控与存储', '角色意见箱']);
       await page.getByTestId('settings-rerun-onboarding').click();
       await expect(page).toHaveURL(/#\/settings\/onboarding/);
       await expect(page.locator('#onboarding-panel')).toBeVisible();
-      // 个人设置 holds only the 7 pure personal pages for every role; legacy #/storage redirects cleanly to 系统设置 → 存储与清理.
+      // 个人设置 holds only the 7 pure personal pages for every role; legacy #/storage redirects cleanly to 系统设置 → 监控与存储.
       await page.locator('.console-settings-nav').getByRole('link', { name: '个人设置', exact: true }).click();
       const superPersonalNav = page.getByRole('navigation', { name: '个人设置类别' });
       await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌']);
@@ -192,7 +192,7 @@ test.describe('admin-area', () => {
       await expect(page).toHaveURL(/#\/settings\/storage$/);
       await expect(page.locator('#settings-panel')).toBeVisible();
       await expect(page.locator('.console-settings-nav').getByRole('link', { name: '系统设置', exact: true })).toHaveAttribute('aria-current', 'page');
-      await expect(page.getByRole('navigation', { name: '系统设置类别' }).getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(page.getByRole('navigation', { name: '系统设置类别' }).getByRole('link', { name: '监控与存储', exact: true })).toHaveAttribute('aria-current', 'page');
 
       // On the phone the account menu carries Agent API 与 Skill, 个人设置, and 系统设置.
       await page.setViewportSize({ width: 390, height: 844 });
@@ -208,7 +208,7 @@ test.describe('admin-area', () => {
       await expect(page.locator('#onboarding-panel')).toBeVisible();
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
 
-      // Project administrator: sees 系统设置 with capability-filtered categories (公网与外部接入, 存储与清理); forbidden routes show settings-forbidden without restricted API calls.
+      // Project administrator: sees 系统设置 with capability-filtered categories (公网与外部接入, 监控与存储); forbidden routes show settings-forbidden without restricted API calls.
       const context = await browser.newContext(), member = await context.newPage();
       try {
         await member.setViewportSize({ width: 1440, height: 900 });
@@ -217,7 +217,7 @@ test.describe('admin-area', () => {
         await expect(member.locator('#console-sidebar').getByRole('button', { name: '仓库事件', exact: true })).toHaveCount(0);
         await member.locator('.console-settings-nav').getByRole('link', { name: '系统设置', exact: true }).click();
         await expect(member).toHaveURL(/#\/settings\/access$/);
-        await expect(member.getByRole('navigation', { name: '系统设置类别' }).getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '存储与清理']);
+        await expect(member.getByRole('navigation', { name: '系统设置类别' }).getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '监控与存储']);
         // A typed super-admin-only settings address stays safely on the settings-forbidden card without calling restricted APIs.
         await member.goto(h.admin + '/#/settings/onboarding');
         await expect(member.getByTestId('settings-forbidden')).toBeVisible();
@@ -295,15 +295,15 @@ test.describe('primary-nav', () => {
       await expect(page).toHaveURL(/#\/identity$/);
       const personalNav = page.getByRole('navigation', { name: '个人设置类别' });
       await expect(personalNav.getByRole('link')).toHaveText(personal);
-      // 系统设置 opens #/settings/access and lets project admins reach 存储与清理 cleanly.
+      // 系统设置 opens #/settings/access and lets project admins reach 监控与存储 cleanly.
       await sidebar.getByRole('link', { name: '系统设置', exact: true }).click();
       await expect(page).toHaveURL(/#\/settings\/access$/);
       const settingsNav = page.getByRole('navigation', { name: '系统设置类别' });
-      await expect(settingsNav.getByRole('link', { name: '存储与清理', exact: true })).toBeVisible();
-      await settingsNav.getByRole('link', { name: '存储与清理', exact: true }).click();
+      await expect(settingsNav.getByRole('link', { name: '监控与存储', exact: true })).toBeVisible();
+      await settingsNav.getByRole('link', { name: '监控与存储', exact: true }).click();
       await expect(page).toHaveURL(/#\/settings\/storage$/);
       await expect(page.locator('#settings-panel')).toContainText('这里统计');
-      await expect(settingsNav.getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(settingsNav.getByRole('link', { name: '监控与存储', exact: true })).toHaveAttribute('aria-current', 'page');
       await expect(sidebar.getByRole('link', { name: '系统设置', exact: true })).toHaveAttribute('aria-current', 'page');
       await expect(page.locator('#page-title')).toHaveText('系统设置');
 
@@ -325,7 +325,7 @@ test.describe('primary-nav', () => {
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
       await page.locator('#console-mobile-nav').getByRole('link', { name: '工作台', exact: true }).click();
       await expect(page.getByTestId('workbench-home')).toBeVisible();
-      // The phone reaches 个人设置 and 系统设置 from the account menu, and 存储与清理 from 系统设置's page picker.
+      // The phone reaches 个人设置 and 系统设置 from the account menu, and 监控与存储 from 系统设置's page picker.
       await page.locator('#console-account').click();
       await page.locator('#console-account-menu').getByRole('link', { name: '个人设置', exact: true }).click();
       await expect(page).toHaveURL(/#\/identity$/);
@@ -333,7 +333,7 @@ test.describe('primary-nav', () => {
       await expect(picker.locator('option')).toHaveText(personal);
       await clickAccountMenuEntry(page, '系统设置', ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
       await expect(page).toHaveURL(/#\/settings\/access$/);
-      await expect(picker.locator('option[value="#/settings/storage"]')).toHaveText('存储与清理');
+      await expect(picker.locator('option[value="#/settings/storage"]')).toHaveText('监控与存储');
       await picker.selectOption('#/settings/storage');
       await expect(page.locator('#settings-panel')).toContainText('这里统计');
       await expect(picker).toHaveValue('#/settings/storage');

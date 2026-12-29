@@ -114,7 +114,7 @@ test('global settings, project knowledge consolidation & restore, and group/pers
     await expect(settingsPanel.locator('input[name="max_concurrency"]')).toHaveValue('3');
 
     // 2. Global Settings -> Storage retention includes project_notes history fields
-    await page.goto(f.h.admin + '/#/settings/storage');
+    await page.goto(f.h.admin + '/#/settings/storage?tab=storage');
     await page.getByText('保留天数与项目设置', { exact: true }).click();
     await expect(page.locator('input[name="project_notes_keep_versions"]')).toHaveValue('50');
     await expect(page.locator('input[name="project_notes_keep_days"]')).toHaveValue('30');

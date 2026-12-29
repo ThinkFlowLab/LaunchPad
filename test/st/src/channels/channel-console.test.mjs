@@ -671,7 +671,7 @@ test('Feishu private conversation console exposes redacted failure details on tu
   injectDiskFull = true;
   const dmReceipt = await post(f.h, f.id, envelope('帮我查下今天构建失败原因'));
   assert.equal((await finished(f.h, dmReceipt.value.operation_id)).state, 'failed');
-  await until(() => f.wire.sent.some(item => JSON.stringify(item.content).includes('系统设置 → 存储与清理')));
+  await until(() => f.wire.sent.some(item => JSON.stringify(item.content).includes('系统设置 → 监控与存储')));
   const sentDmText = f.wire.sent.map(item => JSON.stringify(item.content)).join('\n');
   assert.match(sentDmText, /宿主机数据盘剩余空间低于安全预留/);
   assert.equal(sentDmText.includes(secretToken), false);
@@ -683,7 +683,7 @@ test('Feishu private conversation console exposes redacted failure details on tu
   assert.equal(dmTurn.error, 'assistant_computer_disk_full');
   assert.match(dmTurn.error_detail, /宿主机数据盘剩余空间低于安全预留.*\[REDACTED\]/);
   assert.equal(dmTurn.error_detail.includes(secretToken), false);
-  assert.match(dmTurn.reply, /系统设置 → 存储与清理/);
+  assert.match(dmTurn.reply, /系统设置 → 监控与存储/);
   const convView = (await f.admin(`/api/channels/chats/${dmChat.id}/conversation`)).value;
   assert.equal(convView.turns[0].error, 'assistant_computer_disk_full');
   assert.equal(convView.turns[0].error_detail, dmTurn.error_detail);

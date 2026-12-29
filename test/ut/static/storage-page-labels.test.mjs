@@ -8,14 +8,14 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 const scripts = ['static/app.js', 'static/views.js', 'static/costs.js', 'static/project.js', 'static/settings.js', 'static/onboarding.js'];
 const textOf = node => [node.textContent, ...node.children.flatMap(textOf)].join(' ');
 const byTag = (node, tag) => node.children.flatMap(child => [...(child.tagName === tag.toUpperCase() ? [child] : []), ...byTag(child, tag)]);
-const pageFor = (role, extra = []) => {
+const pageFor = (role, extra = [], hash = '#/settings/storage') => {
   const page = loadConsole([...scripts, ...extra], (method, path) => {
     if (method === 'GET' && path === '/api/storage') return [200, { refreshed_at: '2026-11-15T08:00:00.000Z', alerts: [], projects: [{ repository_id: '101', name: 'fixture/project-101',
       files: { count: 1, bytes: 10 }, records: {}, blobs: { count: 0, bytes: 0 }, open: { count: 0, bytes: 0 }, manager: null,
       computer: { total_bytes: 100, complete: true, scanned_at: '2026-11-15T08:00:00.000Z' } }] }];
+    if (method === 'GET' && path.startsWith('/api/storage/metrics')) return [200, { range: '24h', step_ms: 300_000, interval_ms: 60_000, retention_days: 7, first_sample_at: null, at: [], series: {}, counts: {}, current: null }];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  const hash = '#/settings/storage';
   const nextTab = 'settings';
   page.run(`me = { role: '${role}', repositories: ['101'], csrf_token: 'csrf', can_manage_feishu_apps: false, can_manage_org_github_apps: false }; location.hash = '${hash}'; tab = '${nextTab}';`);
   return page;
@@ -42,14 +42,15 @@ test('the storage page speaks plainly without its old jargon in the headers', as
   assert.equal(byTag(panel, 'nav')[0].getAttribute('aria-label'), '系统设置类别');
 });
 
-test('both project_admin and super_admin open unified 存储与清理 under 系统设置 (#/settings/storage), scoped by role', async () => {
+test('both project_admin and super_admin open unified 监控与存储 under 系统设置 (#/settings/storage), scoped by role', async () => {
   const page = pageFor('project_admin', ['static/channel-console.js']);
   await page.run('renderSettings(renderVersion)');
   const nav = byTag(page.$('settings-panel'), 'nav')[0];
   assert.equal(nav.getAttribute('aria-label'), '系统设置类别');
   const activeLink = byTag(nav, 'a').find(a => a.getAttribute('aria-current') === 'page');
-  assert.equal(activeLink.textContent, '存储与清理');
+  assert.equal(activeLink.textContent, '监控与存储');
   assert.equal(activeLink.href, '#/settings/storage');
+  assert.equal(page.$('settings-panel').querySelector('.project-subtabs'), null);
 
   // Even if /api/storage returned extra host fields, non-super-admin storage view never renders host-ops-only cards.
   const memberPage = loadConsole([...scripts, 'static/channel-console.js'], (method, path) => {
@@ -74,10 +75,21 @@ test('both project_admin and super_admin open unified 存储与清理 under 系�
   const platform = pageFor('super_admin', ['static/channel-console.js']);
   await platform.run('renderSettings(renderVersion)');
   assert.equal(byTag(platform.$('settings-panel'), 'nav')[0].getAttribute('aria-label'), '系统设置类别');
+  const subtabs = platform.$('settings-panel').querySelector('.project-subtabs');
+  assert.ok(subtabs, 'super_admin sees the four in-page subtabs');
+  assert.deepEqual(
+    byTag(subtabs, 'a').map(a => [a.textContent, a.href]),
+    [
+      ['主机与容器', '#/settings/storage'],
+      ['队列与吞吐', '#/settings/storage?tab=queues'],
+      ['运行健康', '#/settings/storage?tab=health'],
+      ['存储与清理', '#/settings/storage?tab=storage'],
+    ],
+  );
 });
 
-test('a super administrator still sees the platform category bar, and the storage category keeps its own name', async () => {
-  const page = pageFor('super_admin');
+test('a super administrator still sees the platform category bar, and the storage subtab keeps plain headers and breakdown rows', async () => {
+  const page = pageFor('super_admin', [], '#/settings/storage?tab=storage');
   await page.run('renderSettings(renderVersion)');
   const panel = page.$('settings-panel');
   assert.equal(byTag(panel, 'nav')[0].getAttribute('aria-label'), '系统设置类别', 'the platform category bar keeps its name');
@@ -91,7 +103,7 @@ test('a super administrator still sees the platform category bar, and the storag
     }];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  pageWithHost.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  pageWithHost.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=storage';");
   await pageWithHost.run('renderSettings(renderVersion)');
   assert.match(textOf(pageWithHost.$('settings-panel')), /飞书附件存储 channel-resources/);
   assert.match(textOf(pageWithHost.$('settings-panel')), /飞书交互卡片 channel-cards/);
@@ -160,15 +172,18 @@ test('#1402 storage page renders hourly stall and slow-SQL diagnostics for super
         },
       },
     }];
+    if (method === 'GET' && path === '/api/channels/platform-alerts') return [200, { receive: true, reachable: true, interval_ms: 4 * 3_600_000 }];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  populated.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  populated.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=health';");
   await populated.run('renderSettings(renderVersion)');
   const panel = populated.$('settings-panel'), shown = textOf(panel);
   assert.match(shown, /运行阻塞与慢查询/);
   assert.match(shown, /2 次，累计 5\.5 秒/);
   assert.match(shown, /24h PostgreSQL 慢查询/);
   assert.match(shown, /按小时汇总（最近 24 小时）/);
+  assert.match(shown, /事件循环累计阻塞时长/);
+  assert.match(shown, /PostgreSQL 慢查询累计耗时/);
   assert.match(shown, /慢 SQL 语句 Top 10（按累计耗时）/);
   assert.match(shown, /SELECT sum\(cost\) FROM model_requests WHERE repository_id=\?/);
 
@@ -184,9 +199,10 @@ test('#1402 storage page renders hourly stall and slow-SQL diagnostics for super
         slow_sql: { window_hours: 24, threshold_ms: 100, totals: { count: 0, total_ms: 0, max_ms: 0, p95_ms: 0 }, hours: [], top_statements: [] },
       },
     }];
+    if (method === 'GET' && path === '/api/channels/platform-alerts') return [200, { receive: true, reachable: true, interval_ms: 4 * 3_600_000 }];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  quiet.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  quiet.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=health';");
   await quiet.run('renderSettings(renderVersion)');
   const quietText = textOf(quiet.$('settings-panel'));
   assert.match(quietText, /未接入监控/);
@@ -279,9 +295,10 @@ describe('storage-retention-labels', () => {
           },
         },
       }];
+      if (method === 'GET' && path === '/api/channels/platform-alerts') return [200, { receive: true, reachable: true, interval_ms: 4 * 3_600_000 }];
       throw new Error('Unexpected request: ' + method + ' ' + path);
     });
-    page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+    page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=health';");
     await page.run('renderSettings(renderVersion)');
     const shown = textOf(page.$('settings-panel'));
     assert.match(shown, /分派队列积压告警/);
@@ -533,9 +550,10 @@ describe('storage-retention-labels', () => {
         projects: [],
         runtime: runtimePayload,
       }];
+      if (method === 'GET' && path === '/api/channels/platform-alerts') return [200, { receive: true, reachable: true, interval_ms: 4 * 3_600_000 }];
       throw new Error('Unexpected request: ' + method + ' ' + path);
     });
-    page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+    page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=health';");
     await page.run('renderSettings(renderVersion)');
     const shown = textOf(page.$('settings-panel'));
     assert.match(shown, /运行时健康告警（2 项活跃）/);
@@ -553,6 +571,8 @@ describe('storage-retention-labels', () => {
     assert.match(shown, /进程内队列与缓存水位/);
     assert.match(shown, /待刷新检查套件/);
     assert.match(shown, /公开看板内存缓存/);
+    assert.ok(page.$('settings-panel').querySelector('.storage-donut'), 'renders visual V8 heap donut gauge');
+    assert.ok(page.$('settings-panel').querySelectorAll('.ops-gauge-item').length >= 2, 'renders visual gauge meter cards');
 
     // Non-super-admin never renders runtime health panel or alerts.
     const memberPage = loadConsole(scripts, (method, path) => {
@@ -582,7 +602,7 @@ test('#506 the platform alert push switch saves at once, goes back when saving f
     }
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=health';");
   const card = async () => {
     await page.run('renderSettings(renderVersion)');
     return byTag(page.$('settings-panel'), 'section').find(section => section.dataset.testid === 'platform-alert-push');

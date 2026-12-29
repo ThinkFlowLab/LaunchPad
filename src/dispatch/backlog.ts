@@ -98,7 +98,7 @@ function formatAlertText(
       .join('、');
     lines.push(`积压最多的仓库：${repos}`);
   }
-  lines.push('建议前往「系统设置 → 存储与清理」查看运行阻塞与慢查询，或核查对应仓库的事件分派记录。');
+  lines.push('建议前往「系统设置 → 监控与存储」查看运行阻塞与慢查询，或核查对应仓库的事件分派记录。');
   return lines.join('\n');
 }
 

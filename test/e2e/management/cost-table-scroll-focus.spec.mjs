@@ -136,7 +136,7 @@ test('the storage tables that scroll at 390 are reachable and named, and a table
   page.on('pageerror', error => errors.push(error.message));
   try {
     await page.route(/\/api\/storage(\?|$)/, withComputer);
-    await page.goto(f.h.admin + '/#/settings/storage');
+    await page.goto(f.h.admin + '/#/settings/storage?tab=storage');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();

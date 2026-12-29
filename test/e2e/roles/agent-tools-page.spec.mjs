@@ -121,7 +121,7 @@ test('the tool volume page installs a CLI, reports a refused download and keeps 
       await expect(memberPage.getByTestId('settings-forbidden')).toBeVisible();
       await memberPage.goto(h.admin + '/#/settings/storage');
       const settingsNav = memberPage.getByRole('navigation', { name: '系统设置类别' });
-      await expect(settingsNav.getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(settingsNav.getByRole('link', { name: '监控与存储', exact: true })).toHaveAttribute('aria-current', 'page');
       await expect(settingsNav).not.toContainText('工作电脑与工具');
       await expect(settingsNav).not.toContainText('Agent CLI 工具卷');
     } finally { await memberPage.close(); }

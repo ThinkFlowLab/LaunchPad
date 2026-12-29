@@ -54,11 +54,14 @@ test('the administrator can inspect shares and reclaim expired files from storag
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await consoleNavigate(page, '系统设置');
-    await page.locator('.project-nav').getByRole('link', { name: '存储与清理', exact: true }).click();
+    await page.locator('.project-nav').getByRole('link', { name: '监控与存储', exact: true }).click();
+    await page.getByTestId('settings-tab-storage-storage').click();
+    await expect(page).toHaveURL(/#\/settings\/storage\?tab=storage$/);
     const shares = page.locator('section').filter({ has: page.getByRole('heading', { name: '项目空间占比' }) }).last();
     await expect(shares.getByRole('table')).toContainText('公共或未归属');
     await expect(page.locator('.storage-legend').last()).not.toContainText('尚未测得');
     const parent = page.locator('#settings-panel'), reclaim = parent.getByRole('button', { name: '立即回收' });
+    await expect(parent.locator('.storage-donut')).toHaveCount(3);
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -100,8 +103,8 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
   test.beforeAll(async () => { shared = await identityFixture(); });
   test.afterAll(async () => { await shared?.close(); });
 
-  const loginStorage = async (page, f, username = 'administrator', password = f.password) => {
-    await page.goto(f.h.admin + '/#/settings/storage');
+  const loginStorage = async (page, f, username = 'administrator', password = f.password, hash = '#/settings/storage') => {
+    await page.goto(f.h.admin + '/' + hash);
     await page.getByLabel('用户名', { exact: true }).fill(username);
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -129,7 +132,7 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.route(/\/api\/storage(\?|$)/, withDocker);
-    await loginStorage(page, shared);
+    await loginStorage(page, shared, 'administrator', shared.password, '#/settings/storage?tab=storage');
     await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
     const table = page.locator('.cost-table-scroll', { hasText: 'Docker 容器可写层' }).first();
     await expect(table).toContainText('飞书附件存储 channel-resources');
@@ -168,9 +171,9 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
       .map(card => ({ title: (card.querySelector('h2, h3')?.textContent || '').trim(), client: card.clientWidth, scroll: card.scrollWidth })));
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    await loginStorage(page, shared);
+    await loginStorage(page, shared, 'administrator', shared.password, '#/settings/storage?tab=storage');
+    await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
     await expect(panel(page)).toContainText(longestLabel);
-    await expect(panel(page)).toContainText('运行阻塞与慢查询');
     await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });
@@ -183,6 +186,17 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
           .toBeGreaterThanOrEqual(valueColumnFloor);
       }
       expect(await overflowingCards(page), `存储页的卡片在 ${width}px 下横向溢出`).toEqual([]);
+    }
+    await page.getByTestId('settings-tab-storage-health').click();
+    await expect(panel(page)).toContainText('运行阻塞与慢查询');
+    for (const [width, height] of viewports) {
+      await page.setViewportSize({ width, height });
+      const columns = await factColumns(page);
+      expect(columns.length, `运行健康页在 ${width}px 下没有画出任何 facts 列表`).toBeGreaterThan(0);
+      for (const column of columns) {
+        expect(column.valueWidth, `「${column.label}」在 ${width}px 下只剩 ${column.valueWidth}px 的值列`).toBeGreaterThanOrEqual(valueColumnFloor);
+      }
+      expect(await overflowingCards(page), `运行健康页的卡片在 ${width}px 下横向溢出`).toEqual([]);
     }
     expect(errors).toEqual([]);
   });
@@ -198,11 +212,11 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     page.on('pageerror', error => errors.push(error.message));
     const password = 'member-password'; await shared.admin('/api/users', 'POST', { username: 'member', password, role: 'project_admin', repository_ids: ['101'] });
     await page.route(/\/api\/storage(\?|$)/, withComputer);
-    await loginStorage(page, shared);
+    await loginStorage(page, shared, 'administrator', shared.password, '#/settings/storage?tab=storage');
     const panel = page.locator('#settings-panel');
-    await expect(page).toHaveURL(/#\/settings\/storage$/);
+    await expect(page).toHaveURL(/#\/settings\/storage\?tab=storage$/);
     await expect(panel).toContainText('这里统计');
-    // Both roles share unified System Settings -> 存储与清理 (#/settings/storage).
+    // Both roles share unified System Settings -> 监控与存储 (#/settings/storage).
     await expect(page.locator('#page-title')).toHaveText('系统设置');
     await expect(page.locator('#console-sidebar').getByRole('link', { name: '系统设置', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(page).toHaveTitle(/^系统设置 · /);
@@ -222,7 +236,7 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `admin storage ${width}px`).toBe(true);
     }
 
-    // The project administrator reaches the exact same unified System Settings -> 存储与清理 address (#/settings/storage), scoped to their projects.
+    // The project administrator reaches the exact same unified System Settings -> 监控与存储 address (#/settings/storage), scoped to their projects.
     const context = await browser.newContext(), member = await context.newPage();
     member.on('pageerror', error => errors.push(error.message));
     try {
@@ -234,10 +248,11 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
       await expect(member.locator('#page-title')).toHaveText('系统设置');
       await expect(member.locator('#console-sidebar').getByRole('link', { name: '系统设置', exact: true })).toHaveAttribute('aria-current', 'page');
       await expect(member).toHaveTitle(/^系统设置 · /);
-      await expect(member.getByRole('navigation', { name: '系统设置类别' }).getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(member.getByRole('navigation', { name: '系统设置类别' }).getByRole('link', { name: '监控与存储', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(memberPanel.locator('.project-subtabs')).toHaveCount(0);
       for (const row of await memberPanel.locator('.storage-projects thead').all()) await expect(row).not.toContainText('runner journal');
       await expect(memberPanel.locator('th', { hasText: '工作目录缓存' })).toHaveAttribute('title', 'HOME 缓存');
-      // The phone control mirrors the same categories with 存储与清理 chosen, and the address does not overflow.
+      // The phone control mirrors the same categories with 监控与存储 chosen, and the address does not overflow.
       await member.setViewportSize({ width: 390, height: 844 });
       await expect(member.locator('#console-section')).toHaveAccessibleName('当前页面');
       await expect(member.locator('#console-section')).toHaveValue('#/settings/storage');
@@ -257,19 +272,21 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     page.on('pageerror', error => errors.push(error.message));
 
     // 1. Normal state directly from real control-plane /api/storage (live V8 memory, multi-queue status, O(1) internal gauges).
-    await loginStorage(page, shared);
+    await loginStorage(page, shared, 'administrator', shared.password, '#/settings/storage?tab=health');
     const panel = page.locator('#settings-panel');
     const healthCard = panel.getByTestId('runtime-health-card');
     await expect(healthCard).toBeVisible();
     await expect(healthCard).toContainText('运行时健康与内存水位');
     await expect(healthCard).toContainText('正常（无活跃告警）');
     await expect(healthCard).toContainText('进程内存与 V8 堆水位');
+    await expect(healthCard.locator('.storage-donut')).toBeVisible();
     await expect(healthCard).toContainText('多队列健康状态');
     await expect(healthCard).toContainText('Webhook 收件');
     await expect(healthCard).toContainText('webhook_inbox');
     await expect(healthCard).toContainText('Issue 进度结算');
     await expect(healthCard).toContainText('issue_development_progress');
     await expect(healthCard).toContainText('进程内队列与缓存水位');
+    await expect(healthCard.locator('.ops-gauge-item').first()).toBeVisible();
     await expect(healthCard).toContainText('待刷新检查套件');
     await expect(healthCard).toContainText('公开看板内存缓存');
     await expect(panel.getByTestId('runtime-health-alerts')).toHaveCount(0);
@@ -391,31 +408,56 @@ test('the administrator follows the host, a work container, the queues and the m
     await page.getByRole('button', { name: '登录', exact: true }).click();
     const monitor = page.locator('.resource-monitor'), chart = title => monitor.locator('.resource-chart').filter({ hasText: title }).first();
     const card = title => monitor.locator('.side-card').filter({ has: page.getByRole('heading', { name: title }) });
+    // Tab 1 (主机与容器): host KPIs, CPU/memory/load trends, container ranking bars & selected container charts.
+    await expect(page.getByTestId('settings-tab-storage-resources')).toHaveAttribute('aria-current', 'page');
     await expect(card('整机 CPU 与内存')).toContainText('共 32 核');
-    await expect(card('消息队列积压').locator('.resource-chart').first()).toContainText('积压长度0 条');
-    // A container's name puts it into the charts above the tables.
-    await card('工作容器').getByRole('button', { name: 'fixture/project-101' }).click();
+    await expect(chart('系统负载（1 分钟）')).toBeVisible();
+    await expect(card('工作容器').locator('.resource-rank-item').first()).toBeVisible();
+    // Clicking a container in the table or ranking bars puts it into the detail charts.
+    await card('工作容器').locator('.resource-containers').getByRole('button', { name: 'fixture/project-101' }).click();
     await expect(chart('fixture/project-101 的 CPU')).toBeVisible(); await expect(chart('fixture/project-201 的 CPU')).toHaveCount(0);
-    // Pointer and keyboard read the same values.
+    // Range selection persists across monitoring tabs.
+    const range = monitor.getByRole('group', { name: '监控时间范围' });
+    await range.getByRole('button', { name: '近 7 天' }).click();
+    await expect(range.getByRole('button', { name: '近 7 天' })).toHaveAttribute('aria-pressed', 'true');
+    for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+      await page.setViewportSize({ width, height }); await nextFrames(page, 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `resources ${width}px`).toBe(true);
+      expect(await monitor.locator('.side-card').evaluateAll(cards => cards.filter(card => card.scrollWidth > card.clientWidth + 1).length), `resources overflow ${width}px`).toBe(0);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    // Tab 2 (队列与吞吐): interactive 4-queue cards, focused queue charts, pipeline proportions & throughput bars.
+    await page.getByTestId('settings-tab-storage-queues').click();
+    await expect(page).toHaveURL(/#\/settings\/storage\?tab=queues$/);
+    await expect(monitor.getByRole('group', { name: '监控时间范围' }).getByRole('button', { name: '近 7 天' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(card('消息队列积压').locator('.resource-queue-card')).toHaveCount(4);
+    await expect(card('消息队列积压').locator('.resource-queue-detail .resource-chart').first()).toContainText('积压长度0 条');
+    await card('消息队列积压').locator('.resource-queue-card', { hasText: '事件分派' }).click();
+    await expect(card('消息队列积压').locator('.resource-queue-detail')).toContainText('事件分派');
+    // Pointer and keyboard read the same values on the throughput bar chart.
     const inbound = chart('Webhook 入站'), area = inbound.locator('.resource-area'), readout = inbound.locator('.resource-readout');
+    await expect(inbound).toContainText('每 6 小时最多');
     await area.scrollIntoViewIfNeeded(); await area.hover(); await expect(readout).toContainText('进入收件队列');
     await page.mouse.move(0, 0); await expect(readout).toBeHidden();
     await inbound.locator('.resource-plot').focus(); await page.keyboard.press('ArrowLeft'); await expect(readout).toContainText('仅存档，不处理');
     await inbound.locator('.resource-plot').blur();
-    const range = monitor.getByRole('group', { name: '监控时间范围' });
-    await range.getByRole('button', { name: '近 7 天' }).click(); await expect(inbound).toContainText('每 6 小时最多');
-    // Saving the cleanup settings redraws the page around the charts.
-    await page.getByText('保留天数与项目设置', { exact: true }).click(); await page.getByRole('button', { name: '保存清理设置' }).click();
-    await expect(page.getByText('已保存，下一次每日清理按新设置执行。')).toBeVisible();
-    await expect(range.getByRole('button', { name: '近 7 天' })).toHaveAttribute('aria-pressed', 'true'); await expect(chart('fixture/project-101 的 CPU')).toBeVisible();
-    const table = card('消息队列积压').locator('details'); await table.getByText('查看数据表', { exact: true }).click();
+    const table = card('消息队列积压').locator('details'); await table.getByText('查看全部队列数据表', { exact: true }).click();
     for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
       await page.setViewportSize({ width, height }); await nextFrames(page, 2);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `monitoring ${width}px`).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `queues ${width}px`).toBe(true);
       // The period of a row stays on one line however many columns the table has.
       expect(await table.locator('tbody tr').first().evaluate(row => row.clientHeight), `table row ${width}px`).toBeLessThan(60);
-      expect(await monitor.locator('.side-card').evaluateAll(cards => cards.filter(card => card.scrollWidth > card.clientWidth + 1).length), `card overflow ${width}px`).toBe(0);
+      expect(await monitor.locator('.side-card').evaluateAll(cards => cards.filter(card => card.scrollWidth > card.clientWidth + 1).length), `queues overflow ${width}px`).toBe(0);
     }
+    // Switching to Storage & Cleanup to save retention settings, then returning to Resources preserves range & chosen container.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByTestId('settings-tab-storage-storage').click();
+    await page.getByText('保留天数与项目设置', { exact: true }).click();
+    await page.getByRole('button', { name: '保存清理设置' }).click();
+    await expect(page.getByText('已保存，下一次每日清理按新设置执行。')).toBeVisible();
+    await page.getByTestId('settings-tab-storage-resources').click();
+    await expect(monitor.getByRole('group', { name: '监控时间范围' }).getByRole('button', { name: '近 7 天' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(chart('fixture/project-101 的 CPU')).toBeVisible();
     expect(errors).toEqual([]);
   } finally { for (const finish of teardown) await finish(); }
 });

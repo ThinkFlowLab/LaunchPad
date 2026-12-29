@@ -1007,7 +1007,7 @@ export class RuntimeHealthMonitor {
         }
         if (topSpacesText) lines.push(`Top 堆空间：${topSpacesText}`);
         if (activeGaugesText) lines.push(`内部队列与缓存水位：${activeGaugesText}`);
-        lines.push('建议前往「系统设置 → 存储与清理」查看进程内存趋势与内部队列水位。');
+        lines.push('建议前往「系统设置 → 监控与存储」查看进程内存趋势与内部队列水位。');
         return lines.join('\n');
       },
       formatRecovered: durationMs => [
@@ -1044,7 +1044,7 @@ export class RuntimeHealthMonitor {
           `触发条件：最近 ${leakWindowMin} 分钟内堆内存基线单调上升且净增长 ${formatMiB(leakEval.growthBytes)}（阈值 >= ${formatMiB(this.config.leakGrowthBytes)}）`,
           `当前内存：V8 堆 ${formatMiB(snapshot.heap_used_bytes)} / ${formatMiB(snapshot.heap_size_limit_bytes)}（${formatPct(snapshot.heap_used_ratio)}），RSS ${formatMiB(snapshot.rss_bytes)}`,
           `窗口内增长最快的内部指标：${leakGaugeHint}`,
-          '建议前往「系统设置 → 存储与清理」核对 24h 内存趋势与内部缓存/队列水位。',
+          '建议前往「系统设置 → 监控与存储」核对 24h 内存趋势与内部缓存/队列水位。',
         ].join('\n');
       },
       formatRecovered: durationMs => [
@@ -1244,7 +1244,7 @@ export class RuntimeHealthMonitor {
         ];
         if (repoSummary) lines.push(`积压 Top 仓库：${repoSummary}`);
         if (eventSummary) lines.push(`事件类型分布：${eventSummary}`);
-        lines.push('建议前往「系统设置 → 存储与清理」核查是否为 CI 洪峰或消费者卡死。');
+        lines.push('建议前往「系统设置 → 监控与存储」核查是否为 CI 洪峰或消费者卡死。');
         return lines.join('\n');
       },
       formatRecovered: durationMs => [
@@ -1337,7 +1337,7 @@ export class RuntimeHealthMonitor {
           `近 1 分钟结算：尝试 ${settleStats.attempts} 次，推进 ${settleStats.progressed} 次，无进展 ${settleStats.no_progress_attempts} 次`,
         ];
         if (repoSummary) lines.push(`涉及 Top 仓库：${repoSummary}`);
-        lines.push('建议排查多轮开发（round > 1）进度行状态或 GitHub 评论/标签写入限流，前往「系统设置 → 存储与清理」查看详情。');
+        lines.push('建议排查多轮开发（round > 1）进度行状态或 GitHub 评论/标签写入限流，前往「系统设置 → 监控与存储」查看详情。');
         return lines.join('\n');
       },
       formatRecovered: durationMs => [
@@ -1408,7 +1408,7 @@ export class RuntimeHealthMonitor {
         if (latest) {
           lines.push(`最近一次阻塞：~${formatSec(latest.lateMs)}；阻塞期间完成请求：${latest.during}；在途请求：${latest.inFlight}`);
         }
-        lines.push('建议前往「系统设置 → 存储与清理」查看 24h 事件循环阻塞明细与慢查询。');
+        lines.push('建议前往「系统设置 → 监控与存储」查看 24h 事件循环阻塞明细与慢查询。');
         return lines.join('\n');
       },
       formatRecovered: durationMs => [
@@ -1493,7 +1493,7 @@ export class RuntimeHealthMonitor {
             lines.push(`- [${item.command}] ${item.count} 次，最大 ${formatSec(item.maxMs)}，累计 ${formatSec(item.totalMs)}：${item.fingerprint}`);
           }
         }
-        lines.push('建议前往「系统设置 → 存储与清理」查看 24h 慢 SQL Top 10 与数据库连接状态。');
+        lines.push('建议前往「系统设置 → 监控与存储」查看 24h 慢 SQL Top 10 与数据库连接状态。');
         return lines.join('\n');
       },
       formatRecovered: durationMs => [

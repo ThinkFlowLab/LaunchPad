@@ -436,7 +436,7 @@ test('个人设置仅列出纯个人项，系统设置按能力过滤可见分�
     const identityEntry = nav.locator('a[href="#/identity"]');
     await expect(identityEntry).toHaveCount(1); await expect(identityEntry).toHaveText('身份与权限');
     await expect(page.locator('#console-sidebar a[href="#/preferences"]')).toHaveCount(0);
-    // Project administrator opens unified System Settings -> 存储与清理 (#/settings/storage, legacy #/storage redirects).
+    // Project administrator opens unified System Settings -> 监控与存储 (#/settings/storage, legacy #/storage redirects).
     const memberPassword = testPassword(); await admin('/api/users', 'POST', { username: 'member', password: memberPassword, role: 'project_admin', repository_ids: ['101'] });
     const context = await browser.newContext(), member = await context.newPage(); await member.goto(h.admin + '/#/storage');
     await member.getByLabel('用户名', { exact: true }).fill('member'); await member.getByLabel('密码', { exact: true }).fill(memberPassword);
@@ -444,9 +444,9 @@ test('个人设置仅列出纯个人项，系统设置按能力过滤可见分�
     await expect(member).toHaveURL(/#\/settings\/storage$/);
     await expect(member.locator('#settings-panel')).toBeVisible();
     const settingsNav = member.getByRole('navigation', { name: '系统设置类别' });
-    await expect(settingsNav.getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
-    // Repository admins can also manage Feishu apps for their organization, so 飞书接入 is shown alongside 公网与外部接入 and 存储与清理.
-    await expect(settingsNav.getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '存储与清理']);
+    await expect(settingsNav.getByRole('link', { name: '监控与存储', exact: true })).toHaveAttribute('aria-current', 'page');
+    // Repository admins can also manage Feishu apps for their organization, so 飞书接入 is shown alongside 公网与外部接入 and 监控与存储.
+    await expect(settingsNav.getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '监控与存储']);
     await expect(member.locator('#settings-panel')).not.toContainText('模型、助手与算力');
     await member.setViewportSize({ width: 390, height: 844 });
     const memberPicker = member.locator('#console-section');
@@ -815,18 +815,18 @@ test('Feishu private chat console shows failure code and detail on turn card and
   try {
     const receipt = await post(f.h, f.id, envelope('帮我看下今天流水线状态'));
     expect((await finished(f.h, receipt.value.operation_id)).state).toBe('failed');
-    await until(() => f.wire.sent.some(item => JSON.stringify(item.content).includes('系统设置 → 存储与清理')));
+    await until(() => f.wire.sent.some(item => JSON.stringify(item.content).includes('系统设置 → 监控与存储')));
     const dmChat = await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_type='p2p'");
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, f, '#/conversations/' + dmChat.id);
 
     const run = page.locator('.channel-run').first();
     await expect(run).toBeVisible();
-    await expect(run).toContainText('宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。');
+    await expect(run).toContainText('宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 监控与存储」查看占用并清理磁盘后重试。');
     await expect(run).toContainText('错误码：assistant_computer_disk_full');
     await expect(run).toContainText('原因：宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。');
     const bodyText = await run.innerText();
-    expect(bodyText.split('系统设置 → 存储与清理').length - 1).toBe(1);
+    expect(bodyText.split('系统设置 → 监控与存储').length - 1).toBe(1);
 
     await run.getByText('查看执行过程', { exact: true }).click();
     const steps = run.locator('.channel-step');

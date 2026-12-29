@@ -354,7 +354,7 @@ test('global settings change the wizard settings and shared models without a pro
   assert.deepEqual(panel.querySelectorAll('.project-nav a').map(node => [node.textContent, node.href]), [
     ['公网与外部接入', '#/settings/access'], ['GitHub 接入', '#/settings/github'], ['飞书接入', '#/settings/feishu'],
     ['共享模型', '#/settings/models'], ['平台助手与记忆', '#/settings/assistant'], ['工作电脑与工具', '#/settings/computers'], ['计算节点与 SSH', '#/settings/nodes'],
-    ['组织与用户', '#/settings/organizations'], ['存储与清理', '#/settings/storage'], ['角色意见箱', '#/settings/feedback'],
+    ['组织与用户', '#/settings/organizations'], ['监控与存储', '#/settings/storage'], ['角色意见箱', '#/settings/feedback'],
   ]);
   assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网与外部接入');
   assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']);

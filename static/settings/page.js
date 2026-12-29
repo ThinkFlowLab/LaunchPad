@@ -33,7 +33,7 @@ const settingsCards = {
   },
   async operations(request, id, subtab) {
     if (subtab === 'feedback') return settingsCards.feedback(request, id);
-    return settingsCards.storage(request, null);
+    return settingsCards.storage(request, null, subtab);
   },
   async 'compute-nodes'(request) { return computeNodesSettingsPage(request); },
   async 'ssh-targets'(request) { return sshTargetsSettingsPage(request); },
@@ -58,11 +58,9 @@ const settingsCards = {
       catch (err) { if (request === renderVersion) announceSave(status, readErrorText(err), true); } finally { save.disabled = false; }
     }); section.append(form); return [section];
   },
-  // Storage (#436, #671): what each project keeps in trajectory files, records and blobs and on its project computer, read
-  // from counters kept when files close and a background snapshot; platform administrators also see the data disk with
-  // everything known on it and "other", what can be reclaimed, the databases, the removal of the manager's copies and an
-  // alert for a disk below its reserve.
-  async storage(request, _id, retained, { personal = !isSuperAdminUser() } = {}) {
+  // Monitoring & storage (#436, #671, #518): organized into 4 focused tabs for super administrators
+  // (resources / queues / health / storage) and a single scoped project-storage view for project administrators.
+  async storage(request, _id, subtab = null, { personal = !isSuperAdminUser(), retained = null } = {}) {
     const raw = await api('/api/storage'), size = storageSize, count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
     const view = personal ? { refreshed_at: raw.refreshed_at ?? null, manager_read_at: raw.manager_read_at ?? null, manager_error: raw.manager_error ?? null, scan_schedule: raw.scan_schedule ?? null, projects: raw.projects ?? [] } : raw;
     if (!personal && typeof updateConsoleDispatchBacklog === 'function') {
@@ -71,7 +69,8 @@ const settingsCards = {
     const expiry = state => !state ? '读不到' : `保留 ${state.window_days} 天；` + (state.last_pass ? `最近一次 ${timeText(state.last_pass.finished_at)} 删除 ${count(state.last_pass.files)} 个文件（${size(state.last_pass.bytes)}）` : '尚未运行')
       + (state.last_error ? `；最近一个错误：${state.last_error}` : '');
     const time = value => value ? timeText(value) : '—', row = (table, cells) => { const tr = document.createElement('tr'); for (const text of cells) tr.append(element('td', text)); table.body.append(tr); };
-    const cards = [], intro = view.overview ? element('div', '', 'storage-updated') : settingsCard('存储', 'h2');
+    const activeTab = personal ? 'storage' : (['resources', 'queues', 'health', 'storage'].includes(subtab) ? subtab : 'resources');
+
     const buildIntroText = schedule => {
       const s = schedule || { time: '04:00', timezone: 'Asia/Shanghai' };
       return `这里统计已采集的文件与项目工作卷。后台快照每 5 分钟更新一次，磁盘扫描（目录占用、项目工作卷与 Docker 用量）每 24 小时执行一次，每日 ${s.time}（${s.timezone}）触发。最近刷新 ${view.refreshed_at ? time(view.refreshed_at) : '尚未刷新'}。`
@@ -81,24 +80,56 @@ const settingsCards = {
           : `本次 manager 读取失败（${view.manager_error}），还没有读到过 manager 的数字。`
           : '');
     };
+
+    const cards = [];
+    // Active disk or runtime health alerts surface at the top of every super-admin tab so incidents are never hidden.
+    if (!personal) {
+      const diskAlert = storageDiskAlertsCard(view.alerts, size, activeTab);
+      if (diskAlert) cards.push(diskAlert);
+      const runtimeAlert = view.runtime ? storageRuntimeAlertsCard(view.runtime, count, time, activeTab) : null;
+      if (runtimeAlert) cards.push(runtimeAlert);
+    }
+
+    // Tab 1: Hosts & Work Containers (default for super_admin).
+    if (!personal && activeTab === 'resources') {
+      if (view.manager_error) {
+        const staleBox = element('div', '', 'storage-updated');
+        staleBox.append(note(buildIntroText(view.scan_schedule)));
+        cards.push(staleBox);
+      }
+      cards.push(resourceMetricsPanel(request, { mode: 'resources', storageView: view }));
+      return cards;
+    }
+
+    // Tab 2: Queues & Throughput.
+    if (!personal && activeTab === 'queues') {
+      cards.push(resourceMetricsPanel(request, { mode: 'queues', storageView: view }));
+      return cards;
+    }
+
+    // Tab 3: Runtime Health, V8 Memory, Stalls/Slow SQL & Platform Alert Push.
+    if (!personal && activeTab === 'health') {
+      if (view.runtime && (view.runtime.memory || view.runtime.queues || view.runtime.gauges || view.runtime.alerts)) {
+        cards.push(storageRuntimeHealthCard(view.runtime, count, time));
+      }
+      if (view.runtime) cards.push(storageRuntimeCard(view.runtime, count, time));
+      if (view.runtime) cards.push(storageAlertPushCard(await api('/api/channels/platform-alerts').catch(() => null)));
+      if (!view.runtime) cards.push(consoleState('暂无运行时健康数据', '当前部署未上报控制面运行时健康快照。'));
+      return cards;
+    }
+
+    // Tab 4: Storage & Cleanup (and the sole view for non-super-admin roles).
+    const intro = view.overview ? element('div', '', 'storage-updated') : settingsCard('存储', 'h2');
     const introNote = note(buildIntroText(view.scan_schedule));
     intro.append(introNote);
-    cards.push(intro);
-    // A data disk below its reserve (#671): background writes pause, and tasks wait once the disk is all but full.
-    if (view.alerts?.length) {
-      const alert = settingsCard('磁盘空间告警', 'h2'); alert.setAttribute('role', 'alert');
-      for (const item of view.alerts) alert.append(element('p', `${item.where === 'manager' ? 'manager' : '控制面'}所在磁盘只剩 ${size(item.free_bytes)}（共 ${size(item.total_bytes)}），低于保留空间 ${size(item.reserve_bytes)}：后台迁移已暂停；剩余空间再少时任务会停在「等待环境」（disk_full），有空间后自动继续。请清理磁盘。`
-        + (item.stale ? '（上次已知状态，可能已过期：本次 manager 读取失败。）' : ''), 'view-error'));
-      cards.push(alert);
+    if (personal && typeof storageProjectAdminSummary === 'function') {
+      const bar = storageProjectAdminSummary(view.projects, size);
+      if (bar) intro.append(bar);
     }
-    const runtimeAlertCard = view.runtime ? storageRuntimeAlertsCard(view.runtime, count, time) : null;
-    if (runtimeAlertCard) cards.push(runtimeAlertCard);
-    if (view.runtime) cards.push(storageAlertPushCard(await api('/api/channels/platform-alerts').catch(() => null)));
+    cards.push(intro);
     if (view.overview) cards.push(...storageCapacity(view.overview, view.host, time), storageProjects(view.overview));
-    // Saving the cleanup settings redraws this page; the charts keep their data and place.
-    if (view.runtime) cards.push(retained?.parentElement?.querySelector(':scope > .resource-monitor') ?? resourceMetricsPanel(request));
     if (view.totals) cards.push(retained ?? await retentionCard(size, count, time, async section => {
-      const next = await settingsCards.storage(request, null, section);
+      const next = await settingsCards.storage(request, null, 'storage', { retained: section });
       if (section.isConnected && request === renderVersion) {
         const parent = section.parentElement;
         const tabs = parent?.querySelector(':scope > .project-subtabs') || null;
@@ -152,19 +183,27 @@ const settingsCards = {
         cards.push(cacheCard);
       }
     }
-    if (view.runtime && (view.runtime.memory || view.runtime.queues || view.runtime.gauges || view.runtime.alerts)) {
-      cards.push(storageRuntimeHealthCard(view.runtime, count, time));
-    }
-    if (view.runtime) cards.push(storageRuntimeCard(view.runtime, count, time));
     const detailStart = cards.length;
     if (view.host) {
       const host = settingsCard('采集明细', 'h2'), known = view.host.known ?? {};
-      const table = costTable(['占用', '大小']);
-      for (const [key, label] of [['control_database', '控制面数据库 bot（PostgreSQL）'], ['control_trajectories', '控制面轨迹文件与 blob'], ['git_cache', 'git 缓存 git-cache'], ['public_boards', '公开看板 public-boards'], ['browser_evidence', '浏览器截图证据 browser-evidence'], ['channel_resources', '飞书附件存储 channel-resources'], ['channel_cards', '飞书交互卡片 channel-cards'], ['feedback', '角色意见箱 feedback'], ['caretaking', '仓库概览与看护 caretaking'], ['sync_blobs', '文件同步对象缓存 sync-blobs'], ['webhook_bodies', 'Webhook 正文 webhook-bodies'],
+      const hostEntries = [['control_database', '控制面数据库 bot（PostgreSQL）'], ['control_trajectories', '控制面轨迹文件与 blob'], ['git_cache', 'git 缓存 git-cache'], ['public_boards', '公开看板 public-boards'], ['browser_evidence', '浏览器截图证据 browser-evidence'], ['channel_resources', '飞书附件存储 channel-resources'], ['channel_cards', '飞书交互卡片 channel-cards'], ['feedback', '角色意见箱 feedback'], ['caretaking', '仓库概览与看护 caretaking'], ['sync_blobs', '文件同步对象缓存 sync-blobs'], ['webhook_bodies', 'Webhook 正文 webhook-bodies'],
         ...(Object.hasOwn(known, 'project_tools') ? [['project_tools', '项目工具卷 project-tools']] : []),
         ['manager_database', 'manager 数据库 bot_manager（PostgreSQL）'], ['manager_trajectories', 'manager 轨迹文件'], ['computers', '项目电脑工作卷'], ['docker_images', 'Docker 镜像'], ['docker_containers', 'Docker 容器可写层'], ['docker_build_cache', 'Docker 构建缓存'],
-        ['docker_volumes', 'Docker 卷（未被计入的部分）'], ['assistant_homes', '助手电脑 HOME（assistant-homes 卷）']])
-        row(table, [label, known[key] === null || known[key] === undefined ? '尚未测量' : size(known[key]) + ((view.host.unmeasured ?? []).includes(key) ? '（部分电脑未扫完）' : '')]);
+        ['docker_volumes', 'Docker 卷（未被计入的部分）'], ['assistant_homes', '助手电脑 HOME（assistant-homes 卷）']];
+      const maxKnown = Math.max(1, ...hostEntries.map(([key]) => Number(known[key]) || 0));
+      const table = costTable(['占用', '占比图示', '大小']);
+      table.wrap.classList.add('storage-bar-table');
+      for (const [key, label] of hostEntries) {
+        const tr = document.createElement('tr');
+        const barTd = element('td', '', 'storage-bar-cell');
+        if (Number.isFinite(known[key]) && known[key] > 0) barTd.append(storageInlineBar(known[key] / maxKnown, '#245de0'));
+        tr.append(
+          element('td', label),
+          barTd,
+          element('td', known[key] === null || known[key] === undefined ? '尚未测量' : size(known[key]) + ((view.host.unmeasured ?? []).includes(key) ? '（部分电脑未扫完）' : '')),
+        );
+        table.body.append(tr);
+      }
       host.append(table.wrap, note('各项取自控制面、manager、项目卷或 Docker，各自的采集范围和时间不同。Docker 数字覆盖整个引擎。'));
       cards.push(host);
       const reclaim = settingsCard('可回收与最近清理', 'h2'), list = costTable(['类别', '可回收', '怎么回收']);
@@ -194,9 +233,18 @@ const settingsCards = {
         ['manager 重复正文清理', expiry(view.totals.manager?.expiry)]]));
       if (control?.database_error) totals.append(note(`本次读取控制面数据库失败（${control.database_error}）。`));
       if (db?.tables?.length) {
+        const maxTable = Math.max(1, ...db.tables.map(item => Number(item.total_bytes) || 0));
         const tables = costTable(['表', '总大小', '索引', 'TOAST', '待回收行数（估算）', '最近自动清理']);
-        for (const item of db.tables) row(tables, [item.name, size(item.total_bytes), size(item.index_bytes),
-          size(item.toast_bytes), count(item.dead_rows), time(item.last_autovacuum)]);
+        for (const item of db.tables) {
+          const tr = document.createElement('tr');
+          const totalTd = element('td', '', 'storage-sql-total-cell');
+          totalTd.append(element('span', size(item.total_bytes)), storageInlineBar((Number(item.total_bytes) || 0) / maxTable, '#3868be'));
+          tr.append(
+            element('td', item.name), totalTd, element('td', size(item.index_bytes)),
+            element('td', size(item.toast_bytes)), element('td', count(item.dead_rows)), element('td', time(item.last_autovacuum)),
+          );
+          tables.body.append(tr);
+        }
         totals.append(tables.wrap, note('列出最大的表和待回收行最多的表。PostgreSQL 的 autovacuum 会回收行空间供数据库复用。'));
       }
       totals.append(note('manager 的轨迹文件只在同一操作重复调用时用来重放结果，控制面另存了同样的请求和结果。关闭超过保留天数、且其中没有仍在运行的调用的文件会在后台删除；之后重复这些调用会得到明确的「结果已过期」，不会重新执行或返回别的结果。'));

@@ -221,7 +221,7 @@ test('a project administrator sees only permitted system settings categories and
   page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/agent-tools';");
   assert.deepEqual(JSON.parse(JSON.stringify(page.run('settingsRoute()'))), { section: 'computers', subtab: 'tools', id: null }, 'a super administrator opens the tools subtab by legacy address');
   page.run("me = { role: 'project_admin', csrf_token: 'csrf', projects: [{ id: '101', name: 'fixture-project' }] }; location.hash = '#/settings/agent-tools';");
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run('visibleSettingsSections()'))), [['access', '公网与外部接入'], ['storage', '存储与清理']], 'only non-super-admin categories are offered');
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run('visibleSettingsSections()'))), [['access', '公网与外部接入'], ['storage', '监控与存储']], 'only non-super-admin categories are offered');
   await page.run('renderSettings(renderVersion)');
   assert.equal(page.requests.length, 0);
   assert.ok(page.$('settings-panel').querySelector('[data-testid=settings-forbidden]'), 'renders forbidden state card without issuing API calls');

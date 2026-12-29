@@ -103,7 +103,7 @@ test('the storage page says the manager read failed and marks the alert it kept'
     if (method === 'GET' && path === '/api/storage') return [200, view];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/storage?tab=storage';");
   await page.run('renderSettings(renderVersion)');
   const panel = page.$('settings-panel'), shown = textOf(panel);
   assert.match(shown, /上次读取于/, 'the page names when the numbers were read');
