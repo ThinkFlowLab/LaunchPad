@@ -110,7 +110,7 @@ async function createClusterHarness(t, { directAssistantTurns = false, ...extraS
   h.client = () => fixtureClient(h);
   const agents = [];
   const shortSocketDirs = [];
-  h.spawnNode = async (pairingToken, opts = {}) => {
+  h.spawnNode = async (pairingToken, { placementMetrics, ...opts } = {}) => {
     const nodeDir = mkdtempSync(join(dir, 'node-'));
     const docker = opts.docker || new FakeDocker();
     const homesDir = opts.assistantHomesDir || join(nodeDir, 'assistant-homes');
@@ -137,6 +137,8 @@ async function createClusterHarness(t, { directAssistantTurns = false, ...extraS
       reconnectDelayMs: 60,
       ...opts,
     });
+    // Pairing, reconnects and periodic heartbeats must report the same headroom during placement tests.
+    if (placementMetrics) t.mock.method(agent.driver, 'collectMetrics', async () => placementMetrics);
     agents.push(agent);
     void agent.start();
     // An empty first poll can wait for the center's full hold time before the agent reports a connection.
@@ -424,12 +426,16 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
 
   const tokA = (await admin('/api/nodes', 'POST', { id: 'node-a', name: 'Node A' })).value.pairing_token;
   const tokB = (await admin('/api/nodes', 'POST', { id: 'node-b', name: 'Node B' })).value.pairing_token;
-  const nodeA = await h.spawnNode(tokA, { preferLongPoll: false, allowTunnel: false });
-  const nodeB = await h.spawnNode(tokB, { preferLongPoll: true, allowTunnel: false });
-
-  // Give node-a better headroom initially so owner lands on node-a
-  await h.cluster.clusterStore.recordHeartbeat('node-a', { metrics: { memory_free_mb: 32000, busy_assistant_containers: 0 } });
-  await h.cluster.clusterStore.recordHeartbeat('node-b', { metrics: { memory_free_mb: 8000, busy_assistant_containers: 2 } });
+  const nodeA = await h.spawnNode(tokA, {
+    preferLongPoll: false, allowTunnel: false,
+    placementMetrics: { memory_free_mb: 32000, busy_assistant_containers: 0 },
+  });
+  const nodeB = await h.spawnNode(tokB, {
+    preferLongPoll: true, allowTunnel: false,
+    placementMetrics: { memory_free_mb: 8000, busy_assistant_containers: 2 },
+  });
+  assert.equal(h.cluster.clusterStore.getNode('node-a').metrics.memory_free_mb, 32000);
+  assert.equal(h.cluster.clusterStore.getNode('node-b').metrics.memory_free_mb, 8000);
 
   const owner = 'e'.repeat(32);
   const ownerMemoryCenter = join(h.local.assistantHomes, owner, 'home-1', 'memory');
