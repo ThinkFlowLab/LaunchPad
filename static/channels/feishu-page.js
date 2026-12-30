@@ -619,6 +619,7 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_service_level_invalid: '请选择一个权限档位。', channel_service_level_conflict: '权限档位和逐项设置只能二选一，请刷新本页后重新保存。',
   channel_service_permission_invalid: '逐项设置里有无效的选项，请刷新本页后重新选择。',
   channel_service_github_write_required: 'GitHub 写入按档位选择，不再逐项开写：请在「GitHub 权限」里选一个写入档位后重新保存。',
+  channel_service_task_write_tier_insufficient: '本群在该仓库的 GitHub 写入档位不足以派出这项写入的任务：请提高本群档位或项目能力上限。',
   channel_service_model_unavailable: '所选模型没有授权给本群范围内的全部项目，本群暂停回答。',
   channel_service_model_not_configured: '本群尚未配置模型，请维护人在本群配置中选择可用模型。',
   channel_service_ssh_target_invalid: '所选 SSH 远程主机参数格式无效，请刷新页面后重新选择。',

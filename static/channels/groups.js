@@ -15,11 +15,12 @@ const githubLevelName = level => githubWriteOptions.find(([id]) => id === level)
 const groupTaskOptions = [
   ['none', '不可访问', '无法查看、创建或管理项目任务。'],
   ['read', '只读', '查看范围内任务的列表、进展与详情。'],
-  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；开发任务按安全预检与独立 QA 流程开 bot PR（本群 GitHub 写入和项目权限上限都要到「可开 PR」或更高）。'],
+  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；派出的任务只能带本群 GitHub 写入档位（按各仓库的项目权限上限封顶）已经覆盖的写入，档位不够的写入在创建时就被拒绝（本群 GitHub 写入和项目权限上限都要到「可开 PR」或更高才能派改代码开 PR 的任务）。'],
   ['write', '完全可读写', '查看和创建任务，还可暂停、重试、取消、补充说明或修改范围内任何任务的约定。'],
 ];
 const groupQuickPresets = [
   { name: '只读问答', github: 'read', task: 'none', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
+  { name: '只读诊断 + 可派活', github: 'read', task: 'create', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
   { name: '可提 Issue', github: 'issue', task: 'none', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
   { name: '可开 PR + 可派活', github: 'develop', task: 'create', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
 ];
@@ -272,6 +273,8 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
       lines.push(`这个群是升级前保存的「GitHub 只读、能派任务」：「${githubLevelName(current.github_write)}」是按它派出的任务推算的，群自己现在不写 GitHub。保存后群自己也会按所选档位写 GitHub；只想派任务就改选「只读」，但那样派出的任务不能开 PR。`);
     if (tier === 'develop' && !creates)
       lines.push('派出改代码、开 PR 的任务还需要项目任务权限「只读 + 可新增」以上；当前只放开了群里自己的写入。');
+    if (creates && tier === 'read')
+      lines.push('本群只读：派出的任务只能交报告或做诊断，不能带任何 GitHub 写入（要评论、提 Issue 或开 PR，请提高本群的 GitHub 写入档位）。');
     githubEffective.textContent = lines.filter(Boolean).join(' ');
     githubEffective.hidden = !githubEffective.textContent;
   };

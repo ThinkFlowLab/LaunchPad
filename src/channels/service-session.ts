@@ -332,7 +332,9 @@ export class ChannelServiceSessions {
       const source = { idempotency_key: digest(chat.id + ':' + turn.source_message + ':' + key), source_conversation: chat.id, source_message: 'feishu:' + turn.source_message };
       if (name === 'create_project_task') {
         fields(args, ['repository', 'request', 'contract', 'target', 'intent', 'writes']);
-        await this.bindings.checkOperation(binding, 'task.create', true);
+        // The writes this task asks for are checked against the group's own tier in this repository before anything is created (#195).
+        await this.bindings.checkOperation(binding, 'task.create', true, undefined, undefined,
+          { project: project.id, arguments: { contract: args.contract, intent: args.intent, writes: args.writes } });
         // A new task goes to the project team; its result returns to this group once it finishes (linked when created).
         return { repository: project.full_name, ...(await this.management.submit(actor, { operation: 'task.create', target: { project_id: project.id },
           arguments: { request: text(args.request, 16000), contract: args.contract,
@@ -639,7 +641,7 @@ export class ChannelServiceSessions {
           const write=name==='management_command',operation=String(input.operation);
           validate(managementTools[write?1:0]!.function.parameters,input);
           const target=input.target as Json,capability=write?commands[operation]!.capability:['search_knowledge','read_knowledge','knowledge_versions'].includes(operation)?'knowledge.read':'tasks.read';
-          await this.bindings.checkOperation(binding, operation, write, target.task_id);
+          await this.bindings.checkOperation(binding, operation, write, target.task_id, undefined, { project: target.project_id, arguments: input.arguments as Json });
           const project=this.bindings.project(binding,target.project_id,['tasks.read',capability]);
           if(!project)return {error:'repository_out_of_scope'};
           const actor=await this.bindings.actor(binding,project.id,['tasks.read',capability]),scoped={...input,target:{...target,project_id:project.id}};

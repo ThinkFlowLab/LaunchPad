@@ -9,8 +9,9 @@ import { defaultServiceRoleSkillSlugs } from '../roles/builtin-bundles.js';
 import { parseStoredServiceSkillIds, serviceSkillCatalog, validateServiceSkillBundleIds, validateServiceSkillIds } from '../service-roles/skills.js';
 import { githubResources, githubWriteTier, groupPermissionItems, groupTaskModes, normalizePermissions, permissionItems, permitsManagement, retiredPermissionItems, serviceCapabilities, tierFromTasksOnly, updatePermissions, validPermissionInput, type RolePermissions } from '../roles/permissions.js';
 import { githubWriteTierOptions } from '../roles/catalog.js';
-import { isCeiling, lowestTier, projectCeilings, type Ceiling, type WriteTier } from '../projects/ceiling.js';
+import { isCeiling, lowestTier, projectCeilings, covers, writeLevel, ceilingTitles, ceilingScopes, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { commands } from '../management/catalog.js';
+import { requestedWrites } from '../tasks/grants.js';
 import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
 import { AUDIENCE_FAILURE_BACKOFF_MS, type ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
@@ -60,13 +61,14 @@ function optionalText(value: unknown, max: number, field: string): string {
 }
 
 /**
- * The three permission levels a binding offers (#849), as items of the shared permission catalog. Each level adds to the
- * previous one: read is GitHub reads plus the conversation tools every group has; comment adds github_write on Issues and
- * pull requests (comments, labels, assignees, new Issues) and on Actions (starting a workflow, #1072); dispatch adds
- * creating tasks through the Manager and updating or cancelling this group's tasks. Contents write, and so merging from the group, is only available
- * as an individual item (custom).
+ * The permission levels a binding offers (#849), as items of the shared permission catalog. Each level adds to the
+ * previous one: read is GitHub reads plus the conversation tools every group has; diagnose adds creating tasks through the
+ * Manager while the group itself still writes nothing on GitHub (#195), so the tasks it dispatches may only report; comment
+ * adds github_write on Issues and pull requests (comments, labels, assignees, new Issues) and on Actions (starting a
+ * workflow, #1072); dispatch adds creating tasks through the Manager and updating or cancelling this group's tasks.
+ * Contents write, and so merging from the group, is only available as an individual item (custom).
  */
-export const bindingLevels = ['read', 'comment', 'dispatch'] as const;
+export const bindingLevels = ['read', 'diagnose', 'comment', 'dispatch'] as const;
 export type BindingLevel = typeof bindingLevels[number] | 'custom';
 export const bindingGithubLevels = ['read', 'comment'] as const;
 export type BindingGithubLevel = typeof bindingGithubLevels[number] | 'custom';
@@ -91,7 +93,9 @@ export function bindingGithubLevel(value: RolePermissions): BindingGithubLevel {
     return Object.entries(preset).every(([key, mode]) => p[key] === mode);
   }) ?? 'custom';
 }
-export function levelPermissions(level: typeof bindingLevels[number]): RolePermissions {
+/** The levels a binding saved before the ladder could be (#849): the old combined presets, still read for those rows. */
+const legacyLevels = ['read', 'comment', 'dispatch'] as const;
+export function levelPermissions(level: typeof legacyLevels[number]): RolePermissions {
   const p = normalizePermissions({ github: 'read' }, true);
   p.project_memory = 'read';
   if (level !== 'read') { p.github_issues = 'write'; p.github_pull_requests = 'write'; p.github_actions = 'write'; }
@@ -108,11 +112,20 @@ export function tierPermissions(tier: WriteTier, tasks: typeof groupTaskModes[nu
   p.delegation = tasks === 'create' || tasks === 'write' ? 'allow' : 'deny';
   return p;
 }
+/**
+ * What a group holds in one project (#1540, #195): its own tier, that project's capability ceiling, and the lower of the two.
+ * The lower one is what the group's own writes use there and what the tasks it dispatches there may be given.
+ */
+export function groupRepositoryTiers(permissions: RolePermissions, ceiling: Ceiling): { own: WriteTier; ceiling: Ceiling; tier: WriteTier } {
+  const own = githubWriteTier(permissions, 'assistant');
+  return { own, ceiling, tier: lowestTier([own, ceiling]) };
+}
 /** The tier a group writes at in one project (#1540): its own, capped by the project's capability ceiling. Its tasks are capped the same way. */
-export const groupRepositoryTier = (permissions: RolePermissions, ceiling: Ceiling): WriteTier =>
-  lowestTier([githubWriteTier(permissions, 'assistant'), ceiling]);
+export const groupRepositoryTier = (permissions: RolePermissions, ceiling: Ceiling): WriteTier => groupRepositoryTiers(permissions, ceiling).tier;
 /** What an old combined level means on the ladder (#1540): comment wrote every Issue and PR, dispatch created tasks too. */
-export const levelTiers: Record<typeof bindingLevels[number], [WriteTier, typeof groupTaskModes[number]]> = { read: ['read', 'none'], comment: ['issue', 'none'], dispatch: ['develop', 'create'] };
+export const levelTiers: Record<typeof bindingLevels[number], [WriteTier, typeof groupTaskModes[number]]> = {
+  read: ['read', 'none'], diagnose: ['read', 'create'], comment: ['issue', 'none'], dispatch: ['develop', 'create'],
+};
 /**
  * The audit text of a binding's save (#1540): the binding, then each of its GitHub write tier, task mode and scope kind as
  * `before -> after` when it changed (before is `-` for a new binding), so a change of what a group may do can be read back.
@@ -131,7 +144,7 @@ export function bindingLevel(value: RolePermissions): BindingLevel {
   const p = normalizePermissions(value, true);
   if (isCeiling(p.github_write)) return bindingLevels.find(level => { const preset = tierPermissions(...levelTiers[level]); return [...permissionItems.map(item => item.id), 'github_write'].every(id => p[id] === preset[id]); }) ?? 'custom';
   if (Object.keys(p).some(key => key.startsWith('legacy_'))) return 'custom';
-  return bindingLevels.find(level => { const preset = levelPermissions(level); return permissionItems.every(item => p[item.id] === preset[item.id]); }) ?? 'custom';
+  return legacyLevels.find(level => { const preset = levelPermissions(level); return permissionItems.every(item => p[item.id] === preset[item.id]); }) ?? 'custom';
 }
 /** The stored form: normalized like a service role's items, so a migrated binding keeps the authorization fence it had. */
 const stored = (p: RolePermissions) => JSON.stringify(normalizePermissions(p, true));
@@ -272,6 +285,11 @@ export function bindingPermissions(binding: Row): RolePermissions {
  * deployment service (searchServiceUrl, webReadService).
  */
 export const bindingWebSearch = (binding: Row): boolean => Number(binding.web_search ?? 1) !== 0;
+/** A persisted command's arguments as an object, whether its row still holds the JSON text or an already parsed value. */
+const commandArguments = (value: unknown): Json => {
+  const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Json : {};
+};
 interface Reachable { id: string; full_name: string; private: boolean; enabled: boolean }
 
 export class ChannelServiceBindings {
@@ -472,8 +490,11 @@ export class ChannelServiceBindings {
     for (const capability of capabilities) authorize(scoped, capability, { project_id: project });
     return scoped;
   }
-  /** Shared by both tool interfaces and by the execution fence of persisted commands. */
-  async checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed'): Promise<void> {
+  /**
+   * Shared by both tool interfaces and by the execution fence of persisted commands. `task` is the create call a tool or a
+   * persisted `task.create` command carries: its repository and arguments are gated against the group's own tier there (#195).
+   */
+  async checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed', task?: { project: unknown; arguments?: Json }): Promise<void> {
     // Project environments & secrets and public-board management queries/commands are restricted to project administrators' personal management assistant, never Feishu group assistants (#1464, #1541).
     if (
       operation === 'list_project_secrets'
@@ -482,6 +503,13 @@ export class ChannelServiceBindings {
       || BOARD_MANAGEMENT_COMMAND_SET.has(operation)
     ) fail(403, denied);
     const permissions = this.permissions(binding);
+    // A task this group dispatches may only be given writes its own tier in that repository already covers (#195). It runs
+    // before the create-mode return below, so it holds for every mode that may create tasks at all; a group that may not
+    // create is refused by the checks below, and a repository outside its scope is refused by its caller.
+    if (task && operation === 'task.create' && permitsManagement(permissions, operation, write)) {
+      const project = this.project(binding, task.project);
+      if (project) await this.assertTaskWrites(permissions, project, task.arguments ?? {});
+    }
     if (permissions.project_tasks === 'create') {
       if (['list_tasks', 'get_task', 'task.create'].includes(operation)) return;
       if (['task.instructions', 'task.cancel'].includes(operation)) {
@@ -491,6 +519,30 @@ export class ChannelServiceBindings {
     }
     if (!permitsManagement(permissions, operation, write)) fail(403, denied);
   }
+  /**
+   * The writes a task this group dispatches may hold in one project (#195): each write needs the tier the group itself has
+   * there, its own tier capped by that project's capability ceiling, read live. The task engine caps a running task the same
+   * way; this refuses the create call itself, so nothing is created and no receipt is written for a write the group lacks.
+   */
+  private async assertTaskWrites(permissions: RolePermissions, project: Reachable, args: Json): Promise<void> {
+    const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    const contract = input.contract && typeof input.contract === 'object' && !Array.isArray(input.contract) ? input.contract as Json : undefined;
+    // The same reading the task engine gives a create call: its explicit list plus what intent or endpoint adds.
+    const writes = requestedWrites({ writes: input.writes, intent: input.intent, endpoint: contract?.endpoint });
+    if (!writes.length) return;
+    const { own, ceiling, tier } = groupRepositoryTiers(permissions, (await projectCeilings(this.store, [String(project.id)])).get(String(project.id))!);
+    for (const write of writes) {
+      const needed = writeLevel(write);
+      if (covers(tier, needed)) continue;
+      const what = write === 'review' ? '在 PR/Issue 上发检视' : write === 'actions_rerun' ? '重跑 Actions' : write === 'workflow_dispatch' ? '受控触发指定 Workflow'
+        : write === 'board_data' ? '写入公开看板数据' : write === 'pull_request' ? '改代码并开 PR' : '写 GitHub';
+      const raise = own === tier
+        ? `本群自己的档位就是「${ceilingTitles[own]}」(${own})，项目权限上限是「${ceilingTitles[ceiling]}」(${ceiling})；请群配置人在群配置页把本群的 GitHub 写入档位调到「${ceilingTitles[needed]}」或更高。`
+        : `本群自己的档位「${ceilingTitles[own]}」(${own}) 够，是项目权限上限「${ceilingTitles[ceiling]}」(${ceiling}，${ceilingScopes[ceiling]}) 不够；请项目管理员在「项目设置 → 监听与触发」把上限调到「${ceilingTitles[needed]}」或更高。`;
+      fail(403, 'channel_service_task_write_tier_insufficient', 'writes', { write, needed, tier, own, ceiling, repository: project.full_name,
+        message: `本群在 ${project.full_name} 的 GitHub 写入档位是「${ceilingTitles[tier]}」(${tier}，${ceilingScopes[tier]})，派出任务要${what}需要「${ceilingTitles[needed]}」(${needed}，${ceilingScopes[needed]})，不能把这项写入交给任务。${raise}` });
+    }
+  }
   /** A management command submitted from a group: binding, source chat, the binding's level and grantor authority must still hold. */
   async guardCommand(binding: Row, command: Row, event?: ChannelEvent): Promise<void> {
     const current = await this.assertUsable(binding);
@@ -499,7 +551,9 @@ export class ChannelServiceBindings {
       : (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', command.source_conversation));
     if (!chat || chat.id !== current.chat_id || command.source_conversation !== chat.id) fail(403, 'channel_service_source_mismatch');
     if (event) await this.employees.currentMessage(chat!, event);
-    await this.checkOperation(current, command.operation, true, JSON.parse(command.target).task_id, 'channel_service_permission_revoked');
+    // A persisted command is gated again when it runs: what the group may hand to a task is read now, not when it was submitted.
+    await this.checkOperation(current, command.operation, true, JSON.parse(command.target).task_id, 'channel_service_permission_revoked',
+      { project: command.project_id, arguments: commandArguments(command.arguments) });
     const capability = commands[command.operation]?.capability ?? 'tasks.write';
     if (!this.reachable(current, command.project_id, ['tasks.read', capability])) fail(403, 'channel_service_scope_paused');
   }

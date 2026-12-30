@@ -909,6 +909,63 @@ test('a group task creation refusal names the accepted contract endpoints and cr
   assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_service_tasks')).n, 1);
 });
 
+test('a group dispatches only a task whose writes its own tier in that repository already covers (#195)', async t => {
+  const f = await fixture(t);
+  await seedTable(f.h.store, "UPDATE policies SET capability_ceiling='merge' WHERE repository_id='101'");
+  assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101'] }, level: 'diagnose' })).status, 200);
+  const view = async () => (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
+  // 1) The new level is an exact set of its own: GitHub reads, and creating tasks.
+  const diagnose = await view();
+  assert.deepEqual([diagnose.level, diagnose.github_write, diagnose.task_mode, diagnose.github_write_tasks_only], ['diagnose', 'read', 'create', false]);
+  const invoke = async (name, args) => {
+    f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已处理。') : call(res, name, args);
+    const row = await done(f, await post(f.h, f.id, groupMessage('派个任务')));
+    assert.equal(row.state, 'completed', row.error);
+    return observations(f.requests.at(-1))[0];
+  };
+  const development = { repository: repo(101), request: '修复卡片登录跳转', contract: { goal: '修复卡片登录跳转', scope: ['static/channels.js'], criteria: ['点击卡片登录按钮能跳转'], endpoint: 'reviewable_pull_request' }, intent: 'development' };
+  const before = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n;
+  // 2) A development task needs develop and the group is read: refused before anything is submitted, so no receipt and no task.
+  const refused = await invoke('create_project_task', development);
+  assert.equal(refused.error, 'channel_service_task_write_tier_insufficient');
+  assert.deepEqual([refused.detail.write, refused.detail.needed, refused.detail.tier, refused.detail.own, refused.detail.ceiling], ['pull_request', 'develop', 'read', 'read', 'merge']);
+  assert.match(refused.detail.message, /本群在 agent-test-zone\/admin-fixture-101 的 GitHub 写入档位是「只读」/);
+  assert.match(refused.detail.message, /请群配置人在群配置页把本群的 GitHub 写入档位调到「可开 PR」或更高/);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM management_commands WHERE operation='task.create'").n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, before);
+  // 3) An explicit write above the tier is refused the same way.
+  const review = await invoke('create_project_task', { repository: repo(101), request: '发一个正式检视', contract: { ...contract, endpoint: 'review' }, writes: ['review'] });
+  assert.deepEqual([review.error, review.detail.write, review.detail.needed], ['channel_service_task_write_tier_insufficient', 'review', 'comment']);
+  // 4) board_data needs only read, so the gate leaves it to the human-administrator rule it must not shadow.
+  const board = await invoke('create_project_task', { repository: repo(101), request: '写看板数据', contract: { ...contract, endpoint: 'report' }, writes: ['board_data'] });
+  assert.equal(board.error ?? board.result?.error, 'capability_forbidden');
+  // 5) A report asks for no write at all, so a diagnose group may dispatch it.
+  const report = await invoke('create_project_task', { repository: repo(101), request: '核对卡片链接', contract: { ...contract, endpoint: 'report' }, intent: 'report' });
+  assert.equal(report.state, 'succeeded', JSON.stringify(report));
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, before + 1);
+  // 6) The generic management_command interface is gated the same way.
+  const generic = await invoke('management_command', { operation: 'task.create', target: { project_id: '101' }, expected_revision: 'x',
+    arguments: { request: '重跑失败的运行', contract: { ...contract, endpoint: 'report' }, writes: ['actions_rerun'] } });
+  assert.deepEqual([generic.error, generic.detail.write, generic.detail.needed], ['channel_service_task_write_tier_insufficient', 'actions_rerun', 'issue']);
+  // 7) A persisted command is gated again when it runs, against the tier the group holds then.
+  const binding = await f.service.serviceBindings.get(f.chat.id);
+  await assert.rejects(async () => f.service.serviceBindings.guardCommand(binding, { source_conversation: binding.chat_id, project_id: '101', operation: 'task.create',
+    target: JSON.stringify({ project_id: '101' }), arguments: JSON.stringify({ request: '改代码', ...development }) }), { code: 'channel_service_task_write_tier_insufficient' });
+  // 8) A group whose own tier is enough is refused when that project's capability ceiling is not.
+  assert.equal((await f.setLevel('dispatch')).github_write, 'develop');
+  await seedTable(f.h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  const capped = await invoke('create_project_task', development);
+  assert.deepEqual([capped.error, capped.detail.tier, capped.detail.own, capped.detail.ceiling], ['channel_service_task_write_tier_insufficient', 'comment', 'develop', 'comment']);
+  assert.match(capped.detail.message, /请项目管理员在「项目设置 → 监听与触发」把上限调到「可开 PR」或更高/);
+  // 9) A binding saved before the ladder keeps the tier its tasks alone gave it, and nothing is written into its row.
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET permissions=? WHERE chat_id=?', JSON.stringify({ project_tasks: 'create', delegation: 'allow' }), f.chat.id);
+  await seedTable(f.h.store, "UPDATE policies SET capability_ceiling='merge' WHERE repository_id='101'");
+  assert.equal((await view()).github_write_tasks_only, true);
+  const legacy = await invoke('create_project_task', development);
+  assert.equal(legacy.state, 'succeeded', JSON.stringify(legacy));
+  assert.equal(JSON.parse((await channelGet(f.h.store, 'SELECT permissions FROM channel_service_bindings WHERE chat_id=?', f.chat.id)).permissions).github_write, undefined);
+});
+
 test('explicit group and private requests change another author’s Issue metadata with an audited source', async t => {
   const f = await fixture(t);
   assert.equal((await f.bind({ level: 'comment' })).status, 200);
@@ -1088,10 +1145,11 @@ test('a binding takes a level or individual items; levels are exact sets and Git
   // Choosing items that equal a level reads as that level again.
   assert.equal((await f.setLevel({ github_write: 'issue' })).level, 'comment');
   const listed = (await f.admin('/api/channels/service-bindings')).value;
-  assert.deepEqual(listed.levels.map(l => l.id), ['read', 'comment', 'dispatch']);
+  assert.deepEqual(listed.levels.map(l => l.id), ['read', 'diagnose', 'comment', 'dispatch']);
   // The advertised presets are in the shape a save takes, so a client applying one is not refused.
-  assert.deepEqual(listed.levels.map(l => [l.permissions.github_write, l.permissions.github_issues, l.permissions.project_tasks]), [['read', 'read', 'none'], ['issue', 'read', 'none'], ['develop', 'read', 'create']]);
+  assert.deepEqual(listed.levels.map(l => [l.permissions.github_write, l.permissions.github_issues, l.permissions.project_tasks]), [['read', 'read', 'none'], ['read', 'read', 'create'], ['issue', 'read', 'none'], ['develop', 'read', 'create']]);
   assert.equal((await f.setLevel(listed.levels.find(l => l.id === 'dispatch').permissions)).level, 'dispatch');
+  assert.equal((await f.setLevel(listed.levels.find(l => l.id === 'diagnose').permissions)).level, 'diagnose');
   assert.deepEqual(listed.github_levels.map(l => [l.id, l.permissions.github_write, l.permissions.github_actions, 'project_tasks' in l.permissions]), [['read', 'read', 'read', false], ['comment', 'issue', 'read', false]]);
   const preset = await f.setLevel(listed.github_levels.find(l => l.id === 'comment').permissions);
   assert.deepEqual([preset.github_write, preset.github_level, preset.task_mode], ['issue', 'comment', 'create']);
@@ -1486,6 +1544,9 @@ test('a group\'s seed gives each repository the lower of its tier and the ceilin
   assert.match(system, /GitHub write tiers: context\.scope\.repository_github_write/);
   assert.match(system, /code changes need develop\. Before taking on a request that needs a GitHub write or such a task, check the tier for that repository/);
   assert.match(system, /whoever configures this group's binding must raise its GitHub write tier/);
+  // #195: the same rule for what a task may be given, said before the group tries to create one.
+  assert.match(system, /A task you create may only be given writes your own tier in that repository already covers/);
+  assert.match(system, /if a write needs a higher tier, do not create the task/);
   assert.doesNotMatch(system, /unless someone here explicitly asks for that push/);
 });
 
