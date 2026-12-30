@@ -9,6 +9,7 @@ import {
   type PrLifecycleEventType,
   type PrLifecycleState,
   type PrMetricsSource,
+  type RepositoryDeliveryHealthRow,
 } from './types.js';
 import { ensureDeliveryHealthRow, readDeliveryHealthRow } from './storage.js';
 import {
@@ -1073,6 +1074,17 @@ export async function collectPrMetricsWebhook(
     || (event === 'issue_comment' && action === 'created')
     || (event === 'deployment_status' && String((payload.deployment_status as Record<string, unknown> | undefined)?.state || '').toLowerCase() === 'success');
   if (!handled) return;
+  // Short-circuit no-op CI payloads BEFORE acquiring the repo-wide `pr-metrics:<repositoryId>` advisory lock.
+  if (event === 'check_suite') {
+    const suite = payload.check_suite as Record<string, unknown> | undefined;
+    if (!suite) return;
+    const app = suite.app as Record<string, unknown> | undefined;
+    const slug = String(app?.slug || app?.name || '');
+    // GitHub Actions suites are tracked at exact workflow granularity via `workflow_run`.
+    if (slug.toLowerCase() === 'github-actions') return;
+  } else if (event === 'workflow_run') {
+    if (!payload.workflow_run || typeof payload.workflow_run !== 'object') return;
+  }
   try {
     await writeMetrics(store, repositoryId, async () => {
       const nowIso = new Date(nowMs).toISOString();
@@ -1080,7 +1092,9 @@ export async function collectPrMetricsWebhook(
       const defaultBranch = typeof repoObj?.default_branch === 'string' && repoObj.default_branch.trim()
         ? repoObj.default_branch.trim()
         : undefined;
-      if (defaultBranch) await ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso);
+      const health = defaultBranch
+        ? await ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso)
+        : undefined;
 
       switch (event) {
         case 'pull_request':
@@ -1090,10 +1104,10 @@ export async function collectPrMetricsWebhook(
           await handlePullRequestReviewWebhook(store, repositoryId, payload, deliveryId, defaultBranch, nowIso);
           break;
         case 'workflow_run':
-          await handleWorkflowRunWebhook(store, repositoryId, payload, defaultBranch, nowMs);
+          await handleWorkflowRunWebhook(store, repositoryId, payload, defaultBranch, nowMs, health);
           break;
         case 'check_suite':
-          await handleCheckSuiteWebhook(store, repositoryId, payload, defaultBranch, nowMs);
+          await handleCheckSuiteWebhook(store, repositoryId, payload, defaultBranch, nowMs, health);
           break;
         case 'release':
           await handleReleaseWebhook(store, repositoryId, payload, nowMs);
@@ -1310,6 +1324,7 @@ async function handleWorkflowRunWebhook(
   payload: Json,
   defaultBranch: string | undefined,
   nowMs: number,
+  preloadedHealth?: RepositoryDeliveryHealthRow,
 ): Promise<void> {
   if (String(payload.action || '') !== 'completed') return;
   const run = payload.workflow_run as Record<string, unknown> | undefined;
@@ -1325,6 +1340,7 @@ async function handleWorkflowRunWebhook(
   const concludedAt = typeof run.updated_at === 'string' && Number.isFinite(Date.parse(run.updated_at))
     ? run.updated_at
     : new Date(nowMs).toISOString();
+  const health = preloadedHealth ?? await ensureDeliveryHealthRow(store, repositoryId, defaultBranch, new Date(nowMs).toISOString());
 
   if (workflowPath && Number.isSafeInteger(runId) && runId >= 1) {
     await recordNightlyWorkflowRun(
@@ -1341,6 +1357,7 @@ async function handleWorkflowRunWebhook(
         occurredAt: concludedAt,
       },
       nowMs,
+      { health },
     );
   }
 
@@ -1358,6 +1375,7 @@ async function handleWorkflowRunWebhook(
       defaultBranch,
     },
     nowMs,
+    { health },
   );
 
   // #42 PR gate CI: every completed workflow run associated with a PR (never default-branch pushes).
@@ -1410,6 +1428,7 @@ async function handleCheckSuiteWebhook(
   payload: Json,
   defaultBranch: string | undefined,
   nowMs: number,
+  preloadedHealth?: RepositoryDeliveryHealthRow,
 ): Promise<void> {
   if (String(payload.action || '') !== 'completed') return;
   const suite = payload.check_suite as Record<string, unknown> | undefined;
@@ -1440,6 +1459,7 @@ async function handleCheckSuiteWebhook(
       defaultBranch,
     },
     nowMs,
+    { health: preloadedHealth },
   );
 
   const isDefaultBranch = Boolean(defaultBranch && headBranch && headBranch === defaultBranch);

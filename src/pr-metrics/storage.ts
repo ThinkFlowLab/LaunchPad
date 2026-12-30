@@ -88,25 +88,30 @@ export async function readDeliveryHealthRow(store: Store, repositoryId: string):
 }
 
 export async function ensureDeliveryHealthRow(store: Store, repositoryId: string, defaultBranch?: string, nowIso = new Date().toISOString()): Promise<RepositoryDeliveryHealthRow> {
-  const resolved = (defaultBranch && defaultBranch.trim()) || await resolveRepositoryDefaultBranch(store, repositoryId);
+  const trimmedDefault = defaultBranch && defaultBranch.trim() ? defaultBranch.trim() : '';
   const existing = await metrics.get(store, 'SELECT * FROM repository_delivery_health WHERE repository_id=?', repositoryId);
-  if (!existing) {
-    await metrics.run(store,
-      `INSERT OR IGNORE INTO repository_delivery_health(repository_id, default_branch, updated_at)
-       VALUES(?, ?, ?)`,
-      repositoryId,
-      resolved,
-      nowIso,
-    );
-  } else if (defaultBranch && defaultBranch.trim() && existing.default_branch !== defaultBranch.trim()) {
-    await metrics.run(store,
-      'UPDATE repository_delivery_health SET default_branch=?, updated_at=? WHERE repository_id=?',
-      defaultBranch.trim(),
-      nowIso,
-      repositoryId,
-    );
+  if (existing) {
+    if (trimmedDefault && existing.default_branch !== trimmedDefault) {
+      await metrics.run(store,
+        'UPDATE repository_delivery_health SET default_branch=?, updated_at=? WHERE repository_id=?',
+        trimmedDefault,
+        nowIso,
+        repositoryId,
+      );
+      return mapDeliveryHealthRow({ ...existing, default_branch: trimmedDefault, updated_at: nowIso }, repositoryId, trimmedDefault);
+    }
+    return mapDeliveryHealthRow(existing, repositoryId, trimmedDefault || String(existing.default_branch || 'main'));
   }
-  return await readDeliveryHealthRow(store, repositoryId);
+  const resolved = trimmedDefault || await resolveRepositoryDefaultBranch(store, repositoryId);
+  await metrics.run(store,
+    `INSERT OR IGNORE INTO repository_delivery_health(repository_id, default_branch, updated_at)
+     VALUES(?, ?, ?)`,
+    repositoryId,
+    resolved,
+    nowIso,
+  );
+  const created = await metrics.get(store, 'SELECT * FROM repository_delivery_health WHERE repository_id=?', repositoryId);
+  return mapDeliveryHealthRow(created, repositoryId, resolved);
 }
 
 export function mapNightlyHealthRow(row: Row): RepositoryNightlyHealthRow {

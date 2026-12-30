@@ -1,3 +1,4 @@
+import type { Queryable } from '../../db/database.js';
 import type { Store } from '../../storage/database.js';
 import { historyBodyField, historyBodyTypes, inlineHistoryBytes, storeHistoryBody } from '../../storage/history-bodies.js';
 import { historyAppended } from '../../roles/usage-counter.js';
@@ -16,6 +17,8 @@ export interface HistoryOptions {
   createdAt?: string | null;
   /** The task's project, when the caller has it: bodies over 2 KiB of some types are stored as blobs of the project. */
   repositoryId?: string | null;
+  /** When true and already inside a write transaction, runs directly on it without opening a nested savepoint. */
+  reuseTransaction?: boolean;
 }
 
 /** Types whose rows keep the run the writer gave, even none. */
@@ -37,10 +40,18 @@ export async function appendHistory(store: Store, taskId: string, type: string, 
     ?? (external ? (await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id : undefined);
   const body = repository ? (await storeHistoryBody(store, String(repository), type, data)).data : data;
   const actor = actorOf(type, options.actor ?? 'framework'), causedBy = JSON.stringify(options.causedBy ?? []);
-  return store.pg.transaction(async sql => {
-    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'task:' + taskId}, 0))`;
+  const runInsert = async (sql: Queryable) => {
     const given = options.runId ?? null;
-    const [row] = await sql`WITH next AS (SELECT nextval(pg_get_serial_sequence('task_history', 'id')) AS id)
+    // Acquire the per-task timeline advisory lock before nextval in a single CTE statement so timeline
+    // ids commit in strict lock order with one fewer client round-trip.
+    const [row] = await sql`
+      WITH locked AS MATERIALIZED (
+        SELECT pg_advisory_xact_lock(hashtextextended(${'task:' + taskId}, 0))
+      ),
+      next AS MATERIALIZED (
+        SELECT nextval(pg_get_serial_sequence('task_history', 'id')) AS id
+        FROM locked
+      )
       INSERT INTO task_history (id, task_id, run_id, type, actor, source_ref, caused_by, data, created_at)
       SELECT next.id, ${taskId}, ${ownRun.has(type) ? sql`${given}::text` : sql`coalesce(${given}::text, (SELECT id FROM task_runs
           WHERE task_id = ${taskId} AND (status = 'running' OR kind = ${runKind(type)}) ORDER BY seq DESC LIMIT 1))`},
@@ -56,5 +67,9 @@ export async function appendHistory(store: Store, taskId: string, type: string, 
       await sql`UPDATE task_runs SET candidate_id = ${candidate === null ? null : String(candidate)} WHERE id = ${row!.run_id}`;
     }
     return Number(row!.id);
-  });
+  };
+  if (options.reuseTransaction && store.pg.inTransaction) {
+    return runInsert(store.pg.sql);
+  }
+  return store.pg.transaction(sql => runInsert(sql));
 }

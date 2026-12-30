@@ -155,22 +155,28 @@ export async function recordNightlyWorkflowRun(
   repositoryId: string,
   run: NightlyRunInput,
   nowMs = Date.now(),
+  options: { health?: RepositoryDeliveryHealthRow } = {},
 ): Promise<boolean> {
   const wfPath = normalizeWorkflowPath(run.workflowPath);
   const conclusion = String(run.conclusion || '').toLowerCase();
   if (!conclusion || !Number.isSafeInteger(run.runId) || run.runId < 1) return false;
 
-  const health = await ensureDeliveryHealthRow(store, repositoryId, undefined, new Date(nowMs).toISOString());
+  const isSchedule = run.event === 'schedule';
+  const isWorkflowDispatch = run.event === 'workflow_dispatch';
+  if (!isSchedule && !isWorkflowDispatch) return false;
+
+  const health = options.health ?? await ensureDeliveryHealthRow(store, repositoryId, undefined, new Date(nowMs).toISOString());
+  if (!isSchedule && run.headBranch !== health.default_branch) return false;
+
   const existing = await metrics.get(store,
     'SELECT enabled, workflow_name FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?',
     repositoryId,
     wfPath,
   );
 
-  const isSchedule = run.event === 'schedule';
   const isTrackedDefaultBranchDispatch = !!existing && Number(existing.enabled) !== 0
     && run.headBranch === health.default_branch
-    && (run.event === 'workflow_dispatch' || run.event === 'schedule');
+    && (isWorkflowDispatch || isSchedule);
 
   if (!isSchedule && !isTrackedDefaultBranchDispatch) return false;
 
@@ -462,9 +468,10 @@ export async function recordMainBranchCiResult(
   repositoryId: string,
   input: MainBranchCiInput,
   nowMs = Date.now(),
+  options: { health?: RepositoryDeliveryHealthRow } = {},
 ): Promise<RepositoryDeliveryHealthRow | null> {
   const nowIso = new Date(nowMs).toISOString();
-  const health = await ensureDeliveryHealthRow(store, repositoryId, input.defaultBranch, nowIso);
+  const health = options.health ?? await ensureDeliveryHealthRow(store, repositoryId, input.defaultBranch, nowIso);
   if (!input.headBranch || input.headBranch !== health.default_branch) return null;
   if (input.event === 'schedule') return null;
 

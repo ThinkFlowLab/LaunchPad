@@ -33,7 +33,7 @@ test('key-init writes the three passwords and each volume reaches only the conta
   assert.deepEqual(holders('database-keys-bot'), ['bot', 'db-init', 'key-init']);
   assert.deepEqual(holders('database-keys-manager'), ['db-init', 'key-init', 'manager']);
   assert.equal(bot.environment.BOT_DATABASE_URL, 'postgres://bot@postgres:5432/bot');
-  assert.equal(bot.environment.BOT_DATABASE_POOL_MAX, '${BOT_DATABASE_POOL_MAX:-20}');
+  assert.equal(bot.environment.BOT_DATABASE_POOL_MAX, '${BOT_DATABASE_POOL_MAX:-32}');
   assert.equal(manager.environment.MANAGER_DATABASE_URL, 'postgres://bot_manager@postgres:5432/bot_manager');
   assert.equal(manager.environment.MANAGER_DATABASE_POOL_MAX, '${MANAGER_DATABASE_POOL_MAX:-20}');
   for (const service of [bot, manager]) assert.equal(service.depends_on['db-init'].condition, 'service_completed_successfully');

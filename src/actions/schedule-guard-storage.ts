@@ -995,6 +995,7 @@ export async function scheduleGuardWebhook(
   event: string,
   payload: Json,
   nowMs = Date.now(),
+  options: { policy?: Row | null } = {},
 ): Promise<{ wake: boolean }> {
   if (event !== 'push' && event !== 'workflow_run') return { wake: false };
   const p = payload as any;
@@ -1010,7 +1011,7 @@ export async function scheduleGuardWebhook(
     return { wake: false };
   }
 
-  const policy = await readPolicy(store, repositoryId);
+  const policy = options.policy !== undefined ? options.policy : await readPolicy(store, repositoryId);
   if (!policy?.enabled) return { wake: false };
 
   const db = oldSql(store.pg);

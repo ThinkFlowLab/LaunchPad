@@ -2802,6 +2802,7 @@ export async function botPrWakeEvents(
   payload: Json,
   delivery: string,
   preflight?: BotWakePreflight,
+  options: { policy?: Row | null } = {},
 ): Promise<EventInput[]> {
   if (!repositoryId || !payload || typeof payload !== 'object') return [];
   if (
@@ -2836,9 +2837,9 @@ export async function botPrWakeEvents(
   ) {
     return [];
   }
-  const policy = await readPolicy(store, repositoryId);
-  const canComment = Boolean(policy?.enabled && covers(projectCeiling(store, repositoryId, policy), 'comment'));
-  const nonBotChecksEnabled = canComment && eventFilters(store, repositoryId, policy)['pull_request.checks_failed'];
+  const policy = options.policy !== undefined ? options.policy : await readPolicy(store, repositoryId);
+  const canComment = Boolean(policy?.enabled && covers(projectCeiling(store, repositoryId, policy ?? undefined), 'comment'));
+  const nonBotChecksEnabled = canComment && eventFilters(store, repositoryId, policy ?? undefined)['pull_request.checks_failed'];
 
   if (event === 'pull_request' && p.pull_request && !preflight?.pullRequests?.[Number(p.pull_request.number)]) {
     await syncBotPullRequestState(store, repositoryId, p.pull_request);

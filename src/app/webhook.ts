@@ -14,7 +14,7 @@ import { shouldRevokeGithubLoginOnAppWebhook } from '../identity/github-login.js
 import { invalidateGitHubTeamMembers } from '../identity/codeowners.js';
 import { revokePersonalDelegationsOnAppWebhook } from '../personal-delegates/auth.js';
 import { markInstallationMemberCacheDirty, markRepositoryMemberCacheDirty } from '../identity/storage.js';
-import { classifyBoardWebhook, independentBoardOrigin } from '../public-board/state.js';
+import { classifyBoardWebhook, independentBoardOrigin, publishedRepositories } from '../public-board/state.js';
 import { extensionTriggersMatchWebhook } from '../public-board/extension-triggers.js';
 import { matchesTaskWaitEventAndAction, normalizeTaskWaitEventName } from '../events/matcher.js';
 import { recordWorkflowRunMetadata } from '../triggers/storage.js';
@@ -247,16 +247,16 @@ async function shouldEnqueueWebhook(
   const boardEligible = explicit ? Number(installed.enabled ?? 0) === 1 : !Boolean(installed.private);
   if (!boardEligible) return { queue: false, policyDisabled: false };
 
-  if (classifyBoardWebhook(event, payload) !== null) {
-    return { queue: true, policyDisabled: false };
-  }
-  // `boardExtensionWebhook` only consumes `workflow_run`, `release`, `push`; `release`, `push` and
-  // `workflow_run.completed` already matched `classifyBoardWebhook` above. Only enqueue intermediate
-  // `workflow_run` deliveries when an enabled extension actually subscribes to that action and filter.
-  if (event === 'workflow_run' && await hasMatchingBoardExtension(sql, repoId, event, payload)) {
-    return { queue: true, policyDisabled: false };
-  }
-  return { queue: false, policyDisabled: false };
+  const boardRelevant = classifyBoardWebhook(event, payload) !== null
+    || (event === 'workflow_run' && await hasMatchingBoardExtension(sql, repoId, event, payload));
+  if (!boardRelevant) return { queue: false, policyDisabled: false };
+  // Phase B (`boardWebhook` / `boardExtensionWebhook`) only acts when `accountId` is the active publishing
+  // account in `publishedRepositories` (passes `validRepository`, `executionDenials`, and multi-account tie-breaking).
+  // Checking here prevents unregistered secondary accounts or denied installations from queuing no-op CI traffic.
+  const isPublishedAccount = (await publishedRepositories(store, repoId)).some(
+    row => String(row.account_id) === accountId && String(row.repository_id) === repoId,
+  );
+  return { queue: isPublishedAccount, policyDisabled: false };
 }
 
 /**
@@ -536,6 +536,7 @@ export async function acceptWebhook(
           deliveryId,
           event,
           action,
+          payload,
           now: nowMs,
         }, sql);
       } else if (accepted && !duplicate && !appControl && projectId && payload) {

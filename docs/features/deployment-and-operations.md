@@ -122,10 +122,10 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_POSTGRES_MAX_WAL_SIZE` | `4GB` | 检查点之间的 WAL 软上限（高写入负载调大可减少频繁 checkpoint） |
 | `BOT_POSTGRES_RANDOM_PAGE_COST` | `4.0` | 查询规划器的随机页读取代价（NVMe / SSD 宿主机可调低至 `1.1`） |
 | `BOT_POSTGRES_LOG_MIN_DURATION` | `500ms` | 记录慢查询的时长门限 |
-| `BOT_DATABASE_POOL_MAX` | `20` | 控制面（`bot`）PostgreSQL 连接池上限（最小 `2`） |
+| `BOT_DATABASE_POOL_MAX` | `32` | 控制面（`bot`）PostgreSQL 连接池上限（最小 `2`） |
 | `MANAGER_DATABASE_POOL_MAX` | `20` | 中心 `manager` PostgreSQL 连接池上限（最小 `2`） |
 
-控制面使用 `BOT_DATABASE_` 前缀，Manager 与远端节点使用 `MANAGER_DATABASE_` 前缀。服务的 `URL` 指向各自的数据库，`PASSWORD_FILE` 指向只读挂载的 `/run/database-keys/password`。不要把密码写进连接串或日志。`POOL_MAX` 默认 `20`（最小 `2`，中心部署已由 `docker/compose.yaml` 直接透传，可直接写在 `.env` 中）；`MAX_PIPELINE` 默认 `1`（最小 `1`，关闭单连接多查询管线化以防止慢查询队头阻塞无关短查询）；`STATEMENT_TIMEOUT_MS` 和 `IDLE_IN_TRANSACTION_TIMEOUT_MS` 分别默认 `120000`、`60000` 毫秒。若要覆盖未在 `docker/compose.yaml` 中直接透传的其他连接参数（例如 `BOT_DATABASE_STATEMENT_TIMEOUT_MS`、`BOT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS`、`BOT_DATABASE_MAX_PIPELINE`，或独立远端节点 `docker/compose.node.yaml` 的参数），请在 Compose 覆盖文件中显式设置对应服务的 `environment`，仅在 `.env` 中增加未被 Compose 引用的变量不会生效。
+控制面使用 `BOT_DATABASE_` 前缀，Manager 与远端节点使用 `MANAGER_DATABASE_` 前缀。服务的 `URL` 指向各自的数据库，`PASSWORD_FILE` 指向只读挂载的 `/run/database-keys/password`。不要把密码写进连接串或日志。控制面 `BOT_DATABASE_POOL_MAX` 默认 `32`、Manager `MANAGER_DATABASE_POOL_MAX` 默认 `20`（均最小 `2`，中心部署已由 `docker/compose.yaml` 直接透传，可直接写在 `.env` 中）；`MAX_PIPELINE` 默认 `1`（最小 `1`，关闭单连接多查询管线化以防止慢查询队头阻塞无关短查询）；`STATEMENT_TIMEOUT_MS` 和 `IDLE_IN_TRANSACTION_TIMEOUT_MS` 分别默认 `120000`、`60000` 毫秒。若要覆盖未在 `docker/compose.yaml` 中直接透传的其他连接参数（例如 `BOT_DATABASE_STATEMENT_TIMEOUT_MS`、`BOT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS`、`BOT_DATABASE_MAX_PIPELINE`，或独立远端节点 `docker/compose.node.yaml` 的参数），请在 Compose 覆盖文件中显式设置对应服务的 `environment`，仅在 `.env` 中增加未被 Compose 引用的变量不会生效。
 
 ### 联网搜索（SearXNG）
 

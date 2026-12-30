@@ -61,7 +61,16 @@ export async function processWebhookDelivery(
   } = {},
 ): Promise<WebhookProcessResult> {
   const notProcessed = { processed: false, response: null, branchCleanup: null };
-  const delivery = await readDelivery(store.pg.sql, item.delivery_record_id);
+  const repoId = item.repository_id || '';
+  // The project, while the delivery's account still owns it; read again before each later step, which may follow a move.
+  const project = async () => {
+    const row = repoId ? await readRepository(store, repoId) : undefined;
+    return row?.account_id === item.account_id ? row : undefined;
+  };
+  const [delivery, owner] = await Promise.all([
+    readDelivery(store.pg.sql, item.delivery_record_id),
+    project(),
+  ]);
   if (!delivery) {
     await store.pg.sql`DELETE FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id}`;
     return notProcessed;
@@ -72,13 +81,6 @@ export async function processWebhookDelivery(
     throw new SyntaxError('delivery payload must be a JSON object');
   }
   const payload = parsed as Json;
-  const repoId = item.repository_id || '';
-  // The project, while the delivery's account still owns it; read again before each later step, which may follow a move.
-  const project = async () => {
-    const row = repoId ? await readRepository(store, repoId) : undefined;
-    return row?.account_id === item.account_id ? row : undefined;
-  };
-  const owner = await project();
 
   let currentPullRequest: Json | undefined;
   let botWakePreflight: BotWakePreflight | undefined;
@@ -104,32 +106,46 @@ export async function processWebhookDelivery(
     }
   }
 
-  // Kept in PostgreSQL, the visibility the event reports commits before this delivery's transaction.
-  const wasPrivate = await boardVisibility(store, item.account_id, item.event, payload);
   const nowMs = Math.max(options.now?.() ?? Date.now(), Number(item.updated_at || 0));
   // A processor's claim may have been taken over (its lease expired) while it worked; a direct caller holds none.
   const unclaimed = (current: Row | undefined) => !current || (options.lease !== undefined && (current.state !== 'processing' || current.lease !== options.lease));
   const inboxState = async (sql: Queryable, lock = false) => (await (lock
     ? sql`SELECT state, lease FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id} FOR UPDATE`
     : sql`SELECT state, lease FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id}`))[0] as Row | undefined;
-  if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;
+
+  // Kept in PostgreSQL, the visibility the event reports commits before this delivery's transaction.
+  // Run independent pre-fanout reads (visibility sync, lease probe, project/policy reload) concurrently.
+  const [wasPrivate, initialInbox, taskOwner, initialPolicy] = await Promise.all([
+    boardVisibility(store, item.account_id, item.event, payload),
+    inboxState(store.pg.sql),
+    didPreflight ? project() : Promise.resolve(owner),
+    !didPreflight && owner ? readPolicy(store, String(owner.id)) : Promise.resolve(undefined),
+  ]);
+  if (unclaimed(initialInbox)) return notProcessed;
   // The tasks the delivery wakes or creates live in PostgreSQL and commit before the delivery's own transaction. A retry
   // after a failure in between finds them again by their unique and event keys.
-  const taskOwner = didPreflight ? await project() : owner;
   const tasks: Json = {};
   let scheduleGuardWake = false;
   let normalized: NormalizedWebhookContext | null = null;
+  let taskPolicy: Row | undefined;
   if (taskOwner) {
-    const ownerId = String(taskOwner.id), policy = await readPolicy(store, ownerId);
-    // The schedule guard's and the workflow runs' records are keyed by run and cycle: a retry writes none twice.
-    scheduleGuardWake = (await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs)).wake;
-    await recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
-    await collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs);
-    // The advisory approval gate starts background evaluations and returns at once; it never fails this delivery.
-    await approvalGateWebhook(store, ownerId, item.event, payload, { githubUrl: options.githubUrl });
+    const ownerId = String(taskOwner.id);
+    const policy = !didPreflight && owner && String(owner.id) === ownerId
+      ? initialPolicy
+      : await readPolicy(store, ownerId);
+    taskPolicy = policy;
+    const isCiEvent = item.event === 'check_run'
+      || item.event === 'workflow_job'
+      || item.event === 'check_suite'
+      || item.event === 'workflow_run';
+    const wfTriggerEvent = item.event === 'workflow_run'
+      ? String((payload.workflow_run as Json | undefined)?.event ?? '').trim().toLowerCase()
+      : '';
+    // Only scheduled/dispatched workflow_run deliveries can backfill schedule_guard dispatches read by normalization.
+    const scheduleGuardFeedsNormalized = item.event === 'workflow_run'
+      && (wfTriggerEvent === 'schedule' || wfTriggerEvent === 'workflow_dispatch');
 
-    // Single-pass webhook normalization & DB enrichment before fanning out to downstream consumers.
-    normalized = await buildNormalizedWebhookContext(store, {
+    const buildNormalized = () => buildNormalizedWebhookContext(store, {
       repositoryId: ownerId,
       repositoryFullName: String(taskOwner.full_name ?? (payload.repository as Json | undefined)?.full_name ?? ownerId),
       event: item.event,
@@ -140,26 +156,104 @@ export async function processWebhookDelivery(
       enrich: Boolean(policy?.enabled),
     });
 
+    // The advisory approval gate starts background evaluations and returns at once; it never fails this delivery.
+    const approvalPromise = approvalGateWebhook(store, ownerId, item.event, payload, { githubUrl: options.githubUrl });
+    if (scheduleGuardFeedsNormalized) {
+      const [guardAndNorm] = await Promise.all([
+        (async () => {
+          const guardRes = await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs, { policy });
+          const ctx = await buildNormalized();
+          return { wake: guardRes.wake, ctx };
+        })(),
+        recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs),
+        collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs),
+        approvalPromise,
+      ]);
+      scheduleGuardWake = guardAndNorm.wake;
+      normalized = guardAndNorm.ctx;
+    } else {
+      const [guardRes, , , , ctx] = await Promise.all([
+        scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs, { policy }),
+        recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs),
+        collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs),
+        approvalPromise,
+        buildNormalized(),
+      ]);
+      scheduleGuardWake = guardRes.wake;
+      normalized = ctx;
+    }
+
     const subNow = options.now ? nowMs : undefined;
-    const subscriptionMatch = policy?.enabled
-      ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id, subNow, { normalized })
-      : { matched: [], tasksWoken: [], scriptMatched: [], diagnosticsRecorded: 0 };
+    const runSubscriptions = () => policy?.enabled
+      ? matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id, subNow, { normalized })
+      : Promise.resolve({ matched: [], tasksWoken: [], scriptMatched: [], diagnosticsRecorded: 0 });
+    const runQueue = () => queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
+      { botWakePreflight, githubUrl: options.githubUrl, now: nowMs, policy });
+    const runTriggersAndActions = async () => {
+      const eventTriggerMatch = policy?.enabled
+        ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, {
+            now: nowMs,
+            normalized,
+            githubUrl: options.githubUrl,
+            boards: options.boards,
+          })
+        : { matched: 0, createdTaskIds: [], skipped: [], settled: false, settledRuleId: null };
+      // Single-match deduplication (#422 Option A): if a higher-priority unified automation rule on `workflow_run`
+      // already settled this completed run, do not fan out a duplicate `actions.run_failed` failure scan attempt.
+      const workflowRunSettledByRule = item.event === 'workflow_run'
+        && String((payload as any)?.action || '').toLowerCase() === 'completed'
+        && Boolean(eventTriggerMatch.settled);
+      if (!workflowRunSettledByRule) {
+        await actionsWebhook(store, ownerId, item.event, payload, { policy });
+      }
+      return eventTriggerMatch;
+    };
+    const runChannelIngest = () => policy?.enabled
+      ? ingestWebhookChannelEvent(store, ownerId, item.event, payload, item.delivery_id, {
+          now: nowMs,
+          githubUrl: options.githubUrl,
+          normalized,
+        })
+      : Promise.resolve(null);
+    const runPersonalDelegates = () => policy?.enabled
+      ? evaluatePersonalDelegatesForWebhook(store, taskOwner, item.event, payload, item.delivery_id, {
+          githubUrl: options.githubUrl,
+          now: nowMs,
+          normalized,
+          onCancelRun: runId => options.personalDelegates?.cancelRun(runId),
+          onEnqueued: () => options.personalDelegates?.wake(),
+        })
+      : Promise.resolve({ matched: 0, queuedRunIds: [] as string[], cancelledRunIds: [] as string[], skipped: [] });
+
+    let subscriptionMatch: Awaited<ReturnType<typeof runSubscriptions>>;
+    let queueCreated: number;
+    let eventTriggerMatch: Awaited<ReturnType<typeof runTriggersAndActions>>;
+    let delegateMatch: Awaited<ReturnType<typeof runPersonalDelegates>>;
+
+    if (isCiEvent) {
+      // High-frequency CI consumers read/write disjoint tables; fan them out in parallel to cut per-delivery latency.
+      [subscriptionMatch, queueCreated, eventTriggerMatch, , delegateMatch] = await Promise.all([
+        runSubscriptions(),
+        runQueue(),
+        runTriggersAndActions(),
+        runChannelIngest(),
+        runPersonalDelegates(),
+      ]);
+    } else {
+      subscriptionMatch = await runSubscriptions();
+      queueCreated = await runQueue();
+      eventTriggerMatch = await runTriggersAndActions();
+      await runChannelIngest();
+      delegateMatch = await runPersonalDelegates();
+    }
+
     if (subscriptionMatch.matched.length) {
       Object.assign(tasks, {
         subscriptions_matched: subscriptionMatch.matched.length,
         tasks_woken: subscriptionMatch.tasksWoken.length,
       });
     }
-    tasks.tasks_created = await queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
-      { botWakePreflight, githubUrl: options.githubUrl, now: nowMs });
-    const eventTriggerMatch = policy?.enabled
-      ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, {
-          now: nowMs,
-          normalized,
-          githubUrl: options.githubUrl,
-          boards: options.boards,
-        })
-      : { matched: 0, createdTaskIds: [], skipped: [], settled: false, settledRuleId: null };
+    tasks.tasks_created = queueCreated;
     if (eventTriggerMatch.matched > 0) {
       tasks.tasks_created = Number(tasks.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;
       Object.assign(tasks, {
@@ -167,39 +261,20 @@ export async function processWebhookDelivery(
         event_trigger_tasks_created: eventTriggerMatch.createdTaskIds.length,
       });
     }
-    // Single-match deduplication (#422 Option A): if a higher-priority unified automation rule on `workflow_run`
-    // already settled this completed run, do not fan out a duplicate `actions.run_failed` failure scan attempt.
-    const workflowRunSettledByRule = item.event === 'workflow_run'
-      && String((payload as any)?.action || '').toLowerCase() === 'completed'
-      && Boolean(eventTriggerMatch.settled);
-    if (!workflowRunSettledByRule) {
-      await actionsWebhook(store, ownerId, item.event, payload);
-    }
-    if (policy?.enabled) {
-      await ingestWebhookChannelEvent(store, ownerId, item.event, payload, item.delivery_id, {
-        now: nowMs,
-        githubUrl: options.githubUrl,
-        normalized,
+    if (delegateMatch.queuedRunIds.length || delegateMatch.cancelledRunIds.length) {
+      Object.assign(tasks, {
+        personal_delegates_queued: delegateMatch.queuedRunIds.length,
+        ...(delegateMatch.cancelledRunIds.length ? { personal_delegates_cancelled: delegateMatch.cancelledRunIds.length } : {}),
       });
-      const delegateMatch = await evaluatePersonalDelegatesForWebhook(store, taskOwner, item.event, payload, item.delivery_id, {
-        githubUrl: options.githubUrl,
-        now: nowMs,
-        normalized,
-        onCancelRun: runId => options.personalDelegates?.cancelRun(runId),
-        onEnqueued: () => options.personalDelegates?.wake(),
-      });
-      if (delegateMatch.queuedRunIds.length || delegateMatch.cancelledRunIds.length) {
-        Object.assign(tasks, {
-          personal_delegates_queued: delegateMatch.queuedRunIds.length,
-          ...(delegateMatch.cancelledRunIds.length ? { personal_delegates_cancelled: delegateMatch.cancelledRunIds.length } : {}),
-        });
-      }
     }
   }
-  if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;
+  const [midInbox, freshOwner] = await Promise.all([
+    inboxState(store.pg.sql),
+    project(),
+  ]);
+  if (unclaimed(midInbox)) return notProcessed;
   // The public board's queue and the commit checks are written before the delivery's own transaction: a later attempt of
   // a delivery whose transaction below failed queues and upserts them again harmlessly.
-  const freshOwner = await project();
   const boardNormalized = normalized ?? createNormalizedWebhookContextFromPayload({
     repositoryId: repoId || String((payload.repository as Json | undefined)?.id ?? ''),
     repositoryFullName: String(freshOwner?.full_name ?? (payload.repository as Json | undefined)?.full_name ?? repoId),
@@ -209,10 +284,12 @@ export async function processWebhookDelivery(
     deliveryRecordId: item.delivery_record_id,
     nowMs,
   });
-  await boardWebhook(store, item.account_id, item.event, payload, {}, wasPrivate);
-  await boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs, normalized: boardNormalized });
-  if (freshOwner) await recordCheckWebhook(store, String(freshOwner.id), item.event, payload);
-  if (freshOwner) await recordPullRequestLinks(store, String(freshOwner.id), payload, nowMs);
+  await Promise.all([
+    boardWebhook(store, item.account_id, item.event, payload, {}, wasPrivate),
+    boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs, normalized: boardNormalized }),
+    freshOwner ? recordCheckWebhook(store, String(freshOwner.id), item.event, payload) : Promise.resolve(),
+    freshOwner ? recordPullRequestLinks(store, String(freshOwner.id), payload, nowMs) : Promise.resolve(),
+  ]);
   return store.pg.transaction(async sql => {
     if (unclaimed(await inboxState(sql, true))) return notProcessed;
     const response: Json = {
@@ -238,7 +315,9 @@ export async function processWebhookDelivery(
             nowMs,
           });
       await recordCiFeedEventFromWebhook(sql, store, ciCtx);
-      const policy = await readPolicy(store, ownerId);
+      const policy = !didPreflight && taskOwner && String(taskOwner.id) === ownerId
+        ? taskPolicy
+        : await readPolicy(store, ownerId);
       const pr = payload.pull_request as Json | undefined;
       // A disabled project archives everything, whatever its review switch says; the deliveries page says which one held it back.
       Object.assign(response, {
@@ -264,9 +343,14 @@ export async function processWebhookDelivery(
         }
       }
     }
-    await sql`UPDATE deliveries SET response=${JSON.stringify(response)} WHERE id=${item.delivery_record_id}`;
-    await sql`UPDATE webhook_inbox SET state='completed', attempts=attempts+1, next_attempt_at=0, last_error=NULL, lease=NULL, lease_until=0,
-      updated_at=${nowMs} WHERE delivery_record_id=${item.delivery_record_id}`;
+    await sql`
+      WITH updated_delivery AS (
+        UPDATE deliveries SET response=${JSON.stringify(response)} WHERE id=${item.delivery_record_id}
+      )
+      UPDATE webhook_inbox
+         SET state='completed', attempts=attempts+1, next_attempt_at=0, last_error=NULL, lease=NULL, lease_until=0,
+             updated_at=${nowMs}
+       WHERE delivery_record_id=${item.delivery_record_id}`;
     return { processed: true, response, branchCleanup, scheduleGuardWake };
   });
 }

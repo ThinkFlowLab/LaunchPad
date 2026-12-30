@@ -257,7 +257,7 @@ export async function matchBotDispatchedWebhook(
   event: string,
   payload: Json,
   nowMs = Date.now(),
-  options: { resolvedJobMeta?: ResolvedWorkflowJobMetadata | null } = {},
+  options: { resolvedJobMeta?: ResolvedWorkflowJobMetadata | null; scheduleGuardFallbackChecked?: boolean } = {},
 ): Promise<BotDispatchMatch | null> {
   if (event !== 'workflow_run' && event !== 'workflow_job') return null;
   const db = oldSql(store.pg);
@@ -287,7 +287,8 @@ export async function matchBotDispatchedWebhook(
       };
     }
     if (
-      await db.get(
+      !options.scheduleGuardFallbackChecked
+      && await db.get(
         `SELECT 1 FROM actions_schedule_guard_dispatches
           WHERE repository_id=? AND dispatch_run_id=? AND state IN ('inflight','dispatched','unknown')
           LIMIT 1`,

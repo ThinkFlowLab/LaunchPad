@@ -20,7 +20,7 @@ import { pinRepositorySkillEntries, type PinnedRepositorySkills } from '../roles
 import { mergeApi } from '../roles/merge.js';
 import { roleApi, roleProbeApi } from '../roles/api.js';
 import { interruptRuns, traceEvent, beginRun, endRun } from '../tasks/trace.js';
-import { expr, readTask, updateTask, updateTasks } from '../tasks/repo/tasks.js';
+import { readTask, updateTask, updateTasks } from '../tasks/repo/tasks.js';
 import { readRepository, savedDevelopmentCandidate } from '../tasks/repo/reads.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { engineInstance, orphanedOwners } from '../tasks/repo/claims.js';
@@ -92,6 +92,27 @@ const installationWait = 'github_installation_access_revoked';
 // Each engine tick lets such tasks go once the projection allows their repository again, whether the sync finished
 // before or after a restart; while access stays denied they keep waiting. A released task is queued like any other, so
 // its next checkpoint still applies the project's policy (a project an administrator disabled ends it there).
+export async function checkpointActiveTaskRuntimes(store: Store): Promise<{ checked: number; updated: number; skipped: number }> {
+  const activeRows = await store.pg.sql`SELECT id FROM tasks WHERE active_since IS NOT NULL ORDER BY id`;
+  if (!activeRows.length) return { checked: 0, updated: 0, skipped: 0 };
+  let updated = 0;
+  let skipped = 0;
+  for (const row of activeRows) {
+    const taskId = String(row.id);
+    // Checkpoint one active task at a time with FOR UPDATE SKIP LOCKED so rows currently held by
+    // running workers (FOR SHARE in appendRunEvent or FOR UPDATE in state/claim transitions) are
+    // skipped immediately without blocking. All metric readers dynamically add `now() - active_since`,
+    // so deferring a contended task to the next 30 s tick has zero accuracy loss.
+    const res = await store.pg.sql`UPDATE tasks SET runtime_ms = runtime_ms + greatest(0, (extract(epoch FROM now() - active_since) * 1000)::bigint), active_since = now()
+      WHERE id = (SELECT id FROM tasks WHERE id = ${taskId} AND active_since IS NOT NULL FOR UPDATE SKIP LOCKED)
+        AND active_since IS NOT NULL
+      RETURNING id`;
+    if (res.length) updated++;
+    else skipped++;
+  }
+  return { checked: activeRows.length, updated, skipped };
+}
+
 export async function resumeInstallationWaits(store: Store, active: (id: string) => boolean) {
   const denied = new Map<string, boolean>();
   for (const task of await store.pg.sql`SELECT id,repository_id FROM tasks WHERE kind=ANY(${engineKindList}) AND status='waiting_permission' AND error_code=${installationWait}`) {
@@ -327,15 +348,12 @@ export class TaskEngine {
     }
     if (probe?.progress) this.sweepProgress();
     // Readers add the running interval since active_since themselves (withTaskMetrics, the statistics), so this checkpoint
-    // only bounds what a restart loses: the start drops running intervals. It runs every 30 s, and writes only while some
-    // task's clock runs.
+    // only bounds what a restart loses: the start drops running intervals. It runs every 30 s, and updates each active
+    // task independently with FOR UPDATE SKIP LOCKED so it never interlocks with running task workers.
     const checkpointAt = Date.now();
     if (checkpointAt - this.metricsCheckpointAt >= metricsCheckpointMs) {
       this.metricsCheckpointAt = checkpointAt;
-      if ((await this.store.pg.sql`SELECT 1 FROM tasks WHERE active_since IS NOT NULL LIMIT 1`).length) {
-        await updateTasks(this.store, sql => sql`active_since IS NOT NULL`, {
-          runtime_ms: expr(sql => sql`runtime_ms+greatest(0,(extract(epoch FROM now()-active_since)*1000)::bigint)`), active_since: expr(sql => sql`now()`) });
-      }
+      await checkpointActiveTaskRuntimes(this.store);
     }
     // Another control plane process that ended leaves its claims behind; its tasks go back to the queue here.
     if (checkpointAt - this.orphanCheckAt >= 60_000) {

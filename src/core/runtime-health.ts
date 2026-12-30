@@ -26,6 +26,7 @@ import { getBoardRedactionWorkerPoolStats } from '../public-board/redaction-work
 import { getPublicBoardCacheUsage } from '../public-board/serve.js';
 import { getModelGatewayStats } from '../harness/model-gateway.js';
 import { getTaskPayloadBodyCacheStats } from '../storage/task-payload-blobs.js';
+import { webhookQueueLane, type WebhookQueueLane } from '../app/webhook-processor.js';
 
 const MIB = 1024 * 1024;
 const HOUR_MS = 3_600_000;
@@ -392,6 +393,7 @@ export interface WebhookInboxSnapshot {
   expired_lease_count: number;
   ready_head_count: number;
   backoff_head_count: number;
+  ready_heads_by_lane: Record<WebhookQueueLane, number>;
   oldest_pending_at: string | null;
   oldest_pending_age_ms: number;
   oldest_ready_head_at: string | null;
@@ -1201,6 +1203,12 @@ export class RuntimeHealthMonitor {
     // so queues legitimately waiting on exponential / Retry-After backoff at their head do not false-alarm.
     let readyHeadCount = 0;
     let backoffHeadCount = 0;
+    const readyHeadsByLane: Record<WebhookQueueLane, number> = {
+      interactive: 0,
+      default: 0,
+      ci: 0,
+      legacy: 0,
+    };
     let oldestReadyHeadMs: number | null = null;
     if (pendingCount > 0 || processingCount > 0) {
       const heads = await sql<{
@@ -1232,6 +1240,7 @@ export class RuntimeHealthMonitor {
           backoffHeadCount++;
         } else {
           readyHeadCount++;
+          readyHeadsByLane[webhookQueueLane(String(head.queue_key))]++;
           const readySince = Math.max(createdAt, nextAttempt);
           if (Number.isFinite(readySince) && (oldestReadyHeadMs === null || readySince < oldestReadyHeadMs)) {
             oldestReadyHeadMs = readySince;
@@ -1292,6 +1301,7 @@ export class RuntimeHealthMonitor {
       expired_lease_count: expiredLeaseCount,
       ready_head_count: readyHeadCount,
       backoff_head_count: backoffHeadCount,
+      ready_heads_by_lane: readyHeadsByLane,
       oldest_pending_at: oldestPendingAt,
       oldest_pending_age_ms: oldestPendingAgeMs,
       oldest_ready_head_at: oldestReadyHeadAt,
@@ -1615,6 +1625,7 @@ export class RuntimeHealthMonitor {
       },
       snapshot: this.latestWebhookSnapshot ? {
         ...this.latestWebhookSnapshot,
+        ready_heads_by_lane: { ...this.latestWebhookSnapshot.ready_heads_by_lane },
         top_repositories: this.latestWebhookSnapshot.top_repositories.map(r => ({ ...r })),
         top_events: this.latestWebhookSnapshot.top_events.map(e => ({ ...e })),
       } : null,

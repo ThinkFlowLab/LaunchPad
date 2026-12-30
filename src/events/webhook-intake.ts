@@ -1253,15 +1253,31 @@ export async function buildNormalizedWebhookContext(
   let botDispatchResolved = false;
 
   if (shouldEnrich) {
-    if (event === 'workflow_job') {
+    const isCompletedWorkflowEvent = (event === 'workflow_run' || event === 'workflow_job') && action === 'completed';
+    if (event === 'workflow_job' && isCompletedWorkflowEvent) {
+      const runId = posInt(p?.workflow_job?.run_id);
+      [resolvedJobMeta, scheduleGuardFallback] = await Promise.all([
+        resolveWorkflowJobMetadata(store, input.repositoryId, input.payload),
+        findScheduleGuardFallbackByRunId(store, input.repositoryId, runId),
+      ]);
+      botDispatch = scheduleGuardFallback
+        ? null
+        : await matchBotDispatchedWebhook(store, input.repositoryId, event, input.payload, nowMs, {
+            resolvedJobMeta,
+            scheduleGuardFallbackChecked: true,
+          });
+      botDispatchResolved = true;
+    } else if (event === 'workflow_job') {
       resolvedJobMeta = await resolveWorkflowJobMetadata(store, input.repositoryId, input.payload);
-    }
-    if ((event === 'workflow_run' || event === 'workflow_job') && action === 'completed') {
-      const runId = posInt(event === 'workflow_run' ? p?.workflow_run?.id : p?.workflow_job?.run_id);
+    } else if (isCompletedWorkflowEvent) {
+      const runId = posInt(p?.workflow_run?.id);
       scheduleGuardFallback = await findScheduleGuardFallbackByRunId(store, input.repositoryId, runId);
       botDispatch = scheduleGuardFallback
         ? null
-        : await matchBotDispatchedWebhook(store, input.repositoryId, event, input.payload, nowMs, { resolvedJobMeta });
+        : await matchBotDispatchedWebhook(store, input.repositoryId, event, input.payload, nowMs, {
+            resolvedJobMeta,
+            scheduleGuardFallbackChecked: true,
+          });
       botDispatchResolved = true;
     }
   }

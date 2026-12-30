@@ -182,30 +182,135 @@ export async function activeCliVersions(s: Store, cli?: string): Promise<string[
  * an event after the run's end or under a stale epoch is refused and the refusal itself is recorded.
  */
 export async function appendRunEvent(s: Store, input: { run_id: string; lease_epoch: number; seq?: number; type: RunEvent['type']; category: RunEvent['category']; operation_id?: string | null; source_version?: string; data?: Record<string, unknown> }) {
-  const [run] = await s.pg.sql`SELECT task_id, lease_epoch, ended_at, harness, harness_version FROM task_runs WHERE id = ${input.run_id}`;
+  const [run] = await s.pg.sql`
+    SELECT r.task_id, r.harness, r.harness_version, t.repository_id
+    FROM task_runs r
+    LEFT JOIN tasks t ON t.id = r.task_id
+    WHERE r.id = ${input.run_id}`;
   if (!run) return { accepted: false as const, reason: 'role_run_unknown' };
-  const refuse = async (reason: string) => { await traceEvent(s, String(run.task_id), 'role_run_event_rejected', { run_id: input.run_id, seq: input.seq ?? null, lease_epoch: input.lease_epoch, type: input.type, operation_id: input.operation_id ?? null, reason }, input.run_id, 'framework'); return { accepted: false as const, reason }; };
+  const taskId = String(run.task_id);
+  const repositoryId = run.repository_id != null ? String(run.repository_id) : undefined;
+  const traceOpts = repositoryId !== undefined ? { repositoryId, reuseTransaction: true } : { reuseTransaction: true };
+  const refuse = async (reason: string) => {
+    await traceEvent(
+      s,
+      taskId,
+      'role_run_event_rejected',
+      { run_id: input.run_id, seq: input.seq ?? null, lease_epoch: input.lease_epoch, type: input.type, operation_id: input.operation_id ?? null, reason },
+      input.run_id,
+      'framework',
+      [],
+      undefined,
+      traceOpts,
+    );
+    return { accepted: false as const, reason };
+  };
+
+  // Perform pure in-memory sanitization, protocol validation and content hashing BEFORE entering the
+  // locked transaction so CPU work never extends `tasks FOR SHARE` / `role_run_events:<run_id>` hold time.
+  // When `input.seq` is omitted, validate with placeholder `1` (the real `last + 1` is always a safe int >= 1).
+  const requestedSeq = input.seq !== undefined ? input.seq : null;
+  let validated: RunEvent;
+  try {
+    validated = validateEvent({
+      run_id: input.run_id,
+      seq: requestedSeq ?? 1,
+      lease_epoch: input.lease_epoch,
+      type: input.type,
+      category: input.category,
+      operation_id: input.operation_id ?? null,
+      source_version: input.source_version ?? `${run.harness ?? 'unknown'}@${run.harness_version ?? 'unknown'}`,
+      data: traceClean(input.data ?? {}),
+    });
+  } catch (error) {
+    return refuse((error as TaskError).detail ?? 'event_invalid');
+  }
+  const body = contentHash({
+    type: validated.type,
+    category: validated.category,
+    operation_id: validated.operation_id,
+    data: validated.data,
+  });
+  const opId = validated.operation_id;
+
   return s.pg.transaction(async sql => {
-    // The task row first, as every task runtime change locks it (a collect or a stop decision holds it FOR UPDATE and
-    // then appends its own event): taking the run's event lock first would let the two wait on each other.
-    await sql`SELECT 1 FROM tasks WHERE id = ${String(run.task_id)} FOR SHARE`;
-    // A run's events are numbered one at a time; the lease check below holds the lease until the event commits.
-    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'role_run_events:' + input.run_id}, 0))`;
-    const [counted] = await sql`SELECT coalesce(max(seq), 0) AS n FROM role_run_events WHERE run_id = ${input.run_id}`;
-    const last = Number(counted!.n), seq = input.seq ?? last + 1;
-    let event: RunEvent;
-    try { event = validateEvent({ run_id: input.run_id, seq, lease_epoch: input.lease_epoch, type: input.type, category: input.category, operation_id: input.operation_id ?? null, source_version: input.source_version ?? `${run.harness ?? 'unknown'}@${run.harness_version ?? 'unknown'}`, data: traceClean(input.data ?? {}) }); }
-    catch (error) { return refuse((error as TaskError).detail ?? 'event_invalid'); }
-    const body = contentHash({ type: event.type, category: event.category, operation_id: event.operation_id, data: event.data });
-    const [existing] = await sql`SELECT digest, history_ref FROM role_run_events WHERE run_id = ${input.run_id} AND seq = ${seq}`;
-    if (existing) return existing.digest === body ? { accepted: false as const, duplicate: true, seq, ref: String(existing.history_ref) } : refuse('event_conflict');
-    if (input.lease_epoch !== run.lease_epoch || !await leaseCurrent(s, input.run_id, input.lease_epoch, true)) return refuse('lease_epoch_stale');
-    if ((await sql`SELECT 1 FROM role_run_events WHERE run_id = ${input.run_id} AND type = 'ended'`).length) return refuse('event_after_end');
+    // Statement 1: acquire locks in strict deadlock-free order (`tasks FOR SHARE` BEFORE `role_run_events:<run_id>`),
+    // because collect / stop decisions lock `tasks FOR UPDATE` and then append their own event.
+    // `MATERIALIZED` guarantees `tasks FOR SHARE` completes before `pg_advisory_xact_lock` is requested.
+    await sql`
+      WITH task_locked AS MATERIALIZED (
+        SELECT 1 FROM tasks WHERE id = ${taskId} FOR SHARE
+      )
+      SELECT pg_advisory_xact_lock(hashtextextended(${'role_run_events:' + input.run_id}, 0))
+      FROM (SELECT 1) AS _
+      LEFT JOIN task_locked ON true`;
+
+    // Statement 2: runs with a fresh READ COMMITTED snapshot taken strictly AFTER both locks were acquired,
+    // consolidating max(seq), same-seq dedup/conflict lookup, lease check (with `role_run_leases FOR SHARE`),
+    // `ended` check, and `operation_id` dedup into a single PostgreSQL round-trip.
+    const [state] = await sql`
+      WITH lease_locked AS MATERIALIZED (
+        SELECT r.lease_epoch AS run_epoch, l.run_id AS lease_run_id, l.epoch AS lease_epoch, l.claim_token AS lease_claim_token
+        FROM task_runs r
+        JOIN role_run_leases l ON l.scope = r.lease_scope
+        WHERE r.id = ${input.run_id}
+        FOR SHARE OF l
+      ),
+      existing_row AS (
+        SELECT digest, history_ref
+        FROM role_run_events
+        WHERE ${requestedSeq !== null ? sql`run_id = ${input.run_id} AND seq = ${requestedSeq}` : sql`false`}
+      )
+      SELECT
+        (SELECT claim_token FROM tasks WHERE id = ${taskId}) AS task_claim_token,
+        (SELECT run_epoch FROM lease_locked) AS run_epoch,
+        (SELECT lease_run_id FROM lease_locked) AS lease_run_id,
+        (SELECT lease_epoch FROM lease_locked) AS lease_epoch,
+        (SELECT lease_claim_token FROM lease_locked) AS lease_claim_token,
+        coalesce((SELECT max(seq) FROM role_run_events WHERE run_id = ${input.run_id}), 0) AS last_seq,
+        (SELECT digest FROM existing_row) AS existing_digest,
+        (SELECT history_ref FROM existing_row) AS existing_history_ref,
+        EXISTS(SELECT 1 FROM role_run_events WHERE run_id = ${input.run_id} AND type = 'ended') AS has_ended,
+        ${opId !== null
+          ? sql`EXISTS(SELECT 1 FROM role_run_events WHERE run_id = ${input.run_id} AND type = ${validated.type} AND operation_id = ${opId})`
+          : sql`false`} AS op_repeated`;
+
+    const last = Number(state!.last_seq);
+    const seq = requestedSeq ?? last + 1;
+    if (state!.existing_digest !== null && state!.existing_digest !== undefined) {
+      return String(state!.existing_digest) === body
+        ? { accepted: false as const, duplicate: true, seq, ref: String(state!.existing_history_ref) }
+        : refuse('event_conflict');
+    }
+    const leaseOk = state!.run_epoch !== null
+      && state!.run_epoch !== undefined
+      && Number(state!.run_epoch) === input.lease_epoch
+      && state!.lease_run_id !== null
+      && state!.lease_run_id !== undefined
+      && String(state!.lease_run_id) === input.run_id
+      && state!.lease_epoch !== null
+      && state!.lease_epoch !== undefined
+      && Number(state!.lease_epoch) === input.lease_epoch
+      && (state!.lease_claim_token === null || state!.task_claim_token === state!.lease_claim_token);
+    if (!leaseOk) return refuse('lease_epoch_stale');
+    if (state!.has_ended) return refuse('event_after_end');
     if (seq !== last + 1) return refuse(seq <= last ? 'event_out_of_order' : 'event_sequence_gap');
-    if (event.operation_id && (await sql`SELECT 1 FROM role_run_events WHERE run_id = ${input.run_id} AND type = ${event.type} AND operation_id = ${event.operation_id}`).length) return refuse('event_operation_repeated');
-    const ref = await traceEvent(s, String(run.task_id), 'role_run_event', { protocol: roleRunProtocol.id, ...event }, input.run_id, 'harness');
+    if (state!.op_repeated) return refuse('event_operation_repeated');
+
+    const event: RunEvent = seq === validated.seq ? validated : { ...validated, seq };
+    const ref = await traceEvent(
+      s,
+      taskId,
+      'role_run_event',
+      { protocol: roleRunProtocol.id, ...event },
+      input.run_id,
+      'harness',
+      [],
+      undefined,
+      traceOpts,
+    );
     await sql`INSERT INTO role_run_events (run_id, seq, task_id, lease_epoch, type, category, operation_id, source_version, digest, history_ref)
-      VALUES (${input.run_id}, ${seq}, ${String(run.task_id)}, ${event.lease_epoch}, ${event.type}, ${event.category}, ${event.operation_id}, ${event.source_version}, ${body}, ${ref})`;
+      VALUES (${input.run_id}, ${seq}, ${taskId}, ${event.lease_epoch}, ${event.type}, ${event.category}, ${event.operation_id}, ${event.source_version}, ${body}, ${ref})`;
     return { accepted: true as const, seq, ref };
   });
 }

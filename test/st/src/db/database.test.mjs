@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Database, databaseConfigFromEnv, DEFAULT_DATABASE_MAX_PIPELINE, isRetryable } from '../../../../dist/db/database.js';
+import { Database, databaseConfigFromEnv, DEFAULT_DATABASE_MAX_PIPELINE, DEFAULT_DATABASE_POOL_MAX, isRetryable } from '../../../../dist/db/database.js';
 import { MemoryView } from '../../../../dist/db/memory-view.js';
 import { Notifications } from '../../../../dist/db/notify.js';
 import { testDatabase } from '../../../fixtures/postgres.mjs';
@@ -412,4 +412,16 @@ test('#479 default max_pipeline=1 prevents a slow query from head-of-line blocki
     shortBatchElapsedMs < 800,
     `short query burst took ${shortBatchElapsedMs.toFixed(1)}ms (slow query took ${slowFinishedAt.toFixed(1)}ms); expected no head-of-line blocking`,
   );
+});
+
+test('#549 default control-plane database pool max is 32 and explicit BOT_DATABASE_POOL_MAX override takes precedence', async t => {
+  assert.equal(DEFAULT_DATABASE_POOL_MAX, 32);
+  assert.equal(databaseConfigFromEnv('BOT', { BOT_DATABASE_URL: 'postgres://x' }).max, undefined);
+  assert.equal(databaseConfigFromEnv('BOT', { BOT_DATABASE_URL: 'postgres://x', BOT_DATABASE_POOL_MAX: '48' }).max, 48);
+
+  const { db: defaultDb } = await open(t);
+  assert.equal(defaultDb.pool.options.max, 32);
+
+  const { db: overrideDb } = await open(t, { max: 12 });
+  assert.equal(overrideDb.pool.options.max, 12);
 });

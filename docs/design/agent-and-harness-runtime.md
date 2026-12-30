@@ -29,8 +29,9 @@
 每次角色执行都是 `task_runs` 中的一次版本化 RoleRun，统一经历 `prepare → start → events / checkpoint / cancel → collect / recover`：
 
 - **不可变运行快照（`RunContext`）**：启动时按内容哈希固化角色定义、模型版本、Skill 文件与哈希、有效权限、环境、预算及不可变 `source_ref`/`candidate_ref`；写入前强制经 `assertSecretFree` 校验无密钥泄漏。
-- **单调租约（`lease_epoch`）与短时运行令牌（`rrt_…`）**：
+- **单调租约（`lease_epoch`）、短时运行令牌（`rrt_…`）与低锁竞争事件写入（`appendRunEvent`）**：
   - 每次绑定分配单调递增 `lease_epoch` 并签发 15 分钟续期运行令牌（仅存哈希，绑定租户/项目/任务/run/epoch/角色/能力）；新 run 接管或取消时旧令牌立即撤销，旧 epoch 迟到事件/提交全部拒绝。
+  - `appendRunEvent`（`src/roles/role-run.ts`）在进入数据库事务和持锁之前先完成纯内存脱敏（`traceClean`）、协议校验（`validateEvent`）与内容摘要（`contentHash`）；进入事务后严格按无死锁顺序以单条 `MATERIALIZED` CTE 获取 `tasks FOR SHARE` → `pg_advisory_xact_lock('role_run_events:<run_id>')`，随后在锁后新快照的单条查询中合并完成 `role_run_leases FOR SHARE` 租约复核、`max(seq)`、同 `seq` 幂等/冲突查重、`ended` 检查与 `operation_id` 查重，并复用外层事务与单语句 CTE（零嵌套 `SAVEPOINT`、免二次查 `tasks.repository_id`）写入 `task_history` 与 `role_run_events`，显著缩短行锁与咨询锁持有窗口且保持所有协议错误码与幂等语义不变。
 - **能力准入（`admitRun`）与累计预算**：
   - 启动前对照驱动能力矩阵校验（`cancel`、`version_binding`、`output_validation`、`raw_evidence`、`fixed_candidate_read`、`fresh_context`），缺失即 `waiting_configuration`，不静默降级后端。对 `evaluator`（独立 QA），正常新验收要求空会话；仅当 `verifyPausedEvaluatorResume` 逐项核验当前恢复对应同一 QA 角色实例、同一 `lease_scope`/源基线/合同修订/候选快照与同家族驱动上最新一条 `stopped / maintenance_paused` 运行及其真实会话绑定证据（`session_bound` 或同 `run_id` 检查点）时，`admitRun` 才以 `maintenance_paused_resume:<run_id>` 放行 `fresh_context`，任何跨角色、跨候选或未验证的旧会话一律拒绝。
   - `metered` 预算按角色实例跨重试/恢复持续累计（token、请求数、工具数、墙钟时间），耗尽立即中断并撤销令牌；连续长耗时运行满 60 分钟及之后每 20 分钟向 Manager 发送 `long_execution_report` 而非粗暴强杀。Manager 对每份报告只做一次结构化模型请求：报告点名的证据（最近工具记录、检查点、交接输入、该次运行的配置）按 Manager 的知识权限预先附在请求里并限长，唯一的工具是必须调用的 `submit_long_execution_decision`，只能对这次运行选择继续或停止，不能验收、发布或改验收标准。

@@ -96,8 +96,8 @@ export async function recordActionsRun(sql: Queryable, id: string, run: any): Pr
     VALUES (${id},${run.id},${run.run_attempt}) ON CONFLICT DO NOTHING`;
 }
 
-export async function actionsWebhook(store: Store, id: string, event: string, payload: any): Promise<void> {
-  if (event !== 'workflow_run' || payload.action !== 'completed' || !await actionsWorkflowOn(store, id)) return;
+export async function actionsWebhook(store: Store, id: string, event: string, payload: any, options: { policy?: Row | null } = {}): Promise<void> {
+  if (event !== 'workflow_run' || payload.action !== 'completed' || !await actionsWorkflowOn(store, id, options.policy)) return;
   await store.pg.transaction(async sql => {
     await sql`SELECT repository_id FROM actions_failure_scans WHERE repository_id=${id} FOR UPDATE`;
     await recordActionsRun(sql, id, payload.workflow_run);
@@ -107,7 +107,7 @@ export async function actionsWebhook(store: Store, id: string, event: string, pa
 }
 
 // Both rerunning a workflow and filing an Issue require the issue tier.
-export async function actionsWorkflowOn(store: Store, id: string) {
-  const policy = await readPolicy(store, id);
-  return !!policy?.enabled && !!policy.actions_failures_enabled && covers(projectCeiling(store, id, policy), 'issue');
+export async function actionsWorkflowOn(store: Store, id: string, preloadedPolicy?: Row | null) {
+  const policy = preloadedPolicy !== undefined ? preloadedPolicy : await readPolicy(store, id);
+  return !!policy?.enabled && !!policy.actions_failures_enabled && covers(projectCeiling(store, id, policy ?? undefined), 'issue');
 }

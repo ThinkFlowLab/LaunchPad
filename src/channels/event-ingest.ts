@@ -113,7 +113,8 @@ export type FeedNormalizedEvent = Omit<ChannelNormalizedEvent, 'event_type'> & {
  */
 export async function recordChannelEvent(store: Store, event: FeedNormalizedEvent): Promise<number | null> {
   const encoded = compactPayload(store, event.payload);
-  const inserted = await store.pg.transaction(sql => appendPlatformEvent(sql, {
+  // Single-statement autocommit CTE acquires the shared feed lock and inserts in one round-trip.
+  const inserted = await appendPlatformEvent(store.pg.sql, {
     event_key: event.event_key,
     project_id: event.project_id,
     event_type: event.event_type,
@@ -121,7 +122,7 @@ export async function recordChannelEvent(store: Store, event: FeedNormalizedEven
     incident: event.incident ?? null,
     payload: encoded,
     created_at: event.created_at,
-  }));
+  });
   if (inserted !== null) {
     await notifyChannelWork(store);
   }

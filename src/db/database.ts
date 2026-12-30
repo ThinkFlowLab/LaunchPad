@@ -24,6 +24,9 @@ export type TransactionSql = postgres.TransactionSql<Types>;
 export type Queryable = Sql | TransactionSql;
 export type Isolation = 'read committed' | 'repeatable read' | 'serializable';
 
+/** Default control-plane PostgreSQL pool size when `*_DATABASE_POOL_MAX` is unset. */
+export const DEFAULT_DATABASE_POOL_MAX = 32;
+
 /**
  * Default per-connection query pipeline cap for `postgres.js` pools (`max_pipeline`).
  * Keeping this at 1 eliminates head-of-line blocking where a single slow analytical query on one physical
@@ -145,7 +148,7 @@ export class Database {
     this.ownerSession = lost => createPool(config.url, {
       ...options, max: 1, max_lifetime: false, idle_timeout: 0, onclose: lost,
     });
-    this.pool = createPool(config.url, { ...options, max: config.max ?? 20 });
+    this.pool = createPool(config.url, { ...options, max: config.max ?? DEFAULT_DATABASE_POOL_MAX });
     // These writes must finish even when all the main pool's connections are waiting in transactions.
     this.independentSql = createPool(config.url, { ...options, max: 1 });
   }

@@ -116,41 +116,70 @@ export async function auditTask(store:Store,user:string,action:string,taskId:str
  * trajectory, a service harness session, a role conversation turn. Returns the event's reference. `at` is when the
  * event happened, for a caller that records it later (a queued write); a task's timeline row is dated by it.
  */
-export async function traceEvent(store:Store,taskId:string,type:string,data:any,runId?:string|null,actor='framework',causedBy:string[]=[],at?:Date):Promise<string>{
-  data=scrubProfileData(data);
-  if(typeof taskId==='string'&&taskId.startsWith('dispatch:')){
-    data=configuredRedactor(store).clean(data);
-    const [eventId,attempt]=taskId.slice(9).split(':');
-    const [event]=await store.pg.sql`SELECT id,repository_id,attempts FROM dispatch_events WHERE id=${eventId!}`;
-    if(event){const ref=store.trajectories.append(dispatchScope(String(event.repository_id),String(event.id),Number(attempt??event.attempts)),'event',randomId(),{type,data:traceClean(data),actor,caused_by:causedBy});await store.trajectories.indexed(ref);return ref;}
+export async function traceEvent(
+  store: Store,
+  taskId: string,
+  type: string,
+  data: any,
+  runId?: string | null,
+  actor = 'framework',
+  causedBy: string[] = [],
+  at?: Date,
+  options?: { repositoryId?: string | null; reuseTransaction?: boolean },
+): Promise<string> {
+  data = scrubProfileData(data);
+  if (typeof taskId === 'string' && taskId.startsWith('dispatch:')) {
+    data = configuredRedactor(store).clean(data);
+    const [eventId, attempt] = taskId.slice(9).split(':');
+    const [event] = await store.pg.sql`SELECT id,repository_id,attempts FROM dispatch_events WHERE id=${eventId!}`;
+    if (event) { const ref = store.trajectories.append(dispatchScope(String(event.repository_id), String(event.id), Number(attempt ?? event.attempts)), 'event', randomId(), { type, data: traceClean(data), actor, caused_by: causedBy }); await store.trajectories.indexed(ref); return ref; }
   }
-  if(typeof taskId==='string'&&taskId.startsWith('consolidation:')){
-    return 'consolidation_event:'+taskId.slice(14);
+  if (typeof taskId === 'string' && taskId.startsWith('consolidation:')) {
+    return 'consolidation_event:' + taskId.slice(14);
+  }
+  if (options?.repositoryId !== undefined && options.repositoryId !== null) {
+    const repository = String(options.repositoryId);
+    data = configuredRedactor(store, repository).clean(data);
+    return 'task_history:' + await appendHistory(store, taskId, type, JSON.stringify(traceClean(data)), {
+      runId: runId ?? null,
+      actor,
+      causedBy,
+      repositoryId: repository,
+      reuseTransaction: options.reuseTransaction,
+      ...(at ? { createdAt: at.toISOString() } : {}),
+    });
   }
   // In the caller's transaction, which may have just created the task.
-  const [task]=await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${String(taskId)}`;
-  const repository=task?String(task.repository_id):undefined;
-  data=configuredRedactor(store,repository).clean(data);
+  const [task] = await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${String(taskId)}`;
+  const repository = task ? String(task.repository_id) : undefined;
+  data = configuredRedactor(store, repository).clean(data);
   if (!task) {
-    const binding=serviceHarnessBinding(String(taskId)),created=at?.getTime()??Date.now();
-    if(binding)return await withServiceHarnessTurn(store,binding,String(taskId),async()=>{
-      const payload=store.secrets.seal({data:traceClean(data),actor,caused_by:causedBy},'service-harness:'+binding);
-      const [event]=await store.pg.sql`INSERT INTO service_harness_events(session_id,type,payload,created_at)
+    const binding = serviceHarnessBinding(String(taskId)), created = at?.getTime() ?? Date.now();
+    if (binding) return await withServiceHarnessTurn(store, binding, String(taskId), async () => {
+      const payload = store.secrets.seal({ data: traceClean(data), actor, caused_by: causedBy }, 'service-harness:' + binding);
+      const [event] = await store.pg.sql`INSERT INTO service_harness_events(session_id,type,payload,created_at)
         VALUES(${binding},${type},${payload},${created}) RETURNING id`;
-      return 'service_harness_event:'+event!.id;
+      return 'service_harness_event:' + event!.id;
     });
-    const [turn]=await store.pg.sql`SELECT state FROM role_conversation_turns WHERE id=${String(taskId)}`;
-    if(turn){
-      if(turn.state!=='running')return 'conversation_event:unavailable';
-      return await withConversationTurn(store,String(taskId),undefined,async()=>{
-        const payload=store.secrets.seal({data:traceClean(data),actor,caused_by:causedBy},'conversation-event:'+taskId+':'+type);
-        const [event]=await store.pg.sql`INSERT INTO role_conversation_events(turn_id,type,payload,created_at)
+    const [turn] = await store.pg.sql`SELECT state FROM role_conversation_turns WHERE id=${String(taskId)}`;
+    if (turn) {
+      if (turn.state !== 'running') return 'conversation_event:unavailable';
+      return await withConversationTurn(store, String(taskId), undefined, async () => {
+        const payload = store.secrets.seal({ data: traceClean(data), actor, caused_by: causedBy }, 'conversation-event:' + taskId + ':' + type);
+        const [event] = await store.pg.sql`INSERT INTO role_conversation_events(turn_id,type,payload,created_at)
           VALUES(${String(taskId)},${type},${payload},${created}) RETURNING id`;
-        return 'conversation_event:'+event!.id;
+        return 'conversation_event:' + event!.id;
       });
     }
   }
-  return 'task_history:'+await appendHistory(store,taskId,type,JSON.stringify(traceClean(data)),{runId:runId??null,actor,causedBy,repositoryId:repository,...(at?{createdAt:at.toISOString()}:{})});
+  return 'task_history:' + await appendHistory(store, taskId, type, JSON.stringify(traceClean(data)), {
+    runId: runId ?? null,
+    actor,
+    causedBy,
+    repositoryId: repository,
+    reuseTransaction: options?.reuseTransaction,
+    ...(at ? { createdAt: at.toISOString() } : {}),
+  });
 }
 export async function beginRun(store:Store,task:Row,kind:string,config:any){
   if(!task.id)return null;

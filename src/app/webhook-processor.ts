@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Store } from '../storage/database.js';
 import { HttpError, randomId, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
@@ -61,6 +62,12 @@ export interface WebhookWaitResult {
 }
 
 export type WebhookLane = 'interactive' | 'default' | 'ci';
+export type WebhookQueueLane = WebhookLane | 'legacy';
+
+export const DEFAULT_CI_WEBHOOK_SHARDS = 8;
+export const DEFAULT_WEBHOOK_CONCURRENCY = 8;
+
+const CI_QUEUE_KEY_SUFFIX = /:ci(?::\d+)?$/;
 
 const INTERACTIVE_WEBHOOK_EVENTS = new Set([
   'issues',
@@ -78,6 +85,18 @@ const CI_WEBHOOK_EVENTS = new Set([
   'check_suite',
 ]);
 
+function positiveIntId(value: unknown): number | null {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function normalizedSha(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  if (!/^[0-9a-f]{7,64}$/.test(trimmed) || /^0+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
 export function webhookLane(event?: string | null): WebhookLane {
   const normalized = String(event ?? '').trim().toLowerCase();
   if (INTERACTIVE_WEBHOOK_EVENTS.has(normalized)) return 'interactive';
@@ -85,27 +104,110 @@ export function webhookLane(event?: string | null): WebhookLane {
   return 'default';
 }
 
-export function webhookQueueKey(repositoryId: string | null | undefined, accountId: string, event?: string | null): string {
+/**
+ * Extracts a stable per-commit / per-run affinity key for high-volume `:ci` webhook events so
+ * related events for the same commit or run (`check_run`, `workflow_job`, `check_suite`, `workflow_run`)
+ * hash onto the same FIFO shard while unrelated commits/PRs run in parallel across shards `0..N-1`.
+ *
+ * Priority order:
+ * 1. `head_sha` (shared across all 4 CI event types for a commit/PR head)
+ * 2. `workflow_run.id` / `workflow_job.run_id` (shared `run:<id>` namespace)
+ * 3. `check_suite.id` / `check_run.check_suite.id` (shared `suite:<id>` namespace)
+ * 4. `check_run.id` / `workflow_job.id`
+ */
+export function ciWebhookAffinityKey(event?: string | null, payload?: Json | null): string | null {
+  if (webhookLane(event) !== 'ci' || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return null;
+  }
+  const p = payload as Record<string, any>;
+  const sha = normalizedSha(
+    p.workflow_run?.head_sha
+    ?? p.workflow_job?.head_sha
+    ?? p.check_suite?.head_sha
+    ?? p.check_run?.head_sha
+    ?? p.check_run?.check_suite?.head_sha,
+  );
+  if (sha) return `sha:${sha}`;
+
+  const runId = positiveIntId(p.workflow_run?.id ?? p.workflow_job?.run_id);
+  if (runId !== null) return `run:${runId}`;
+
+  const suiteId = positiveIntId(p.check_suite?.id ?? p.check_run?.check_suite?.id);
+  if (suiteId !== null) return `suite:${suiteId}`;
+
+  const checkRunId = positiveIntId(p.check_run?.id);
+  if (checkRunId !== null) return `check_run:${checkRunId}`;
+
+  const jobId = positiveIntId(p.workflow_job?.id);
+  if (jobId !== null) return `job:${jobId}`;
+
+  return null;
+}
+
+/** Deterministic uniform shard index in `[0, shardCount)` for a CI affinity key. */
+export function ciWebhookShard(affinityKey: string, shardCount = DEFAULT_CI_WEBHOOK_SHARDS): number {
+  const count = Math.max(1, Math.floor(shardCount));
+  if (count === 1) return 0;
+  return createHash('sha256').update(affinityKey).digest().readUInt32BE(0) % count;
+}
+
+export function webhookQueueKey(
+  repositoryId: string | null | undefined,
+  accountId: string,
+  event?: string | null,
+  payload?: Json | null,
+  ciShardCount = DEFAULT_CI_WEBHOOK_SHARDS,
+): string {
   const base = repositoryId ? `repo:${repositoryId}` : `account:${accountId}`;
-  return `${base}:${webhookLane(event)}`;
+  const lane = webhookLane(event);
+  if (lane === 'ci' && ciShardCount > 1) {
+    const affinity = ciWebhookAffinityKey(event, payload);
+    if (affinity) {
+      return `${base}:ci:${ciWebhookShard(affinity, ciShardCount)}`;
+    }
+  }
+  return `${base}:${lane}`;
+}
+
+/** Classifies a persisted `webhook_inbox.queue_key` (including sharded `:ci:<shard>` and legacy un-laned keys). */
+export function webhookQueueLane(queueKey: string): WebhookQueueLane {
+  if (queueKey.endsWith(':interactive')) return 'interactive';
+  if (queueKey.endsWith(':default')) return 'default';
+  if (CI_QUEUE_KEY_SUFFIX.test(queueKey)) return 'ci';
+  return 'legacy';
 }
 
 /**
  * Scheduling priority for a queue key (lower number = higher priority):
  * 0 = interactive (`*:interactive`) — human Issues, PRs, comments and reviews
  * 1 = default (`*:default`) — status (commit status gates), push, release, label, repository metadata/visibility
- * 2 = ci (`*:ci`) — high-frequency CI check_run / workflow_job / workflow_run / check_suite events
+ * 2 = ci (`*:ci` or `*:ci:<shard>`) — high-frequency CI check_run / workflow_job / workflow_run / check_suite events
  * 3 = legacy un-laned keys (`repo:<id>`, `account:<id>`) left in webhook_inbox before upgrade
  */
 export function webhookQueuePriority(queueKey: string): number {
-  if (queueKey.endsWith(':interactive')) return 0;
-  if (queueKey.endsWith(':default')) return 1;
-  if (queueKey.endsWith(':ci')) return 2;
-  return 3;
+  switch (webhookQueueLane(queueKey)) {
+    case 'interactive': return 0;
+    case 'default': return 1;
+    case 'ci': return 2;
+    case 'legacy': return 3;
+  }
 }
 
 export function isLowPriorityWebhookQueue(queueKey: string): boolean {
   return webhookQueuePriority(queueKey) >= 2;
+}
+
+/**
+ * Number of `WebhookProcessor` concurrency slots strictly reserved for high-priority (`:interactive` / `:default`)
+ * lanes so CI bursts can never starve human interactions or commit-status gates:
+ * - concurrency <= 1: 0 reserved (single slot serves all lanes in priority order)
+ * - concurrency 2..3: 1 reserved
+ * - concurrency >= 4 (default 8): 2 reserved (at default 8, up to 6 CI shards run in parallel while 2 slots stay reserved)
+ */
+export function reservedHighPriorityWebhookSlots(concurrency: number): number {
+  if (concurrency <= 1) return 0;
+  if (concurrency <= 3) return 1;
+  return 2;
 }
 
 /**
@@ -169,12 +271,13 @@ export async function enqueueWebhookInbox(
     deliveryId: string;
     event: string;
     action: string;
+    payload?: Json | null;
     now?: number;
   },
   txSql?: Queryable,
 ): Promise<WebhookInboxRow> {
   const now = entry.now ?? Date.now();
-  const queueKey = webhookQueueKey(entry.repositoryId, entry.accountId, entry.event);
+  const queueKey = webhookQueueKey(entry.repositoryId, entry.accountId, entry.event, entry.payload);
   const sql = txSql ?? store.pg.sql;
   const [row] = await sql`
     WITH locked AS MATERIALIZED (
@@ -395,7 +498,7 @@ export class WebhookProcessor {
   private stopped = false;
 
   constructor(private readonly store: Store, private readonly options: WebhookProcessorOptions = {}) {
-    this.concurrency = Math.max(1, Math.min(16, Math.floor(options.concurrency ?? 4)));
+    this.concurrency = Math.max(1, Math.min(32, Math.floor(options.concurrency ?? DEFAULT_WEBHOOK_CONCURRENCY)));
     this.pollIntervalMs = Math.max(50, Math.floor(options.pollIntervalMs ?? 5000));
     this.retryBaseMs = Math.max(1, Math.floor(options.retryBaseMs ?? 2000));
     this.retryMaxMs = Math.max(this.retryBaseMs, Math.floor(options.retryMaxMs ?? 15 * 60_000));
@@ -655,9 +758,9 @@ export class WebhookProcessor {
   private async claimReadyHeads(nowOverride?: number): Promise<number> {
     const freeSlots = this.concurrency - this.activeItems.size;
     if (freeSlots <= 0) return 0;
-    // Reserve at least 1 slot for high-priority (`:interactive` / `:default`) lanes when concurrency >= 2 so slow
-    // CI or legacy backlog deliveries can never starve human interactive events.
-    const maxLowPrioritySlots = this.concurrency > 1 ? this.concurrency - 1 : 1;
+    // Reserve dedicated slots for high-priority (`:interactive` / `:default`) lanes (1 slot at concurrency 2..3,
+    // 2 slots at concurrency >= 4) so CI shard bursts or legacy backlogs can never starve human interactions.
+    const maxLowPrioritySlots = Math.max(1, this.concurrency - reservedHighPriorityWebhookSlots(this.concurrency));
     let activeLowPriority = 0;
     for (const { item } of this.activeItems.values()) {
       if (isLowPriorityWebhookQueue(item.queue_key)) activeLowPriority++;

@@ -117,7 +117,7 @@ export function classifyBoardWebhook(event: string, payload: Record<string, any>
       if (action && action !== 'submitted' && action !== 'dismissed') return null;
       return ['reviews'];
     case 'workflow_run':
-      if (action && action !== 'completed') return null;
+      if (action ? action !== 'completed' : Boolean(payload.workflow_run?.status && payload.workflow_run.status !== 'completed')) return null;
       return ['ci'];
     case 'release':
       return ['releases'];

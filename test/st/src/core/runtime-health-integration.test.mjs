@@ -99,9 +99,36 @@ test('webhook_inbox health ignores legitimate FIFO backoff heads, alerts on read
     nextAttemptAt: 0,
     createdAt: baseMs - 7 * 60_000,
   });
+  await insertDeliveryAndInbox(store, {
+    id: 'wh-ready-sharded-ci',
+    queueKey: 'repo:101:ci:3',
+    repositoryId: '101',
+    event: 'workflow_job',
+    action: 'completed',
+    state: 'pending',
+    nextAttemptAt: 0,
+    createdAt: baseMs - 2 * 60_000,
+  });
+  await insertDeliveryAndInbox(store, {
+    id: 'wh-ready-default',
+    queueKey: 'repo:101:default',
+    repositoryId: '101',
+    event: 'status',
+    action: '',
+    state: 'pending',
+    nextAttemptAt: 0,
+    createdAt: baseMs - 60_000,
+  });
   const readyLag = await monitor.checkWebhookInbox(clock);
   assert.equal(readyLag.action, 'alerted');
   assert.deepEqual(readyLag.status.reasons, ['oldest_ready_age']);
+  assert.equal(readyLag.status.snapshot.ready_head_count, 3);
+  assert.deepEqual(readyLag.status.snapshot.ready_heads_by_lane, {
+    interactive: 0,
+    default: 1,
+    ci: 2,
+    legacy: 0,
+  });
   assert.equal(notices.length, 1);
   assert.match(notices[0].text, /Webhook 收件队列/);
   assert.match(notices[0].text, /org\/alpha|org\/beta/);

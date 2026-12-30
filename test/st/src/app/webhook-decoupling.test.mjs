@@ -13,7 +13,7 @@ import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { ChannelTurnMessages } from '../../../../dist/channels/turn-messages.js';
-import { classifyProcessingError, WebhookProcessor, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
+import { ciWebhookShard, classifyProcessingError, WebhookProcessor, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
 import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
 import { DeliveryBodyError } from '../../../../dist/storage/webhook-bodies.js';
 import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
@@ -722,7 +722,10 @@ test('#364 interactive lane bypasses CI backlog and legacy repo queue, respects 
     comment: { id: 4201, body: '@bob please take a look', user: { id: 50, login: 'alice', type: 'User' }, html_url: 'https://github.com/fixture/project-101/issues/42#issuecomment-4201' },
   }, { 'X-GitHub-Event': 'issue_comment' });
 
-  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', ci1.value.record_id).queue_key, webhookQueueKey('101', a.id, 'check_run'));
+  const expectedCiQueueKey = webhookQueueKey('101', a.id, 'check_run', { check_run: { id: 10, head_sha: sha } });
+  assert.match(expectedCiQueueKey, /^repo:101:ci:[0-7]$/);
+  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', ci1.value.record_id).queue_key, expectedCiQueueKey);
+  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', ci2.value.record_id).queue_key, expectedCiQueueKey);
   assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', defPush.value.record_id).queue_key, webhookQueueKey('101', a.id, 'push'));
   assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', comment.value.record_id).queue_key, webhookQueueKey('101', a.id, 'issue_comment'));
 
@@ -739,8 +742,8 @@ test('#364 interactive lane bypasses CI backlog and legacy repo queue, respects 
   assert.deepEqual(order, [
     [comment.value.record_id, 'repo:101:interactive'],
     [defPush.value.record_id, 'repo:101:default'],
-    [ci1.value.record_id, 'repo:101:ci'],
-    [ci2.value.record_id, 'repo:101:ci'],
+    [ci1.value.record_id, expectedCiQueueKey],
+    [ci2.value.record_id, expectedCiQueueKey],
     [legacyId, 'repo:101'],
   ]);
 
@@ -834,7 +837,7 @@ test('#364 zero-consumer webhooks skip webhook_inbox while preserving deliveries
   assert.equal(redelivered.value.duplicate, true);
   assert.equal(redelivered.value.queued, false);
 
-  // Completed workflow_job, check_suite, check_run, and workflow_run on enabled repo 101 MUST still enqueue into repo:101:ci.
+  // Completed workflow_job, check_suite, check_run, and workflow_run on enabled repo 101 MUST still enqueue into repo:101:ci:<shard>.
   for (const [deliveryId, event, body] of [
     ['wf-job-done', 'workflow_job', { action: 'completed', repository: { id: 101 }, workflow_job: { id: 1, run_id: 10, status: 'completed', conclusion: 'success' } }],
     ['cs-done', 'check_suite', { action: 'completed', repository: { id: 101 }, check_suite: { id: 2, status: 'completed', conclusion: 'success' } }],
@@ -843,7 +846,10 @@ test('#364 zero-consumer webhooks skip webhook_inbox while preserving deliveries
     const res = await h.hookAsync(a.path, a.secret, deliveryId, body, { 'X-GitHub-Event': event });
     assert.equal(res.status, 200, deliveryId);
     assert.equal(res.value.queued, true, `${deliveryId} must enqueue`);
-    assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_id=?', deliveryId).queue_key, 'repo:101:ci');
+    assert.equal(
+      copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_id=?', deliveryId).queue_key,
+      webhookQueueKey('101', a.id, event, body),
+    );
   }
 
   // Intermediate check_run.created without dynamic subscribers skips webhook_inbox via Phase A fast-path while still updating commit_checks.
@@ -954,7 +960,10 @@ test('#364 zero-consumer webhooks skip webhook_inbox while preserving deliveries
     workflow_run: { id: 88, status: 'completed', conclusion: 'success' },
   }, { 'X-GitHub-Event': 'workflow_run' });
   assert.equal(boardWfDone.value.queued, true);
-  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', boardWfDone.value.record_id).queue_key, `account:${a.id}:ci`);
+  assert.equal(
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', boardWfDone.value.record_id).queue_key,
+    webhookQueueKey(null, a.id, 'workflow_run', { workflow_run: { id: 88 } }),
+  );
 });
 
 test('#364 findReadyHeads recursive loose index scan stays indexed and O(K log N) under a 5k CI backlog', async t => {
@@ -1464,4 +1473,168 @@ test('#483 status webhook routes to default lane (priority 1) and bypasses large
   }, { 'X-GitHub-Event': 'status' });
   await proc3.tick();
   assert.equal((await proc3.waitFor(statusUnderBackoff.value.record_id)).state, 'completed');
+});
+
+test('#549 CI affinity sharding parallelizes across 8 shards with 2 reserved high-priority slots, trims unregistered workflow_run noise, and reduces CI delivery DB round-trips', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  await repository(admin, a.id, '202');
+
+  // Find 8 distinct 40-hex SHAs that hash onto each of the 8 shards 0..7.
+  const shasByShard = new Map();
+  for (let i = 1; shasByShard.size < 8; i++) {
+    const candidate = i.toString(16).padStart(40, '0');
+    const shard = ciWebhookShard(`sha:${candidate}`, 8);
+    if (!shasByShard.has(shard)) shasByShard.set(shard, candidate);
+  }
+  const shardShas = Array.from({ length: 8 }, (_, s) => shasByShard.get(s));
+
+  // 1. Default WebhookProcessor (concurrency=8, 2 reserved high-priority slots):
+  //    8 ready CI shards on the SAME repo run up to 6 in parallel while strictly reserving 2 slots.
+  const proc = new WebhookProcessor(h.store);
+  t.after(() => proc.close());
+  for (let s = 0; s < 8; s++) {
+    const r = await h.hookAsync(a.path, a.secret, `549-burst-a-${s}`, {
+      action: 'completed',
+      repository: { id: 101, full_name: 'fixture/project-101' },
+      check_run: { id: 54900 + s, name: `ci-${s}`, head_sha: shardShas[s], status: 'completed', conclusion: 'success' },
+    }, { 'X-GitHub-Event': 'check_run' });
+    assert.equal(r.value.queued, true);
+    assert.equal(
+      copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', r.value.record_id).queue_key,
+      `repo:101:ci:${s}`,
+    );
+  }
+  const startedOnlyCi = await proc.tick();
+  assert.equal(startedOnlyCi, 6, 'default concurrency=8 must run 6 CI shards in parallel and reserve 2 slots for high-priority lanes');
+  await proc.drain();
+
+  // With 8 CI shards + 1 interactive + 1 default ready simultaneously, tick() fills all 8 slots (2 high-priority + 6 CI).
+  for (let s = 0; s < 8; s++) {
+    await h.hookAsync(a.path, a.secret, `549-burst-b-${s}`, {
+      action: 'completed',
+      repository: { id: 101, full_name: 'fixture/project-101' },
+      check_run: { id: 54910 + s, name: `ci-b-${s}`, head_sha: shardShas[s], status: 'completed', conclusion: 'success' },
+    }, { 'X-GitHub-Event': 'check_run' });
+  }
+  await h.hookAsync(a.path, a.secret, '549-high-int', {
+    action: 'opened',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    sender: { id: 50, login: 'alice', type: 'User' },
+    issue: { number: 549, title: 'Uses reserved slot 1', state: 'open', user: { id: 50, login: 'alice', type: 'User' } },
+  }, { 'X-GitHub-Event': 'issues' });
+  await h.hookAsync(a.path, a.secret, '549-high-def', {
+    id: 54999,
+    context: 'Gate / Merge',
+    state: 'success',
+    sha: shardShas[0],
+    repository: { id: 202, full_name: 'fixture/project-202' },
+    sender: { id: 99, login: 'gate-bot' },
+  }, { 'X-GitHub-Event': 'status' });
+  const startedMixed = await proc.tick();
+  assert.equal(startedMixed, 8, 'high-priority interactive + default lanes must occupy both reserved slots alongside 6 CI shards');
+  await proc.drain();
+
+  // 2. Same head_sha routes check_run, workflow_job, check_suite, workflow_run onto the SAME shard,
+  //    while legacy unsharded repo:101:ci rows still drain cleanly alongside sharded rows.
+  const affinitySha = shardShas[3];
+  const now = Date.now();
+  await seed(
+    h.store,
+    `INSERT INTO deliveries(id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
+     VALUES('549-legacy-ci',?,?,?, '549-legacy-ci','check_run','check_run.completed','accepted',0,?,200,'{}',?,1,'{"ok":true}')`,
+    a.id, a.endpoints[0].id, '101', new Date(now).toISOString(),
+    Buffer.from(JSON.stringify({ action: 'completed', repository: { id: 101, full_name: 'fixture/project-101' }, check_run: { id: 54920, name: 'legacy', head_sha: affinitySha, status: 'completed', conclusion: 'success' } })),
+  );
+  await seed(
+    h.store,
+    `INSERT INTO webhook_inbox(delivery_record_id,queue_key,account_id,endpoint_id,repository_id,delivery_id,event,action,state,next_attempt_at,created_at,updated_at)
+     VALUES('549-legacy-ci','repo:101:ci',?,?,?, '549-legacy-ci','check_run','completed','pending',0,?,?)`,
+    a.id, a.endpoints[0].id, '101', now, now,
+  );
+  const sameShaIds = [];
+  for (const [id, event, payload] of [
+    ['549-aff-cr', 'check_run', { action: 'completed', repository: { id: 101 }, check_run: { id: 54921, name: 'u', head_sha: affinitySha, status: 'completed', conclusion: 'success' } }],
+    ['549-aff-wj', 'workflow_job', { action: 'completed', repository: { id: 101 }, workflow_job: { id: 54922, run_id: 54924, head_sha: affinitySha, status: 'completed', conclusion: 'success' } }],
+    ['549-aff-cs', 'check_suite', { action: 'completed', repository: { id: 101 }, check_suite: { id: 54923, head_sha: affinitySha, status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } } }],
+    ['549-aff-wr', 'workflow_run', { action: 'completed', repository: { id: 101 }, workflow_run: { id: 54924, head_sha: affinitySha, status: 'completed', conclusion: 'success' } }],
+  ]) {
+    const r = await h.hookAsync(a.path, a.secret, id, payload, { 'X-GitHub-Event': event });
+    assert.equal(r.value.queued, true, id);
+    assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', r.value.record_id).queue_key, 'repo:101:ci:3');
+    sameShaIds.push(r.value.record_id);
+  }
+  await proc.drain();
+  assert.equal(copyGet(h.store, "SELECT state FROM webhook_inbox WHERE delivery_record_id='549-legacy-ci'").state, 'completed');
+  for (const rid of sameShaIds) {
+    assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', rid).state, 'completed');
+  }
+
+  // 3. Unregistered-repo workflow_run filtering: secondary account for a repo already registered under primary account,
+  //    or empty-action workflow_run whose status is not 'completed', skips webhook_inbox even with independentBoardOrigin.
+  await h.store.settings.set('onboarding.public', { origin: 'https://console.example.test' });
+  await h.store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: new Date().toISOString() });
+  const a2 = await account(admin, { name: 'Secondary account' });
+  await seed(
+    h.store,
+    `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+     VALUES(?,?,?,?,?,0,1,?)`,
+    a2.id, '101', 'fixture/project-101', '10', 'fixture', new Date().toISOString(),
+  );
+  const dupAccountWf = await h.hookAsync(a2.path, a2.secret, '549-sec-acc-wf', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101', private: false },
+    workflow_run: { id: 54930, head_sha: shardShas[1], status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(dupAccountWf.value.queued, false, 'secondary account must not enqueue board workflow_run for a repo owned by primary account');
+
+  await seed(
+    h.store,
+    `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+     VALUES(?,?,?,?,?,0,1,?)`,
+    a.id, '778', 'fixture/unreg-778', '10', 'fixture', new Date().toISOString(),
+  );
+  const nonCompletedEmptyAction = await h.hookAsync(a.path, a.secret, '549-unreg-wf-inprog', {
+    repository: { id: 778, full_name: 'fixture/unreg-778', private: false },
+    workflow_run: { id: 54931, head_sha: shardShas[2], status: 'in_progress' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(nonCompletedEmptyAction.value.queued, false, 'empty-action workflow_run with status != completed must skip inbox');
+
+  // 4. Streamlined processWebhookDelivery: GitHub Actions check_suite.completed takes ZERO pr-metrics advisory lock
+  //    and ZERO delivery_health queries, reads policies at most once, and completes deliveries+webhook_inbox in one CTE.
+  const csHook = await h.hookAsync(a.path, a.secret, '549-gha-cs-fast', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    check_suite: {
+      id: 54940,
+      head_sha: shardShas[4],
+      head_branch: 'main',
+      status: 'completed',
+      conclusion: 'success',
+      app: { slug: 'github-actions' },
+    },
+  }, { 'X-GitHub-Event': 'check_suite' });
+  assert.equal(csHook.value.queued, true);
+  const { seen, calls } = await pgStatements(h.store, () => proc.drain());
+  assert.equal(
+    calls.filter(c => c.parameters.some(p => String(p).startsWith('pr-metrics:'))).length,
+    0,
+    'GitHub Actions check_suite.completed must skip pr-metrics advisory lock entirely',
+  );
+  assert.equal(
+    seen.filter(s => /repository_delivery_health|repository_nightly_health/i.test(s)).length,
+    0,
+    'GitHub Actions check_suite.completed must not query delivery/nightly health tables',
+  );
+  assert.ok(
+    seen.filter(s => /FROM policies\b/i.test(s)).length <= 1,
+    `expected <= 1 policies read during CI delivery, saw:\n${seen.filter(s => /FROM policies\b/i.test(s)).join('\n')}`,
+  );
+  assert.equal(
+    seen.some(s => /UPDATE deliveries\b[\s\S]*UPDATE webhook_inbox\b/i.test(s)),
+    true,
+    'final delivery response + webhook_inbox completion must be combined into a single CTE statement',
+  );
 });

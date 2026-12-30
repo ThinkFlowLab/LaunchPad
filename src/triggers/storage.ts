@@ -8,6 +8,8 @@ import { oldSql } from '../db/old-sql.js';
 
 const WORKFLOW_RUN_METADATA_MAX_AGE_MS = 14 * 86_400_000;
 const WORKFLOW_RUN_METADATA_MAX_ROWS_PER_REPO = 2000;
+const WORKFLOW_RUN_METADATA_PRUNE_INTERVAL_MS = 10 * 60_000;
+const lastWorkflowMetaPruneByRepo = new Map<string, number>();
 
 export type WorkflowJobMetadataSource =
   | 'payload'
@@ -97,8 +99,14 @@ export async function recordWorkflowRunMetadata(
 
   if (options.skipPrune) return;
 
-  // Bounded retention: cheap indexed cutoff on expiry, plus periodic cap at 2,000 rows per repo.
-  await db`DELETE FROM workflow_run_metadata WHERE repository_id = ${repositoryId} AND updated_at_ms < ${nowMs - WORKFLOW_RUN_METADATA_MAX_AGE_MS}`;
+  // Bounded retention: opportunistically prune expired rows at most once every 10 minutes per repository
+  // (matching commit_checks) to avoid an extra DELETE round-trip on every workflow_run delivery.
+  const lastPruneAt = lastWorkflowMetaPruneByRepo.get(repositoryId) ?? 0;
+  if (nowMs - lastPruneAt >= WORKFLOW_RUN_METADATA_PRUNE_INTERVAL_MS) {
+    if (lastWorkflowMetaPruneByRepo.size > 2000) lastWorkflowMetaPruneByRepo.clear();
+    lastWorkflowMetaPruneByRepo.set(repositoryId, nowMs);
+    await db`DELETE FROM workflow_run_metadata WHERE repository_id = ${repositoryId} AND updated_at_ms < ${nowMs - WORKFLOW_RUN_METADATA_MAX_AGE_MS}`;
+  }
   if (runId % 50 === 0) {
     await db`
       DELETE FROM workflow_run_metadata

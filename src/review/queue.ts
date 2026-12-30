@@ -1,7 +1,7 @@
 import { cancelClosedReviewWork, lockReviewDispatch, ownedBotPr, reviewObject, revisionFacts } from './repo.js';
 import { captureTaskConfiguration } from '../tasks/configuration.js';
 import { insertTaskLog, storedInput } from '../storage/payloads.js';
-import { type Store } from '../storage/database.js';
+import { type Row, type Store } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
 import { sha as digest } from '../agent/common.js';
 import { reviewObjectState } from './sessions.js';
@@ -568,7 +568,7 @@ export async function queueWebhook(
   payload: Json,
   delivery: string,
   currentPullRequest?: Json,
-  processing?: { botWakePreflight?: BotWakePreflight; githubUrl?: string; now?: number },
+  processing?: { botWakePreflight?: BotWakePreflight; githubUrl?: string; now?: number; policy?: Row | null },
 ): Promise<number> {
   if (
     event !== 'issues'
@@ -590,7 +590,7 @@ export async function queueWebhook(
     const checkStatus = String((payload as any)?.[event]?.status || '');
     if (rawAction ? rawAction !== 'completed' : checkStatus !== 'completed') return 0;
   }
-  const policy = await readPolicy(store, repositoryId);
+  const policy = processing?.policy !== undefined ? processing.policy : await readPolicy(store, repositoryId);
   if (policy?.enabled) {
     if (event === 'pull_request_review' && payload.action === 'dismissed') {
       await handleHumanReviewDismissal(store, repositoryId, event, payload, delivery, {
@@ -667,7 +667,7 @@ export async function queueWebhook(
   // PR Steward (#47): track default-branch CI health and replay deferred automatic PR repairs after recovery.
   const steward = await recordStewardDefaultBranchEvent(store, repositoryId, event, payload, { policy, nowMs: processing?.now });
   if (steward && !steward.paused) await releaseStewardPendingEvents(store, repositoryId, record, { policy });
-  const wakeInputs = await botPrWakeEvents(store, repositoryId, event, payload, delivery, processing?.botWakePreflight);
+  const wakeInputs = await botPrWakeEvents(store, repositoryId, event, payload, delivery, processing?.botWakePreflight, { policy });
   let wakeCreated = 0;
   for (const w of wakeInputs) wakeCreated += await record(w);
   const linkedInputs = await linkedIssuePullRequestEvents(

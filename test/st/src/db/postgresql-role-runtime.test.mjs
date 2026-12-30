@@ -6,8 +6,9 @@ import { collectTaskRoleResult, reserveRoleSequence } from '../../../../dist/rol
 import { claimConversationTurn, finishConversationTurn } from '../../../../dist/roles/repo/conversations.js';
 import { startServiceHarnessTurn, withServiceHarnessTurn } from '../../../../dist/service-roles/repo.js';
 import { traceEvent } from '../../../../dist/tasks/trace.js';
-import { appendRunEvent } from '../../../../dist/roles/role-run.js';
-import { openStore, seed } from '../../../fixtures/store.mjs';
+import { appendRunEvent, runEvents } from '../../../../dist/roles/role-run.js';
+import { checkpointActiveTaskRuntimes } from '../../../../dist/agent/engine.js';
+import { openStore, pgStatements, seed } from '../../../fixtures/store.mjs';
 
 async function fixture(t) {
   const key = Buffer.alloc(32, 41), store = await openStore(':memory:', key);
@@ -104,4 +105,132 @@ test('a run event waits for the task row before it takes the run event lock', as
   const results = [await mine, await theirs];
   assert.deepEqual(results.map(result => result.accepted), [true, true], JSON.stringify(results));
   assert.deepEqual((await store.pg.sql`SELECT seq FROM role_run_events WHERE run_id='event-run' ORDER BY seq`).map(row => Number(row.seq)), [1, 2]);
+});
+
+test('#549 checkpointActiveTaskRuntimes uses per-task FOR UPDATE SKIP LOCKED and never blocks on locked tasks', async t => {
+  const { store, peer } = await fixture(t);
+  await store.pg.sql`
+    INSERT INTO tasks(id, repository_id, kind, status, summary, runtime_ms, active_since)
+    VALUES
+      ('rt-share', '101', 'task.request', 'running', 'share-locked', 0, now() - interval '10 seconds'),
+      ('rt-update', '101', 'task.request', 'running', 'update-locked', 0, now() - interval '10 seconds'),
+      ('rt-free', '101', 'task.request', 'running', 'unlocked', 0, now() - interval '10 seconds')`;
+
+  const locked = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const peerTx = peer.pg.transaction(async sql => {
+    await sql`SELECT 1 FROM tasks WHERE id = 'rt-share' FOR SHARE`;
+    await sql`SELECT 1 FROM tasks WHERE id = 'rt-update' FOR UPDATE`;
+    locked.resolve();
+    await release.promise;
+  });
+
+  await locked.promise;
+  try {
+    const startedAt = performance.now();
+    const duringLock = await checkpointActiveTaskRuntimes(store);
+    const elapsedMs = performance.now() - startedAt;
+    assert.deepEqual(duringLock, { checked: 3, updated: 1, skipped: 2 });
+    assert.ok(elapsedMs < 2000, `checkpointActiveTaskRuntimes must skip locked rows immediately, took ${elapsedMs.toFixed(1)}ms`);
+
+    const rowsDuring = Object.fromEntries(
+      (await store.pg.sql`SELECT id, runtime_ms FROM tasks WHERE id IN ('rt-share','rt-update','rt-free')`)
+        .map(row => [String(row.id), Number(row.runtime_ms)]),
+    );
+    assert.equal(rowsDuring['rt-share'], 0, 'FOR SHARE locked row must be skipped without blocking');
+    assert.equal(rowsDuring['rt-update'], 0, 'FOR UPDATE locked row must be skipped without blocking');
+    assert.ok(rowsDuring['rt-free'] >= 9000, `unlocked row must advance runtime_ms, got ${rowsDuring['rt-free']}`);
+  } finally {
+    release.resolve();
+    await peerTx;
+  }
+
+  // After peer releases row locks, all three active tasks checkpoint cleanly.
+  const afterUnlock = await checkpointActiveTaskRuntimes(store);
+  assert.deepEqual(afterUnlock, { checked: 3, updated: 3, skipped: 0 });
+  const rowsAfter = Object.fromEntries(
+    (await store.pg.sql`SELECT id, runtime_ms FROM tasks WHERE id IN ('rt-share','rt-update','rt-free')`)
+      .map(row => [String(row.id), Number(row.runtime_ms)]),
+  );
+  assert.ok(rowsAfter['rt-share'] >= 9000, `rt-share must catch up after unlock, got ${rowsAfter['rt-share']}`);
+  assert.ok(rowsAfter['rt-update'] >= 9000, `rt-update must catch up after unlock, got ${rowsAfter['rt-update']}`);
+});
+
+test('#549 appendRunEvent validates before locking, compresses locked tx round-trips without savepoints, and preserves all refusal codes', async t => {
+  const { store, peer } = await fixture(t);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,claim_token) VALUES('compact-task','101','task.request','running','fixture','claim-1')");
+  await store.pg.sql`INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,harness,harness_version,lease_scope,lease_epoch)
+    VALUES('compact-run','compact-task','execution',1,1,now(),'running','{}','{}','pi','1','compact-scope',1)`;
+  await store.pg.sql`INSERT INTO role_run_leases(scope,task_id,epoch,run_id,claim_token) VALUES('compact-scope','compact-task',1,'compact-run','claim-1')`;
+
+  // 1. Unknown run returns role_run_unknown without locking.
+  assert.deepEqual(
+    await appendRunEvent(store, { run_id: 'no-such-run', lease_epoch: 1, type: 'message', category: 'progress', data: {} }),
+    { accepted: false, reason: 'role_run_unknown' },
+  );
+
+  // 2. Invalid event payloads fail BEFORE acquiring tasks FOR SHARE or role_run_events advisory lock,
+  //    so they complete immediately even while peer holds tasks FOR NO KEY UPDATE (which conflicts with
+  //    FOR SHARE, but allows task_history FK FOR KEY SHARE) and holds role_run_events:<run_id>.
+  const locked = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const peerLock = peer.pg.transaction(async sql => {
+    await sql`SELECT 1 FROM tasks WHERE id = 'compact-task' FOR NO KEY UPDATE`;
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended('role_run_events:compact-run', 0))`;
+    locked.resolve();
+    await release.promise;
+  });
+  await locked.promise;
+  try {
+    const { result: badType, seen: badSeen } = await pgStatements(store, () =>
+      appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, type: 'bogus', category: 'progress', data: {} }));
+    assert.deepEqual(badType, { accepted: false, reason: 'event.type' });
+    assert.equal(badSeen.some(s => /FOR SHARE/i.test(s)), false, `invalid event must not take tasks FOR SHARE: ${badSeen.join('\n')}`);
+    assert.equal(badSeen.some(s => /role_run_events:/.test(s) || /pg_advisory_xact_lock.*role_run_events/.test(s)), false);
+
+    assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 0, type: 'message', category: 'progress', data: {} })).reason, 'event.sequence');
+    assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, type: 'message', category: 'progress', operation_id: 'bad op id!', data: {} })).reason, 'event.operation_id');
+    assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, type: 'message', category: 'progress', data: { big: 'x'.repeat(70 * 1024) } })).reason, 'event.data');
+  } finally {
+    release.resolve();
+    await peerLock;
+  }
+
+  // 3. Valid appendRunEvent executes with zero nested SAVEPOINTs and <= 4 statements inside the locked tx:
+  //    (1) tasks FOR SHARE + role_run_events advisory lock, (2) consolidated state/lease check,
+  //    (3) single-CTE task_history insert, (4) role_run_events insert.
+  const { result: ok1, seen: okSeen } = await pgStatements(store, () =>
+    appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 1, type: 'message', category: 'progress', operation_id: 'op-1', data: { n: 1 } }));
+  assert.equal(ok1.accepted, true);
+  assert.equal(ok1.seq, 1);
+  assert.equal(okSeen.some(s => /SAVEPOINT/i.test(s)), false, `appendRunEvent must not create nested savepoints: ${okSeen.join('\n')}`);
+  const txBodyStatements = okSeen.filter(s => !/^(?:BEGIN|COMMIT|ROLLBACK)/i.test(s.trim()) && !/FROM task_runs r\s+LEFT JOIN tasks t/i.test(s));
+  assert.ok(txBodyStatements.length <= 4, `expected <= 4 statements inside locked tx, saw ${txBodyStatements.length}:\n${txBodyStatements.join('\n')}`);
+
+  // 4. All refusal codes & idempotency semantics stay intact.
+  const dup = await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 1, type: 'message', category: 'progress', operation_id: 'op-1', data: { n: 1 } });
+  assert.equal(dup.accepted, false);
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.seq, 1);
+  assert.equal(dup.ref, ok1.ref);
+
+  assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 1, type: 'message', category: 'progress', data: { n: 999 } })).reason, 'event_conflict');
+  assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 2, type: 'message', category: 'progress', operation_id: 'op-1', data: { n: 2 } })).reason, 'event_operation_repeated');
+  assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 4, type: 'message', category: 'progress', data: { n: 4 } })).reason, 'event_sequence_gap');
+  assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 2, seq: 2, type: 'message', category: 'progress', data: { n: 2 } })).reason, 'lease_epoch_stale');
+
+  // Claim token change invalidates lease immediately inside the consolidated check.
+  await store.pg.sql`UPDATE tasks SET claim_token = 'claim-2' WHERE id = 'compact-task'`;
+  assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 2, type: 'message', category: 'progress', data: { n: 2 } })).reason, 'lease_epoch_stale');
+  await store.pg.sql`UPDATE tasks SET claim_token = 'claim-1' WHERE id = 'compact-task'`;
+
+  // Auto-numbered seq and ended -> event_after_end.
+  const ok2 = await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, type: 'message', category: 'progress', data: { n: 2 } });
+  assert.equal(ok2.accepted, true);
+  assert.equal(ok2.seq, 2);
+  const ended = await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, type: 'ended', category: 'completed', data: {} });
+  assert.equal(ended.accepted, true);
+  assert.equal(ended.seq, 3);
+  assert.equal((await appendRunEvent(store, { run_id: 'compact-run', lease_epoch: 1, seq: 4, type: 'message', category: 'progress', data: {} })).reason, 'event_after_end');
+  assert.deepEqual((await runEvents(store, 'compact-run', 0, 10)).events.map(e => e.seq), [1, 2, 3]);
 });

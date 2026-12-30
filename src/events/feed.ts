@@ -21,17 +21,21 @@ export interface AppendPlatformEventInput {
 
 /**
  * Atomically appends one normalized platform or GitHub event to the unified `channel_event_feed`
- * under the shared feed advisory lock so consumers taking an exclusive horizon never advance past
- * an uncommitted sequence. Idempotent on `event_key`.
+ * in a single statement: acquiring the shared feed advisory lock in a `MATERIALIZED` CTE before
+ * `INSERT` guarantees sequence allocation (`id`) cannot race ahead of a consumer's exclusive horizon
+ * while avoiding explicit transaction/lock round-trip overhead on autocommit callers. Idempotent on `event_key`.
  */
 export async function appendPlatformEvent(
   sql: Queryable,
   input: AppendPlatformEventInput,
 ): Promise<number | null> {
-  await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${PLATFORM_EVENT_FEED_LOCK_KEY}, 0))`;
   const rows = await sql`
+    WITH locked AS MATERIALIZED (
+      SELECT pg_advisory_xact_lock_shared(hashtextextended(${PLATFORM_EVENT_FEED_LOCK_KEY}, 0))
+    )
     INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, incident, payload, created_at)
-    VALUES (${input.event_key}, ${input.project_id}, ${input.event_type}, ${input.dedup_key}, ${input.incident ?? null}, ${input.payload}, ${input.created_at})
+    SELECT ${input.event_key}, ${input.project_id}, ${input.event_type}, ${input.dedup_key}, ${input.incident ?? null}, ${input.payload}, ${input.created_at}
+    FROM locked
     ON CONFLICT (event_key) DO NOTHING
     RETURNING id`;
   return rows.length ? Number(rows[0]!.id) : null;
