@@ -700,8 +700,18 @@
 
   // ---------------------------------------------------------------- PR lifecycle stage timing breakdown
 
-  function renderPrStageTiming(delivery, prs) {
-    const dwell = delivery?.observability?.dwell || {};
+  function renderPrStageTiming(delivery, prs, opts = {}) {
+    const rawDwell = delivery?.observability?.dwell || null;
+    if (opts.archived && !rawDwell) {
+      return `<div class="mgmt-sub-block mgmt-stage-block" data-testid="mgmt-pr-stage-timing">
+        <div class="mgmt-sub-head">
+          <span class="mgmt-sub-title">PR 各阶段处理时间统计</span>
+          <span class="mgmt-sub-note">当周归档状态</span>
+        </div>
+        <div class="dv-flow-bar is-empty" data-testid="mgmt-pr-stage-bar" data-empty="true"><span>该历史周期封存时未采集到 PR 阶段耗时样本（未混入实时数据）</span></div>
+      </div>`;
+    }
+    const dwell = rawDwell || {};
     const ttfr = dwell.ttfr || {};
     const stages = [
       {
@@ -791,8 +801,23 @@
     const win = opts.window === '30d' ? '30d' : '7d';
     const winLabel = win === '30d' ? '近 30 天' : '近 7 天';
     const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
-    const repoUrl = snap?.repo_url || (reportData?.repository ? `https://github.com/${reportData.repository}` : '');
+    const repoUrl = opts.repoUrl || snap?.repo_url || (reportData?.repository ? `https://github.com/${reportData.repository}` : '');
     const prs = snap?.sections?.prs?.data || null;
+    const isArchived = Boolean(opts.archived);
+    if (isArchived && !prs && !delivery) {
+      return `<section class="mgmt-section" id="mgmt-sec-prs" data-board-block="mgmt-pulse-prs">
+        <div class="mgmt-sec-head mgmt-sec-head-split">
+          <div class="mgmt-sec-head-left">
+            <h2>代码交付 · PR 状况</h2>
+            <div class="mgmt-pill-row">${pill('未采集', 'neutral')}</div>
+          </div>
+          ${enabledTabs.has('prs') ? '<a class="mgmt-drill-link" href="#prs">查看 PR 页 ↗</a>' : ''}
+        </div>
+        <article class="card mgmt-pulse-card" id="mgmt-mod-prs" data-testid="mgmt-pulse-prs" data-archive-missing="true">
+          <div class="mgmt-card-empty">该历史周期封存时未采集到当周 PR 看板与交付统计快照（未混入当前实时数据）。</div>
+        </article>
+      </section>`;
+    }
     const highlights = reportData?.report?.highlights || { prs: [], issues: [] };
     const filterGroups = Array.isArray(reportData?.filter_groups?.prs) ? reportData.filter_groups.prs : [];
     const dhVel = delivery?.velocity || null;
@@ -823,6 +848,8 @@
     const prReviewCov = pickFinite(dhObs?.quality_review?.review_coverage_rate_pct, delivery?.formal_approval?.formal_approved_window_rate_pct);
 
     const prBadges = [];
+    if (isArchived && !prs) prBadges.push(pill('看板快照未采集', 'neutral'));
+    if (isArchived && !delivery) prBadges.push(pill('交付耗时未采集', 'neutral'));
     if (finite(prMedianH)) prBadges.push(pill(`中位合入 ${hours(prMedianH)}`, 'neutral'));
     if (prWaiting > 0) prBadges.push(pill(`${n(prWaiting)} 待评审超期`, 'warn'));
     if (prConflictCount > 0) prBadges.push(pill(`${n(prConflictCount)} 冲突`, 'warn'));
@@ -834,12 +861,12 @@
         label: `${winLabel}合入`,
         value: n(prMergedWin),
         tone: finite(prMergedWin) && prMergedWin > 0 ? 'good' : '',
-        sub: [finite(prOpen) ? `开放 ${n(prOpen)}` : '', prDraft > 0 ? `草稿 ${n(prDraft)}` : (finite(prOpenedWin) ? `新增 ${n(prOpenedWin)}` : '')].filter(Boolean).join(' · ') || '等待快照',
+        sub: [finite(prOpen) ? `开放 ${n(prOpen)}` : '', prDraft > 0 ? `草稿 ${n(prDraft)}` : (finite(prOpenedWin) ? `新增 ${n(prOpenedWin)}` : '')].filter(Boolean).join(' · ') || (isArchived ? '看板快照未采集' : '等待快照'),
       },
       {
         label: '合入耗时 P50',
         value: hours(prMedianH),
-        sub: finite(prP90H) ? `P90 ${hours(prP90H)}` : (finite(prTtfrP50) ? `首响 ${hours(prTtfrP50)}` : `未合关闭 ${n(prs?.closed_unmerged_30d ?? 0)}`),
+        sub: finite(prP90H) ? `P90 ${hours(prP90H)}` : (finite(prTtfrP50) ? `首响 ${hours(prTtfrP50)}` : (prs ? `未合关闭 ${n(prs.closed_unmerged_30d ?? 0)}` : '未采集')),
       },
       {
         label: '待评审 / 阻塞',
@@ -858,7 +885,7 @@
             label: finite(prReviewCov) ? '审阅覆盖率' : '近 30 天未合关闭',
             value: finite(prReviewCov) ? pct(prReviewCov) : n(prs?.closed_unmerged_30d),
             tone: finite(prReviewCov) && prReviewCov >= 90 ? 'good' : '',
-            sub: finite(prRevertsWin) ? `${winLabel}回退 ${n(prRevertsWin)} 次` : `开放中 ${n(prOpen)} 个`,
+            sub: finite(prRevertsWin) ? `${winLabel}回退 ${n(prRevertsWin)} 次` : (finite(prOpen) ? `开放中 ${n(prOpen)} 个` : '未采集'),
           },
     ];
 
@@ -889,20 +916,23 @@
       });
     }
 
-    const prStageHtml = renderPrStageTiming(delivery, prs);
+    const prArchiveNoticeHtml = isArchived && !prs
+      ? '<div class="mgmt-archive-partial-note">封存时未采集到 PR 看板快照，开放 PR 门禁、历史每日趋势与标签筛选清单显示为未采集（未混入当前实时数据）。</div>'
+      : '';
+    const prStageHtml = renderPrStageTiming(delivery, prs, { archived: isArchived });
     const prTrendHtml = `<div class="mgmt-sub-block mgmt-trend-block" data-testid="mgmt-pr-trend">
       <div class="mgmt-sub-head">
         <span class="mgmt-sub-title">历史 PR 每日趋势（新增 / 合入 / 关闭未合 / 存量）</span>
         <span class="mgmt-sub-note">按 UTC 日期汇总，可切换时间区间与曲线显隐</span>
       </div>
-      <div class="trend-body" data-trend-body="mgmt-prs"></div>
+      <div class="trend-body" data-trend-body="mgmt-prs">${isArchived && !prs?.trend?.open?.length ? '<div class="empty">该历史周期封存时未采集到每日趋势快照（未混入当前实时数据）。</div>' : ''}</div>
     </div>`;
 
-    const prItems = pickHighlightItems(highlights.prs, prs?.recent_merged, prs?.items, repoUrl, 'pull');
+    const prItems = prs ? pickHighlightItems(highlights.prs, prs.recent_merged, prs.items, repoUrl, 'pull') : [];
     const prListHtml = prItems.length
       ? `<div class="mgmt-highlight-wrap"><div class="mgmt-sub-head"><span class="mgmt-sub-title">${highlights.prs?.length ? '置顶重点 PR' : '近期重点 PR'}</span></div><ul class="mgmt-card-list">${prItems.map((p) => `<li><span class="mgmt-card-list-main">${extLink(p.url, `<span class="mgmt-item-num">#${esc(p.number)}</span> <span class="mgmt-item-text">${esc(p.title)}</span>`)}</span>${p.meta ? `<span class="mgmt-card-list-meta">${esc(p.meta)}</span>` : ''}</li>`).join('')}</ul></div>`
       : '';
-    const prFiltersHtml = opts.hideFilterGroups ? '' : renderFilterGroupsBlock(filterGroups, snap, 'prs', repoUrl);
+    const prFiltersHtml = opts.hideFilterGroups || (isArchived && !prs) ? '' : renderFilterGroupsBlock(filterGroups, snap, 'prs', repoUrl);
 
     return `<section class="mgmt-section" id="mgmt-sec-prs" data-board-block="mgmt-pulse-prs">
       <div class="mgmt-sec-head mgmt-sec-head-split">
@@ -913,6 +943,7 @@
         ${enabledTabs.has('prs') ? '<a class="mgmt-drill-link" href="#prs">查看 PR 页 ↗</a>' : ''}
       </div>
       <article class="card mgmt-pulse-card" id="mgmt-mod-prs" data-testid="mgmt-pulse-prs">
+        ${prArchiveNoticeHtml}
         ${renderStatGrid(prStatTiles)}
         ${prStageHtml}
         ${prTrendHtml}
@@ -927,11 +958,26 @@
     const win = opts.window === '30d' ? '30d' : '7d';
     const winLabel = win === '30d' ? '近 30 天' : '近 7 天';
     const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
-    const repoUrl = snap?.repo_url || (reportData?.repository ? `https://github.com/${reportData.repository}` : '');
+    const repoUrl = opts.repoUrl || snap?.repo_url || (reportData?.repository ? `https://github.com/${reportData.repository}` : '');
     const iss = snap?.sections?.issues?.data || null;
+    const dhIss = delivery?.observability?.issues || null;
+    const isArchived = Boolean(opts.archived);
+    if (isArchived && !iss && !dhIss) {
+      return `<section class="mgmt-section" id="mgmt-sec-issues" data-board-block="mgmt-pulse-issues">
+        <div class="mgmt-sec-head mgmt-sec-head-split">
+          <div class="mgmt-sec-head-left">
+            <h2>Issue 状况</h2>
+            <div class="mgmt-pill-row">${pill('未采集', 'neutral')}</div>
+          </div>
+          ${enabledTabs.has('issues') ? '<a class="mgmt-drill-link" href="#issues">查看 Issue 页 ↗</a>' : ''}
+        </div>
+        <article class="card mgmt-pulse-card" id="mgmt-mod-issues" data-testid="mgmt-pulse-issues" data-archive-missing="true">
+          <div class="mgmt-card-empty">该历史周期封存时未采集到当周 Issue 统计快照（未混入当前实时数据）。</div>
+        </article>
+      </section>`;
+    }
     const highlights = reportData?.report?.highlights || { prs: [], issues: [] };
     const filterGroups = Array.isArray(reportData?.filter_groups?.issues) ? reportData.filter_groups.issues : [];
-    const dhIss = delivery?.observability?.issues || null;
 
     const issOpened = win === '30d'
       ? pickFinite(iss?.counts?.opened_30d, dhIss?.opened)
@@ -955,6 +1001,7 @@
     const issOldestAge = pickFinite(iss?.oldest_age_days);
 
     const issBadges = [];
+    if (isArchived && !iss) issBadges.push(pill('看板快照未采集', 'neutral'));
     if (p0Count > 0) issBadges.push(pill(`${n(p0Count)} 项 P0`, 'bad'));
     if (issNoResp > 0) issBadges.push(pill(`${n(issNoResp)} 未响应`, 'warn'));
     if (issStale > 0) issBadges.push(pill(`${n(issStale)} 超 ${n(staleDays)} 天`, 'neutral'));
@@ -965,7 +1012,7 @@
         label: `${winLabel}新增 / 关闭`,
         value: finite(issOpened) || finite(issClosed) ? `+${n(issOpened ?? 0)} / -${n(issClosed ?? 0)}` : '—',
         tone: issNet != null && issNet < 0 ? 'good' : (issNet != null && issNet > 0 ? 'warn' : ''),
-        sub: [issNetText, finite(iss?.counts?.closed_total) ? `累计已关 ${n(iss.counts.closed_total)}` : ''].filter(Boolean).join(' · ') || '等待快照',
+        sub: [issNetText, finite(iss?.counts?.closed_total) ? `累计已关 ${n(iss.counts.closed_total)}` : ''].filter(Boolean).join(' · ') || (isArchived ? '看板快照未采集' : '等待快照'),
       },
       {
         label: '当前开放存量',
@@ -974,9 +1021,9 @@
       },
       {
         label: '未响应 / 积压',
-        value: n(issNoResp),
+        value: iss ? n(issNoResp) : '—',
         tone: p0Count > 0 ? 'bad' : (issNoResp > 0 ? 'warn' : (iss ? 'good' : '')),
-        sub: `超 ${n(staleDays)} 天 ${n(issStale)} 项${p0Count > 0 ? ` · P0 ${n(p0Count)}` : ''}`,
+        sub: iss ? `超 ${n(staleDays)} 天 ${n(issStale)} 项${p0Count > 0 ? ` · P0 ${n(p0Count)}` : ''}` : '看板快照未采集',
       },
       finite(issCloseP50)
         ? {
@@ -988,16 +1035,19 @@
             label: '存量中位龄',
             value: finite(issMedianAge) ? `${issMedianAge.toFixed(1)} 天` : '—',
             tone: finite(issMedianAge) && issMedianAge > staleDays ? 'warn' : '',
-            sub: finite(issOldestAge) ? `最久 ${Math.round(issOldestAge)} 天` : '暂无龄期样本',
+            sub: finite(issOldestAge) ? `最久 ${Math.round(issOldestAge)} 天` : (isArchived ? '看板快照未采集' : '暂无龄期样本'),
           },
     ];
 
+    const issArchiveNoticeHtml = isArchived && !iss
+      ? '<div class="mgmt-archive-partial-note">封存时未采集到 Issue 看板快照，龄期分布、历史每日趋势与标签筛选清单显示为未采集（未混入当前实时数据）。</div>'
+      : '';
     const issTrendHtml = `<div class="mgmt-sub-block mgmt-trend-block" data-testid="mgmt-issue-trend">
       <div class="mgmt-sub-head">
         <span class="mgmt-sub-title">历史 Issue 存量与每日趋势</span>
         <span class="mgmt-sub-note">按 UTC 日期回推每日存量与新增/关闭节奏</span>
       </div>
-      <div class="trend-body" data-trend-body="mgmt-issues"></div>
+      <div class="trend-body" data-trend-body="mgmt-issues">${isArchived && !iss?.trend?.open?.length ? '<div class="empty">该历史周期封存时未采集到每日趋势快照（未混入当前实时数据）。</div>' : ''}</div>
     </div>`;
 
     const agingList = Array.isArray(iss?.aging) ? iss.aging : [];
@@ -1024,11 +1074,11 @@
     const sortedIssues = Array.isArray(iss?.items)
       ? iss.items.slice().sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
       : [];
-    const issItems = pickHighlightItems(highlights.issues, sortedIssues, [], repoUrl, 'issues');
+    const issItems = iss ? pickHighlightItems(highlights.issues, sortedIssues, [], repoUrl, 'issues') : [];
     const issListHtml = issItems.length
       ? `<div class="mgmt-highlight-wrap"><div class="mgmt-sub-head"><span class="mgmt-sub-title">${highlights.issues?.length ? '置顶重点 Issue' : '近期重点 Issue'}</span></div><ul class="mgmt-card-list">${issItems.map((it) => `<li><span class="mgmt-card-list-main">${extLink(it.url, `<span class="mgmt-item-num">#${esc(it.number)}</span> <span class="mgmt-item-text">${esc(it.title)}</span>`)}</span>${it.meta ? `<span class="mgmt-card-list-meta">${esc(it.meta)}</span>` : ''}</li>`).join('')}</ul></div>`
       : '';
-    const issFiltersHtml = opts.hideFilterGroups ? '' : renderFilterGroupsBlock(filterGroups, snap, 'issues', repoUrl);
+    const issFiltersHtml = opts.hideFilterGroups || (isArchived && !iss) ? '' : renderFilterGroupsBlock(filterGroups, snap, 'issues', repoUrl);
 
     return `<section class="mgmt-section" id="mgmt-sec-issues" data-board-block="mgmt-pulse-issues">
       <div class="mgmt-sec-head mgmt-sec-head-split">
@@ -1039,6 +1089,7 @@
         ${enabledTabs.has('issues') ? '<a class="mgmt-drill-link" href="#issues">查看 Issue 页 ↗</a>' : ''}
       </div>
       <article class="card mgmt-pulse-card" id="mgmt-mod-issues" data-testid="mgmt-pulse-issues">
+        ${issArchiveNoticeHtml}
         ${renderStatGrid(issStatTiles)}
         ${issTrendHtml}
         ${issBreakdownHtml}
@@ -1052,6 +1103,21 @@
     const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
     const S = snap?.sections || {};
     const ci = S.ci?.data || null;
+    const isArchived = Boolean(opts.archived);
+    if (isArchived && !ci && !delivery) {
+      return `<section class="mgmt-section" id="mgmt-sec-ci" data-board-block="mgmt-pulse-ci">
+        <div class="mgmt-sec-head mgmt-sec-head-split">
+          <div class="mgmt-sec-head-left">
+            <h2>CI 与版本状况</h2>
+            <div class="mgmt-pill-row">${pill('未采集', 'neutral')}</div>
+          </div>
+          ${enabledTabs.has('ci') ? '<a class="mgmt-drill-link" href="#ci">查看 CI 页 ↗</a>' : ''}
+        </div>
+        <article class="card mgmt-pulse-card" id="mgmt-mod-ci" data-testid="mgmt-pulse-ci" data-archive-missing="true">
+          <div class="mgmt-card-empty">该历史周期封存时未采集到当周 CI 与版本统计快照（未混入当前实时数据）。</div>
+        </article>
+      </section>`;
+    }
     const ops = S.ops?.data || null;
     const releases = snap?.releases || [];
     const qualityRuns = snap?.quality?.runs || [];
@@ -1079,6 +1145,7 @@
     const latestRelTag = latestRel?.tag || ops?.releases?.latest?.tag || delivery?.release?.last_release_tag || null;
     const unreleasedCommits = pickFinite(ops?.releases?.unreleased?.commits);
     const ciBadges = [];
+    if (isArchived && !ci) ciBadges.push(pill('CI 快照未采集', 'neutral'));
     if (latestRel) {
       const relOk = relValRun && relValRun.status === 'completed' && relValRun.conclusion === 'success';
       const relFail = relValRun && relValRun.status === 'completed' && relValRun.conclusion !== 'success';
@@ -1100,13 +1167,13 @@
         label: finite(ciPrRate) ? 'PR 触发成功率' : (finite(dhCiGate?.rerun_waste_rate_pct) ? 'CI 重跑浪费率' : '总体成功率'),
         value: finite(ciPrRate) ? pct(ciPrRate) : (finite(dhCiGate?.rerun_waste_rate_pct) ? pct(dhCiGate.rerun_waste_rate_pct) : pct(ci?.overall?.success_rate)),
         tone: finite(ciPrRate) ? (ciPrRate >= 90 ? 'good' : ciPrRate >= 75 ? 'warn' : 'bad') : '',
-        sub: ci?.pull_request?.total ? `PR 采样 ${n(ci.pull_request.total)} 次` : (finite(ci?.runs_sampled) ? `累计采样 ${n(ci.runs_sampled)} 次` : '暂无采样'),
+        sub: ci?.pull_request?.total ? `PR 采样 ${n(ci.pull_request.total)} 次` : (finite(ci?.runs_sampled) ? `累计采样 ${n(ci.runs_sampled)} 次` : (isArchived ? 'CI 快照未采集' : '暂无采样')),
       },
       {
         label: finite(ciDurP50) ? '主干中位耗时' : '近 7 天失败',
-        value: finite(ciDurP50) ? durSec(ciDurP50) : `${n(ciFailures7d)} 次`,
-        tone: ciFailures7d > 0 ? 'warn' : (ci ? 'good' : ''),
-        sub: finite(ciDurP50) ? `P90 ${durSec(ciDurP90)} · 7d 失败 ${n(ciFailures7d)}` : (ci?.red_streak_main > 0 ? `连续失败 ${n(ci.red_streak_main)} 次` : '主干无连续失败'),
+        value: finite(ciDurP50) ? durSec(ciDurP50) : (ci ? `${n(ciFailures7d)} 次` : '—'),
+        tone: ci ? (ciFailures7d > 0 ? 'warn' : 'good') : '',
+        sub: finite(ciDurP50) ? `P90 ${durSec(ciDurP90)} · 7d 失败 ${n(ciFailures7d)}` : (ci ? (ci.red_streak_main > 0 ? `连续失败 ${n(ci.red_streak_main)} 次` : '主干无连续失败') : 'CI 快照未采集'),
       },
       latestRelTag
         ? {
@@ -1118,8 +1185,8 @@
         : {
             label: '活跃工作流',
             value: finite(ciActiveWf) ? `${n(ciActiveWf)} 条` : '—',
-            tone: ciProblemCount > 0 ? 'warn' : (ci ? 'good' : ''),
-            sub: `告警 ${n(ciProblemCount)} 项 · 暂无版本`,
+            tone: ci ? (ciProblemCount > 0 ? 'warn' : 'good') : '',
+            sub: ci ? `告警 ${n(ciProblemCount)} 项 · 暂无版本` : 'CI 快照未采集',
           },
     ];
 
@@ -1169,9 +1236,12 @@
     if (!problems.length && ciFailures7d > 0) {
       ciNotes.push({ prefix: 'CI', text: `近 7 天失败 ${n(ciFailures7d)} 次`, meta: '' });
     }
+    const ciArchiveNoticeHtml = isArchived && !ci
+      ? '<div class="mgmt-archive-partial-note">封存时未采集到完整 CI 看板快照，工作流明细与版本验证状态未收录（未混入当前实时数据）。</div>'
+      : '';
     const ciListHtml = ciNotes.length
       ? `<ul class="mgmt-card-list">${ciNotes.slice(0, 4).map((item) => `<li><span class="mgmt-card-list-main"><span class="mgmt-item-tag">${esc(item.prefix)}</span> <span class="mgmt-item-text">${esc(item.text)}</span></span>${item.meta ? `<span class="mgmt-card-list-meta">${esc(item.meta)}</span>` : ''}</li>`).join('')}</ul>`
-      : '<div class="mgmt-card-empty">暂无 CI 告警或版本记录</div>';
+      : (isArchived && !ci ? '' : '<div class="mgmt-card-empty">暂无 CI 告警或版本记录</div>');
 
     return `<section class="mgmt-section" id="mgmt-sec-ci" data-board-block="mgmt-pulse-ci">
       <div class="mgmt-sec-head mgmt-sec-head-split">
@@ -1182,6 +1252,7 @@
         ${enabledTabs.has('ci') ? '<a class="mgmt-drill-link" href="#ci">查看 CI 页 ↗</a>' : ''}
       </div>
       <article class="card mgmt-pulse-card" id="mgmt-mod-ci" data-testid="mgmt-pulse-ci">
+        ${ciArchiveNoticeHtml}
         ${renderStatGrid(ciStatTiles)}
         ${ciBreakdownHtml}
         ${ciListHtml}
@@ -1363,15 +1434,23 @@
       blocks.push(`${extSubHead}<div class="mgmt-ext-test-grid${extSummaries.length === 1 ? ' is-single' : ''}">${extCardsHtml}</div>`);
     }
 
+    const isArchived = Boolean(opts.archived);
     if (!blocks.length) {
-      headBadges.push(pill('暂无定时 / 专项测试记录', 'neutral'));
-      blocks.push(renderStatGrid([
-        { label: '定时测试通过率', value: '—', sub: '待采集定时任务' },
-        { label: '定时回归流水线', value: '0 条', sub: '暂无定时记录' },
-        { label: '已接入专项测试页', value: '0 项', sub: '支持 summary.json 汇总' },
-        { label: '异常告警', value: '0 项', sub: '—' },
-      ]));
-      blocks.push('<div class="mgmt-card-empty">暂无定时测试（Nightly / 定时 CI）或专项测试摘要</div>');
+      if (isArchived && !snap && !delivery) {
+        headBadges.push(pill('未采集', 'neutral'));
+        blocks.push('<div class="mgmt-card-empty">该历史周期封存时未采集到当周定时测试与专项测试快照（未混入当前实时数据）。</div>');
+      } else {
+        headBadges.push(pill('暂无定时 / 专项测试记录', 'neutral'));
+        blocks.push(renderStatGrid([
+          { label: '定时测试通过率', value: '—', sub: isArchived ? '当周无定时记录' : '待采集定时任务' },
+          { label: '定时回归流水线', value: '0 条', sub: '暂无定时记录' },
+          { label: '已接入专项测试页', value: '0 项', sub: '支持 summary.json 汇总' },
+          { label: '异常告警', value: '0 项', sub: '—' },
+        ]));
+        blocks.push('<div class="mgmt-card-empty">暂无定时测试（Nightly / 定时 CI）或专项测试摘要</div>');
+      }
+    } else if (isArchived && !snap && !nightlyWfs.length) {
+      blocks.unshift('<div class="mgmt-archive-partial-note">封存时未采集到看板定时 CI 快照，仅还原已采集的专项测试摘要（未混入当前实时数据）。</div>');
     }
 
     const primaryExt = extSummaries.find((s) => s.headline) || extSummaries[0];
@@ -1537,6 +1616,10 @@
           }).join('')}</ul>`
         : '';
       const itemCls = item.status === 'closed' ? 'mgmt-weekly-item is-closed' : 'mgmt-weekly-item';
+      const fallbackNote = !item.note && item.locked_plan && (item.original_target || item.original_owner)
+        ? [item.original_target ? `目标：${item.original_target}` : '', item.original_owner ? `负责：${item.original_owner}` : ''].filter(Boolean).join(' · ')
+        : '';
+      const displayNote = item.note || fallbackNote;
       return `<li class="${itemCls}">
         <div class="mgmt-weekly-top">
           <div class="mgmt-weekly-title-wrap">
@@ -1547,7 +1630,7 @@
           </div>
           <span class="mgmt-weekly-pct num">${prog}%</span>
         </div>
-        ${item.note ? `<p class="mgmt-weekly-note">${linkifyRepoRefs(esc(item.note), repoUrl)}</p>` : ''}
+        ${displayNote ? `<p class="mgmt-weekly-note">${linkifyRepoRefs(esc(displayNote), repoUrl)}</p>` : ''}
         ${updatesHtml}
         ${changesHtml}
       </li>`;
@@ -1635,24 +1718,78 @@
     </section>`;
   }
 
+  function formatInTimezone(iso, timezone) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return '';
+    const tz = timezone || 'Asia/Shanghai';
+    try {
+      return new Intl.DateTimeFormat('zh-CN', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(d);
+    } catch {
+      return d.toLocaleString('zh-CN', { hour12: false });
+    }
+  }
+
   function renderBriefingStrip(reportData, opts) {
     const periods = Array.isArray(reportData?.periods) ? reportData.periods : [];
     const report = reportData?.report || null;
+    const schedule = reportData?.schedule || null;
+    const tz = schedule?.timezone || 'Asia/Shanghai';
+    const tzLabel = tz === 'Asia/Shanghai' ? '北京时间' : tz;
     const selectedKey = report?.period_key || reportData?.selected_period_key || '';
     const healthKey = report?.health_status || 'on_track';
     const health = HEALTH_META[healthKey] || HEALTH_META.on_track;
     const win = opts.window === '30d' ? '30d' : '7d';
     const repoUrl = opts.repoUrl || '';
     const anchors = opts.anchors || [];
+    const isArchived = Boolean(report?.period_locked);
+    const archiveSnap = report?.archive_snapshot || null;
+    const hasRoadmap = Array.isArray(report?.roadmap_snapshot);
+    const hasSnapshotSlice = Boolean(archiveSnap?.snapshot_slice);
+    const hasDelivery = Boolean(archiveSnap && (archiveSnap.delivery_7d || archiveSnap.delivery_30d));
+    const archiveState = !isArchived
+      ? 'active'
+      : (hasRoadmap && hasSnapshotSlice && hasDelivery
+        ? 'complete'
+        : (!hasSnapshotSlice && !hasDelivery ? 'none' : 'partial'));
 
     const periodControl = periods.length
       ? `<label class="mgmt-period-picker"><span class="sr-only">选择汇报周期</span><select data-mgmt-period aria-label="汇报周期">${periods.map((p, idx) => {
-          const suffix = p.period_label ? `（${p.period_label}${idx === 0 ? ' · 最新' : ''}）` : (idx === 0 ? '（最新）' : '');
+          const stateTag = p.period_locked ? '已封存' : (idx === 0 ? '当前' : '');
+          const parts = [p.period_label, stateTag].filter(Boolean);
+          const suffix = parts.length ? `（${parts.join(' · ')}）` : '';
           return `<option value="${esc(p.period_key)}"${p.period_key === selectedKey ? ' selected' : ''}>${esc(p.period_key)}${esc(suffix)}</option>`;
         }).join('')}</select></label>`
       : '<span class="mgmt-period-empty">暂无周报归档</span>';
 
     const statusBadge = report ? pill(health.label, health.tone, true) : '';
+    const archiveBadge = isArchived ? pill('已封存 · 历史归档', 'neutral') : '';
+    let archiveBannerHtml = '';
+    if (isArchived) {
+      const sealedStamp = formatInTimezone(report.sealed_at || report.locks_at || report.updated_at, tz);
+      let detail;
+      if (archiveState === 'complete') {
+        detail = `该历史周期已于 ${tzLabel} ${sealedStamp || '周切换时点'} 封存归档（只读不可修改）：以下里程碑、周报记录及研发与测试统计均还原自当周封存快照。`;
+      } else if (archiveState === 'partial') {
+        const missingParts = [];
+        if (!hasRoadmap) missingParts.push('Roadmap 里程碑');
+        if (!hasSnapshotSlice) missingParts.push('PR / Issue / CI 看板快照与每日趋势');
+        if (!hasDelivery) missingParts.push('PR 阶段耗时与交付度量');
+        detail = `该历史周期已于 ${tzLabel} ${sealedStamp || '周切换时点'} 封存归档（只读不可修改）：已还原当周封存的部分快照；封存时未采集到 ${missingParts.join('、')}，对应区域显示为「未采集」，不混入当前实时数据。`;
+      } else {
+        detail = `该历史周期已封存归档（只读不可修改，历史周报内容永久保留）；该周期封存时未采集当周统计快照，下方研发与测试统计显示为「未采集」，不混入当前实时数据。`;
+      }
+      const hasAttr = archiveState === 'complete' ? 'true' : (archiveState === 'partial' ? 'partial' : 'false');
+      archiveBannerHtml = `<div class="mgmt-archive-banner" data-testid="mgmt-archive-banner" data-has-snapshot="${hasAttr}" data-archive-state="${archiveState}"><svg class="mgmt-archive-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.8" rx="1.6"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></svg><span>${esc(detail)}</span></div>`;
+    }
     const summaryHtml = report?.executive_summary
       ? `<div class="mgmt-exec-summary"><strong>本期总评：</strong>${linkifyRepoRefs(esc(report.executive_summary), repoUrl)}</div>`
       : '';
@@ -1666,6 +1803,7 @@
           <h2 class="mgmt-briefing-title">项目周报与进度汇报</h2>
           ${periodControl}
           ${statusBadge}
+          ${archiveBadge}
           ${opts.reportLoading ? '<span class="muted small">读取中…</span>' : ''}
         </div>
         <div class="mgmt-briefing-right">
@@ -1676,6 +1814,7 @@
           </div>
         </div>
       </div>
+      ${archiveBannerHtml}
       ${summaryHtml}
       ${tocHtml}
     </section>`;
@@ -1683,16 +1822,30 @@
 
   function render(snap, delivery, reportData, opts = {}) {
     const win = opts.window === '30d' ? '30d' : '7d';
-    const repoName = snap?.repo || reportData?.repository || '';
-    const repoUrl = snap?.repo_url || (repoName ? `https://github.com/${repoName}` : '');
     const report = reportData?.report || null;
+    const isArchived = Boolean(report?.period_locked);
+    const archive = report?.archive_snapshot || null;
+    // Strict archive isolation: archived historical periods NEVER mix in live snap/delivery/roadmap.
+    const effectiveSnap = isArchived ? (archive?.snapshot_slice || null) : snap;
+    const effectiveDelivery = isArchived
+      ? ((win === '30d' ? archive?.delivery_30d : archive?.delivery_7d) || null)
+      : delivery;
+    const repoName = effectiveSnap?.repo || snap?.repo || reportData?.repository || '';
+    const repoUrl = effectiveSnap?.repo_url || snap?.repo_url || (repoName ? `https://github.com/${repoName}` : '');
     const legacyIssues = Array.isArray(report?.legacy_issues) ? report.legacy_issues : [];
     const showRoadmap = reportData?.defaults?.show_roadmap !== false;
     const roadmapItems = showRoadmap
-      ? (Array.isArray(report?.roadmap_snapshot) && report.roadmap_snapshot.length
+      ? (Array.isArray(report?.roadmap_snapshot)
         ? report.roadmap_snapshot
-        : (Array.isArray(reportData?.roadmap) ? reportData.roadmap : []))
+        : (isArchived ? [] : (Array.isArray(reportData?.roadmap) ? reportData.roadmap : [])))
       : [];
+    const effectiveReportData = isArchived
+      ? {
+          ...reportData,
+          filter_groups: archive?.filter_groups || { prs: [], issues: [] },
+          extension_summaries: Array.isArray(archive?.extension_summaries) ? archive.extension_summaries : [],
+        }
+      : reportData;
     const weeklyItems = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
     const nextWeekItems = Array.isArray(report?.next_week_plan) ? report.next_week_plan : [];
     const qualityTasks = Array.isArray(report?.quality_tasks) ? report.quality_tasks : [];
@@ -1763,10 +1916,11 @@
     }
 
     // 6. PR → 7. Issue → 8. CI → 9. 定时测试（Nightly / 定时）与专项测试（全宽单列纵向排列）
-    parts.push(renderPrModule(snap, delivery, reportData, { ...opts, window: win }));
-    parts.push(renderIssueModule(snap, delivery, reportData, { ...opts, window: win }));
-    parts.push(renderCiModule(snap, delivery, reportData, { ...opts, window: win }));
-    parts.push(renderScheduledTestsModule(snap, delivery, reportData, { ...opts, window: win }));
+    const pulseOpts = { ...opts, window: win, archived: isArchived, repoUrl };
+    parts.push(renderPrModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
+    parts.push(renderIssueModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
+    parts.push(renderCiModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
+    parts.push(renderScheduledTestsModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
 
     // 10. 0..N full-width report modules (zero admin/custom labels exposed)
     visibleSections.forEach((sec, idx) => {
@@ -1774,9 +1928,16 @@
     });
 
     const footParts = [];
+    const tz = reportData?.schedule?.timezone || 'Asia/Shanghai';
+    const tzLabel = tz === 'Asia/Shanghai' ? '北京时间' : tz;
     if (repoName) footParts.push(`数据来源：${repoUrl ? extLink(repoUrl, esc(repoName)) : esc(repoName)}`);
     if (report?.period_key) footParts.push(`汇报周期 ${esc(report.period_key)}`);
-    if (report?.updated_at) footParts.push(`汇报更新于 ${esc(new Date(report.updated_at).toLocaleString('zh-CN', { hour12: false }))}`);
+    if (report?.period_locked && (report.sealed_at || report.locks_at)) {
+      footParts.push(`封存于 ${esc(tzLabel)} ${esc(formatInTimezone(report.sealed_at || report.locks_at, tz))}`);
+    } else if (report?.locks_at) {
+      footParts.push(`封存截止 ${esc(tzLabel)} ${esc(formatInTimezone(report.locks_at, tz))}`);
+    }
+    if (report?.updated_at) footParts.push(`汇报更新于 ${esc(tzLabel)} ${esc(formatInTimezone(report.updated_at, tz))}`);
     if (footParts.length) {
       parts.push(`<footer class="mgmt-footer muted small">${footParts.join(' · ')}</footer>`);
     }

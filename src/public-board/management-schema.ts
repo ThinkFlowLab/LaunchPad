@@ -353,7 +353,7 @@ export const boardCommands = {
         ],
       },
     }, ['period_key']),
-    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, legacy issues, weekly plan progress, next week plan, quality hardening tasks, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Elapsed or superseded periods freeze next_week_plan against edits. Omitted fields preserve existing values when updating an existing period; fails closed on secret detection and updates data/report.json immediately.',
+    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, legacy issues, weekly plan progress, next week plan, quality hardening tasks, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Once a period has passed the global seal cutoff (default: Monday 00:00 Asia/Shanghai), has been superseded by a newer period, or was sealed, the entire historical period is permanently read-only and rejects edits. Omitted fields preserve existing values when updating an active period; fails closed on secret detection and updates data/report.json immediately.',
   },
   'board.report.period.rollover': {
     capability: 'config.write',
@@ -364,14 +364,14 @@ export const boardCommands = {
       overwrite: bool,
       clear_section_content: bool,
     }, ['period_key']),
-    description: 'Create a new management report period by rolling over an earlier period: carries over previous next_week_plan items into this period\'s weekly_plan and preserves custom_sections ordering and structure.',
+    description: 'Create a new management report period by rolling over an earlier period: atomically seals the source period with frozen Roadmap, filter-group, R&D/test metrics and extension summaries, carries over previous next_week_plan items into this period\'s locked weekly_plan, carries over unfinished legacy_issues and quality_tasks, and preserves custom_sections ordering and structure.',
   },
   'board.report.period.delete': {
     capability: 'config.write',
     arguments: obj({
       period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
     }, ['period_key']),
-    description: 'Delete an archived management report period from the public board Management (#management) tab.',
+    description: 'Delete an active, unsealed draft management report period without committed or recorded history from the public board Management (#management) tab. Sealed, elapsed, superseded, or audited historical periods cannot be deleted.',
   },
 } satisfies Record<(typeof BOARD_MANAGEMENT_COMMANDS)[number], {
   capability: 'config.write';

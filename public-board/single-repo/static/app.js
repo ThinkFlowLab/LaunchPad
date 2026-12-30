@@ -455,7 +455,32 @@
     'mgmt-prs': { range: 30, from: '', to: '', hidden: new Set() },
   };
   const trendKindBase = (kind) => (kind === 'mgmt-prs' ? 'prs' : kind === 'mgmt-issues' ? 'issues' : kind);
-  const trendData = (kind) => STATE.snap?.sections?.[trendKindBase(kind)]?.data?.trend || null;
+  const activeManagementReport = () => (
+    window.GSBManagementInlineEditor?.isActive?.()
+      ? (window.GSBManagementInlineEditor?.getActiveReport?.() || null)
+      : (STATE.report?.report || null)
+  );
+  const isManagementPeriodArchived = () => Boolean(activeManagementReport()?.period_locked);
+  const activeManagementArchive = () => activeManagementReport()?.archive_snapshot || null;
+  const effectiveManagementSnap = () => {
+    if (isManagementPeriodArchived()) {
+      return activeManagementArchive()?.snapshot_slice || null;
+    }
+    return STATE.snap;
+  };
+  const effectiveManagementDelivery = (win) => {
+    if (isManagementPeriodArchived()) {
+      const archive = activeManagementArchive();
+      if (!archive) return null;
+      return (win === '30d' ? archive.delivery_30d : archive.delivery_7d) || null;
+    }
+    return currentDelivery(win).data;
+  };
+  const trendData = (kind) => {
+    const base = trendKindBase(kind);
+    const sourceSnap = (kind === 'mgmt-prs' || kind === 'mgmt-issues') ? effectiveManagementSnap() : STATE.snap;
+    return sourceSnap?.sections?.[base]?.data?.trend || null;
+  };
   const trendSection = (kind) => `<section class="card trend-card" data-trend-card="${kind}"><div class="trend-head"><h3>${kind === 'prs' ? 'PR' : 'Issue'} 每日趋势</h3></div><div class="trend-body" data-trend-body="${kind}"></div></section>`;
   // Inclusive index window [lo, hi] into the trend's days for the current range.
   function trendWindow(trend, view) {
@@ -501,8 +526,12 @@
     const trend = trendData(kind), view = STATE.trend[kind];
     if (!view) return;
     if (!trend || !trend.open?.length) {
+      const isArchivedMgmt = (kind === 'mgmt-prs' || kind === 'mgmt-issues') && isManagementPeriodArchived();
+      const emptyMsg = isArchivedMgmt
+        ? '该历史周期封存时未采集到每日趋势快照（未混入当前实时数据）。'
+        : '还没有可用的历史数据：需要看板仓的增量采集先记录 Issue／PR。';
       bodies.forEach((body) => {
-        body.innerHTML = empty('还没有可用的历史数据：需要看板仓的增量采集先记录 Issue／PR。');
+        body.innerHTML = empty(emptyMsg);
       });
       return;
     }
@@ -1245,11 +1274,12 @@
     const enabledSet = new Set(visibleTabs().map((t) => t.id));
     if (!enabledSet.has('management')) return;
     const win = STATE.deliveryWindow === '30d' ? '30d' : '7d';
-    const { data: dh } = currentDelivery(win);
+    const mgmtSnap = effectiveManagementSnap();
+    const dh = effectiveManagementDelivery(win);
     try {
       if (window.GSBManagementInlineEditor?.isActive?.()) {
         window.GSBManagementInlineEditor.renderInto(panel, {
-          snap: STATE.snap,
+          snap: mgmtSnap,
           delivery: dh,
           report: STATE.report,
           window: win,
@@ -1262,7 +1292,7 @@
         return;
       }
       if (window.GSBManagementView?.render) {
-        panel.innerHTML = window.GSBManagementView.render(STATE.snap, dh, STATE.report, {
+        panel.innerHTML = window.GSBManagementView.render(mgmtSnap, dh, STATE.report, {
           window: win,
           enabledTabs: enabledSet,
           reportLoading: STATE.reportLoading,

@@ -308,6 +308,9 @@ function deployment() {
     const { onboarding } = state;
     if (path === '/api/settings') return [200, { settings: { task_concurrency: 2, task_concurrency_bounds: [1, 32] }, version: { image_tag: 'v9.9.9', source: 'image' } }];
     if (path === '/api/onboarding') return [200, onboarding];
+    if (path === '/api/public-board/report-schedule' && method === 'GET') {
+      return [200, { schedule: { timezone: 'Asia/Shanghai', weekday: 1, time: '00:00', auto_rollover: true, current_period_key: '2026-W53', current_period_label: '12/28 – 1/3', current_period_locks_at: '2027-01-03T16:00:00.000Z' }, can_configure: true }];
+    }
     if (path === '/api/accounts') return [200, { accounts: state.accounts }];
     if (path === '/api/models' && method === 'GET') return [200, { models: state.models }];
     if (path === '/api/onboarding/address') { onboarding.public_address = { origin: body.origin, checked_at: '2026-10-27T01:00:00.000Z' }; return [201, { public_address: onboarding.public_address }]; }
@@ -355,17 +358,17 @@ test('global settings change the wizard settings and shared models without a pro
     ['组织与用户', '#/settings/organizations'], ['监控与存储', '#/settings/storage'], ['角色意见箱', '#/settings/feedback'],
   ]);
   assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网接入');
-  assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
+  assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', '项目周报封存与切周时间', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
   assert.equal(panel.querySelector('[data-testid=settings-rerun-onboarding]').href, '#/settings/onboarding');
   // The category's old address (#/settings/general, 常规) still opens the first settings category.
-  await open('general'); assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网接入'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
+  await open('general'); assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网接入'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', '项目周报封存与切周时间', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
   await open('work-computers');
   assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '工作电脑与工具');
   assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, '默认规格与并发');
   assert.deepEqual(cards(), ['同时运行的任务', '默认资源', '当前运行版本']);
   assert.match(text(section('当前运行版本')), /v9\.9\.9/);
   assert.equal(String(section('同时运行的任务').querySelector('input').value), '2');
-  await open('access'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
+  await open('access'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', '项目周报封存与切周时间', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
   // 登录配置在这页只读，值来自同一次 /api/onboarding；没有输入框，只有一条去「GitHub 接入 → GitHub 登录」的链接。
   assert.match(text(section('GitHub 登录（只读）')), /Iv1\.console/);
   assert.match(text(section('GitHub 登录（只读）')), /控制台保存/);

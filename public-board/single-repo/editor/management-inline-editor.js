@@ -344,10 +344,20 @@
         })) : [],
         markdown: String(sec.markdown || ''),
       })),
+      roadmap_snapshot: Array.isArray(rep.roadmap_snapshot) ? rep.roadmap_snapshot.map((m) => ({ ...m })) : null,
+      archive_snapshot: rep.archive_snapshot && typeof rep.archive_snapshot === 'object' ? rep.archive_snapshot : null,
+      period_locked: rep.period_locked === true,
+      period_lock_reason: rep.period_lock_reason || null,
+      locks_at: rep.locks_at || null,
+      sealed_at: rep.sealed_at || null,
       next_week_plan_locked: rep.next_week_plan_locked === true,
       next_week_plan_lock_reason: rep.next_week_plan_lock_reason || null,
       revision: Number(rep.revision || 1),
     };
+  }
+
+  function isPeriodLocked() {
+    return Boolean(!st.isDraftNewPeriod && st.period?.period_locked);
   }
 
   const st = {
@@ -429,7 +439,7 @@
 
   function syncInlineEditingFlag() {
     const isMgmtHash = String(location.hash || '').replace(/^#/, '').split('/')[0].toLowerCase() === 'management';
-    window.__LP_MGMT_INLINE_EDITING__ = Boolean(st.initialized && isMgmtHash && st.canConfigure && st.editable);
+    window.__LP_MGMT_INLINE_EDITING__ = Boolean(st.initialized && isMgmtHash && st.canConfigure && st.editable && !isPeriodLocked());
   }
 
   function serializeLabelRule(node) {
@@ -662,7 +672,11 @@
   }
 
   function buildPreviewReportData(liveReport) {
-    const extSummaries = Array.isArray(liveReport?.extension_summaries) ? liveReport.extension_summaries : [];
+    const isArchived = Boolean(!st.isDraftNewPeriod && st.period?.period_locked);
+    const archiveSnap = st.period?.archive_snapshot || null;
+    const extSummaries = archiveSnap && Array.isArray(archiveSnap.extension_summaries)
+      ? archiveSnap.extension_summaries
+      : (isArchived ? [] : (Array.isArray(liveReport?.extension_summaries) ? liveReport.extension_summaries : []));
     const periods = Array.isArray(st.bundle?.periods) ? st.bundle.periods.slice() : [];
     if (st.period?.period_key && !periods.some((p) => p.period_key === st.period.period_key)) {
       periods.unshift({
@@ -671,15 +685,19 @@
         health_status: st.period.health_status || 'on_track',
         revision: 0,
         updated_at: new Date().toISOString(),
+        period_locked: false,
       });
     }
     return {
       schema: 'launchpad.board-report/v1',
       repository: liveReport?.repository || st.lastCtx?.snap?.repo || '',
       generated_at: new Date().toISOString(),
+      schedule: st.bundle?.schedule || liveReport?.schedule || null,
       roadmap: st.roadmap,
       defaults: { show_roadmap: st.showRoadmap },
-      filter_groups: st.filterGroups,
+      filter_groups: archiveSnap && archiveSnap.filter_groups
+        ? archiveSnap.filter_groups
+        : (isArchived ? { prs: [], issues: [] } : st.filterGroups),
       periods,
       selected_period_key: st.period?.period_key || null,
       report: st.period ? {
@@ -936,6 +954,29 @@
         rerender();
       });
     }, 'ie-health-pill'));
+    const sched = st.bundle?.schedule || null;
+    if (p.locks_at || sched) {
+      const tz = sched?.timezone || 'Asia/Shanghai';
+      const tzLabel = tz === 'Asia/Shanghai' ? '北京时间' : tz;
+      const weekdays = { 1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日' };
+      let text = `每期于次周${weekdays[sched?.weekday] || '周一'} ${sched?.time || '00:00'}（${tzLabel}）封存`;
+      if (p.locks_at) {
+        try {
+          const formatted = new Intl.DateTimeFormat('zh-CN', {
+            timeZone: tz,
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          }).format(new Date(p.locks_at));
+          text = `将于 ${tzLabel} ${formatted} 自动封存`;
+        } catch { /* fallback to rule text */ }
+      }
+      const cutoffTag = el('span', 'mgmt-origin-tag', text);
+      cutoffTag.dataset.testid = 'ie-period-cutoff-hint';
+      meta.append(cutoffTag);
+    }
     left.append(meta);
 
     const right = el('div', 'mgmt-briefing-right');
@@ -2695,7 +2736,7 @@
     // If the inline canvas is already mounted and this call came from background snapshot/poll refresh
     // (not an explicit editor rerender or window change), refresh only safe live sections in-place
     // so the user's active typing focus is never disrupted.
-    if (!st.forceFullRender && st.canConfigure && st.editable && st.period && prevWin === ctx.window) {
+    if (!st.forceFullRender && st.canConfigure && st.editable && st.period && !isPeriodLocked() && prevWin === ctx.window) {
       const existingCanvas = panel.querySelector('[data-testid="mgmt-inline-editor-canvas"]');
       if (existingCanvas) {
         const active = document.activeElement;
@@ -2717,8 +2758,8 @@
 
     closePopover();
 
-    // Pure read-only preview mode (either member without write perms, or admin clicked "👁 预览只读")
-    if (!st.canConfigure || !st.editable || !st.period) {
+    // Pure read-only mode (member without write perms, admin clicked "预览只读", or viewing a sealed/locked historical period)
+    if (!st.canConfigure || !st.editable || !st.period || isPeriodLocked()) {
       const previewData = buildPreviewReportData(ctx.report);
       if (window.GSBManagementView?.render) {
         panel.innerHTML = window.GSBManagementView.render(ctx.snap, ctx.delivery, previewData, {
@@ -2843,6 +2884,8 @@
 
   window.GSBManagementInlineEditor = {
     isActive: () => st.initialized,
+    getActiveReport: () => (st.isDraftNewPeriod ? null : (st.period || null)),
+    getArchiveSnapshot: () => (st.isDraftNewPeriod ? null : (st.period?.archive_snapshot || null)),
     renderInto,
     parsePureGfmTable,
     serializeGfmTable,

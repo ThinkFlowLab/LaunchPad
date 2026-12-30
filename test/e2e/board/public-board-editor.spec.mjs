@@ -243,18 +243,20 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await page.getByTestId('board-mgmt-save-btn').click();
     await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2026-W52 项目管理汇报', { timeout: 15000 });
 
-    // Elapsed period's next-week plan is now locked read-only (cannot silently edit or add items).
-    await expect(previewFrame.getByTestId('ie-next-week-locked-badge')).toBeVisible({ timeout: 15000 });
+    // Elapsed period 2026-W52 immediately switches to immutable read-only archive mode (no save, no delete, archive banner visible).
+    await expect(page.getByTestId('board-mgmt-period-locked-pill')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('board-mgmt-save-btn')).toHaveCount(0);
+    await expect(previewFrame.getByTestId('mgmt-archive-banner')).toBeVisible({ timeout: 15000 });
     await expect(previewFrame.getByTestId('ie-add-next-week')).toHaveCount(0);
 
-    // Rollover 2026-W52 -> 2026-W53: carried item is locked with origin tag, no delete button, supports progress & audited adjust!
+    // Rollover 2026-W52 -> active future week 2099-W01: carried item is locked with origin tag, no delete button, supports progress & audited adjust!
     await page.getByTestId('board-mgmt-rollover-btn').click();
     const rollDlg = page.getByTestId('board-mgmt-rollover-dialog');
     await expect(rollDlg).toBeVisible();
-    await rollDlg.getByTestId('board-mgmt-rollover-target').fill('2026-W53');
-    await rollDlg.getByTestId('board-mgmt-rollover-label').fill('12/28 – 1/3');
+    await rollDlg.getByTestId('board-mgmt-rollover-target').fill('2099-W01');
+    await rollDlg.getByTestId('board-mgmt-rollover-label').fill('1/1 – 1/7');
     await rollDlg.getByTestId('board-mgmt-rollover-confirm').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已从 2026-W52 结转至 2026-W53', { timeout: 15000 });
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已从 2026-W52 结转至 2099-W01', { timeout: 15000 });
 
     const carriedRow = previewFrame.getByTestId('ie-weekly-item-0');
     await expect(carriedRow).toHaveAttribute('data-locked-plan', 'true', { timeout: 15000 });
@@ -270,7 +272,14 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await previewFrame.getByTestId('ie-gov-text-0').fill('配合外部压测机维护窗口顺延两天');
     await previewFrame.getByTestId('ie-gov-submit-adjust-0').click();
     await page.getByTestId('board-mgmt-save-btn').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2026-W53 项目管理汇报', { timeout: 15000 });
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2099-W01 项目管理汇报', { timeout: 15000 });
+
+    // Historical playback inside editor: switch back to archived 2026-W52 -> read-only archive + quick return CTA to 2099-W01.
+    await page.getByTestId('board-mgmt-period-select').selectOption('2026-W52');
+    await expect(page.getByTestId('board-mgmt-period-locked-pill')).toBeVisible({ timeout: 15000 });
+    await expect(previewFrame.getByTestId('mgmt-archive-banner')).toBeVisible({ timeout: 15000 });
+    await page.getByTestId('board-mgmt-back-current-btn').click();
+    await expect(page.getByTestId('board-mgmt-mode-preview')).toBeVisible({ timeout: 15000 });
 
     // Switch to read-only preview mode -> pure public board rendering with transparent audit log, carried legacy/quality items, filter group & zero admin labels!
     await page.getByTestId('board-mgmt-mode-preview').click();
@@ -690,6 +699,22 @@ await writeFile(join(out, 'index.html'), html, 'utf8');
     });
     await thirdCard.getByTestId('board-patch-apply-btn').click();
     await expect(thirdCard).toContainText('版本冲突', { timeout: 15000 });
+
+    // Global weekly management-report archive & rollover schedule in System Settings -> Access (#/settings/access)
+    await page.evaluate(() => { location.hash = '#/settings/access'; });
+    const schedCard = page.getByTestId('settings-board-report-schedule-card');
+    await expect(schedCard).toBeVisible({ timeout: 15000 });
+    await expect(schedCard.getByTestId('board-report-schedule-timezone')).toHaveValue('Asia/Shanghai');
+    await expect(schedCard.getByTestId('board-report-schedule-weekday')).toHaveValue('1');
+    await expect(schedCard.getByTestId('board-report-schedule-time')).toHaveValue('00:00');
+    await expect(schedCard.getByTestId('board-report-schedule-auto-rollover')).toBeChecked();
+    await schedCard.getByTestId('board-report-schedule-time').fill('09:30');
+    await schedCard.getByRole('button', { name: '保存封存时间', exact: true }).click();
+    await expect(schedCard).toContainText('已保存：每期于次周周一 09:30（Asia/Shanghai）封存上周', { timeout: 15000 });
+    // Restore default Beijing Monday 00:00
+    await schedCard.getByTestId('board-report-schedule-time').fill('00:00');
+    await schedCard.getByRole('button', { name: '保存封存时间', exact: true }).click();
+    await expect(schedCard).toContainText('已保存：每期于次周周一 00:00（Asia/Shanghai）封存上周', { timeout: 15000 });
 
     // 6. Read-only (tasks.read) collaborator sees read-only banner and has no save/publish/create controls.
     const viewerPassword = testPassword();

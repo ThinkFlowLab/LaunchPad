@@ -527,12 +527,12 @@ test('ManagementService supports board config, independent scripts, static-site 
   assert.doesNotMatch(String(repAuditRow.arguments), /SUPER_SECRET_OBS_VALUE_987654/);
   assert.doesNotMatch(String(repAuditRow.result), /SUPER_SECRET_OBS_VALUE_987654/);
 
-  const savedW52 = await service.submit(adminActor, {
+  const savedW10 = await service.submit(adminActor, {
     operation: 'board.report.period.save',
     target: { project_id: '101' },
     arguments: {
-      period_key: '2026-W52',
-      period_label: '12/21 – 12/27',
+      period_key: '2099-W10',
+      period_label: '3/2 – 3/8',
       health_status: 'on_track',
       executive_summary: '本周完成核心重构',
       weekly_plan: [{ title: '完成压测', status: 'done', progress: 100, note: 'P99 下降 28%', refs: ['#412'] }],
@@ -547,44 +547,45 @@ test('ManagementService supports board config, independent scripts, static-site 
       }],
     },
     expected_revision: rep1.revision,
-    idempotency_key: 'report-w52-1',
+    idempotency_key: 'report-w10-1',
     source_conversation: 'c-1',
     source_message: 'm-r3',
   });
-  assert.equal(savedW52.state, 'succeeded');
-  assert.equal(savedW52.result.created, true);
+  assert.equal(savedW10.state, 'succeeded');
+  assert.equal(savedW10.result.created, true);
 
-  // Partial update preserves untouched fields.
-  const rep2 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: { period_key: '2026-W52' } });
-  const patchedW52 = await service.submit(adminActor, {
+  // Partial update on active unsealed period preserves untouched fields.
+  const rep2 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: { period_key: '2099-W10' } });
+  assert.equal(rep2.schedule.timezone, 'Asia/Shanghai');
+  const patchedW10 = await service.submit(adminActor, {
     operation: 'board.report.period.save',
     target: { project_id: '101' },
     arguments: {
-      period_key: '2026-W52',
+      period_key: '2099-W10',
       executive_summary: '本周完成核心重构与灰度准备',
     },
     expected_revision: rep2.revision,
-    idempotency_key: 'report-w52-2',
+    idempotency_key: 'report-w10-2',
     source_conversation: 'c-1',
     source_message: 'm-r4',
   });
-  assert.equal(patchedW52.state, 'succeeded');
-  assert.equal(patchedW52.result.report.weekly_plan.length, 1);
-  assert.equal(patchedW52.result.report.custom_sections.length, 1);
+  assert.equal(patchedW10.state, 'succeeded');
+  assert.equal(patchedW10.result.report.weekly_plan.length, 1);
+  assert.equal(patchedW10.result.report.custom_sections.length, 1);
 
-  // Rollover 2026-W52 -> 2027-W01 carries next_week_plan into weekly_plan & preserves custom_sections.
+  // Rollover 2099-W10 -> 2099-W11 seals source period, carries next_week_plan into weekly_plan & preserves custom_sections.
   const rep3 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
   const rolled = await service.submit(adminActor, {
     operation: 'board.report.period.rollover',
     target: { project_id: '101' },
-    arguments: { period_key: '2027-W01', period_label: '12/28 – 1/3' },
+    arguments: { period_key: '2099-W11', period_label: '3/9 – 3/15' },
     expected_revision: rep3.revision,
     idempotency_key: 'report-roll-1',
     source_conversation: 'c-1',
     source_message: 'm-r5',
   });
   assert.equal(rolled.state, 'succeeded');
-  assert.equal(rolled.result.source_period_key, '2026-W52');
+  assert.equal(rolled.result.source_period_key, '2099-W10');
   assert.equal(rolled.result.carried_items, 1);
   assert.equal(rolled.result.carried_sections, 1);
   assert.equal(rolled.result.report.weekly_plan[0].title, '发布 v2.4.0');
@@ -596,7 +597,7 @@ test('ManagementService supports board config, independent scripts, static-site 
       () => service.submit(forbiddenActor, {
         operation: 'board.report.period.delete',
         target: { project_id: '101' },
-        arguments: { period_key: '2027-W01' },
+        arguments: { period_key: '2099-W11' },
         expected_revision: rep4.revision,
         idempotency_key: `forbid-rep-${forbiddenActor.principal_id}`,
         source_conversation: 'c-forbid',
@@ -610,18 +611,86 @@ test('ManagementService supports board config, independent scripts, static-site 
     err => err.status === 403 && err.code === 'capability_forbidden',
   );
 
-  // Admin deletes 2027-W01 cleanly.
+  // Sealed historical period 2099-W10 rejects edits and deletion; rolled-over committed period 2099-W11 rejects deletion.
+  // Also verify get_board_report strips raw archive_snapshot (up to 1 MiB) and returns compact archive_snapshot_summary for assistant context budget.
+  const repSealedW10 = await service.query(adminActor, {
+    operation: 'get_board_report',
+    target: { project_id: '101' },
+    arguments: { period_key: '2099-W10' },
+  });
+  assert.equal(repSealedW10.report.period_locked, true);
+  assert.equal(repSealedW10.report.archive_snapshot, undefined, 'get_board_report must not embed raw up-to-1MiB archive_snapshot');
+  assert.equal(repSealedW10.report.has_archive_snapshot, true);
+  assert.ok(repSealedW10.report.archive_snapshot_summary?.captured_at);
+  assert.equal(typeof repSealedW10.report.archive_snapshot_summary?.has_delivery_7d, 'boolean');
+
+  const editSealed = await service.submit(adminActor, {
+    operation: 'board.report.period.save',
+    target: { project_id: '101' },
+    arguments: { period_key: '2099-W10', executive_summary: 'try edit sealed' },
+    expected_revision: rep4.revision,
+    idempotency_key: 'report-edit-sealed',
+    source_conversation: 'c-1',
+    source_message: 'm-r5b',
+  });
+  assert.equal(editSealed.state, 'failed');
+  assert.equal(editSealed.result.error, 'board_report_period_locked');
+
+  const delSealed = await service.submit(adminActor, {
+    operation: 'board.report.period.delete',
+    target: { project_id: '101' },
+    arguments: { period_key: '2099-W10' },
+    expected_revision: rep4.revision,
+    idempotency_key: 'report-del-sealed',
+    source_conversation: 'c-1',
+    source_message: 'm-r5c',
+  });
+  assert.equal(delSealed.state, 'failed');
+  assert.equal(delSealed.result.error, 'board_report_period_delete_forbidden');
+
+  // Active uncommitted draft period 2099-W12 can be deleted cleanly.
+  const saveDraft = await service.submit(adminActor, {
+    operation: 'board.report.period.save',
+    target: { project_id: '101' },
+    arguments: { period_key: '2099-W12', period_label: '3/16 – 3/22', executive_summary: '草稿' },
+    expected_revision: rep4.revision,
+    idempotency_key: 'report-draft-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r6a',
+  });
+  assert.equal(saveDraft.state, 'succeeded');
+  const rep5 = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
   const delRep = await service.submit(adminActor, {
     operation: 'board.report.period.delete',
     target: { project_id: '101' },
-    arguments: { period_key: '2027-W01' },
-    expected_revision: rep4.revision,
+    arguments: { period_key: '2099-W12' },
+    expected_revision: rep5.revision,
     idempotency_key: 'report-del-1',
     source_conversation: 'c-1',
     source_message: 'm-r6',
   });
   assert.equal(delRep.state, 'succeeded');
   assert.equal(delRep.result.deleted, true);
+
+  // Global /api/public-board/report-schedule: readable by authenticated project admin, writable only by super_admin.
+  const schedRead = await publicBoardApi(store, restAdmin, 'GET', new URL('http://local/api/public-board/report-schedule'), {}, boards);
+  assert.equal(schedRead.schedule.timezone, 'Asia/Shanghai');
+  assert.equal(schedRead.schedule.weekday, 1);
+  assert.equal(schedRead.schedule.time, '00:00');
+  assert.equal(schedRead.can_configure, false);
+  await assert.rejects(
+    () => publicBoardApi(store, restAdmin, 'PUT', new URL('http://local/api/public-board/report-schedule'), { time: '09:00' }, boards),
+    err => err.status === 403,
+  );
+  const superUser = { id: 'u-super', username: 'super', role: 'super_admin', repositories: ['101'] };
+  const schedUpdated = await publicBoardApi(store, superUser, 'PUT', new URL('http://local/api/public-board/report-schedule'), {
+    timezone: 'Asia/Shanghai',
+    weekday: 1,
+    time: '00:00',
+    auto_rollover: true,
+  }, boards);
+  assert.equal(schedUpdated.schedule.time, '00:00');
+  assert.equal(schedUpdated.can_configure, true);
 });
 
 test('built-in public-board-customization and public-board-design skills are bound to management-assistant (not group-assistant)', async t => {

@@ -29,8 +29,8 @@ test('公网接入同屏显示地址、验证结果、Tunnel 与只读的 GitHub
     await page.locator('.project-nav').getByRole('link', { name: '公网接入', exact: true }).click();
     await expect(page).toHaveURL(/#\/settings\/access$/);
     await expect(page.getByTestId('settings-rerun-onboarding')).toHaveAttribute('href', '#/settings/onboarding');
-    // 同屏展示公网 HTTPS 地址、公开看板独立域名、Tunnel 状态与只读 GitHub 登录配置。
-    await expect.poll(() => cards(page)).toEqual(['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
+    // 同屏展示公网 HTTPS 地址、公开看板独立域名、项目周报封存与切周时间、Tunnel 状态与只读 GitHub 登录配置。
+    await expect.poll(() => cards(page)).toEqual(['公网 HTTPS 地址', '公开看板独立域名', '项目周报封存与切周时间', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
     const card = loginCard(page);
     await expect(card).toContainText('未启用：只能用本地账号登录');
     // 没保存过配置就不点名任何 App：这里说「未配置」，与下一行的「Client ID 未填写」一致。

@@ -47,7 +47,7 @@ import {
   serveEditorPreviewAsset,
 } from './editor-preview.js';
 import { invalidateBoardExtensionPreviewsForRepo } from './editor-change.js';
-import { invalidateBoardReportCache } from './reports.js';
+import { invalidateBoardReportCache, reconcileDueBoardReportPeriods } from './reports.js';
 import {
   buildManifestExtensions,
   getBoardExtensionRow,
@@ -195,14 +195,20 @@ export class PublicBoards {
   /** Resolves once the first tick recovered interrupted runs and seeded new boards. */
   start(): Promise<void> {
     this.closed = false;
-    // Each tick recovers (until that succeeded once), periodically seeds, then probes before draining; a tick still running when the next is due is skipped.
-    let recovered = false, lastSeedAt = -Infinity, ticking: Promise<void> | undefined;
+    // Each tick recovers (until that succeeded once), periodically seeds and reconciles due weekly report seals/rollovers, then probes before draining; a tick still running when the next is due is skipped.
+    let recovered = false, lastSeedAt = -Infinity, lastReportReconcileAt = -Infinity, ticking: Promise<void> | undefined;
     const tick = () => ticking ??= (async () => {
       if (!recovered) { await this.recoverInterruptedExtensionRuns(); recovered = true; }
       const nowMs = this.now();
       if (!Number.isFinite(lastSeedAt) || Math.abs(nowMs - lastSeedAt) >= 30_000) {
         lastSeedAt = nowMs;
         await this.seed();
+      }
+      if (!Number.isFinite(lastReportReconcileAt) || Math.abs(nowMs - lastReportReconcileAt) >= 60_000) {
+        lastReportReconcileAt = nowMs;
+        await reconcileDueBoardReportPeriods(this.store, { nowMs }).catch(err => {
+          console.error('[public-board] report reconcile tick failed:', err);
+        });
       }
       if (!independentBoardOrigin(this.store)) return;
       const [probe] = await this.store.pg.sql<{ boards: boolean; extensions: boolean }[]>`SELECT

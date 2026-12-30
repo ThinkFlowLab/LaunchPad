@@ -75,9 +75,35 @@ import {
   rolloverBoardReportPeriod,
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
+  type BoardReportPeriodView,
 } from './reports.js';
 import type { PublicBoards } from './service.js';
 import { channelGet } from '../channels/repo.js';
+
+function compactReportForAssistant(report: BoardReportPeriodView | null): Json | null {
+  if (!report) return null;
+  const { archive_snapshot, ...rest } = report;
+  const archive_snapshot_summary = archive_snapshot
+    ? {
+        captured_at: archive_snapshot.captured_at,
+        snapshot_generated_at: archive_snapshot.snapshot_generated_at,
+        delivery_sampled_at: archive_snapshot.delivery_sampled_at,
+        has_snapshot_slice: Boolean(archive_snapshot.snapshot_slice),
+        has_delivery_7d: Boolean(archive_snapshot.delivery_7d),
+        has_delivery_30d: Boolean(archive_snapshot.delivery_30d),
+        extension_summary_count: archive_snapshot.extension_summaries.length,
+        filter_group_counts: {
+          prs: archive_snapshot.filter_groups.prs.length,
+          issues: archive_snapshot.filter_groups.issues.length,
+        },
+      }
+    : null;
+  return {
+    ...rest,
+    has_archive_snapshot: Boolean(archive_snapshot),
+    archive_snapshot_summary,
+  } as unknown as Json;
+}
 
 export function boardConsolePath(projectId: string): string {
   return `#/projects/${projectId}/integrations?tab=board`;
@@ -197,14 +223,16 @@ export async function runBoardManagementQuery(
       project_id: projectId,
       project_name: fullName,
       revision: projectRevision,
+      schedule: bundle.schedule,
       roadmap_revision: bundle.settings.revision,
       roadmap: bundle.settings.roadmap,
       defaults: bundle.settings.defaults,
+      filter_groups: bundle.settings.filter_groups,
       roadmap_updated_at: bundle.settings.updated_at,
       periods: bundle.periods,
       selected_period_key: bundle.selected_period_key,
       ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
-      report: bundle.report,
+      report: compactReportForAssistant(bundle.report),
       can_configure: canConfigureBoard(actor, projectId),
       board_url: live.url ? `${live.url}#management` : null,
       limits: BOARD_REPORT_LIMITS,
@@ -617,7 +645,7 @@ export async function executeBoardManagementCommand(
       saved: true,
       created: saved.created,
       project_id: projectId,
-      report: saved.report as unknown as Json,
+      report: compactReportForAssistant(saved.report),
       board_url: live.url ? `${live.url}#management` : null,
       configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
     };
@@ -633,6 +661,7 @@ export async function executeBoardManagementCommand(
       rolled_over: true,
       project_id: projectId,
       ...rolled,
+      report: compactReportForAssistant(rolled.report),
       board_url: live.url ? `${live.url}#management` : null,
       configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
     } as unknown as Json;

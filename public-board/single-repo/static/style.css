@@ -1959,6 +1959,32 @@ td.nowrap { white-space: nowrap; }
 
 .mgmt-empty-card { padding: 18px 20px; text-align: center; }
 .mgmt-empty-title { margin: 0 0 4px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.mgmt-archive-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-top: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--muted);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mgmt-archive-icon { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--muted); }
+.mgmt-archive-partial-note {
+  padding: 8px 11px;
+  border-radius: 7px;
+  border: 1px dashed var(--border);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 .mgmt-footer { text-align: left; padding-top: 4px; }
 
 @media (max-width: 1120px) {

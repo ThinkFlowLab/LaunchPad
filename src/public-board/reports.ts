@@ -2,11 +2,53 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Row, Store } from '../storage/database.js';
-import { configuredRedactor } from '../core/redaction.js';
+import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { fail, fields, object, randomId, type Json } from '../core/security.js';
+import { localParts } from '../schedules/time.js';
+import {
+  getRepositoryDeliverySnapshot,
+  getRepositoryDeliveryTimeseries,
+  sanitizeDeliverySnapshotForPublicBoard,
+} from '../pr-metrics/snapshot.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { listBoardExtensions, RESERVED_SLUGS } from './extensions.js';
 import { hasPresignedUrlParameter, scanPublicBoardBuffer } from './security-scan.js';
+
+export const BOARD_REPORT_SCHEDULE_KEY = 'public_board.report_schedule' as const;
+
+export interface BoardReportSchedule {
+  /** IANA timezone identifier, e.g. `Asia/Shanghai`. */
+  timezone: string;
+  /** ISO weekday (`1` = Monday .. `7` = Sunday) in the following week when the previous week seals & rolls over. */
+  weekday: number;
+  /** 24-hour local wall-clock time `HH:MM`. */
+  time: string;
+  /** Whether the control plane automatically seals elapsed weeks and rolls over into the new ISO week. */
+  auto_rollover: boolean;
+}
+
+export interface BoardReportScheduleView extends BoardReportSchedule {
+  current_period_key: string;
+  current_period_label: string;
+  current_period_locks_at: string | null;
+}
+
+export const DEFAULT_BOARD_REPORT_SCHEDULE: BoardReportSchedule = {
+  timezone: 'Asia/Shanghai',
+  weekday: 1,
+  time: '00:00',
+  auto_rollover: true,
+};
+
+/**
+ * Maximum delay after a period's configured seal cutoff during which live Roadmap / snapshot.json /
+ * delivery metrics may still be captured (or retried after a transient capture failure) as that
+ * period's frozen archive snapshot. Beyond this window, overdue periods are sealed cleanly without
+ * fabricating current live metrics onto historical weeks.
+ */
+export const BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS = 6 * 60 * 60 * 1000;
+
+export type PeriodLockReason = 'sealed' | 'period_elapsed' | 'superseded_by_newer_period' | null;
 
 export const BOARD_REPORT_HEALTH_STATUSES = ['on_track', 'at_risk', 'attention'] as const;
 export type BoardReportHealthStatus = (typeof BOARD_REPORT_HEALTH_STATUSES)[number];
@@ -38,8 +80,9 @@ export const BOARD_REPORT_SECTION_LAYOUTS = ['items', 'markdown'] as const;
 export type BoardReportSectionLayout = (typeof BOARD_REPORT_SECTION_LAYOUTS)[number];
 
 export const BOARD_REPORT_LIMITS = {
-  max_periods_per_repo: 104,
+  max_periods_per_repo: 5200,
   max_payload_bytes: 256 * 1024,
+  max_archive_snapshot_bytes: 1024 * 1024,
   max_roadmap_items: 50,
   max_weekly_plan_items: 50,
   max_next_week_plan_items: 50,
@@ -208,12 +251,27 @@ export interface BoardReportCustomSection {
   markdown: string;
 }
 
+export interface BoardReportArchiveSnapshot {
+  captured_at: string;
+  snapshot_generated_at: string | null;
+  delivery_sampled_at: string | null;
+  filter_groups: BoardReportFilterGroups;
+  extension_summaries: BoardExtensionSummaryItem[];
+  snapshot_slice: Record<string, unknown> | null;
+  delivery_7d: Record<string, unknown> | null;
+  delivery_30d: Record<string, unknown> | null;
+}
+
 export interface BoardReportPeriodSummary {
   period_key: string;
   period_label: string;
   health_status: BoardReportHealthStatus;
   revision: number;
   updated_at: string;
+  sealed_at: string | null;
+  period_locked: boolean;
+  period_lock_reason: PeriodLockReason;
+  has_archive_snapshot: boolean;
 }
 
 export interface BoardReportPeriodView {
@@ -229,6 +287,12 @@ export interface BoardReportPeriodView {
   quality_tasks: BoardReportTaskItem[];
   custom_sections: BoardReportCustomSection[];
   roadmap_snapshot: BoardReportRoadmapItem[] | null;
+  archive_snapshot: BoardReportArchiveSnapshot | null;
+  period_locked: boolean;
+  period_lock_reason: PeriodLockReason;
+  locks_at: string | null;
+  sealed_at: string | null;
+  sealed_by: string | null;
   next_week_plan_locked: boolean;
   next_week_plan_lock_reason: NextWeekPlanLockReason;
   revision: number;
@@ -253,6 +317,7 @@ export interface PublicBoardReportPayload {
   schema: 'launchpad.board-report/v1';
   repository: string;
   generated_at: string;
+  schedule: BoardReportScheduleView;
   roadmap: BoardReportRoadmapItem[];
   roadmap_updated_at: string | null;
   defaults: BoardReportDefaults;
@@ -260,7 +325,7 @@ export interface PublicBoardReportPayload {
   periods: BoardReportPeriodSummary[];
   selected_period_key: string | null;
   requested_period_missing?: boolean;
-  report: Omit<BoardReportPeriodView, 'repository_id' | 'updated_by'> | null;
+  report: Omit<BoardReportPeriodView, 'repository_id' | 'updated_by' | 'sealed_by'> | null;
   extension_summaries: BoardExtensionSummaryItem[];
 }
 
@@ -382,11 +447,44 @@ export function validatePeriodKey(raw: unknown, field = 'period_key'): string {
   return key;
 }
 
+const SCHEDULE_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function wallClockUtcMs(parts: number[]): number {
+  return Date.UTC(parts[0]!, parts[1]! - 1, parts[2]!, parts[3]!, parts[4]!);
+}
+
 /**
- * Returns the exclusive UTC end timestamp (Monday 00:00:00Z of the following week) for an ISO week
- * key (`YYYY-Www`), or `null` when `periodKey` is not a valid ISO week.
+ * Converts a local wall-clock `(year, month, day, hour, minute)` in `timezone` into UTC epoch ms.
+ * Reuses `localParts` from `src/schedules/time.ts` with DST-safe fold/gap handling.
  */
-export function isoWeekEndUtcMs(periodKey: string): number | null {
+function zonedWallClockToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timezone: string,
+): number {
+  const localTarget = Date.UTC(year, month - 1, day, hour, minute);
+  const offsets = new Set<number>();
+  for (const delta of [-36, -12, 0, 12, 36]) {
+    const probe = localTarget + delta * 3_600_000;
+    offsets.add(wallClockUtcMs(localParts(probe, timezone)) - probe);
+  }
+  const exact = [...offsets]
+    .map(offset => localTarget - offset)
+    .filter(candidate => wallClockUtcMs(localParts(candidate, timezone)) === localTarget);
+  if (exact.length) return Math.min(...exact);
+  // DST spring-forward gap: advance to the first valid local wall-clock instant >= target.
+  const base = Math.min(...[...offsets].map(offset => localTarget - offset));
+  for (let step = 1; step <= 180; step++) {
+    const candidate = base + step * 60_000;
+    if (wallClockUtcMs(localParts(candidate, timezone)) >= localTarget) return candidate;
+  }
+  return base;
+}
+
+function isoWeekMondayDate(periodKey: string): Date | null {
   const m = /^([0-9]{4})-W(0[1-9]|[1-4][0-9]|5[0-3])$/.exec(periodKey);
   if (!m) return null;
   const year = Number(m[1]);
@@ -394,40 +492,235 @@ export function isoWeekEndUtcMs(periodKey: string): number | null {
   const jan4 = new Date(Date.UTC(year, 0, 4));
   const jan4Dow = jan4.getUTCDay() || 7;
   const week1MonMs = jan4.getTime() - (jan4Dow - 1) * 86_400_000;
-  const thuMs = week1MonMs + (week - 1) * 7 * 86_400_000 + 3 * 86_400_000;
+  const monMs = week1MonMs + (week - 1) * 7 * 86_400_000;
+  const thuMs = monMs + 3 * 86_400_000;
   if (new Date(thuMs).getUTCFullYear() !== year) return null;
-  return week1MonMs + week * 7 * 86_400_000;
+  return new Date(monMs);
+}
+
+export function normalizeBoardReportScheduleSafe(raw: unknown): BoardReportSchedule {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_BOARD_REPORT_SCHEDULE };
+  }
+  const o = raw as Record<string, unknown>;
+  let timezone = DEFAULT_BOARD_REPORT_SCHEDULE.timezone;
+  if (typeof o.timezone === 'string' && o.timezone.trim()) {
+    const candidate = o.timezone.trim();
+    try {
+      localParts(Date.now(), candidate);
+      timezone = candidate;
+    } catch { /* fallback to default */ }
+  }
+  const weekday = typeof o.weekday === 'number' && Number.isSafeInteger(o.weekday) && o.weekday >= 1 && o.weekday <= 7
+    ? o.weekday
+    : DEFAULT_BOARD_REPORT_SCHEDULE.weekday;
+  const time = typeof o.time === 'string' && SCHEDULE_TIME_RE.test(o.time.trim())
+    ? o.time.trim()
+    : DEFAULT_BOARD_REPORT_SCHEDULE.time;
+  const auto_rollover = typeof o.auto_rollover === 'boolean'
+    ? o.auto_rollover
+    : DEFAULT_BOARD_REPORT_SCHEDULE.auto_rollover;
+  return { timezone, weekday, time, auto_rollover };
+}
+
+export function parseBoardReportScheduleInput(raw: unknown, current: BoardReportSchedule): BoardReportSchedule {
+  const input = object(raw);
+  fields(input, ['timezone', 'weekday', 'time', 'auto_rollover']);
+  if (
+    input.timezone === undefined
+    && input.weekday === undefined
+    && input.time === undefined
+    && input.auto_rollover === undefined
+  ) {
+    return fail(400, 'invalid_board_report_schedule');
+  }
+  let timezone = current.timezone;
+  if (input.timezone !== undefined) {
+    if (typeof input.timezone !== 'string' || !input.timezone.trim() || input.timezone.trim().length > 100) {
+      return fail(400, 'invalid_board_report_schedule_timezone', 'timezone');
+    }
+    const candidate = input.timezone.trim();
+    try {
+      localParts(Date.now(), candidate);
+    } catch {
+      return fail(400, 'invalid_board_report_schedule_timezone', 'timezone');
+    }
+    timezone = candidate;
+  }
+  let weekday = current.weekday;
+  if (input.weekday !== undefined) {
+    if (typeof input.weekday !== 'number' || !Number.isSafeInteger(input.weekday) || input.weekday < 1 || input.weekday > 7) {
+      return fail(400, 'invalid_board_report_schedule_weekday', 'weekday');
+    }
+    weekday = input.weekday;
+  }
+  let time = current.time;
+  if (input.time !== undefined) {
+    if (typeof input.time !== 'string' || !SCHEDULE_TIME_RE.test(input.time.trim())) {
+      return fail(400, 'invalid_board_report_schedule_time', 'time');
+    }
+    time = input.time.trim();
+  }
+  let auto_rollover = current.auto_rollover;
+  if (input.auto_rollover !== undefined) {
+    if (typeof input.auto_rollover !== 'boolean') {
+      return fail(400, 'invalid_board_report_schedule', 'auto_rollover');
+    }
+    auto_rollover = input.auto_rollover;
+  }
+  return { timezone, weekday, time, auto_rollover };
+}
+
+export function readBoardReportSchedule(store: Store): BoardReportSchedule {
+  try {
+    return normalizeBoardReportScheduleSafe(store.settings.get(BOARD_REPORT_SCHEDULE_KEY));
+  } catch {
+    return { ...DEFAULT_BOARD_REPORT_SCHEDULE };
+  }
+}
+
+export function currentIsoWeekPeriod(
+  nowMs: number = Date.now(),
+  schedule: BoardReportSchedule = DEFAULT_BOARD_REPORT_SCHEDULE,
+): { period_key: string; period_label: string; locks_at: string | null } {
+  const [y, m, d] = localParts(nowMs, schedule.timezone);
+  const localMidnight = new Date(Date.UTC(y!, m! - 1, d!));
+  const dow = localMidnight.getUTCDay() || 7;
+  const monday = new Date(localMidnight.getTime() - (dow - 1) * 86_400_000);
+  const sunday = new Date(monday.getTime() + 6 * 86_400_000);
+  const thursday = new Date(monday.getTime() + 3 * 86_400_000);
+  const yearStart = Date.UTC(thursday.getUTCFullYear(), 0, 1);
+  const weekNo = Math.ceil((((thursday.getTime() - yearStart) / 86_400_000) + 1) / 7);
+  const period_key = `${thursday.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+  const fmt = (dt: Date) => `${dt.getUTCMonth() + 1}/${dt.getUTCDate()}`;
+  const sealMs = isoWeekEndUtcMs(period_key, schedule);
+  return {
+    period_key,
+    period_label: `${fmt(monday)} – ${fmt(sunday)}`,
+    locks_at: sealMs !== null ? new Date(sealMs).toISOString() : null,
+  };
+}
+
+export function buildBoardReportScheduleView(
+  schedule: BoardReportSchedule,
+  nowMs: number = Date.now(),
+): BoardReportScheduleView {
+  const cur = currentIsoWeekPeriod(nowMs, schedule);
+  return {
+    ...schedule,
+    current_period_key: cur.period_key,
+    current_period_label: cur.period_label,
+    current_period_locks_at: cur.locks_at,
+  };
+}
+
+export async function saveBoardReportSchedule(
+  store: Store,
+  rawInput: unknown,
+  actorId: string,
+  options: { nowMs?: number } = {},
+): Promise<BoardReportScheduleView> {
+  const current = readBoardReportSchedule(store);
+  const next = parseBoardReportScheduleInput(rawInput, current);
+  await store.settings.set(BOARD_REPORT_SCHEDULE_KEY, { ...next }, actorId);
+  store.audit(actorId, 'public_board.report_schedule.updated', BOARD_REPORT_SCHEDULE_KEY);
+  invalidateBoardReportCache(store);
+  return buildBoardReportScheduleView(next, options.nowMs);
 }
 
 /**
- * Determines whether a period's `next_week_plan` is frozen because the period has already elapsed
- * or a newer period has superseded it. Frozen next-week plans cannot be silently edited.
+ * Returns the exclusive UTC seal timestamp for an ISO week key (`YYYY-Www`) under the configured
+ * global schedule (default: following Monday 00:00 Asia/Shanghai = Sunday 16:00:00Z), or `null`
+ * when `periodKey` is not a valid ISO week.
+ */
+export function isoWeekEndUtcMs(
+  periodKey: string,
+  schedule: BoardReportSchedule = DEFAULT_BOARD_REPORT_SCHEDULE,
+): number | null {
+  const monday = isoWeekMondayDate(periodKey);
+  if (!monday) return null;
+  const weekdayOffset = Math.max(1, Math.min(7, Math.trunc(schedule.weekday || 1))) - 1;
+  const cutoffDate = new Date(monday.getTime() + (7 + weekdayOffset) * 86_400_000);
+  const tm = SCHEDULE_TIME_RE.exec(schedule.time || '00:00');
+  const hour = tm ? Number(tm[1]) : 0;
+  const minute = tm ? Number(tm[2]) : 0;
+  return zonedWallClockToUtcMs(
+    cutoffDate.getUTCFullYear(),
+    cutoffDate.getUTCMonth() + 1,
+    cutoffDate.getUTCDate(),
+    hour,
+    minute,
+    schedule.timezone || DEFAULT_BOARD_REPORT_SCHEDULE.timezone,
+  );
+}
+
+/**
+ * Returns the immediately following ISO week key (e.g. `2026-W52` → `2026-W53`, `2026-W53` → `2027-W01`),
+ * or `null` when `periodKey` is not a valid ISO week.
+ */
+export function nextIsoWeekKey(periodKey: string): string | null {
+  const monday = isoWeekMondayDate(periodKey);
+  if (!monday) return null;
+  const nextThu = new Date(monday.getTime() + 10 * 86_400_000);
+  const yearStart = Date.UTC(nextThu.getUTCFullYear(), 0, 1);
+  const weekNo = Math.ceil((((nextThu.getTime() - yearStart) / 86_400_000) + 1) / 7);
+  return `${nextThu.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+/**
+ * Returns true when `nowMs` is still before or within the bounded grace window after `periodKey`'s
+ * configured seal cutoff, so live Roadmap and R&D/test metrics truthfully represent that week.
+ */
+export function isWithinArchiveCaptureWindow(
+  periodKey: string,
+  nowMs: number = Date.now(),
+  schedule: BoardReportSchedule = DEFAULT_BOARD_REPORT_SCHEDULE,
+): boolean {
+  const sealMs = isoWeekEndUtcMs(periodKey, schedule);
+  if (sealMs === null) return true;
+  return nowMs <= sealMs + BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS;
+}
+
+/**
+ * Determines whether a period is frozen read-only because it has elapsed past the configured
+ * seal cutoff, has been superseded by a newer period, or was explicitly sealed.
+ */
+export function computePeriodLock(
+  periodKey: string,
+  options: {
+    hasNewerPeriod: boolean;
+    sealedAt?: string | null;
+    nowMs?: number;
+    schedule?: BoardReportSchedule;
+  },
+): { locked: boolean; reason: PeriodLockReason; locks_at: string | null } {
+  const schedule = options.schedule ?? DEFAULT_BOARD_REPORT_SCHEDULE;
+  const sealMs = isoWeekEndUtcMs(periodKey, schedule);
+  const locks_at = sealMs !== null ? new Date(sealMs).toISOString() : null;
+  if (options.hasNewerPeriod) {
+    return { locked: true, reason: 'superseded_by_newer_period', locks_at };
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  if (sealMs !== null && nowMs >= sealMs) {
+    return { locked: true, reason: 'period_elapsed', locks_at };
+  }
+  if (options.sealedAt) {
+    return { locked: true, reason: 'sealed', locks_at };
+  }
+  return { locked: false, reason: null, locks_at };
+}
+
+/**
+ * Legacy helper retained for callers/tests inspecting next-week-plan lock state; delegates to
+ * `computePeriodLock` under the configured global schedule (default: Beijing Monday 00:00).
  */
 export function computeNextWeekPlanLock(
   periodKey: string,
-  options: { hasNewerPeriod: boolean; nowMs?: number },
+  options: { hasNewerPeriod: boolean; sealedAt?: string | null; nowMs?: number; schedule?: BoardReportSchedule },
 ): { locked: boolean; reason: NextWeekPlanLockReason } {
-  if (options.hasNewerPeriod) {
-    return { locked: true, reason: 'superseded_by_newer_period' };
-  }
-  const endMs = isoWeekEndUtcMs(periodKey);
-  const nowMs = options.nowMs ?? Date.now();
-  if (endMs !== null && nowMs >= endMs) {
-    return { locked: true, reason: 'period_elapsed' };
-  }
-  return { locked: false, reason: null };
-}
-
-function nextWeekPlansEqual(a: BoardReportNextWeekItem[], b: BoardReportNextWeekItem[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i]!;
-    const y = b[i]!;
-    if (x.id !== y.id || x.title !== y.title || x.target !== y.target || x.owner !== y.owner) {
-      return false;
-    }
-  }
-  return true;
+  const lock = computePeriodLock(periodKey, options);
+  const legacyReason: NextWeekPlanLockReason = lock.reason === 'sealed' ? 'superseded_by_newer_period' : lock.reason;
+  return { locked: lock.locked, reason: legacyReason };
 }
 
 function parseIsoTimestampField(raw: unknown, field: string, fallbackIso: string): string {
@@ -1400,9 +1693,33 @@ function projectSettingsRow(repositoryId: string, row: Row | undefined): BoardRe
   };
 }
 
+function normalizeArchiveSnapshotSafe(raw: unknown): BoardReportArchiveSnapshot | null {
+  const parsed = typeof raw === 'string' && raw.trim() ? safeJsonParse(raw) : raw;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const o = parsed as Record<string, unknown>;
+  const captured_at = typeof o.captured_at === 'string' && o.captured_at.trim() ? o.captured_at.trim() : null;
+  if (!captured_at) return null;
+  return {
+    captured_at,
+    snapshot_generated_at: typeof o.snapshot_generated_at === 'string' ? o.snapshot_generated_at : null,
+    delivery_sampled_at: typeof o.delivery_sampled_at === 'string' ? o.delivery_sampled_at : null,
+    filter_groups: normalizeFilterGroupsSafe(o.filter_groups),
+    extension_summaries: Array.isArray(o.extension_summaries) ? (o.extension_summaries as BoardExtensionSummaryItem[]) : [],
+    snapshot_slice: o.snapshot_slice && typeof o.snapshot_slice === 'object' && !Array.isArray(o.snapshot_slice)
+      ? (o.snapshot_slice as Record<string, unknown>)
+      : null,
+    delivery_7d: o.delivery_7d && typeof o.delivery_7d === 'object' && !Array.isArray(o.delivery_7d)
+      ? (o.delivery_7d as Record<string, unknown>)
+      : null,
+    delivery_30d: o.delivery_30d && typeof o.delivery_30d === 'object' && !Array.isArray(o.delivery_30d)
+      ? (o.delivery_30d as Record<string, unknown>)
+      : null,
+  };
+}
+
 function projectReportRow(
   row: Row,
-  lockOpts: { hasNewerPeriod?: boolean; nowMs?: number } = {},
+  lockOpts: { hasNewerPeriod?: boolean; nowMs?: number; schedule?: BoardReportSchedule } = {},
 ): BoardReportPeriodView {
   const period_key = String(row.period_key);
   const healthRaw = String(row.health_status || 'on_track');
@@ -1411,10 +1728,16 @@ function projectReportRow(
   const roadmap_snapshot = typeof snapshotRaw === 'string' && snapshotRaw.trim()
     ? normalizeRoadmapSafe(snapshotRaw)
     : null;
-  const lock = computeNextWeekPlanLock(period_key, {
+  const archive_snapshot = normalizeArchiveSnapshotSafe(row.archive_snapshot_json);
+  const sealed_at = typeof row.sealed_at === 'string' && row.sealed_at.trim() ? row.sealed_at : null;
+  const sealed_by = typeof row.sealed_by === 'string' && row.sealed_by.trim() ? row.sealed_by : null;
+  const lock = computePeriodLock(period_key, {
     hasNewerPeriod: Boolean(lockOpts.hasNewerPeriod),
+    sealedAt: sealed_at,
     nowMs: lockOpts.nowMs,
+    schedule: lockOpts.schedule,
   });
+  const legacyLockReason: NextWeekPlanLockReason = lock.reason === 'sealed' ? 'superseded_by_newer_period' : lock.reason;
   return {
     repository_id: String(row.repository_id),
     period_key,
@@ -1428,8 +1751,14 @@ function projectReportRow(
     quality_tasks: normalizeTaskItemsSafe(row.quality_tasks_json, 'qt', BOARD_REPORT_LIMITS.max_quality_tasks),
     custom_sections: normalizeCustomSectionsSafe(row.custom_sections_json),
     roadmap_snapshot,
+    archive_snapshot,
+    period_locked: lock.locked,
+    period_lock_reason: lock.reason,
+    locks_at: lock.locks_at,
+    sealed_at,
+    sealed_by,
     next_week_plan_locked: lock.locked,
-    next_week_plan_lock_reason: lock.reason,
+    next_week_plan_lock_reason: legacyLockReason,
     revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
@@ -1437,14 +1766,29 @@ function projectReportRow(
   };
 }
 
-function projectPeriodSummaryRow(row: Row): BoardReportPeriodSummary {
+function projectPeriodSummaryRow(
+  row: Row,
+  lockOpts: { hasNewerPeriod: boolean; nowMs?: number; schedule?: BoardReportSchedule },
+): BoardReportPeriodSummary {
+  const period_key = String(row.period_key);
   const healthRaw = String(row.health_status || 'on_track');
+  const sealed_at = typeof row.sealed_at === 'string' && row.sealed_at.trim() ? row.sealed_at : null;
+  const lock = computePeriodLock(period_key, {
+    hasNewerPeriod: lockOpts.hasNewerPeriod,
+    sealedAt: sealed_at,
+    nowMs: lockOpts.nowMs,
+    schedule: lockOpts.schedule,
+  });
   return {
-    period_key: String(row.period_key),
+    period_key,
     period_label: typeof row.period_label === 'string' ? row.period_label : '',
     health_status: HEALTH_SET.has(healthRaw) ? (healthRaw as BoardReportHealthStatus) : 'on_track',
     revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
     updated_at: String(row.updated_at),
+    sealed_at,
+    period_locked: lock.locked,
+    period_lock_reason: lock.reason,
+    has_archive_snapshot: Boolean(row.has_archive_snapshot),
   };
 }
 
@@ -1458,23 +1802,36 @@ export async function readBoardReportSettings(store: Store, repositoryId: string
   return projectSettingsRow(repositoryId, row ? (oldRow(row) as Row) : undefined);
 }
 
-export async function listBoardReportPeriods(store: Store, repositoryId: string): Promise<BoardReportPeriodSummary[]> {
+export async function listBoardReportPeriods(
+  store: Store,
+  repositoryId: string,
+  options: { nowMs?: number; schedule?: BoardReportSchedule } = {},
+): Promise<BoardReportPeriodSummary[]> {
+  const schedule = options.schedule ?? readBoardReportSchedule(store);
+  const nowMs = options.nowMs ?? Date.now();
   const rows = oldRows(await store.pg.sql`
-    SELECT period_key, period_label, health_status, revision, updated_at
+    SELECT period_key, period_label, health_status, revision, updated_at, sealed_at,
+           (archive_snapshot_json IS NOT NULL AND archive_snapshot_json <> '') AS has_archive_snapshot
       FROM public_board_reports
      WHERE repository_id=${repositoryId}
      ORDER BY period_key DESC
      LIMIT ${BOARD_REPORT_LIMITS.max_periods_per_repo}`) as Row[];
-  return rows.map(projectPeriodSummaryRow);
+  const maxKey = rows[0] ? String(rows[0].period_key) : null;
+  return rows.map(r => projectPeriodSummaryRow(r, {
+    hasNewerPeriod: maxKey !== null && String(r.period_key) < maxKey,
+    nowMs,
+    schedule,
+  }));
 }
 
 export async function readBoardReportPeriod(
   store: Store,
   repositoryId: string,
   periodKey: string,
-  options: { hasNewerPeriod?: boolean; nowMs?: number } = {},
+  options: { hasNewerPeriod?: boolean; nowMs?: number; schedule?: BoardReportSchedule } = {},
 ): Promise<BoardReportPeriodView | null> {
   const cleanKey = validatePeriodKey(periodKey);
+  const schedule = options.schedule ?? readBoardReportSchedule(store);
   const [row] = await store.pg.sql`
     SELECT * FROM public_board_reports
      WHERE repository_id=${repositoryId} AND period_key=${cleanKey}`;
@@ -1487,7 +1844,7 @@ export async function readBoardReportPeriod(
        LIMIT 1`;
     hasNewer = Boolean(newer);
   }
-  return projectReportRow(oldRow(row) as Row, { hasNewerPeriod: hasNewer, nowMs: options.nowMs });
+  return projectReportRow(oldRow(row) as Row, { hasNewerPeriod: hasNewer, nowMs: options.nowMs, schedule });
 }
 
 export async function readBoardReportBundle(
@@ -1496,15 +1853,19 @@ export async function readBoardReportBundle(
   requestedPeriodKey?: string | null,
   options: { nowMs?: number } = {},
 ): Promise<{
+  schedule: BoardReportScheduleView;
   settings: BoardReportSettingsView;
   periods: BoardReportPeriodSummary[];
   selected_period_key: string | null;
   requested_period_missing: boolean;
   report: BoardReportPeriodView | null;
 }> {
+  const schedule = readBoardReportSchedule(store);
+  const nowMs = options.nowMs ?? Date.now();
+  const scheduleView = buildBoardReportScheduleView(schedule, nowMs);
   const [settings, periods] = await Promise.all([
     readBoardReportSettings(store, repositoryId),
-    listBoardReportPeriods(store, repositoryId),
+    listBoardReportPeriods(store, repositoryId, { nowMs, schedule }),
   ]);
   const cleanRequested = typeof requestedPeriodKey === 'string' && requestedPeriodKey.trim()
     ? requestedPeriodKey.trim()
@@ -1512,6 +1873,7 @@ export async function readBoardReportBundle(
   if (cleanRequested) {
     if (!BOARD_REPORT_PERIOD_KEY_RE.test(cleanRequested) || cleanRequested === 'roadmap') {
       return {
+        schedule: scheduleView,
         settings,
         periods,
         selected_period_key: periods[0]?.period_key ?? null,
@@ -1522,9 +1884,11 @@ export async function readBoardReportBundle(
     const hasNewer = periods.some(p => p.period_key > cleanRequested);
     const found = await readBoardReportPeriod(store, repositoryId, cleanRequested, {
       hasNewerPeriod: hasNewer,
-      nowMs: options.nowMs,
+      nowMs,
+      schedule,
     });
     return {
+      schedule: scheduleView,
       settings,
       periods,
       selected_period_key: found ? found.period_key : (periods[0]?.period_key ?? null),
@@ -1534,9 +1898,10 @@ export async function readBoardReportBundle(
   }
   const latestKey = periods[0]?.period_key ?? null;
   const report = latestKey
-    ? await readBoardReportPeriod(store, repositoryId, latestKey, { hasNewerPeriod: false, nowMs: options.nowMs })
+    ? await readBoardReportPeriod(store, repositoryId, latestKey, { hasNewerPeriod: false, nowMs, schedule })
     : null;
   return {
+    schedule: scheduleView,
     settings,
     periods,
     selected_period_key: latestKey,
@@ -1606,13 +1971,140 @@ export async function saveBoardReportRoadmap(
   return saved;
 }
 
+interface PreCapturedPriorPeriod {
+  priorKey: string;
+  settings: BoardReportSettingsView;
+  archive: BoardReportArchiveSnapshot | null;
+}
+
+const ARCHIVE_RETRY_BACKOFF_MS = [5 * 60_000, 10 * 60_000, 15 * 60_000] as const;
+const archiveRetryBackoff = new WeakMap<Store, Map<string, { attempts: number; nextRetryAt: number }>>();
+
+function getArchiveRetryMap(store: Store): Map<string, { attempts: number; nextRetryAt: number }> {
+  let map = archiveRetryBackoff.get(store);
+  if (!map) {
+    map = new Map();
+    archiveRetryBackoff.set(store, map);
+  }
+  return map;
+}
+
+function recordArchiveRetryFailure(store: Store, key: string, nowMs: number): void {
+  const map = getArchiveRetryMap(store);
+  const prev = map.get(key);
+  const attempts = (prev?.attempts ?? 0) + 1;
+  const delay = ARCHIVE_RETRY_BACKOFF_MS[Math.min(attempts - 1, ARCHIVE_RETRY_BACKOFF_MS.length - 1)]!;
+  map.set(key, { attempts, nextRetryAt: nowMs + delay });
+}
+
+async function prepareSupersededPeriodSnapshot(
+  store: Store,
+  repositoryId: string,
+  newPeriodKey: string,
+  nowMs: number,
+  schedule: BoardReportSchedule,
+  activePath?: string | null,
+): Promise<PreCapturedPriorPeriod | null> {
+  const [priorMeta] = await store.pg.sql`
+    SELECT period_key, sealed_at,
+           (roadmap_snapshot_json IS NULL) AS missing_roadmap,
+           (archive_snapshot_json IS NULL OR archive_snapshot_json = '') AS missing_archive
+      FROM public_board_reports
+     WHERE repository_id=${repositoryId} AND period_key < ${newPeriodKey}
+     ORDER BY period_key DESC
+     LIMIT 1`;
+  if (!priorMeta) return null;
+  const priorKey = String(priorMeta.period_key);
+  const [newerThanPrior] = await store.pg.sql`
+    SELECT 1 AS hit FROM public_board_reports
+     WHERE repository_id=${repositoryId}
+       AND period_key > ${priorKey}
+       AND period_key <> ${newPeriodKey}
+     LIMIT 1`;
+  if (
+    newerThanPrior
+    || !isWithinArchiveCaptureWindow(priorKey, nowMs, schedule)
+    || (priorMeta.sealed_at && !Boolean(priorMeta.missing_roadmap) && !Boolean(priorMeta.missing_archive))
+  ) {
+    return null;
+  }
+  const settings = await readBoardReportSettings(store, repositoryId);
+  const archive = await captureBoardReportArchiveSnapshot(store, repositoryId, {
+    activePath,
+    filterGroups: settings.filter_groups,
+    nowMs,
+  });
+  return { priorKey, settings, archive };
+}
+
+async function sealSupersededPriorPeriodTx(
+  sql: Parameters<Parameters<Store['pg']['transaction']>[0]>[0],
+  repositoryId: string,
+  newPeriodKey: string,
+  now: Date,
+  nowMs: number,
+  schedule: BoardReportSchedule,
+  options: {
+    sealedBy: string;
+    preCaptured: PreCapturedPriorPeriod | null;
+  },
+): Promise<string | null> {
+  const [priorRow] = await sql`
+    SELECT period_key, sealed_at,
+           (roadmap_snapshot_json IS NULL) AS missing_roadmap,
+           (archive_snapshot_json IS NULL OR archive_snapshot_json = '') AS missing_archive
+      FROM public_board_reports
+     WHERE repository_id=${repositoryId} AND period_key < ${newPeriodKey}
+     ORDER BY period_key DESC
+     LIMIT 1
+     FOR UPDATE`;
+  if (!priorRow) return null;
+  const priorKey = String(priorRow.period_key);
+  const [newerThanPrior] = await sql`
+    SELECT 1 AS hit FROM public_board_reports
+     WHERE repository_id=${repositoryId}
+       AND period_key > ${priorKey}
+       AND period_key <> ${newPeriodKey}
+     LIMIT 1`;
+  if (newerThanPrior) return null;
+  if (!priorRow.sealed_at || Boolean(priorRow.missing_roadmap) || Boolean(priorRow.missing_archive)) {
+    const canFreezePrior = isWithinArchiveCaptureWindow(priorKey, nowMs, schedule);
+    let priorRoadmapFreezeJson: string | null = null;
+    if (canFreezePrior && Boolean(priorRow.missing_roadmap)) {
+      if (options.preCaptured?.priorKey === priorKey) {
+        priorRoadmapFreezeJson = JSON.stringify(options.preCaptured.settings.roadmap);
+      } else {
+        const [sRow] = await sql`
+          SELECT repository_id, roadmap_json, defaults_json, filter_groups_json, revision, updated_at, updated_by
+            FROM public_board_report_settings
+           WHERE repository_id=${repositoryId}`;
+        priorRoadmapFreezeJson = JSON.stringify(projectSettingsRow(repositoryId, sRow ? (oldRow(sRow) as Row) : undefined).roadmap);
+      }
+    }
+    const priorArchiveFreezeJson = canFreezePrior
+      && Boolean(priorRow.missing_archive)
+      && options.preCaptured?.priorKey === priorKey
+      && options.preCaptured.archive
+      ? JSON.stringify(options.preCaptured.archive)
+      : null;
+    await sql`
+      UPDATE public_board_reports
+         SET sealed_at = COALESCE(sealed_at, ${now}),
+             sealed_by = COALESCE(sealed_by, ${options.sealedBy}),
+             roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${priorRoadmapFreezeJson}),
+             archive_snapshot_json = COALESCE(archive_snapshot_json, ${priorArchiveFreezeJson})
+       WHERE repository_id=${repositoryId} AND period_key=${priorKey}`;
+  }
+  return priorKey;
+}
+
 export async function saveBoardReportPeriod(
   store: Store,
   repositoryId: string,
   rawPeriodKey: string,
   rawInput: unknown,
   actorId: string,
-  options: { partial?: boolean; nowMs?: number } = {},
+  options: { partial?: boolean; nowMs?: number; activePath?: string | null } = {},
 ): Promise<{ report: BoardReportPeriodView; created: boolean }> {
   const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
   const input = object(rawInput);
@@ -1639,6 +2131,17 @@ export async function saveBoardReportPeriod(
 
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const schedule = readBoardReportSchedule(store);
+
+  // If this save creates a brand-new period that supersedes the current latest prior period within
+  // its capture window, capture the prior period's Roadmap & R&D/test snapshot outside the tx lock.
+  const [preExisting] = await store.pg.sql`
+    SELECT 1 AS hit FROM public_board_reports
+     WHERE repository_id=${repositoryId} AND period_key=${periodKey}
+     LIMIT 1`;
+  const preCapturedPrior = !preExisting
+    ? await prepareSupersededPeriodSnapshot(store, repositoryId, periodKey, nowMs, schedule, options.activePath)
+    : null;
 
   const saved = await store.pg.transaction(async sql => {
     const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
@@ -1653,9 +2156,16 @@ export async function saveBoardReportPeriod(
        WHERE repository_id=${repositoryId} AND period_key > ${periodKey}
        LIMIT 1`;
     const hasNewerPeriod = Boolean(newerRow);
-    const current = existingRow ? projectReportRow(existingRow, { hasNewerPeriod, nowMs }) : null;
+    const current = existingRow ? projectReportRow(existingRow, { hasNewerPeriod, nowMs, schedule }) : null;
 
     if (current) {
+      if (current.period_locked) {
+        return fail(400, 'board_report_period_locked', 'period_key', {
+          reason: current.period_lock_reason,
+          sealed_at: current.sealed_at,
+          locks_at: current.locks_at,
+        });
+      }
       if (expectedRevision !== undefined && current.revision !== expectedRevision) {
         return fail(409, 'board_report_revision_conflict', 'expected_revision', {
           current_revision: current.revision,
@@ -1705,23 +2215,9 @@ export async function saveBoardReportPeriod(
     // Enforce plan commitment & adjustment audit trail governance
     assertWeeklyPlanGovernance(current ? current.weekly_plan : null, weekly_plan);
 
-    // Enforce next_week_plan freeze once a saved period has elapsed or been superseded by a newer period
-    let next_week_plan: BoardReportNextWeekItem[];
-    if (current && current.next_week_plan_locked) {
-      if (input.next_week_plan !== undefined) {
-        const parsedNext = parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan');
-        if (!nextWeekPlansEqual(parsedNext, current.next_week_plan)) {
-          return fail(400, 'board_report_next_week_plan_locked', 'next_week_plan', {
-            reason: current.next_week_plan_lock_reason,
-          });
-        }
-      }
-      next_week_plan = current.next_week_plan;
-    } else {
-      next_week_plan = input.next_week_plan !== undefined
-        ? parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan')
-        : (keepExisting ? current!.next_week_plan : []);
-    }
+    const next_week_plan = input.next_week_plan !== undefined
+      ? parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan')
+      : (keepExisting ? current!.next_week_plan : []);
 
     const quality_tasks = input.quality_tasks !== undefined
       ? parseTaskItemsInput(input.quality_tasks, 'qt', 'quality_tasks', BOARD_REPORT_LIMITS.max_quality_tasks)
@@ -1750,18 +2246,28 @@ export async function saveBoardReportPeriod(
     });
 
     const now = new Date(nowMs);
+    if (!current) {
+      await sealSupersededPriorPeriodTx(sql, repositoryId, periodKey, now, nowMs, schedule, {
+        sealedBy: 'system:superseded',
+        preCaptured: preCapturedPrior,
+      });
+    }
+
+    const initialLock = !current ? computePeriodLock(periodKey, { hasNewerPeriod, nowMs, schedule }) : null;
+    const sealedAtOnInsert = initialLock?.locked ? now : null;
+    const sealedByOnInsert = initialLock?.locked ? actorId : null;
     const nextRevision = current ? current.revision + 1 : 1;
     const snapshotJson = roadmap_snapshot ? JSON.stringify(roadmap_snapshot) : null;
     const [written] = await sql`
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
-         custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+         custom_sections_json, roadmap_snapshot_json, sealed_at, sealed_by, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${periodKey}, ${period_label}, ${health_status}, ${executive_summary},
          ${JSON.stringify(highlights)}, ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)},
          ${JSON.stringify(next_week_plan)}, ${JSON.stringify(quality_tasks)},
-         ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${nextRevision}, ${now}, ${now}, ${actorId})
+         ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${sealedAtOnInsert}, ${sealedByOnInsert}, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
@@ -1778,11 +2284,442 @@ export async function saveBoardReportPeriod(
         updated_by = excluded.updated_by
       RETURNING *`;
     store.audit(actorId, 'repository.board.report_period_saved', `${repositoryId}/${periodKey}`, repositoryId);
-    return { report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod, nowMs }), created: !current };
+    return { report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod, nowMs, schedule }), created: !current };
   });
 
   invalidateBoardReportCache(store, repositoryId);
   return saved;
+}
+
+// ---------------------------------------------------------------- Archive snapshot capture & auto-rollover
+
+const MAX_ARCHIVE_SOURCE_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+
+function slimBoardItems(raw: unknown, maxItems: number): Record<string, unknown>[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, maxItems).filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object' && !Array.isArray(it))).map(it => ({
+    number: it.number,
+    title: typeof it.title === 'string' ? it.title.slice(0, 300) : '',
+    url: typeof it.url === 'string' ? it.url : undefined,
+    author: typeof it.author === 'string' ? it.author : undefined,
+    state: typeof it.state === 'string' ? it.state : undefined,
+    draft: typeof it.draft === 'boolean' ? it.draft : undefined,
+    created_at: typeof it.created_at === 'string' ? it.created_at : undefined,
+    updated_at: typeof it.updated_at === 'string' ? it.updated_at : undefined,
+    merged_at: typeof it.merged_at === 'string' ? it.merged_at : undefined,
+    closed_at: typeof it.closed_at === 'string' ? it.closed_at : undefined,
+    labels: Array.isArray(it.labels) ? it.labels.slice(0, 30) : [],
+  }));
+}
+
+function slimTrendObject(raw: unknown, maxDays: number): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const t = raw as Record<string, unknown>;
+  const open = Array.isArray(t.open) ? t.open : null;
+  if (!open || !open.length || typeof t.start !== 'string') return null;
+  const total = open.length;
+  const keep = Math.min(total, maxDays);
+  const drop = total - keep;
+  let start = t.start;
+  if (drop > 0) {
+    const baseMs = Date.parse(`${t.start}T00:00:00Z`);
+    if (Number.isFinite(baseMs)) {
+      start = new Date(baseMs + drop * 86_400_000).toISOString().slice(0, 10);
+    }
+  }
+  const sliceArr = (v: unknown) => (Array.isArray(v) ? v.slice(drop) : undefined);
+  const out: Record<string, unknown> = {
+    start,
+    end: typeof t.end === 'string' ? t.end : undefined,
+    complete: Boolean(t.complete),
+    open: sliceArr(t.open),
+  };
+  for (const key of ['opened', 'closed', 'merged', 'closed_unmerged']) {
+    if (Array.isArray(t[key])) out[key] = sliceArr(t[key]);
+  }
+  return out;
+}
+
+function extractArchiveSnapshotSlice(
+  rawSnap: unknown,
+  opts: { maxItems: number; maxTrendDays: number; includeCalendar: boolean },
+): Record<string, unknown> | null {
+  if (!rawSnap || typeof rawSnap !== 'object' || Array.isArray(rawSnap)) return null;
+  const snap = rawSnap as Record<string, unknown>;
+  const sections = (snap.sections && typeof snap.sections === 'object' && !Array.isArray(snap.sections)
+    ? snap.sections
+    : {}) as Record<string, Record<string, unknown> | undefined>;
+  const prsData = sections.prs?.data as Record<string, unknown> | undefined;
+  const issData = sections.issues?.data as Record<string, unknown> | undefined;
+  const ciData = sections.ci?.data as Record<string, unknown> | undefined;
+  const schedData = sections.scheduled?.data as Record<string, unknown> | undefined;
+  const opsData = sections.ops?.data as Record<string, unknown> | undefined;
+
+  const releases = Array.isArray(snap.releases) ? snap.releases.slice(0, 5) : [];
+  const neededRunIds = new Set<unknown>();
+  for (const rel of releases) {
+    if (rel && typeof rel === 'object' && Array.isArray((rel as Record<string, unknown>).validation_run_ids)) {
+      for (const id of (rel as Record<string, unknown>).validation_run_ids as unknown[]) neededRunIds.add(id);
+    }
+  }
+  const qualityRaw = snap.quality as Record<string, unknown> | undefined;
+  const qualityRuns = Array.isArray(qualityRaw?.runs)
+    ? (qualityRaw!.runs as Record<string, unknown>[]).filter(r => r && neededRunIds.has(r.id)).slice(0, 10)
+    : [];
+
+  const isSchedEvent = (run: unknown) => {
+    if (!run || typeof run !== 'object' || Array.isArray(run)) return false;
+    const ev = String((run as Record<string, unknown>).event || '').trim().toLowerCase();
+    return ev === 'schedule' || ev === 'workflow_dispatch';
+  };
+
+  const slimCatalog = Array.isArray(ciData?.catalog)
+    ? (ciData!.catalog as Record<string, unknown>[])
+        .filter(w => {
+          if (!w || typeof w !== 'object' || w.state !== 'active') return false;
+          const ss = w.schedule_status as Record<string, unknown> | undefined;
+          const tr = Array.isArray(w.triggers) ? (w.triggers as Record<string, unknown>[]) : [];
+          return Boolean(ss?.is_scheduled || tr.some(t => t?.event === 'schedule'));
+        })
+        .slice(0, 12)
+        .map(w => ({
+          name: w.name,
+          filename: w.filename,
+          state: w.state,
+          triggers: Array.isArray(w.triggers) ? w.triggers.slice(0, 8) : [],
+          schedule_status: w.schedule_status ?? null,
+          default_branch_streak: w.default_branch_streak ?? null,
+          last_run: isSchedEvent(w.last_run) ? w.last_run : null,
+          ...(opts.includeCalendar && Array.isArray(w.calendar_30d)
+            ? {
+                calendar_30d: [
+                  (w.calendar_30d as unknown[]).flat().filter(isSchedEvent).slice(-20),
+                ],
+              }
+            : {}),
+        }))
+    : undefined;
+
+  const slimWorkflows = Array.isArray(ciData?.workflows)
+    ? (ciData!.workflows as Record<string, unknown>[]).slice(0, 16).map(w => ({
+        name: w.name,
+        all: w.all,
+        main: w.main,
+      }))
+    : undefined;
+
+  const repoMeta = snap.repository && typeof snap.repository === 'object' && !Array.isArray(snap.repository)
+    ? snap.repository as Record<string, unknown>
+    : null;
+
+  return {
+    repo: typeof snap.repo === 'string' ? snap.repo : undefined,
+    repo_url: typeof snap.repo_url === 'string' ? snap.repo_url : undefined,
+    generated_at: typeof snap.generated_at === 'string' ? snap.generated_at : undefined,
+    config: snap.config ?? undefined,
+    repository: repoMeta
+      ? { default_branch: repoMeta.default_branch, name: repoMeta.name, url: repoMeta.url }
+      : undefined,
+    releases,
+    quality: qualityRuns.length ? { runs: qualityRuns } : undefined,
+    sections: {
+      ...(prsData
+        ? {
+            prs: {
+              data: {
+                open_count: prsData.open_count,
+                draft_count: prsData.draft_count,
+                merged_30d: prsData.merged_30d,
+                closed_unmerged_30d: prsData.closed_unmerged_30d,
+                median_time_to_merge_h: prsData.median_time_to_merge_h,
+                p90_time_to_merge_h: prsData.p90_time_to_merge_h,
+                waiting_review_count: prsData.waiting_review_count,
+                review_sla_days: prsData.review_sla_days,
+                ci_states: prsData.ci_states,
+                recent_merged_total: prsData.recent_merged_total,
+                recent_closed_unmerged_total: prsData.recent_closed_unmerged_total,
+                trend: slimTrendObject(prsData.trend, opts.maxTrendDays),
+                items: slimBoardItems(prsData.items, opts.maxItems),
+                recent_merged: slimBoardItems(prsData.recent_merged, Math.min(opts.maxItems, 100)),
+                recent_closed_unmerged: slimBoardItems(prsData.recent_closed_unmerged, Math.min(opts.maxItems, 100)),
+              },
+            },
+          }
+        : {}),
+      ...(issData
+        ? {
+            issues: {
+              data: {
+                open_count: issData.open_count,
+                unassigned_count: issData.unassigned_count,
+                no_response_count: issData.no_response_count,
+                stale_count: issData.stale_count,
+                stale_days_threshold: issData.stale_days_threshold,
+                median_age_days: issData.median_age_days,
+                oldest_age_days: issData.oldest_age_days,
+                counts: issData.counts,
+                aging: issData.aging,
+                labels: Array.isArray(issData.labels) ? issData.labels.slice(0, 20) : [],
+                label_catalog: Array.isArray(issData.label_catalog) ? issData.label_catalog.slice(0, 200) : [],
+                label_colors: issData.label_colors && typeof issData.label_colors === 'object' ? issData.label_colors : undefined,
+                closed_recent_total: issData.closed_recent_total,
+                truncated: issData.truncated,
+                trend: slimTrendObject(issData.trend, opts.maxTrendDays),
+                items: slimBoardItems(issData.items, opts.maxItems),
+                closed_recent: slimBoardItems(issData.closed_recent, Math.min(opts.maxItems, 100)),
+              },
+            },
+          }
+        : {}),
+      ...(ciData
+        ? {
+            ci: {
+              data: {
+                main: ciData.main,
+                pull_request: ciData.pull_request,
+                overall: ciData.overall,
+                red_streak_main: ciData.red_streak_main,
+                latest_main: ciData.latest_main,
+                failures_7d: ciData.failures_7d,
+                runs_sampled: ciData.runs_sampled,
+                summary: ciData.summary,
+                overview: ciData.overview,
+                workflows: slimWorkflows,
+                problems: Array.isArray(ciData.problems) ? ciData.problems.slice(0, 10) : [],
+                catalog: slimCatalog,
+              },
+            },
+          }
+        : {}),
+      ...(schedData ? { scheduled: { data: { workflows: Array.isArray(schedData.workflows) ? schedData.workflows.slice(0, 12) : [] } } } : {}),
+      ...(opsData?.releases ? { ops: { data: { releases: opsData.releases } } } : {}),
+    },
+  };
+}
+
+async function resolveActiveBoardPath(store: Store, repositoryId: string, explicit?: string | null): Promise<string | null> {
+  if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+  const [row] = await store.pg.sql`
+    SELECT j.active_path
+      FROM public_board_jobs j
+      LEFT JOIN repositories r ON r.id = j.repository_id
+     WHERE j.repository_id = ${repositoryId} AND j.active_path IS NOT NULL
+     ORDER BY CASE WHEN r.account_id = j.account_id THEN 0 ELSE 1 END, j.last_collected_at DESC NULLS LAST
+     LIMIT 1`;
+  return typeof row?.active_path === 'string' && row.active_path.trim() ? row.active_path.trim() : null;
+}
+
+async function readPublishedBoardSnapshotRaw(activePath: string | null): Promise<unknown | null> {
+  if (!activePath) return null;
+  const snapPath = join(activePath, 'board/data/snapshot.json');
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    fh = await open(snapPath, flags);
+    const info = await fh.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_ARCHIVE_SOURCE_SNAPSHOT_BYTES) return null;
+    const bytes = await fh.readFile();
+    if (bytes.length > MAX_ARCHIVE_SOURCE_SNAPSHOT_BYTES) return null;
+    return JSON.parse(bytes.toString('utf8'));
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+export async function captureBoardReportArchiveSnapshot(
+  store: Store,
+  repositoryId: string,
+  options: { activePath?: string | null; filterGroups?: BoardReportFilterGroups; nowMs?: number; skipDelivery?: boolean } = {},
+): Promise<BoardReportArchiveSnapshot | null> {
+  try {
+    const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
+    const [activePath, settings] = await Promise.all([
+      resolveActiveBoardPath(store, repositoryId, options.activePath),
+      options.filterGroups ? Promise.resolve(null) : readBoardReportSettings(store, repositoryId),
+    ]);
+    const filterGroups = options.filterGroups ?? settings?.filter_groups ?? { prs: [], issues: [] };
+    const [rawSnap, extensionSummaries, deliveryPair] = await Promise.all([
+      readPublishedBoardSnapshotRaw(activePath),
+      readPublishedExtensionSummaries(store, repositoryId, activePath),
+      options.skipDelivery
+        ? Promise.resolve({ d7: null, d30: null, sampledAt: null })
+        : (async () => {
+            try {
+              const [snap7d, snap30d, trend] = await Promise.all([
+                getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d' }),
+                getRepositoryDeliverySnapshot(store, repositoryId, { window: '30d' }),
+                getRepositoryDeliveryTimeseries(store, repositoryId, { window: '180d' }),
+              ]);
+              return {
+                d7: sanitizeDeliverySnapshotForPublicBoard(snap7d, trend) as unknown as Record<string, unknown>,
+                d30: sanitizeDeliverySnapshotForPublicBoard(snap30d, trend) as unknown as Record<string, unknown>,
+                sampledAt: typeof snap7d.sampled_at === 'string' ? snap7d.sampled_at : null,
+              };
+            } catch {
+              return { d7: null, d30: null, sampledAt: null };
+            }
+          })(),
+    ]);
+
+    if (!rawSnap && !deliveryPair.d7 && !deliveryPair.d30 && !extensionSummaries.length) {
+      return null;
+    }
+
+    const redactor = configuredRedactor(store, repositoryId);
+    const redactorValues = collectRedactorValues(store, repositoryId);
+    const tiers = [
+      { maxItems: 200, maxTrendDays: 365, includeCalendar: true },
+      { maxItems: 100, maxTrendDays: 120, includeCalendar: true },
+      { maxItems: 50, maxTrendDays: 60, includeCalendar: false },
+    ];
+    for (const tier of tiers) {
+      const snapshotSlice = extractArchiveSnapshotSlice(rawSnap, tier);
+      if (!snapshotSlice && !deliveryPair.d7 && !deliveryPair.d30 && !extensionSummaries.length) {
+        return null;
+      }
+      const rawCandidate: BoardReportArchiveSnapshot = {
+        captured_at: nowIso,
+        snapshot_generated_at: typeof (rawSnap as Record<string, unknown> | null)?.generated_at === 'string'
+          ? String((rawSnap as Record<string, unknown>).generated_at)
+          : null,
+        delivery_sampled_at: deliveryPair.sampledAt,
+        filter_groups: filterGroups,
+        extension_summaries: extensionSummaries,
+        snapshot_slice: snapshotSlice,
+        delivery_7d: deliveryPair.d7,
+        delivery_30d: deliveryPair.d30,
+      };
+      const sanitized = publicContent(rawCandidate, redactor) as BoardReportArchiveSnapshot;
+      const bytes = Buffer.from(JSON.stringify(sanitized), 'utf8');
+      if (bytes.length <= BOARD_REPORT_LIMITS.max_archive_snapshot_bytes) {
+        if (!scanPublicBoardBuffer(bytes, 'archive-snapshot.json', redactorValues)) {
+          return sanitized;
+        }
+        // Fail closed on unexpected secret pattern in raw snapshot slice: preserve clean extension summaries only if non-empty.
+        if (!extensionSummaries.length) return null;
+        const fallbackClean = publicContent({
+          captured_at: nowIso,
+          snapshot_generated_at: rawCandidate.snapshot_generated_at,
+          delivery_sampled_at: rawCandidate.delivery_sampled_at,
+          filter_groups: filterGroups,
+          extension_summaries: extensionSummaries,
+          snapshot_slice: null,
+          delivery_7d: null,
+          delivery_30d: null,
+        }, redactor) as BoardReportArchiveSnapshot;
+        const fallbackBytes = Buffer.from(JSON.stringify(fallbackClean), 'utf8');
+        return scanPublicBoardBuffer(fallbackBytes, 'archive-snapshot.json', redactorValues) ? null : fallbackClean;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeArchiveSnapshots(
+  store: Store,
+  repositoryId: string,
+  existing: BoardReportArchiveSnapshot | null,
+  fresh: BoardReportArchiveSnapshot | null,
+): { merged: BoardReportArchiveSnapshot | null; improved: boolean } {
+  if (!fresh) return { merged: existing, improved: false };
+  if (!existing) return { merged: fresh, improved: true };
+  const tookSnap = !existing.snapshot_slice && Boolean(fresh.snapshot_slice);
+  const tookD7 = !existing.delivery_7d && Boolean(fresh.delivery_7d);
+  const tookD30 = !existing.delivery_30d && Boolean(fresh.delivery_30d);
+  const tookExt = !existing.snapshot_slice && !existing.extension_summaries.length && fresh.extension_summaries.length > 0;
+  if (!tookSnap && !tookD7 && !tookD30 && !tookExt) {
+    return { merged: existing, improved: false };
+  }
+  const merged: BoardReportArchiveSnapshot = {
+    captured_at: existing.captured_at,
+    snapshot_generated_at: existing.snapshot_generated_at ?? fresh.snapshot_generated_at,
+    delivery_sampled_at: existing.delivery_sampled_at ?? fresh.delivery_sampled_at,
+    filter_groups: existing.filter_groups,
+    extension_summaries: existing.extension_summaries.length ? existing.extension_summaries : fresh.extension_summaries,
+    snapshot_slice: existing.snapshot_slice ?? fresh.snapshot_slice,
+    delivery_7d: existing.delivery_7d ?? fresh.delivery_7d,
+    delivery_30d: existing.delivery_30d ?? fresh.delivery_30d,
+  };
+  const bytes = Buffer.from(JSON.stringify(merged), 'utf8');
+  if (bytes.length > BOARD_REPORT_LIMITS.max_archive_snapshot_bytes) {
+    return { merged: existing, improved: false };
+  }
+  if (scanPublicBoardBuffer(bytes, 'archive-snapshot.json', collectRedactorValues(store, repositoryId))) {
+    return { merged: existing, improved: false };
+  }
+  return { merged, improved: true };
+}
+
+function fitRolloverPayloadWithinLimit(input: {
+  period_key: string;
+  period_label: string;
+  legacy_issues: BoardReportTaskItem[];
+  weekly_plan: BoardReportWeeklyItem[];
+  quality_tasks: BoardReportTaskItem[];
+  custom_sections: BoardReportCustomSection[];
+}): {
+  legacy_issues: BoardReportTaskItem[];
+  weekly_plan: BoardReportWeeklyItem[];
+  quality_tasks: BoardReportTaskItem[];
+  custom_sections: BoardReportCustomSection[];
+  trimmed_fields: string[];
+} {
+  let { legacy_issues, weekly_plan, quality_tasks, custom_sections } = input;
+  const trimmed_fields: string[] = [];
+  const fits = () => Buffer.byteLength(JSON.stringify({
+    period_key: input.period_key,
+    period_label: input.period_label,
+    health_status: 'on_track',
+    executive_summary: '',
+    highlights: { prs: [], issues: [] },
+    legacy_issues,
+    weekly_plan,
+    next_week_plan: [],
+    quality_tasks,
+    custom_sections,
+  }), 'utf8') <= BOARD_REPORT_LIMITS.max_payload_bytes;
+
+  if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+
+  // Tier 1: drop duplicated note text on rolled-over weekly_plan items (original_target & original_owner remain intact).
+  if (weekly_plan.some(item => item.locked_plan && item.note)) {
+    weekly_plan = weekly_plan.map(item => (item.locked_plan ? { ...item, note: '' } : item));
+    trimmed_fields.push('weekly_plan_notes');
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+  }
+
+  // Tier 2: clear carried custom_sections content while retaining section structure.
+  if (custom_sections.some(sec => sec.badges.length || sec.items.length || sec.markdown)) {
+    custom_sections = custom_sections.map(sec => ({ ...sec, badges: [], items: [], markdown: '' }));
+    trimmed_fields.push('custom_sections_content');
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+  }
+
+  // Tier 3: trim carried legacy_issues / quality_tasks notes, then omit carried tasks (still archived in source).
+  if (legacy_issues.some(it => it.note) || quality_tasks.some(it => it.note)) {
+    legacy_issues = legacy_issues.map(it => ({ ...it, note: '' }));
+    quality_tasks = quality_tasks.map(it => ({ ...it, note: '' }));
+    trimmed_fields.push('carried_task_notes');
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+  }
+  if (legacy_issues.length || quality_tasks.length) {
+    legacy_issues = [];
+    quality_tasks = [];
+    trimmed_fields.push('carried_tasks');
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+  }
+
+  // Tier 4: omit redundant original_title when identical to title (normalizeWeeklyPlanSafe reconstructs it on read).
+  weekly_plan = weekly_plan.map(item => {
+    if (!item.locked_plan || item.original_title !== item.title) return item;
+    const { original_title: _dup, ...rest } = item;
+    return rest;
+  });
+  return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
 }
 
 export async function rolloverBoardReportPeriod(
@@ -1791,7 +2728,14 @@ export async function rolloverBoardReportPeriod(
   rawTargetPeriodKey: string,
   rawInput: unknown,
   actorId: string,
-): Promise<{ report: BoardReportPeriodView; source_period_key: string | null; carried_items: number; carried_sections: number }> {
+  options: { activePath?: string | null; nowMs?: number } = {},
+): Promise<{
+  report: BoardReportPeriodView;
+  source_period_key: string | null;
+  carried_items: number;
+  carried_sections: number;
+  trimmed_fields?: string[];
+}> {
   const targetPeriodKey = validatePeriodKey(rawTargetPeriodKey, 'period_key');
   const input = object(rawInput ?? {});
   fields(input, ['source_period_key', 'period_label', 'overwrite', 'clear_section_content']);
@@ -1804,9 +2748,25 @@ export async function rolloverBoardReportPeriod(
   const overwrite = input.overwrite === true;
   const clearSectionContent = input.clear_section_content === true;
 
-  if (requestedSource && requestedSource === targetPeriodKey) {
+  if (requestedSource && (
+    requestedSource === targetPeriodKey
+    || (ISO_WEEK_PERIOD_RE.test(requestedSource) && ISO_WEEK_PERIOD_RE.test(targetPeriodKey) && requestedSource > targetPeriodKey)
+  )) {
     return fail(400, 'invalid_board_report_rollover_source', 'source_period_key');
   }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const schedule = readBoardReportSchedule(store);
+  // Always prepare snapshot for the immediately preceding latest period superseded by targetPeriodKey,
+  // even when rollover explicitly picks an older source (e.g. rolling W51 -> W53 supersedes W52).
+  const preCapturedPrior = await prepareSupersededPeriodSnapshot(
+    store,
+    repositoryId,
+    targetPeriodKey,
+    nowMs,
+    schedule,
+    options.activePath,
+  );
 
   const rolled = await store.pg.transaction(async sql => {
     const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
@@ -1821,7 +2781,21 @@ export async function rolloverBoardReportPeriod(
       if (!overwrite) {
         return fail(409, 'board_report_period_exists', 'period_key');
       }
-      const existingProjected = projectReportRow(existingTarget);
+      const [newerThanTarget] = await sql`
+        SELECT 1 AS hit FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND period_key > ${targetPeriodKey}
+         LIMIT 1`;
+      const existingProjected = projectReportRow(existingTarget, {
+        hasNewerPeriod: Boolean(newerThanTarget),
+        nowMs,
+        schedule,
+      });
+      if (existingProjected.period_locked) {
+        return fail(409, 'board_report_period_locked', 'period_key', {
+          reason: existingProjected.period_lock_reason,
+          sealed_at: existingProjected.sealed_at,
+        });
+      }
       const hasRecordedTrail = existingProjected.weekly_plan.some(
         it => (it.progress_updates?.length ?? 0) > 0 || (it.change_log?.length ?? 0) > 0,
       );
@@ -1842,30 +2816,45 @@ export async function rolloverBoardReportPeriod(
     if (requestedSource) {
       const [found] = oldRows(await sql`
         SELECT * FROM public_board_reports
-         WHERE repository_id=${repositoryId} AND period_key=${requestedSource}`) as Row[];
+         WHERE repository_id=${repositoryId} AND period_key=${requestedSource}
+         FOR UPDATE`) as Row[];
       if (!found) return fail(404, 'board_report_source_not_found', 'source_period_key');
       sourceRow = found;
     } else {
-      // Pick the newest period strictly earlier than targetPeriodKey when possible, otherwise the newest other period.
+      // Only pick a period strictly earlier than targetPeriodKey; never pick/seal a newer period.
       const [earlier] = oldRows(await sql`
         SELECT * FROM public_board_reports
          WHERE repository_id=${repositoryId} AND period_key < ${targetPeriodKey}
          ORDER BY period_key DESC
-         LIMIT 1`) as Row[];
-      if (earlier) {
-        sourceRow = earlier;
-      } else {
-        const [latestOther] = oldRows(await sql`
-          SELECT * FROM public_board_reports
-           WHERE repository_id=${repositoryId} AND period_key <> ${targetPeriodKey}
-           ORDER BY period_key DESC
-           LIMIT 1`) as Row[];
-        sourceRow = latestOther;
-      }
+         LIMIT 1
+         FOR UPDATE`) as Row[];
+      sourceRow = earlier;
     }
 
-    const source = sourceRow ? projectReportRow(sourceRow) : null;
-    const weekly_plan: BoardReportWeeklyItem[] = source
+    const source = sourceRow ? projectReportRow(sourceRow, { hasNewerPeriod: true, nowMs, schedule }) : null;
+    const now = new Date(nowMs);
+
+    // 1. Always seal & freeze the immediately preceding latest period superseded by targetPeriodKey
+    //    (covers both normal W52->W53 and explicit older-source W51->W53 superseding W52).
+    const supersededPriorKey = await sealSupersededPriorPeriodTx(sql, repositoryId, targetPeriodKey, now, nowMs, schedule, {
+      sealedBy: 'system:superseded',
+      preCaptured: preCapturedPrior,
+    });
+
+    // 2. Mark the explicit rollover source as explicitly sealed by actorId (upgrading system:superseded
+    //    when source === supersededPriorKey so an explicit rollover cannot be undone by delete).
+    if (source && (!source.sealed_at || (source.period_key === supersededPriorKey && (!source.sealed_by || source.sealed_by === 'system:superseded')))) {
+      await sql`
+        UPDATE public_board_reports
+           SET sealed_at = COALESCE(sealed_at, ${now}),
+               sealed_by = CASE
+                 WHEN sealed_by IS NULL OR sealed_by = 'system:superseded' THEN ${actorId}
+                 ELSE sealed_by
+               END
+         WHERE repository_id=${repositoryId} AND period_key=${source.period_key}`;
+    }
+
+    const rawWeeklyPlan: BoardReportWeeklyItem[] = source
       ? source.next_week_plan.map(item => {
           const noteParts: string[] = [];
           if (item.target) noteParts.push(`目标：${item.target}`);
@@ -1883,25 +2872,23 @@ export async function rolloverBoardReportPeriod(
             original_title: item.title,
             original_target: item.target,
             original_owner: item.owner,
-            progress_updates: [],
-            change_log: [],
           };
         })
       : [];
 
-    const legacy_issues: BoardReportTaskItem[] = source && !clearSectionContent
+    const rawLegacyIssues: BoardReportTaskItem[] = source && !clearSectionContent
       ? source.legacy_issues
           .filter(it => it.status !== 'done' && it.status !== 'closed')
           .map(it => ({ ...it, refs: [...it.refs] }))
       : [];
 
-    const quality_tasks: BoardReportTaskItem[] = source && !clearSectionContent
+    const rawQualityTasks: BoardReportTaskItem[] = source && !clearSectionContent
       ? source.quality_tasks
           .filter(it => it.status !== 'done' && it.status !== 'closed')
           .map(it => ({ ...it, refs: [...it.refs] }))
       : [];
 
-    const custom_sections: BoardReportCustomSection[] = source
+    const rawCustomSections: BoardReportCustomSection[] = source
       ? source.custom_sections.map(sec => ({
           id: sec.id,
           title: sec.title,
@@ -1913,6 +2900,15 @@ export async function rolloverBoardReportPeriod(
           markdown: clearSectionContent ? '' : sec.markdown,
         }))
       : [];
+
+    const { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields } = fitRolloverPayloadWithinLimit({
+      period_key: targetPeriodKey,
+      period_label: periodLabel,
+      legacy_issues: rawLegacyIssues,
+      weekly_plan: rawWeeklyPlan,
+      quality_tasks: rawQualityTasks,
+      custom_sections: rawCustomSections,
+    });
 
     assertCleanPayload(store, repositoryId, {
       period_key: targetPeriodKey,
@@ -1927,7 +2923,6 @@ export async function rolloverBoardReportPeriod(
       custom_sections,
     });
 
-    const now = new Date();
     const nextRevision = existingTarget ? Number(existingTarget.revision || 1) + 1 : 1;
     const [written] = await sql`
       INSERT INTO public_board_reports
@@ -1959,10 +2954,11 @@ export async function rolloverBoardReportPeriod(
        WHERE repository_id=${repositoryId} AND period_key > ${targetPeriodKey}
        LIMIT 1`;
     return {
-      report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod: Boolean(newerRow) }),
+      report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod: Boolean(newerRow), nowMs, schedule }),
       source_period_key: source?.period_key ?? null,
       carried_items: weekly_plan.length,
       carried_sections: custom_sections.length,
+      ...(trimmed_fields.length ? { trimmed_fields } : {}),
     };
   });
 
@@ -1970,21 +2966,297 @@ export async function rolloverBoardReportPeriod(
   return rolled;
 }
 
+/**
+ * Periodically seals elapsed weekly reports under the global schedule (capturing frozen Roadmap,
+ * filter-group, R&D/test snapshot and extension summaries when within the bounded capture grace
+ * window, retrying partial/failed captures inside that window), and when `auto_rollover` is enabled
+ * automatically rolls the immediately preceding ISO week's `next_week_plan` into the new ISO week.
+ * Each repository is isolated so one failing repository never blocks sealing/rollover for others.
+ */
+export async function reconcileDueBoardReportPeriods(
+  store: Store,
+  options: { nowMs?: number } = {},
+): Promise<{ sealed: number; rolled_over: number; retried: number; errors: number }> {
+  const nowMs = options.nowMs ?? Date.now();
+  const schedule = readBoardReportSchedule(store);
+  const currentPeriod = currentIsoWeekPeriod(nowMs, schedule);
+  let sealed = 0;
+  let rolled_over = 0;
+  let retried = 0;
+  let errors = 0;
+
+  // 1. Backfill-seal genuinely pre-archival superseded rows (created prior to migration 0117 / direct SQL)
+  // without fabricating current live metrics onto historical rows.
+  try {
+    const supersededSealed = await store.pg.sql`
+      UPDATE public_board_reports r
+         SET sealed_at = COALESCE(r.sealed_at, r.updated_at, ${new Date(nowMs)}),
+             sealed_by = COALESCE(r.sealed_by, 'system:legacy-seal')
+       WHERE r.sealed_at IS NULL
+         AND EXISTS (
+           SELECT 1 FROM public_board_reports newer
+            WHERE newer.repository_id = r.repository_id
+              AND newer.period_key > r.period_key
+         )
+       RETURNING r.repository_id`;
+    if (supersededSealed.length) {
+      sealed += supersededSealed.length;
+      for (const row of supersededSealed) {
+        invalidateBoardReportCache(store, String(row.repository_id));
+      }
+    }
+  } catch (err) {
+    errors++;
+    console.error('[public-board] legacy superseded backfill failed:', err);
+  }
+
+  // 2. Inspect each repository's latest period (lightweight columns only — never read 1 MiB snapshot blobs).
+  const attemptedInStep2 = new Set<string>();
+  const latestRows = oldRows(await store.pg.sql`
+    SELECT DISTINCT ON (repository_id)
+           repository_id, period_key, sealed_at
+      FROM public_board_reports
+     ORDER BY repository_id, period_key DESC`) as Row[];
+
+  for (const row of latestRows) {
+    const repoId = String(row.repository_id);
+    const periodKey = String(row.period_key);
+    try {
+      const sealMs = isoWeekEndUtcMs(periodKey, schedule);
+      if (sealMs === null || nowMs < sealMs) continue;
+
+      const withinCaptureWindow = isWithinArchiveCaptureWindow(periodKey, nowMs, schedule);
+
+      if (!row.sealed_at) {
+        let roadmapFreezeJson: string | null = null;
+        let archiveFreezeJson: string | null = null;
+        if (withinCaptureWindow) {
+          attemptedInStep2.add(`${repoId}\0${periodKey}`);
+          const settings = await readBoardReportSettings(store, repoId);
+          const archiveSnapshot = await captureBoardReportArchiveSnapshot(store, repoId, {
+            filterGroups: settings.filter_groups,
+            nowMs,
+          });
+          roadmapFreezeJson = JSON.stringify(settings.roadmap);
+          archiveFreezeJson = archiveSnapshot ? JSON.stringify(archiveSnapshot) : null;
+          if (!archiveSnapshot || !archiveSnapshot.snapshot_slice || !archiveSnapshot.delivery_7d || !archiveSnapshot.delivery_30d) {
+            recordArchiveRetryFailure(store, `${repoId}\0${periodKey}`, nowMs);
+          }
+        }
+        const now = new Date(nowMs);
+        const updated = await store.pg.transaction(async sql => {
+          await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repoId}, 0))`;
+          const [res] = await sql`
+            UPDATE public_board_reports
+               SET sealed_at = COALESCE(sealed_at, ${now}),
+                   sealed_by = COALESCE(sealed_by, 'system:auto-rollover'),
+                   roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${roadmapFreezeJson}),
+                   archive_snapshot_json = COALESCE(archive_snapshot_json, ${archiveFreezeJson})
+             WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NULL
+             RETURNING period_key`;
+          return Boolean(res);
+        });
+        if (updated) {
+          sealed++;
+          store.audit('system:auto-rollover', 'repository.board.report_period_sealed', `${repoId}/${periodKey}`, repoId);
+          invalidateBoardReportCache(store, repoId);
+        }
+      }
+
+      // Only auto-rollover the immediately preceding ISO week into the current ISO week so dormant
+      // multi-week-old plans are never resurrected as locked commitments in the current week.
+      if (schedule.auto_rollover && nextIsoWeekKey(periodKey) === currentPeriod.period_key) {
+        try {
+          await rolloverBoardReportPeriod(
+            store,
+            repoId,
+            currentPeriod.period_key,
+            {
+              source_period_key: periodKey,
+              period_label: currentPeriod.period_label,
+            },
+            'system:auto-rollover',
+            { nowMs },
+          );
+          rolled_over++;
+        } catch (err) {
+          const code = (err as { code?: string })?.code;
+          if (code !== 'board_report_period_exists') throw err;
+        }
+      }
+    } catch (err) {
+      errors++;
+      console.error(`[public-board] report reconcile failed for repository ${repoId} period ${periodKey}:`, err);
+    }
+  }
+
+  // 3. Retry failed or partial archive snapshot captures ONLY for rows sealed within the bounded grace window,
+  // with per-(repo, period) exponential backoff (5m -> 10m -> 15m) and skipping delivery queries when already captured.
+  try {
+    const retryMap = getArchiveRetryMap(store);
+    const retryCandidates = oldRows(await store.pg.sql`
+      SELECT repository_id, period_key,
+             (roadmap_snapshot_json IS NULL) AS missing_roadmap,
+             archive_snapshot_json
+        FROM public_board_reports
+       WHERE sealed_at IS NOT NULL
+         AND sealed_at >= ${new Date(nowMs - BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS)}
+         AND (
+           roadmap_snapshot_json IS NULL
+           OR archive_snapshot_json IS NULL
+           OR archive_snapshot_json = ''
+           OR archive_snapshot_json LIKE '%"snapshot_slice":null%'
+           OR archive_snapshot_json LIKE '%"delivery_7d":null%'
+           OR archive_snapshot_json LIKE '%"delivery_30d":null%'
+         )
+       ORDER BY repository_id, period_key DESC`) as Row[];
+
+    for (const row of retryCandidates) {
+      const repoId = String(row.repository_id);
+      const periodKey = String(row.period_key);
+      const backoffKey = `${repoId}\0${periodKey}`;
+      try {
+        if (attemptedInStep2.has(backoffKey)) continue;
+        if (!isWithinArchiveCaptureWindow(periodKey, nowMs, schedule)) {
+          retryMap.delete(backoffKey);
+          continue;
+        }
+        const backoff = retryMap.get(backoffKey);
+        if (backoff && nowMs < backoff.nextRetryAt) continue;
+
+        const missingRoadmap = Boolean(row.missing_roadmap);
+        const existingArchive = normalizeArchiveSnapshotSafe(row.archive_snapshot_json);
+        const needsArchive = !existingArchive
+          || existingArchive.snapshot_slice === null
+          || existingArchive.delivery_7d === null
+          || existingArchive.delivery_30d === null;
+        if (!missingRoadmap && !needsArchive) {
+          retryMap.delete(backoffKey);
+          continue;
+        }
+
+        const settings = await readBoardReportSettings(store, repoId);
+        const hasDeliveryAlready = Boolean(existingArchive?.delivery_7d && existingArchive?.delivery_30d);
+        const freshArchive = needsArchive
+          ? await captureBoardReportArchiveSnapshot(store, repoId, {
+              filterGroups: existingArchive?.filter_groups ?? settings.filter_groups,
+              nowMs,
+              skipDelivery: hasDeliveryAlready,
+            })
+          : null;
+        const { merged, improved } = needsArchive
+          ? mergeArchiveSnapshots(store, repoId, existingArchive, freshArchive)
+          : { merged: existingArchive, improved: false };
+        if (!missingRoadmap && !improved) {
+          recordArchiveRetryFailure(store, backoffKey, nowMs);
+          continue;
+        }
+
+        const nextRoadmapJson = missingRoadmap ? JSON.stringify(settings.roadmap) : null;
+        const nextArchiveJson = improved && merged ? JSON.stringify(merged) : null;
+        const updated = await store.pg.transaction(async sql => {
+          await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repoId}, 0))`;
+          const [res] = await sql`
+            UPDATE public_board_reports
+               SET roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${nextRoadmapJson}),
+                   archive_snapshot_json = COALESCE(${nextArchiveJson}, archive_snapshot_json)
+             WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NOT NULL
+             RETURNING period_key`;
+          return Boolean(res);
+        });
+        if (updated) {
+          retried++;
+          invalidateBoardReportCache(store, repoId);
+        }
+        const nowComplete = Boolean(merged?.snapshot_slice && merged?.delivery_7d && merged?.delivery_30d);
+        if (nowComplete) {
+          retryMap.delete(backoffKey);
+        } else {
+          recordArchiveRetryFailure(store, backoffKey, nowMs);
+        }
+      } catch (err) {
+        errors++;
+        recordArchiveRetryFailure(store, backoffKey, nowMs);
+        console.error(`[public-board] archive capture retry failed for repository ${repoId} period ${periodKey}:`, err);
+      }
+    }
+  } catch (err) {
+    errors++;
+    console.error('[public-board] archive capture retry query failed:', err);
+  }
+
+  return { sealed, rolled_over, retried, errors };
+}
+
 export async function deleteBoardReportPeriod(
   store: Store,
   repositoryId: string,
   rawPeriodKey: string,
   actorId: string,
+  options: { nowMs?: number } = {},
 ): Promise<{ deleted: true; period_key: string }> {
   const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
+  const nowMs = options.nowMs ?? Date.now();
+  const schedule = readBoardReportSchedule(store);
   const deleted = await store.pg.transaction(async sql => {
-    const [existing] = await sql`
-      DELETE FROM public_board_reports
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repositoryId}, 0))`;
+    const [existingRow] = oldRows(await sql`
+      SELECT * FROM public_board_reports
        WHERE repository_id=${repositoryId} AND period_key=${periodKey}
-       RETURNING period_key`;
-    if (!existing) return fail(404, 'board_report_not_found');
+       FOR UPDATE`) as Row[];
+    if (!existingRow) return fail(404, 'board_report_not_found');
+    const [newerRow] = await sql`
+      SELECT 1 AS hit FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key > ${periodKey}
+       LIMIT 1`;
+    const projected = projectReportRow(existingRow, {
+      hasNewerPeriod: Boolean(newerRow),
+      nowMs,
+      schedule,
+    });
+    if (projected.period_locked) {
+      return fail(400, 'board_report_period_delete_forbidden', 'period_key', {
+        reason: projected.period_lock_reason,
+        sealed_at: projected.sealed_at,
+      });
+    }
+    const hasProtectedTrail = projected.weekly_plan.some(
+      it => it.locked_plan || (it.progress_updates?.length ?? 0) > 0 || (it.change_log?.length ?? 0) > 0,
+    );
+    if (hasProtectedTrail) {
+      return fail(400, 'board_report_period_delete_forbidden', 'period_key', {
+        reason: 'has_recorded_trail',
+      });
+    }
+    await sql`
+      DELETE FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key=${periodKey}`;
+
+    // If deleting a mistaken unsealed blank newer draft exposes the previous week while its own
+    // cutoff has not yet elapsed AND it was only auto-sealed by that superseded draft (not explicitly
+    // rolled over or elapsed), restore the still-running week to active editable state.
+    const [newLatest] = await sql`
+      SELECT period_key, sealed_by FROM public_board_reports
+       WHERE repository_id=${repositoryId}
+       ORDER BY period_key DESC
+       LIMIT 1
+       FOR UPDATE`;
+    if (newLatest && String(newLatest.sealed_by || '') === 'system:superseded') {
+      const prevKey = String(newLatest.period_key);
+      const prevSealMs = isoWeekEndUtcMs(prevKey, schedule);
+      if (prevSealMs === null || nowMs < prevSealMs) {
+        await sql`
+          UPDATE public_board_reports
+             SET sealed_at = NULL,
+                 sealed_by = NULL,
+                 roadmap_snapshot_json = NULL,
+                 archive_snapshot_json = NULL
+           WHERE repository_id=${repositoryId} AND period_key=${prevKey}`;
+      }
+    }
+
     store.audit(actorId, 'repository.board.report_period_deleted', `${repositoryId}/${periodKey}`, repositoryId);
-    return { deleted: true as const, period_key: String(existing.period_key) };
+    return { deleted: true as const, period_key: periodKey };
   });
   invalidateBoardReportCache(store, repositoryId);
   return deleted;
@@ -2088,10 +3360,11 @@ export async function buildPublicBoardReportPayload(
   activePath: string | null | undefined,
   requestedPeriodKey?: string | null,
 ): Promise<PublicBoardReportPayload> {
-  const [bundle, extensionSummaries] = await Promise.all([
+  const [bundle, liveExtensionSummaries] = await Promise.all([
     readBoardReportBundle(store, repositoryId, requestedPeriodKey),
     readPublishedExtensionSummaries(store, repositoryId, activePath),
   ]);
+  const archiveSnap = bundle.report?.archive_snapshot ?? null;
   const publicReport = bundle.report
     ? {
         period_key: bundle.report.period_key,
@@ -2105,6 +3378,11 @@ export async function buildPublicBoardReportPayload(
         quality_tasks: bundle.report.quality_tasks,
         custom_sections: bundle.report.custom_sections.filter(sec => sec.enabled !== false),
         roadmap_snapshot: bundle.report.roadmap_snapshot,
+        archive_snapshot: archiveSnap,
+        period_locked: bundle.report.period_locked,
+        period_lock_reason: bundle.report.period_lock_reason,
+        locks_at: bundle.report.locks_at,
+        sealed_at: bundle.report.sealed_at,
         next_week_plan_locked: bundle.report.next_week_plan_locked,
         next_week_plan_lock_reason: bundle.report.next_week_plan_lock_reason,
         revision: bundle.report.revision,
@@ -2112,19 +3390,25 @@ export async function buildPublicBoardReportPayload(
         updated_at: bundle.report.updated_at,
       }
     : null;
+  const isArchived = Boolean(bundle.report?.period_locked);
   return {
     schema: 'launchpad.board-report/v1',
     repository: fullName,
     generated_at: new Date().toISOString(),
+    schedule: bundle.schedule,
     roadmap: bundle.settings.roadmap,
     roadmap_updated_at: bundle.settings.updated_at,
     defaults: bundle.settings.defaults,
-    filter_groups: bundle.settings.filter_groups,
+    filter_groups: archiveSnap
+      ? archiveSnap.filter_groups
+      : (isArchived ? { prs: [], issues: [] } : bundle.settings.filter_groups),
     periods: bundle.periods,
     selected_period_key: bundle.selected_period_key,
     ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
     report: publicReport,
-    extension_summaries: extensionSummaries,
+    extension_summaries: archiveSnap
+      ? archiveSnap.extension_summaries
+      : (isArchived ? [] : liveExtensionSummaries),
   };
 }
 

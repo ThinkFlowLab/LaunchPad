@@ -1,5 +1,5 @@
 import type { Row, Store } from '../storage/database.js';
-import { type Actor, repository } from '../app/auth.js';
+import { type Actor, repository, superAdmin } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { fail, fields, type Json } from '../core/security.js';
 import {
@@ -78,11 +78,14 @@ import {
 import { applyBoardExtensionPreview } from './editor-change.js';
 import {
   BOARD_REPORT_LIMITS,
+  buildBoardReportScheduleView,
   deleteBoardReportPeriod,
   readBoardReportBundle,
+  readBoardReportSchedule,
   rolloverBoardReportPeriod,
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
+  saveBoardReportSchedule,
 } from './reports.js';
 
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
@@ -203,6 +206,26 @@ export async function publicBoardApi(
   fallbackPublicOrigin?: string,
   runtime: { consoleOrigin?: string } = {},
 ): Promise<Json | undefined> {
+  // Global weekly management-report archive & rollover schedule: /api/public-board/report-schedule
+  if (url.pathname === '/api/public-board/report-schedule') {
+    if (method === 'GET') {
+      const schedule = readBoardReportSchedule(store);
+      return {
+        schedule: buildBoardReportScheduleView(schedule) as unknown as Json,
+        can_configure: user.role === 'super_admin',
+      };
+    }
+    if (method === 'PUT') {
+      superAdmin(user);
+      const saved = await saveBoardReportSchedule(store, input, user.id);
+      return {
+        schedule: saved as unknown as Json,
+        can_configure: true,
+      };
+    }
+    return fail(405, 'method_not_allowed');
+  }
+
   // 0. Unified visual public board editor bootstrap, builtin preview & starter templates: /api/repositories/:id/board/editor[/...]
   const editorMatch = /^\/api\/repositories\/([^/]+)\/board\/editor(?:\/(templates|from-template|builtin-preview-session))?$/.exec(url.pathname);
   if (editorMatch) {
@@ -509,6 +532,7 @@ export async function publicBoardApi(
         boardStatus(store, repoId),
       ]);
       return {
+        schedule: bundle.schedule as unknown as Json,
         settings: bundle.settings as unknown as Json,
         periods: bundle.periods as unknown as Json,
         selected_period_key: bundle.selected_period_key,
@@ -534,7 +558,15 @@ export async function publicBoardApi(
     if (subAction === 'rollover') {
       if (method !== 'POST') return fail(405, 'method_not_allowed');
       await assertBoardScriptsAccess(store, user, repoId);
-      const rolled = await rolloverBoardReportPeriod(store, repoId, segment, input, user.id);
+      let activePath: string | null = null;
+      if (boards) {
+        try {
+          activePath = (await resolveRepositoryBoardLocation(store, boards.directory, repoId))?.activePath ?? null;
+        } catch {
+          activePath = null;
+        }
+      }
+      const rolled = await rolloverBoardReportPeriod(store, repoId, segment, input, user.id, { activePath });
       return rolled as unknown as Json;
     }
 

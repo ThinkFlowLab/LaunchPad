@@ -545,12 +545,23 @@ const settingsCards = {
     const resources = { computer: settings.computer_defaults };
     return [concurrency, ...toolsQuotaCards, liveCard('默认资源', redraw => resourceDefaultsBody(resources, redraw)).section, about];
   },
-  // Public access (super_admin: public HTTPS, board origin, Tunnel, GitHub login).
+  // Public access (super_admin: public HTTPS, board origin, report archive schedule, Tunnel, GitHub login).
   async access(request) {
-    const onboarding = await api('/api/onboarding');
-    const view = settingsView = { request, onboarding, accounts: [], models: [] };
+    const [onboarding, reportScheduleRes] = await Promise.all([
+      api('/api/onboarding'),
+      api('/api/public-board/report-schedule').catch(() => null),
+    ]);
+    const view = settingsView = {
+      request,
+      onboarding,
+      reportScheduleState: reportScheduleRes?.schedule || null,
+      accounts: [],
+      models: [],
+    };
     view.address = liveCard('公网 HTTPS 地址', redraw => addressBody(view, redraw));
     view.boardOrigin = liveCard('公开看板独立域名', redraw => boardOriginBody(view, redraw));
+    view.reportSchedule = liveCard('项目周报封存与切周时间', redraw => boardReportScheduleBody(view, redraw));
+    view.reportSchedule.section.dataset.testid = 'settings-board-report-schedule-card';
     view.tunnel = liveCard('Cloudflare Tunnel', redraw => tunnelBody(view, redraw));
     const strip = element('div', '', 'settings-action-strip');
     strip.dataset.testid = 'settings-access-onboarding-strip';
@@ -558,7 +569,7 @@ const settingsCards = {
     rerun.href = '#/settings/onboarding';
     rerun.dataset.testid = 'settings-rerun-onboarding';
     strip.append(element('p', '需要重新走公网入口、GitHub App、GitHub 登录或首批仓库接入步骤时，可重新打开向导。', 'muted'), rerun);
-    return [strip, view.address.section, view.boardOrigin.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login)];
+    return [strip, view.address.section, view.boardOrigin.section, view.reportSchedule.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login)];
   },
   // Unified GitHub connections page; single-account detail keeps its own address (#/settings/accounts/:id).
   async accounts(request, id) {

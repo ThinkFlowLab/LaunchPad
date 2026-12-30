@@ -161,7 +161,7 @@ test.describe('console-addresses', () => {
       const nav = page.locator('#console-secondary-nav .project-nav'), cards = () => page.locator('#settings-panel .side-card > :is(h2,h3):visible').allInnerTexts();
       await expect(nav.getByRole('link')).toHaveText(['公网接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '监控与存储', '角色意见箱']);
       for (const [caption, key, tabTestId, expectedHash, shown] of [
-        ['公网接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']],
+        ['公网接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', '项目周报封存与切周时间', 'Cloudflare Tunnel', 'GitHub 登录（只读）']],
         ['GitHub 接入', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 登录', '平台排队限流状态', 'GitHub 请求额度']],
         ['飞书接入', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
         ['共享模型', 'models', null, '#/settings/models', ['默认共享模型', '平台共享模型']],

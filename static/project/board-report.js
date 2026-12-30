@@ -14,8 +14,10 @@ const BOARD_REPORT_ERROR_HINTS = {
   expected_revision_required: '缺少版本号，请刷新后重试。',
   board_report_secret_blocked: '内容未通过公开看板安全扫描（检测到凭据、私钥或云预签名 URL），已拦截保存。请移除敏感信息后重试。',
   board_report_too_large: '本期汇报内容总大小超过 256 KiB 上限，请精简后再保存。',
-  board_report_period_limit_reached: '单仓最多保留 104 期历史周报，请先删除旧周期后再新增。',
-  board_report_period_exists: '目标周期已存在，请切换至该周期编辑或更换新周期标识。',
+  board_report_period_limit_reached: '单仓历史周报数量已达系统上限。',
+  board_report_period_exists: '目标周期已存在，请切换至该周期查看或更换新周期标识。',
+  board_report_period_locked: '该周期已过封存时间或已结转至新周期，整期已进入永久只读归档，不可再修改。如需跟进，请在当前活跃周期中记录。',
+  board_report_period_delete_forbidden: '已封存历史周期或含承诺/进展留痕的周报不允许删除，以确保历史数据不丢失。',
   board_report_not_found: '指定汇报周期不存在或已被删除。',
   board_report_source_not_found: '结转来源周期不存在，请刷新后重新选择。',
   board_report_next_week_plan_locked: '该周期时间已过或已结转至新周期，原本的下周计划已定稿不可静默编辑；如需增加进展、调整或关闭，请在对应下期的「本周计划」中操作并写明原因。',
@@ -23,6 +25,10 @@ const BOARD_REPORT_ERROR_HINTS = {
   board_report_committed_item_edit_forbidden: '承接自上期的承诺计划原定标题与基线不允许静默改写；可增加进展或点击「记录调整 / 顺延」并填写原因留痕。',
   board_report_audit_log_tampered: '已记录的进展时间线与调整/关闭记录为只增不可删，禁止篡改历史留痕。',
   board_report_adjustment_reason_required: '将计划标记为「已调整」或「已关闭」时，必须填写明确的调整或关闭原因。',
+  invalid_board_report_schedule_timezone: '时区无效，请输入有效的 IANA 时区名称（例如 Asia/Shanghai）。',
+  invalid_board_report_schedule_weekday: '封存星期无效，请选择周一至周日。',
+  invalid_board_report_schedule_time: '封存时间格式无效，请使用 24 小时制 HH:MM。',
+  invalid_board_report_schedule: '周报封存计划参数无效。',
   invalid_board_report_period_key: '周期标识格式无效：建议使用 ISO 周（如 2026-W53）或 2–24 位字母/数字/连字符。',
   invalid_board_report_url: '链接格式无效：仅支持 http:// 或 https:// 公开链接。',
   invalid_board_report_field: '存在格式无效或超长的字段，请检查输入内容后重试。',
@@ -37,12 +43,28 @@ function projectBoardReportErrorMessage(err) {
   return typeof readErrorText === 'function' ? readErrorText(err) : String(err?.message || err);
 }
 
-/** Computes ISO week key & human-readable date span (e.g. { periodKey: '2026-W53', periodLabel: '12/28 – 1/3' }). */
-function defaultIsoWeekPeriod(now = new Date()) {
-  const utc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  const dayNum = utc.getUTCDay() || 7;
-  const monday = new Date(utc);
-  monday.setUTCDate(utc.getUTCDate() - dayNum + 1);
+/** Computes ISO week key & human-readable date span in `timezone` (default: Asia/Shanghai / Beijing time). */
+function defaultIsoWeekPeriod(now = new Date(), timezone = 'Asia/Shanghai') {
+  let y = now.getUTCFullYear();
+  let m = now.getUTCMonth() + 1;
+  let d = now.getUTCDate();
+  try {
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: timezone || 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(now).map(p => [p.type, p.value]),
+    );
+    y = Number(parts.year);
+    m = Number(parts.month);
+    d = Number(parts.day);
+  } catch { /* fallback to UTC */ }
+  const dayDate = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = dayDate.getUTCDay() || 7;
+  const monday = new Date(dayDate);
+  monday.setUTCDate(dayDate.getUTCDate() - dayNum + 1);
   const sunday = new Date(monday);
   sunday.setUTCDate(monday.getUTCDate() + 6);
   const thursday = new Date(monday);
@@ -50,21 +72,21 @@ function defaultIsoWeekPeriod(now = new Date()) {
   const yearStart = new Date(Date.UTC(thursday.getUTCFullYear(), 0, 1));
   const weekNo = Math.ceil((((thursday - yearStart) / 86400000) + 1) / 7);
   const periodKey = `${thursday.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
-  const fmt = d => `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+  const fmt = dt => `${dt.getUTCMonth() + 1}/${dt.getUTCDate()}`;
   return { periodKey, periodLabel: `${fmt(monday)} – ${fmt(sunday)}` };
 }
 
 /** Given an ISO week key like '2026-W52', returns the next ISO week key + Mon–Sun label. */
-function nextIsoWeekFromKey(periodKey) {
+function nextIsoWeekFromKey(periodKey, timezone = 'Asia/Shanghai') {
   const m = /^([0-9]{4})-W(0[1-9]|[1-4][0-9]|5[0-3])$/.exec(String(periodKey || '').trim());
-  if (!m) return defaultIsoWeekPeriod(new Date(Date.now() + 7 * 86400000));
+  if (!m) return defaultIsoWeekPeriod(new Date(Date.now() + 7 * 86400000), timezone);
   const year = Number(m[1]);
   const week = Number(m[2]);
   const jan4 = new Date(Date.UTC(year, 0, 4));
   const jan4Dow = jan4.getUTCDay() || 7;
   const week1MonMs = jan4.getTime() - (jan4Dow - 1) * 86400000;
   const nextMon = new Date(week1MonMs + week * 7 * 86400000);
-  return defaultIsoWeekPeriod(nextMon);
+  return defaultIsoWeekPeriod(nextMon, 'UTC');
 }
 
 /**

@@ -128,4 +128,10 @@ test('unified board editor route parsing, query tab, unified diff DOM renderer, 
   assert.match(page.run(`boardEditorErrorText({ code: 'board_preview_expired' })`), /已过期/);
   assert.match(page.run(`boardEditorErrorText({ code: 'board_origin_required' })`), /独立公开看板域名/);
   assert.match(page.run(`boardEditorErrorText({ code: 'board_builtin_not_collected' })`), /静态快照/);
+
+  // Rollover trim warning wording distinguishes note-only trimming from dropped carried tasks.
+  assert.equal(page.run(`boardEditorRolloverTrimNotice([])`), '');
+  assert.match(page.run(`boardEditorRolloverTrimNotice(['weekly_plan_notes'], { detailed: true })`), /精简部分携带正文以保留完整承诺/);
+  assert.match(page.run(`boardEditorRolloverTrimNotice(['weekly_plan_notes'])`), /精简部分携带正文，原文保留在来源归档中/);
+  assert.match(page.run(`boardEditorRolloverTrimNotice(['weekly_plan_notes', 'carried_tasks'])`), /省略延续的遗留\/质量任务/);
 });

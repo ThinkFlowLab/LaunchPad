@@ -801,3 +801,168 @@ test('GSBManagementView discloses snapshot pool truncation and resolves string-a
   const suggested = [...win.GSBManagementInlineEditor.collectRepoLabelNames(snap)];
   assert.deepEqual(suggested, ['bug', 'release-blocker', 'unused-tag']);
 });
+
+test('management-view renders truthful per-part historical archive playback (complete / partial / none), never leaks live data into archived periods, and falls back to original_target when note is omitted', () => {
+  const M = loadManagementView();
+  const frozenSnap = { repo: 'acme/sci', repo_url: 'https://github.com/acme/sci', sections: { prs: { data: { open_count: 3 } }, issues: { data: { open_count: 4 } }, ci: { data: { main: { success_rate: 98, success: 49, total: 50 } } } } };
+  const liveSnap = { repo: 'acme/sci', repo_url: 'https://github.com/acme/sci', sections: { prs: { data: { open_count: 999 } }, issues: { data: { open_count: 888 } }, ci: { data: { main: { success_rate: 12, success: 1, total: 8 } } } } };
+  const frozenDelivery = { velocity: { merged_7d_count: 14, merge_time_p50_hours: 2.5 }, observability: { dwell: { draft_to_ready: { samples: 4, p50_hours: 1.0, p90_hours: 2.0 }, ttfr: { samples: 4, p50_hours: 0.5, p90_hours: 1.0 }, review_to_approval: { samples: 4, p50_hours: 1.0, p90_hours: 2.0 }, approval_to_merge: { samples: 4, p50_hours: 0.25, p90_hours: 0.5 }, ready_to_merge: { samples: 4, p50_hours: 1.75, p90_hours: 3.5 } } } };
+  const liveDelivery = { velocity: { merged_7d_count: 777, merge_time_p50_hours: 99 } };
+
+  // 1. Complete archive snapshot: renders frozen Roadmap + snapshot_slice + delivery_7d and ignores liveSnap/liveDelivery.
+  const archivedWithSnap = M.render(liveSnap, liveDelivery, {
+    repository: 'acme/sci',
+    schedule: { timezone: 'Asia/Shanghai', weekday: 1, time: '00:00', auto_rollover: true },
+    roadmap: [{ title: '当前路线图', status: 'on_track', progress: 90 }],
+    defaults: { show_roadmap: true },
+    periods: [
+      { period_key: '2026-W53', period_label: '12/28 – 1/3', period_locked: false },
+      { period_key: '2026-W52', period_label: '12/21 – 12/27', period_locked: true, has_archive_snapshot: true },
+    ],
+    selected_period_key: '2026-W52',
+    report: {
+      period_key: '2026-W52',
+      period_label: '12/21 – 12/27',
+      health_status: 'on_track',
+      executive_summary: '历史周报已封存',
+      period_locked: true,
+      period_lock_reason: 'period_elapsed',
+      sealed_at: '2026-12-27T16:00:00.000Z',
+      roadmap_snapshot: [{ title: 'W52 冻结里程碑', target_date: '2026-12', status: 'done', progress: 100, summary: '历史快照' }],
+      archive_snapshot: {
+        captured_at: '2026-12-27T16:00:00.000Z',
+        snapshot_slice: frozenSnap,
+        delivery_7d: frozenDelivery,
+        delivery_30d: frozenDelivery,
+        filter_groups: { prs: [], issues: [] },
+        extension_summaries: [],
+      },
+      weekly_plan: [{
+        id: 'wp_compact',
+        title: '承接的大文本目标项',
+        status: 'in_progress',
+        progress: 20,
+        note: '',
+        refs: [],
+        locked_plan: true,
+        origin_period_key: '2026-W51',
+        original_title: '承接的大文本目标项',
+        original_target: '原定目标兜底展示文案',
+        original_owner: '平台组',
+      }],
+      next_week_plan: [],
+      custom_sections: [],
+    },
+    extension_summaries: [],
+  }, { window: '7d' });
+
+  assert.match(archivedWithSnap, /已封存 · 历史归档/);
+  assert.match(archivedWithSnap, /data-testid="mgmt-archive-banner" data-has-snapshot="true" data-archive-state="complete"/);
+  assert.match(archivedWithSnap, /北京时间/);
+  assert.match(archivedWithSnap, /W52 冻结里程碑/);
+  assert.match(archivedWithSnap, /原定目标兜底展示文案/);
+  assert.doesNotMatch(archivedWithSnap, /当前路线图/);
+  assert.doesNotMatch(archivedWithSnap, /999/);
+  assert.doesNotMatch(archivedWithSnap, /888/);
+  assert.doesNotMatch(archivedWithSnap, /777/);
+  assert.match(archivedWithSnap, /2026-W52（12\/21 – 12\/27 · 已封存）/);
+  assert.match(archivedWithSnap, /2026-W53（12\/28 – 1\/3 · 当前）/);
+  for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
+    assert.equal(archivedWithSnap.includes(forbidden), false, `archived HTML must not contain "${forbidden}"`);
+  }
+
+  // 2. Partial archive (snapshot_slice missing, delivery_7d present): NEVER leaks liveSnap (999/888) and truthfully discloses missing parts!
+  const archivedPartial = M.render(liveSnap, liveDelivery, {
+    repository: 'acme/sci',
+    schedule: { timezone: 'Asia/Shanghai', weekday: 1, time: '00:00', auto_rollover: true },
+    roadmap: [{ title: '当前路线图不应泄露', status: 'on_track', progress: 90 }],
+    defaults: { show_roadmap: true },
+    periods: [{ period_key: '2026-W51', period_label: '12/14 – 12/20', period_locked: true, has_archive_snapshot: true }],
+    selected_period_key: '2026-W51',
+    report: {
+      period_key: '2026-W51',
+      period_label: '12/14 – 12/20',
+      health_status: 'on_track',
+      period_locked: true,
+      sealed_at: '2026-12-20T16:00:00.000Z',
+      roadmap_snapshot: [{ title: 'W51 里程碑', status: 'done', progress: 100 }],
+      archive_snapshot: {
+        captured_at: '2026-12-20T16:00:00.000Z',
+        snapshot_slice: null,
+        delivery_7d: frozenDelivery,
+        delivery_30d: frozenDelivery,
+        filter_groups: { prs: [], issues: [] },
+        extension_summaries: [],
+      },
+      weekly_plan: [],
+      next_week_plan: [],
+      custom_sections: [],
+    },
+    extension_summaries: [],
+  }, { window: '7d' });
+  assert.match(archivedPartial, /data-testid="mgmt-archive-banner" data-has-snapshot="partial" data-archive-state="partial"/);
+  assert.match(archivedPartial, /封存时未采集到 PR \/ Issue \/ CI 看板快照与每日趋势/);
+  assert.match(archivedPartial, /看板快照未采集/);
+  assert.doesNotMatch(archivedPartial, /999/);
+  assert.doesNotMatch(archivedPartial, /888/);
+  assert.doesNotMatch(archivedPartial, /当前路线图不应泄露/);
+
+  // 3. No archive snapshot at all (e.g. overdue/pre-archival): renders truthful "未采集" modules and NEVER leaks live Roadmap, liveSnap, or liveDelivery!
+  const archivedNone = M.render(liveSnap, liveDelivery, {
+    repository: 'acme/sci',
+    schedule: { timezone: 'Asia/Shanghai', weekday: 1, time: '00:00', auto_rollover: true },
+    roadmap: [{ title: '当前路线图不应泄露', status: 'on_track', progress: 90 }],
+    defaults: { show_roadmap: true },
+    periods: [{ period_key: '2026-W40', period_label: '9/28 – 10/4', period_locked: true, has_archive_snapshot: false }],
+    selected_period_key: '2026-W40',
+    report: {
+      period_key: '2026-W40',
+      period_label: '9/28 – 10/4',
+      health_status: 'on_track',
+      period_locked: true,
+      roadmap_snapshot: null,
+      archive_snapshot: null,
+      weekly_plan: [],
+      next_week_plan: [],
+      custom_sections: [],
+    },
+    extension_summaries: [],
+  }, { window: '7d' });
+  assert.match(archivedNone, /data-testid="mgmt-archive-banner" data-has-snapshot="false" data-archive-state="none"/);
+  assert.match(archivedNone, /下方研发与测试统计显示为「未采集」，不混入当前实时数据/);
+  assert.match(archivedNone, /data-archive-missing="true"/);
+  assert.doesNotMatch(archivedNone, /当前路线图不应泄露/);
+  assert.doesNotMatch(archivedNone, /999/);
+  assert.doesNotMatch(archivedNone, /888/);
+  assert.doesNotMatch(archivedNone, /777/);
+
+  // 4. Empty frozen roadmap_snapshot ([]) must stay empty rather than leaking live roadmap into historical playback.
+  const archivedEmptyRoadmap = M.render(liveSnap, liveDelivery, {
+    repository: 'acme/sci',
+    schedule: { timezone: 'Asia/Shanghai', weekday: 1, time: '00:00', auto_rollover: true },
+    roadmap: [{ title: '后来新增的当前路线图', status: 'on_track', progress: 40 }],
+    defaults: { show_roadmap: true },
+    periods: [{ period_key: '2026-W50', period_label: '12/7 – 12/13', period_locked: true, has_archive_snapshot: true }],
+    selected_period_key: '2026-W50',
+    report: {
+      period_key: '2026-W50',
+      period_label: '12/7 – 12/13',
+      health_status: 'on_track',
+      period_locked: true,
+      roadmap_snapshot: [],
+      archive_snapshot: {
+        captured_at: '2026-12-13T16:00:00.000Z',
+        snapshot_slice: frozenSnap,
+        delivery_7d: frozenDelivery,
+        delivery_30d: frozenDelivery,
+        filter_groups: { prs: [], issues: [] },
+        extension_summaries: [],
+      },
+      weekly_plan: [],
+      next_week_plan: [],
+      custom_sections: [],
+    },
+    extension_summaries: [],
+  }, { window: '7d' });
+  assert.doesNotMatch(archivedEmptyRoadmap, /后来新增的当前路线图/);
+});

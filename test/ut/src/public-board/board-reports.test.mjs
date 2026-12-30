@@ -8,17 +8,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
+  BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS,
   BOARD_REPORT_LIMITS,
+  DEFAULT_BOARD_REPORT_SCHEDULE,
   buildPublicBoardReportPayload,
   computeNextWeekPlanLock,
+  computePeriodLock,
+  currentIsoWeekPeriod,
   deleteBoardReportPeriod,
   evaluateBoardReportLabelRule,
+  isWithinArchiveCaptureWindow,
   isoWeekEndUtcMs,
+  listBoardReportPeriods,
+  nextIsoWeekKey,
   readBoardReportBundle,
+  readBoardReportSchedule,
   readPublishedExtensionSummaries,
+  reconcileDueBoardReportPeriods,
   rolloverBoardReportPeriod,
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
+  saveBoardReportSchedule,
 } from '../../../../dist/public-board/reports.js';
 import {
   clearEditorPreviewSessions,
@@ -111,10 +121,10 @@ test('board reports CRUD enforces optimistic locking, secret scanning, payload s
     err => err.status === 400 && err.code === 'board_report_too_large',
   );
 
-  // 3. Save clean period with items + markdown custom sections
-  const w52 = await saveBoardReportPeriod(store, '101', '2026-W52', {
+  // 3. Save clean active period with items + markdown custom sections (2099-W10 stays active regardless of wall clock)
+  const w10 = await saveBoardReportPeriod(store, '101', '2099-W10', {
     expected_revision: 0,
-    period_label: '12/21 – 12/27',
+    period_label: '3/2 – 3/8',
     health_status: 'on_track',
     executive_summary: '本周完成多节点调度重构与 v2.4.0-rc1 回归',
     highlights: { prs: [412, 408], issues: [399] },
@@ -152,59 +162,82 @@ test('board reports CRUD enforces optimistic locking, secret scanning, payload s
       },
     ],
   }, 'u-admin');
-  assert.equal(w52.created, true);
-  assert.equal(w52.report.revision, 1);
+  assert.equal(w10.created, true);
+  assert.equal(w10.report.revision, 1);
+  assert.equal(w10.report.period_locked, false);
 
-  // Stale revision on update conflicts
+  // Stale revision on active period update conflicts
   await assert.rejects(
-    () => saveBoardReportPeriod(store, '101', '2026-W52', { expected_revision: 99, executive_summary: 'stale' }, 'u-admin'),
+    () => saveBoardReportPeriod(store, '101', '2099-W10', { expected_revision: 99, executive_summary: 'stale' }, 'u-admin'),
     err => err.status === 409 && err.code === 'board_report_revision_conflict',
   );
 
-  // 4. Rollover to 2027-W01 carries next_week_plan -> weekly_plan and preserves custom_sections
-  const w01 = await rolloverBoardReportPeriod(store, '101', '2027-W01', {
-    period_label: '12/28 – 1/3',
+  // 4. Rollover to 2099-W11 seals source period (2099-W10), carries next_week_plan -> weekly_plan and preserves custom_sections
+  const w11 = await rolloverBoardReportPeriod(store, '101', '2099-W11', {
+    period_label: '3/9 – 3/15',
   }, 'u-admin');
-  assert.equal(w01.source_period_key, '2026-W52');
-  assert.equal(w01.carried_items, 2);
-  assert.equal(w01.carried_sections, 3);
-  assert.equal(w01.report.weekly_plan[0].title, '完成 v2.4.0 正式版发布');
-  assert.match(w01.report.weekly_plan[0].note, /目标：0 阻塞回归 · 负责：发版组/);
-  assert.equal(w01.report.next_week_plan.length, 0);
-  assert.equal(w01.report.custom_sections.length, 3);
+  assert.equal(w11.source_period_key, '2099-W10');
+  assert.equal(w11.carried_items, 2);
+  assert.equal(w11.carried_sections, 3);
+  assert.equal(w11.report.weekly_plan[0].title, '完成 v2.4.0 正式版发布');
+  assert.match(w11.report.weekly_plan[0].note, /目标：0 阻塞回归 · 负责：发版组/);
+  assert.equal(w11.report.next_week_plan.length, 0);
+  assert.equal(w11.report.custom_sections.length, 3);
+
+  // Sealed source 2099-W10 cannot be edited or deleted; rolled-over 2099-W11 with committed items cannot be deleted
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2099-W10', { expected_revision: 1, executive_summary: 'try edit sealed' }, 'u-admin'),
+    err => err.status === 400 && err.code === 'board_report_period_locked',
+  );
+  await assert.rejects(
+    () => deleteBoardReportPeriod(store, '101', '2099-W10', 'u-admin'),
+    err => err.status === 400 && err.code === 'board_report_period_delete_forbidden',
+  );
+  await assert.rejects(
+    () => deleteBoardReportPeriod(store, '101', '2099-W11', 'u-admin'),
+    err => err.status === 400 && err.code === 'board_report_period_delete_forbidden',
+  );
 
   // Re-rolling over existing target without overwrite=true fails with 409
   await assert.rejects(
-    () => rolloverBoardReportPeriod(store, '101', '2027-W01', {}, 'u-admin'),
+    () => rolloverBoardReportPeriod(store, '101', '2099-W11', {}, 'u-admin'),
     err => err.status === 409 && err.code === 'board_report_period_exists',
   );
 
-  // Overwrite with clear_section_content=true keeps section skeleton but clears items/markdown
-  const w01Cleared = await rolloverBoardReportPeriod(store, '101', '2027-W01', {
+  // Overwrite with clear_section_content=true keeps section skeleton but clears items/markdown (allowed while unsealed & no progress/change log recorded)
+  const w11Cleared = await rolloverBoardReportPeriod(store, '101', '2099-W11', {
     overwrite: true,
     clear_section_content: true,
   }, 'u-admin');
-  assert.equal(w01Cleared.report.custom_sections.length, 3);
-  assert.deepEqual(w01Cleared.report.custom_sections[0].items, []);
-  assert.equal(w01Cleared.report.custom_sections[2].markdown, '');
+  assert.equal(w11Cleared.report.custom_sections.length, 3);
+  assert.deepEqual(w11Cleared.report.custom_sections[0].items, []);
+  assert.equal(w11Cleared.report.custom_sections[2].markdown, '');
 
-  // Public payload omits disabled custom_sections (enabled: false)
-  const publicDoc = await buildPublicBoardReportPayload(store, '101', 'acme/sci', null, '2026-W52');
+  // Public payload omits disabled custom_sections (enabled: false) and freezes roadmap_snapshot on sealed source period
+  const publicDoc = await buildPublicBoardReportPayload(store, '101', 'acme/sci', null, '2099-W10');
   assert.deepEqual(publicDoc.report.custom_sections.map(s => s.title), ['生态建设', '客户情况介绍']);
+  assert.equal(publicDoc.report.period_locked, true);
+  assert.ok(publicDoc.report.sealed_at);
+  assert.equal(publicDoc.report.roadmap_snapshot?.length, 2);
 
-  // Delete period works and unknown period fails with 404
-  const deleted = await deleteBoardReportPeriod(store, '101', '2027-W01', 'u-admin');
+  // Unsealed active draft period without committed items can be deleted; unknown period fails with 404
+  await saveBoardReportPeriod(store, '101', '2099-W12', {
+    expected_revision: 0,
+    period_label: '3/16 – 3/22',
+    executive_summary: '未提交草稿',
+  }, 'u-admin');
+  const deleted = await deleteBoardReportPeriod(store, '101', '2099-W12', 'u-admin');
   assert.equal(deleted.deleted, true);
   await assert.rejects(
-    () => deleteBoardReportPeriod(store, '101', '2027-W01', 'u-admin'),
+    () => deleteBoardReportPeriod(store, '101', '2099-W12', 'u-admin'),
     err => err.status === 404 && err.code === 'board_report_not_found',
   );
 
   // Unknown requested period degrades cleanly without throwing
-  const missingBundle = await readBoardReportBundle(store, '101', '2099-W01');
+  const missingBundle = await readBoardReportBundle(store, '101', '2099-W50');
   assert.equal(missingBundle.requested_period_missing, true);
   assert.equal(missingBundle.report, null);
-  assert.equal(missingBundle.periods.length, 1);
+  assert.equal(missingBundle.periods.length, 2);
 });
 
 test('extension summary.json aggregation isolates corrupt/oversized/symlinked/secret files and defends legacy reserved management slug', async t => {
@@ -306,8 +339,8 @@ test('servePublishedBoard serves GET /boards/<owner>/<repo>/data/report.json wit
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   configurePublicBoard(store, { publicBoardOrigin: baseUrl });
 
-  await saveBoardReportPeriod(store, '101', '2026-W52', {
-    period_label: '12/21 – 12/27',
+  await saveBoardReportPeriod(store, '101', '2099-W10', {
+    period_label: '3/2 – 3/8',
     executive_summary: '第一版总结',
   }, 'u-admin');
 
@@ -328,9 +361,9 @@ test('servePublishedBoard serves GET /boards/<owner>/<repo>/data/report.json wit
   assert.equal(stats2.reportHits, 1);
 
   // 3. Updating report immediately invalidates cache -> next request returns updated content and new ETag (< 1s, zero rebuild)
-  await saveBoardReportPeriod(store, '101', '2026-W52', {
+  await saveBoardReportPeriod(store, '101', '2099-W10', {
     expected_revision: 1,
-    period_label: '12/21 – 12/27',
+    period_label: '3/2 – 3/8',
     executive_summary: '第二版秒级直出总结',
   }, 'u-admin');
   const r3 = await fetch(`${baseUrl}/boards/acme/sci/data/report.json`, { headers: { 'If-None-Match': etag1 } });
@@ -401,9 +434,9 @@ test('servePublishedBoard serves GET /boards/<owner>/<repo>/data/report.json wit
 test('plan commitment governance freezes elapsed/superseded next_week_plan and enforces append-only progress & audited adjustment/closure', async t => {
   const store = await setupRepoFixture(t);
 
-  // 1. ISO week end & lock calculation
+  // 1. ISO week seal boundary defaults to Beijing Monday 00:00 (Asia/Shanghai = Sunday 16:00 UTC)
   const w52End = isoWeekEndUtcMs('2026-W52');
-  assert.equal(w52End, Date.UTC(2026, 11, 28, 0, 0, 0));
+  assert.equal(w52End, Date.UTC(2026, 11, 27, 16, 0, 0));
   assert.deepEqual(computeNextWeekPlanLock('2026-W52', { hasNewerPeriod: false, nowMs: w52End - 1000 }), {
     locked: false,
     reason: null,
@@ -417,7 +450,7 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
     reason: 'superseded_by_newer_period',
   });
 
-  // 2. While inside 2026-W52, next_week_plan can be created and updated freely
+  // 2. While inside 2026-W52 (before Beijing Monday 00:00), period can be created and updated freely
   const duringW52 = w52End - 3_600_000;
   const created = await saveBoardReportPeriod(store, '101', '2026-W52', {
     expected_revision: 0,
@@ -427,6 +460,7 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
       { id: 'nw_release', title: '完成 v2.5 正式版发版', target: '0 阻塞回归', owner: '发版组' },
     ],
   }, 'u-admin', { nowMs: duringW52 });
+  assert.equal(created.report.period_locked, false);
   assert.equal(created.report.next_week_plan_locked, false);
 
   const editedBeforeEnd = await saveBoardReportPeriod(store, '101', '2026-W52', {
@@ -439,9 +473,11 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
   }, 'u-admin', { nowMs: duringW52 });
   assert.equal(editedBeforeEnd.report.next_week_plan.length, 2);
 
-  // 3. Once 2026-W52 elapses, next_week_plan is frozen and silent edits are rejected
+  // 3. Once Beijing Monday 00:00 arrives, the ENTIRE elapsed period is permanently locked against ANY edit or deletion
   const afterW52 = w52End + 60_000;
   const readElapsed = await readBoardReportBundle(store, '101', '2026-W52', { nowMs: afterW52 });
+  assert.equal(readElapsed.report.period_locked, true);
+  assert.equal(readElapsed.report.period_lock_reason, 'period_elapsed');
   assert.equal(readElapsed.report.next_week_plan_locked, true);
   assert.equal(readElapsed.report.next_week_plan_lock_reason, 'period_elapsed');
 
@@ -452,23 +488,26 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
         { id: 'nw_release', title: '偷偷删掉第二条', target: '', owner: '' },
       ],
     }, 'u-admin', { nowMs: afterW52 }),
-    err => err.status === 400 && err.code === 'board_report_next_week_plan_locked',
+    err => err.status === 400 && err.code === 'board_report_period_locked',
+  );
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W52', {
+      expected_revision: 2,
+      executive_summary: '尝试回改过去周报总评',
+      next_week_plan: editedBeforeEnd.report.next_week_plan,
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_period_locked',
+  );
+  await assert.rejects(
+    () => deleteBoardReportPeriod(store, '101', '2026-W52', 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'board_report_period_delete_forbidden',
   );
 
-  // Updating summary on the elapsed period WITHOUT altering next_week_plan still succeeds
-  const summaryOnlyAfterEnd = await saveBoardReportPeriod(store, '101', '2026-W52', {
-    expected_revision: 2,
-    executive_summary: '补充周报总评',
-    next_week_plan: editedBeforeEnd.report.next_week_plan,
-  }, 'u-admin', { nowMs: afterW52 });
-  assert.equal(summaryOnlyAfterEnd.report.revision, 3);
-  assert.equal(summaryOnlyAfterEnd.report.next_week_plan.length, 2);
-
-  // 4. Rollover to 2026-W53 locks carried-over weekly_plan items with original commitment baseline
+  // 4. Rollover to 2026-W53 locks carried-over weekly_plan items with original commitment baseline and seals 2026-W52
   const rolled = await rolloverBoardReportPeriod(store, '101', '2026-W53', {
     source_period_key: '2026-W52',
     period_label: '12/28 – 1/3',
-  }, 'u-admin');
+  }, 'u-admin', { nowMs: afterW52 });
   assert.equal(rolled.carried_items, 2);
   const [c1, c2] = rolled.report.weekly_plan;
   assert.equal(c1.locked_plan, true);
@@ -572,7 +611,7 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
     () => rolloverBoardReportPeriod(store, '101', '2026-W53', {
       source_period_key: '2026-W52',
       overwrite: true,
-    }, 'u-admin'),
+    }, 'u-admin', { nowMs: afterW52 }),
     err => err.status === 409 && err.code === 'board_report_committed_item_delete_forbidden',
   );
 
@@ -593,7 +632,7 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
     () => rolloverBoardReportPeriod(store, '101', '2027-W01', {
       source_period_key: '2026-W52',
       overwrite: true,
-    }, 'u-admin'),
+    }, 'u-admin', { nowMs: afterW52 }),
     err => err.status === 409 && err.code === 'board_report_committed_item_delete_forbidden',
   );
 });
@@ -776,4 +815,407 @@ test('board reports persist legacy_issues, quality_tasks, and project-level bool
   assert.equal(pub.filter_groups.issues.length, 1);
   assert.deepEqual(pub.report?.legacy_issues.map(i => i.id), ['leg_open']);
   assert.deepEqual(pub.report?.quality_tasks.map(i => i.id), ['qt_active']);
+});
+
+test('global report seal schedule (default Beijing Monday 00:00), archival snapshot playback, and automatic weekly rollover', async t => {
+  const store = await setupRepoFixture(t);
+  assert.ok(BOARD_REPORT_LIMITS.max_periods_per_repo >= 5000, 'period ceiling supports multi-year history without loss');
+
+  // 1. Default global schedule is Beijing Monday 00:00 (Asia/Shanghai, weekday 1, 00:00, auto_rollover=true)
+  assert.deepEqual(readBoardReportSchedule(store), DEFAULT_BOARD_REPORT_SCHEDULE);
+  const w52BeijingCutoff = isoWeekEndUtcMs('2026-W52', DEFAULT_BOARD_REPORT_SCHEDULE);
+  assert.equal(w52BeijingCutoff, Date.UTC(2026, 11, 27, 16, 0, 0));
+
+  // Local calendar ISO week switches right at Beijing Monday 00:00 (Sunday 16:00 UTC)
+  assert.equal(currentIsoWeekPeriod(w52BeijingCutoff - 1000, DEFAULT_BOARD_REPORT_SCHEDULE).period_key, '2026-W52');
+  assert.equal(currentIsoWeekPeriod(w52BeijingCutoff, DEFAULT_BOARD_REPORT_SCHEDULE).period_key, '2026-W53');
+
+  // 2. Global schedule validation & customization
+  await assert.rejects(
+    () => saveBoardReportSchedule(store, { timezone: 'Mars/Phobos' }, 'u-admin'),
+    err => err.status === 400 && err.code === 'invalid_board_report_schedule_timezone',
+  );
+  await assert.rejects(
+    () => saveBoardReportSchedule(store, { weekday: 9 }, 'u-admin'),
+    err => err.status === 400 && err.code === 'invalid_board_report_schedule_weekday',
+  );
+  await assert.rejects(
+    () => saveBoardReportSchedule(store, { time: '25:00' }, 'u-admin'),
+    err => err.status === 400 && err.code === 'invalid_board_report_schedule_time',
+  );
+
+  const noonSchedule = await saveBoardReportSchedule(store, {
+    timezone: 'Asia/Shanghai',
+    weekday: 1,
+    time: '12:00',
+    auto_rollover: true,
+  }, 'u-admin');
+  assert.equal(noonSchedule.time, '12:00');
+  assert.equal(isoWeekEndUtcMs('2026-W52', noonSchedule), Date.UTC(2026, 11, 28, 4, 0, 0));
+  assert.equal(computePeriodLock('2026-W52', {
+    hasNewerPeriod: false,
+    nowMs: Date.UTC(2026, 11, 28, 3, 59, 0),
+    schedule: noonSchedule,
+  }).locked, false);
+  assert.equal(computePeriodLock('2026-W52', {
+    hasNewerPeriod: false,
+    nowMs: Date.UTC(2026, 11, 28, 4, 0, 0),
+    schedule: noonSchedule,
+  }).locked, true);
+
+  // Reset to default Beijing Monday 00:00
+  await saveBoardReportSchedule(store, DEFAULT_BOARD_REPORT_SCHEDULE, 'u-admin');
+
+  // 3. Seed published snapshot.json + extension summary.json + W52 report before Beijing Monday 00:00
+  const activeDir = mkdtempSync(join(tmpdir(), 'board-report-archive-'));
+  t.after(() => rmSync(activeDir, { recursive: true, force: true }));
+  mkdirSync(join(activeDir, 'board/data'), { recursive: true });
+  mkdirSync(join(activeDir, 'board/apps/nightly'), { recursive: true });
+  writeFileSync(join(activeDir, 'board/data/snapshot.json'), JSON.stringify({
+    repo: 'acme/sci',
+    repo_url: 'https://github.com/acme/sci',
+    generated_at: '2026-12-27T15:50:00.000Z',
+    sections: {
+      prs: {
+        data: {
+          open_count: 5,
+          merged_30d: 18,
+          items: [{ number: 52, title: 'W52 PR snapshot item', labels: [{ name: 'type/bug' }] }],
+          trend: { start: '2026-12-26', end: '2026-12-27', complete: true, open: [4, 5], opened: [1, 2], merged: [1, 1], closed_unmerged: [0, 0] },
+        },
+      },
+      issues: {
+        data: {
+          open_count: 9,
+          items: [{ number: 152, title: 'W52 Issue snapshot item', labels: [{ name: 'type/bug' }] }],
+          label_catalog: ['type/bug', 'priority/high'],
+          trend: { start: '2026-12-26', end: '2026-12-27', complete: true, open: [8, 9], opened: [2, 1], closed: [1, 0] },
+        },
+      },
+      ci: { data: { main: { success_rate: 96.5, success: 20, total: 21 } } },
+    },
+  }));
+  writeFileSync(join(activeDir, 'board/apps/nightly/summary.json'), JSON.stringify({
+    title: 'Nightly 回归',
+    status: 'good',
+    headline: { value: '99.1%', label: 'W52 通过率' },
+    notes: ['W52 历史快照摘要'],
+  }));
+  const nowIso = new Date(w52BeijingCutoff - 600_000).toISOString();
+  await store.pg.sql`
+    INSERT INTO public_board_jobs (account_id, repository_id, generation, collected_generation, active_path, next_attempt, last_collected_at, dirty_scopes)
+    VALUES ('acc1', '101', 1, 1, ${activeDir}, 0, ${w52BeijingCutoff - 600_000}, 'all')
+    ON CONFLICT (account_id, repository_id) DO UPDATE SET active_path = excluded.active_path`;
+  await store.pg.sql`
+    INSERT INTO public_board_extensions (id, repository_id, slug, title, sort_order, enabled, command, created_by, updated_by, created_at, updated_at)
+    VALUES ('ext-nightly-arch', '101', 'nightly', 'Nightly 回归', 1, 1, 'node build.mjs', 'u1', 'u1', ${nowIso}, ${nowIso})`;
+
+  await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 1,
+    roadmap: [{ id: 'rm_w52', title: 'W52 里程碑基线', target_date: '2026-12', status: 'on_track', progress: 70, summary: 'W52 状态' }],
+    filter_groups: {
+      prs: [{ id: 'fg_w52', title: 'W52 缺陷 PR', scope: 'open', rule: { op: 'label', label: 'type/bug' }, max_items: 10 }],
+      issues: [],
+    },
+  }, 'u-admin', { requireExpectedRevision: true });
+
+  await saveBoardReportPeriod(store, '101', '2026-W52', {
+    expected_revision: 0,
+    period_label: '12/21 – 12/27',
+    executive_summary: 'W52 总结',
+    legacy_issues: [
+      { id: 'leg_open', title: '未闭环遗留问题', status: 'at_risk', progress: 50, owner: '内核组', note: '', refs: [] },
+      { id: 'leg_done', title: '已关闭遗留问题', status: 'done', progress: 100, owner: '内核组', note: '', refs: [] },
+    ],
+    next_week_plan: [{ id: 'nw_auto', title: 'W53 承接重点计划', target: '完成压测', owner: '研发组' }],
+    quality_tasks: [{ id: 'qt_open', title: '补齐稳定性压测', status: 'in_progress', progress: 40, owner: '质量组', note: '', refs: [] }],
+  }, 'u-admin', { nowMs: w52BeijingCutoff - 600_000 });
+
+  // Before Beijing Monday 00:00: nothing seals or rolls over
+  const beforeTick = await reconcileDueBoardReportPeriods(store, { nowMs: w52BeijingCutoff - 1000 });
+  assert.deepEqual(beforeTick, { sealed: 0, rolled_over: 0, retried: 0, errors: 0 });
+
+  // At exact Beijing Monday 00:00: W52 auto-seals with frozen snapshot and auto-rolls over to W53
+  const atCutoff = await reconcileDueBoardReportPeriods(store, { nowMs: w52BeijingCutoff });
+  assert.deepEqual(atCutoff, { sealed: 1, rolled_over: 1, retried: 0, errors: 0 });
+
+  // Idempotent on subsequent ticks
+  const repeatTick = await reconcileDueBoardReportPeriods(store, { nowMs: w52BeijingCutoff + 60_000 });
+  assert.deepEqual(repeatTick, { sealed: 0, rolled_over: 0, retried: 0, errors: 0 });
+
+  // Mutate live Roadmap, filter_groups, snapshot.json and summary.json during W53
+  await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 2,
+    roadmap: [{ id: 'rm_w53', title: 'W53 最新里程碑', target_date: '2027-01', status: 'done', progress: 100, summary: 'W53 已更新' }],
+    filter_groups: { prs: [], issues: [] },
+  }, 'u-admin', { requireExpectedRevision: true });
+  writeFileSync(join(activeDir, 'board/data/snapshot.json'), JSON.stringify({
+    repo: 'acme/sci',
+    generated_at: '2026-12-29T10:00:00.000Z',
+    sections: { prs: { data: { open_count: 99, items: [] } }, issues: { data: { open_count: 99, items: [] } } },
+  }));
+  writeFileSync(join(activeDir, 'board/apps/nightly/summary.json'), JSON.stringify({
+    title: 'Nightly 回归',
+    status: 'bad',
+    headline: { value: '50.0%', label: 'W53 实时波动' },
+  }));
+
+  // Historical playback of 2026-W52 returns exact frozen W52 Roadmap, filter_groups, snapshot_slice and extension summary!
+  const w52Pub = await buildPublicBoardReportPayload(store, '101', 'acme/sci', activeDir, '2026-W52');
+  assert.equal(w52Pub.report?.period_locked, true);
+  assert.ok(w52Pub.report?.sealed_at);
+  assert.equal(w52Pub.report?.roadmap_snapshot?.[0]?.title, 'W52 里程碑基线');
+  assert.equal(w52Pub.filter_groups.prs[0]?.title, 'W52 缺陷 PR');
+  assert.equal(w52Pub.extension_summaries[0]?.headline?.value, '99.1%');
+  assert.equal(w52Pub.report?.archive_snapshot?.snapshot_slice?.sections?.prs?.data?.open_count, 5);
+  assert.equal(w52Pub.report?.archive_snapshot?.snapshot_slice?.sections?.issues?.data?.open_count, 9);
+
+  // Active W53 has carried locked weekly_plan + unfinished legacy_issues & quality_tasks and uses live W53 roadmap/summaries
+  const w53Pub = await buildPublicBoardReportPayload(store, '101', 'acme/sci', activeDir, '2026-W53');
+  assert.equal(w53Pub.report?.weekly_plan[0]?.title, 'W53 承接重点计划');
+  assert.equal(w53Pub.report?.weekly_plan[0]?.locked_plan, true);
+  assert.deepEqual(w53Pub.report?.legacy_issues.map(i => i.id), ['leg_open']);
+  assert.deepEqual(w53Pub.report?.quality_tasks.map(i => i.id), ['qt_open']);
+  assert.equal(w53Pub.roadmap[0]?.title, 'W53 最新里程碑');
+  assert.equal(w53Pub.extension_summaries[0]?.headline?.value, '50.0%');
+
+  // Verify auto_rollover=false still seals elapsed W53 at next Beijing Monday 00:00 without auto-creating W01
+  await saveBoardReportSchedule(store, { ...DEFAULT_BOARD_REPORT_SCHEDULE, auto_rollover: false }, 'u-admin');
+  const w53Cutoff = isoWeekEndUtcMs('2026-W53', DEFAULT_BOARD_REPORT_SCHEDULE);
+  const sealOnlyTick = await reconcileDueBoardReportPeriods(store, { nowMs: w53Cutoff });
+  assert.deepEqual(sealOnlyTick, { sealed: 1, rolled_over: 0, retried: 0, errors: 0 });
+  const periodsAfterSealOnly = await listBoardReportPeriods(store, '101', { nowMs: w53Cutoff });
+  assert.deepEqual(periodsAfterSealOnly.map(p => p.period_key), ['2026-W53', '2026-W52']);
+  assert.equal(periodsAfterSealOnly[0].period_locked, true);
+  assert.equal(periodsAfterSealOnly[0].has_archive_snapshot, true);
+});
+
+test('reconcile isolates per-repo failures, rolls over max-length 50-item CJK next_week_plan within 256 KiB, captures snapshot when superseded without rollover, guards late seals, retries partial captures within grace window, and rejects backward rollover', async t => {
+  const store = await setupRepoFixture(t);
+  const now = new Date().toISOString();
+  await seed(store, `INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('202','acme/beta','10','acc1')`);
+  await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc1','202','1','acme/beta','10','acme',0,1,?)`, now);
+  await seed(store, `INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('303','acme/stale','10','acc1')`);
+  await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc1','303','1','acme/stale','10','acme',0,1,?)`, now);
+
+  assert.equal(nextIsoWeekKey('2026-W52'), '2026-W53');
+  assert.equal(nextIsoWeekKey('2026-W53'), '2027-W01');
+  assert.equal(nextIsoWeekKey('2025-W52'), '2026-W01');
+
+  const w52Cutoff = isoWeekEndUtcMs('2026-W52', DEFAULT_BOARD_REPORT_SCHEDULE);
+  const beforeW52Cutoff = w52Cutoff - 3_600_000;
+  assert.equal(isWithinArchiveCaptureWindow('2026-W52', w52Cutoff, DEFAULT_BOARD_REPORT_SCHEDULE), true);
+  assert.equal(isWithinArchiveCaptureWindow('2026-W52', w52Cutoff + BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS, DEFAULT_BOARD_REPORT_SCHEDULE), true);
+  assert.equal(isWithinArchiveCaptureWindow('2026-W52', w52Cutoff + BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS + 1, DEFAULT_BOARD_REPORT_SCHEDULE), false);
+
+  const dir101 = mkdtempSync(join(tmpdir(), 'board-rep-101-'));
+  const dir202 = mkdtempSync(join(tmpdir(), 'board-rep-202-'));
+  const dir303 = mkdtempSync(join(tmpdir(), 'board-rep-303-'));
+  t.after(() => {
+    rmSync(dir101, { recursive: true, force: true });
+    rmSync(dir202, { recursive: true, force: true });
+    rmSync(dir303, { recursive: true, force: true });
+  });
+  mkdirSync(join(dir101, 'board/data'), { recursive: true });
+  mkdirSync(join(dir202, 'board/data'), { recursive: true });
+  mkdirSync(join(dir303, 'board/data'), { recursive: true });
+  writeFileSync(join(dir101, 'board/data/snapshot.json'), JSON.stringify({
+    repo: 'acme/sci',
+    generated_at: '2026-12-27T15:50:00.000Z',
+    sections: { prs: { data: { open_count: 11 } }, issues: { data: { open_count: 22 } } },
+  }));
+  // Intentionally leave dir202 without snapshot.json initially to test bounded-window partial capture retry!
+  writeFileSync(join(dir303, 'board/data/snapshot.json'), JSON.stringify({
+    repo: 'acme/stale',
+    generated_at: '2026-12-30T08:00:00.000Z',
+    sections: { prs: { data: { open_count: 99 } } },
+  }));
+  for (const [repoId, dir] of [['101', dir101], ['202', dir202], ['303', dir303]]) {
+    await store.pg.sql`
+      INSERT INTO public_board_jobs (account_id, repository_id, generation, collected_generation, active_path, next_attempt, last_collected_at, dirty_scopes)
+      VALUES ('acc1', ${repoId}, 1, 1, ${dir}, 0, ${beforeW52Cutoff}, 'all')
+      ON CONFLICT (account_id, repository_id) DO UPDATE SET active_path = excluded.active_path`;
+  }
+
+  // 1. Repo 101: 50 CJK next_week_plan items of 990 chars (~155 KiB saved; previously overflowed 256 KiB on rollover due to duplicated note)
+  const bigCjkTarget = '核'.repeat(990);
+  const fiftyItems = Array.from({ length: 50 }, (_, i) => ({
+    id: `nw_big_${i + 1}`,
+    title: `重点交付项 #${i + 1}`,
+    target: bigCjkTarget,
+    owner: '核心组',
+  }));
+  await saveBoardReportPeriod(store, '101', '2026-W52', {
+    expected_revision: 0,
+    period_label: '12/21 – 12/27',
+    next_week_plan: fiftyItems,
+  }, 'u-admin', { nowMs: beforeW52Cutoff });
+
+  // 2. Repo 202: test creating a newer period without rollover -> immediately captures snapshot on W52;
+  //    deleting mistaken blank W53 draft before W52 cutoff restores W52 to editable;
+  //    and rolling over to an earlier period (2026-W50) is rejected / never seals W52.
+  await saveBoardReportRoadmap(store, '202', {
+    expected_revision: 1,
+    roadmap: [{ id: 'rm_202', title: 'Beta M1', target_date: '2026-12', status: 'on_track', progress: 80, summary: '正常' }],
+  }, 'u-admin', { requireExpectedRevision: true });
+  await saveBoardReportPeriod(store, '202', '2026-W52', {
+    expected_revision: 0,
+    period_label: '12/21 – 12/27',
+    next_week_plan: [{ id: 'nw_202', title: 'Beta 验收', target: '全绿', owner: '测试组' }],
+  }, 'u-admin', { nowMs: beforeW52Cutoff });
+
+  // Backward rollover: explicit newer source rejected; omitted source does NOT pick/seal newer W52!
+  await assert.rejects(
+    () => rolloverBoardReportPeriod(store, '202', '2026-W50', { source_period_key: '2026-W52' }, 'u-admin', { nowMs: beforeW52Cutoff }),
+    err => err.status === 400 && err.code === 'invalid_board_report_rollover_source',
+  );
+  const backRoll = await rolloverBoardReportPeriod(store, '202', '2026-W50', {}, 'u-admin', { nowMs: beforeW52Cutoff });
+  assert.equal(backRoll.source_period_key, null);
+  assert.equal(backRoll.carried_items, 0);
+  const w52StillEditable = await readBoardReportBundle(store, '202', '2026-W52', { nowMs: beforeW52Cutoff });
+  assert.equal(w52StillEditable.report?.period_locked, false);
+  assert.equal(w52StillEditable.report?.sealed_at, null);
+
+  // Create blank W53 without rollover 1h before cutoff -> W52 is immediately sealed WITH frozen roadmap & archive snapshot!
+  await saveBoardReportPeriod(store, '202', '2026-W53', {
+    expected_revision: 0,
+    period_label: '12/28 – 1/3',
+    executive_summary: '误建的空白下周草稿',
+  }, 'u-admin', { nowMs: beforeW52Cutoff });
+  const w52AfterSuperseded = await readBoardReportBundle(store, '202', '2026-W52', { nowMs: beforeW52Cutoff });
+  assert.equal(w52AfterSuperseded.report?.period_locked, true);
+  assert.ok(w52AfterSuperseded.report?.sealed_at);
+  assert.equal(w52AfterSuperseded.report?.sealed_by, 'system:superseded');
+  assert.equal(w52AfterSuperseded.report?.roadmap_snapshot?.[0]?.title, 'Beta M1');
+  assert.ok(w52AfterSuperseded.report?.archive_snapshot?.delivery_7d, 'superseded W52 captured delivery snapshot immediately');
+
+  // Deleting mistaken blank unsealed W53 draft while W52 is still running restores W52 to editable!
+  await deleteBoardReportPeriod(store, '202', '2026-W53', 'u-admin', { nowMs: beforeW52Cutoff + 60_000 });
+  const w52Restored = await readBoardReportBundle(store, '202', '2026-W52', { nowMs: beforeW52Cutoff + 120_000 });
+  assert.equal(w52Restored.report?.period_locked, false);
+  assert.equal(w52Restored.report?.sealed_at, null);
+
+  // 3. Repo 303: dormant old report 2026-W40 (12 weeks old at w52Cutoff)
+  await saveBoardReportPeriod(store, '303', '2026-W40', {
+    expected_revision: 0,
+    period_label: '9/28 – 10/4',
+    next_week_plan: [{ id: 'nw_old', title: '十月旧计划', target: '旧目标', owner: '旧组' }],
+  }, 'u-admin', { nowMs: beforeW52Cutoff });
+  // Clear initial sealed_at to simulate a pre-upgrade unsealed legacy 2026-W40 row
+  await store.pg.sql`UPDATE public_board_reports SET sealed_at = NULL, sealed_by = NULL WHERE repository_id='303' AND period_key='2026-W40'`;
+
+  // 4. Run reconcile at exact W52 Beijing Monday 00:00 cutoff:
+  //    - Repo 101: seals W52 AND rolls over all 50 large CJK items into W53 within 256 KiB!
+  //    - Repo 202: seals W52 (partial snapshot: snapshot.json missing, delivery_7d present) AND rolls over to W53!
+  //    - Repo 303: seals overdue 2026-W40 WITHOUT fabricating Dec metrics AND WITHOUT auto-rolling W40 into W53!
+  const tick1 = await reconcileDueBoardReportPeriods(store, { nowMs: w52Cutoff });
+  assert.equal(tick1.errors, 0);
+  assert.equal(tick1.rolled_over, 2, 'only 101 & 202 (immediately preceding W52) auto-rolled over');
+
+  const r101W53 = await readBoardReportBundle(store, '101', '2026-W53', { nowMs: w52Cutoff });
+  assert.equal(r101W53.report?.weekly_plan.length, 50);
+  assert.equal(r101W53.report?.weekly_plan[0]?.original_target, bigCjkTarget);
+  assert.equal(r101W53.report?.weekly_plan[49]?.original_target, bigCjkTarget);
+
+  const r303Periods = await listBoardReportPeriods(store, '303', { nowMs: w52Cutoff });
+  assert.deepEqual(r303Periods.map(p => p.period_key), ['2026-W40'], 'stale 2026-W40 must NOT auto-rollover into 2026-W53');
+  const r303W40 = await readBoardReportBundle(store, '303', '2026-W40', { nowMs: w52Cutoff });
+  assert.ok(r303W40.report?.sealed_at, 'stale 2026-W40 was sealed');
+  assert.equal(r303W40.report?.roadmap_snapshot, null, 'stale 2026-W40 must NOT get late live roadmap');
+  assert.equal(r303W40.report?.archive_snapshot, null, 'stale 2026-W40 must NOT get late live metrics');
+
+  // 5. Partial capture retry for Repo 202 within the 6-hour grace window:
+  //    At tick1, dir202 lacked snapshot.json, so snapshot_slice was null while delivery_7d existed.
+  const r202W52Partial = await readBoardReportBundle(store, '202', '2026-W52', { nowMs: w52Cutoff });
+  assert.equal(r202W52Partial.report?.archive_snapshot?.snapshot_slice, null);
+  assert.ok(r202W52Partial.report?.archive_snapshot?.delivery_7d);
+
+  // Within the 5-minute retry backoff window (+1 min), reconcile backs off rather than re-capturing every minute.
+  const tickBackoff = await reconcileDueBoardReportPeriods(store, { nowMs: w52Cutoff + 60_000 });
+  assert.deepEqual(tickBackoff, { sealed: 0, rolled_over: 0, retried: 0, errors: 0 });
+
+  // Now snapshot.json becomes available 10 minutes after cutoff (> 5m backoff) -> reconcile retries & fills snapshot_slice!
+  writeFileSync(join(dir202, 'board/data/snapshot.json'), JSON.stringify({
+    repo: 'acme/beta',
+    generated_at: '2026-12-27T16:08:00.000Z',
+    sections: { prs: { data: { open_count: 7 } }, issues: { data: { open_count: 14 } } },
+  }));
+  const tick2 = await reconcileDueBoardReportPeriods(store, { nowMs: w52Cutoff + 600_000 });
+  assert.equal(tick2.retried, 1);
+  assert.equal(tick2.errors, 0);
+  const r202W52Complete = await readBoardReportBundle(store, '202', '2026-W52', { nowMs: w52Cutoff + 600_000 });
+  assert.equal(r202W52Complete.report?.archive_snapshot?.snapshot_slice?.sections?.prs?.data?.open_count, 7);
+  assert.ok(r202W52Complete.report?.archive_snapshot?.delivery_7d);
+
+  // Subsequent tick does not re-retry complete archive
+  const tick3 = await reconcileDueBoardReportPeriods(store, { nowMs: w52Cutoff + 660_000 });
+  assert.deepEqual(tick3, { sealed: 0, rolled_over: 0, retried: 0, errors: 0 });
+
+  // 6. Genuine per-repo error isolation: inject a secret into repo 101's W53 next_week_plan via raw SQL
+  //    so repo 101 fails fail-closed secret scan during W53 -> 2027-W01 rollover, while repo 202 STILL seals & rolls over!
+  await store.pg.sql`
+    UPDATE public_board_reports
+       SET next_week_plan_json = ${JSON.stringify([{ id: 'nw_bad', title: 'leak ghp_1234567890abcdefghijklmnopqrstuvwxyz', target: '', owner: '' }])}
+     WHERE repository_id = '101' AND period_key = '2026-W53'`;
+  const w53Cutoff = isoWeekEndUtcMs('2026-W53', DEFAULT_BOARD_REPORT_SCHEDULE);
+  const origErr = console.error;
+  const loggedErrors = [];
+  console.error = (...args) => loggedErrors.push(args.join(' '));
+  let tickFault;
+  try {
+    tickFault = await reconcileDueBoardReportPeriods(store, { nowMs: w53Cutoff });
+  } finally {
+    console.error = origErr;
+  }
+  assert.equal(tickFault.errors, 1, 'repo 101 failure is counted and logged');
+  assert.ok(loggedErrors.some(line => line.includes('repository 101')), 'failure is logged with repository id');
+  assert.equal(tickFault.rolled_over, 1, 'repo 202 still rolled over despite repo 101 failing first');
+  const r202W01 = await readBoardReportBundle(store, '202', '2027-W01', { nowMs: w53Cutoff });
+  assert.ok(r202W01.report, 'repo 202 rolled over to 2027-W01 unaffected by repo 101 failure');
+
+  // 7. Rolling over from an OLDER explicit source (W51 -> W53) still immediately freezes & seals the
+  //    superseded current week (W52) even when W52 was last edited >24h earlier (48h before cutoff),
+  //    and survives subsequent reconcile ticks intact!
+  await seed(store, `INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('404','acme/older-src','10','acc1')`);
+  await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc1','404','1','acme/older-src','10','acme',0,1,?)`, now);
+  await store.pg.sql`
+    INSERT INTO public_board_jobs (account_id, repository_id, generation, collected_generation, active_path, next_attempt, last_collected_at, dirty_scopes)
+    VALUES ('acc1', '404', 1, 1, ${dir101}, 0, ${beforeW52Cutoff}, 'all')
+    ON CONFLICT (account_id, repository_id) DO UPDATE SET active_path = excluded.active_path`;
+  await saveBoardReportRoadmap(store, '404', {
+    expected_revision: 1,
+    roadmap: [{ id: 'rm_404', title: 'W52 Current Roadmap Baseline', target_date: '2026-12', status: 'on_track', progress: 55, summary: 'in progress' }],
+  }, 'u-admin', { requireExpectedRevision: true });
+  const editW52At = w52Cutoff - 72 * 3_600_000;
+  const rolloverAt = w52Cutoff - 48 * 3_600_000;
+  await saveBoardReportPeriod(store, '404', '2026-W51', {
+    expected_revision: 0,
+    period_label: '12/14 – 12/20',
+    next_week_plan: [{ id: 'nw_51', title: 'W51 延续事项', target: '完成', owner: '研发组' }],
+  }, 'u-admin', { nowMs: editW52At - 7 * 86_400_000 });
+  await saveBoardReportPeriod(store, '404', '2026-W52', {
+    expected_revision: 0,
+    period_label: '12/21 – 12/27',
+    executive_summary: 'W52 正在运行中（24 小时前编辑）',
+  }, 'u-admin', { nowMs: editW52At });
+  const olderSrcRoll = await rolloverBoardReportPeriod(store, '404', '2026-W53', {
+    source_period_key: '2026-W51',
+    period_label: '12/28 – 1/3',
+  }, 'u-admin', { nowMs: rolloverAt });
+  assert.equal(olderSrcRoll.source_period_key, '2026-W51');
+  assert.equal(olderSrcRoll.carried_items, 1);
+
+  const w52AfterOlderRoll = await readBoardReportBundle(store, '404', '2026-W52', { nowMs: rolloverAt });
+  assert.equal(w52AfterOlderRoll.report?.period_locked, true);
+  assert.equal(w52AfterOlderRoll.report?.sealed_at, new Date(rolloverAt).toISOString(), 'W52 sealed_at records rollover moment, not stale updated_at');
+  assert.equal(w52AfterOlderRoll.report?.roadmap_snapshot?.[0]?.title, 'W52 Current Roadmap Baseline');
+  assert.equal(w52AfterOlderRoll.report?.archive_snapshot?.snapshot_slice?.sections?.prs?.data?.open_count, 11);
+
+  // Two reconcile ticks after the rollover leave W52's frozen snapshot & sealed_at completely untouched
+  await reconcileDueBoardReportPeriods(store, { nowMs: rolloverAt + 60_000 });
+  await reconcileDueBoardReportPeriods(store, { nowMs: rolloverAt + 120_000 });
+  const w52AfterTicks = await readBoardReportBundle(store, '404', '2026-W52', { nowMs: rolloverAt + 120_000 });
+  assert.equal(w52AfterTicks.report?.sealed_at, new Date(rolloverAt).toISOString());
+  assert.equal(w52AfterTicks.report?.roadmap_snapshot?.[0]?.title, 'W52 Current Roadmap Baseline');
+  assert.equal(w52AfterTicks.report?.archive_snapshot?.snapshot_slice?.sections?.prs?.data?.open_count, 11);
 });

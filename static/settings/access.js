@@ -139,3 +139,131 @@ function loginAccessCard(login) {
   section.append(onlyRead);
   return section;
 }
+
+const boardReportWeekdayLabels = {
+  1: '周一（推荐 · 自然周切换）',
+  2: '周二',
+  3: '周三',
+  4: '周四',
+  5: '周五',
+  6: '周六',
+  7: '周日',
+};
+const boardReportWeekdayShort = { 1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日' };
+const boardReportScheduleErrorHints = {
+  invalid_board_report_schedule_timezone: '时区无效，请输入有效的 IANA 时区名称（例如 Asia/Shanghai 或 UTC）。',
+  invalid_board_report_schedule_weekday: '封存星期无效，请选择周一至周日。',
+  invalid_board_report_schedule_time: '封存时间格式无效，请使用 24 小时制 HH:MM（例如 00:00）。',
+  invalid_board_report_schedule: '周报封存计划参数无效，请检查后重试。',
+};
+function boardReportScheduleError(err) {
+  const code = err?.code || '';
+  if (Object.hasOwn(boardReportScheduleErrorHints, code)) return boardReportScheduleErrorHints[code];
+  return readErrorText(err);
+}
+function formatBoardScheduleClock(iso, tz) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '—';
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz || 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+  } catch {
+    return timestamp(iso);
+  }
+}
+function boardReportScheduleBody(view, redraw) {
+  const s = view.reportScheduleState || {
+    timezone: 'Asia/Shanghai',
+    weekday: 1,
+    time: '00:00',
+    auto_rollover: true,
+    current_period_key: null,
+    current_period_label: '',
+    current_period_locks_at: null,
+  };
+  const tzLabel = s.timezone === 'Asia/Shanghai' ? '北京时间 (Asia/Shanghai)' : s.timezone;
+  const weekdaySelect = document.createElement('select');
+  weekdaySelect.name = 'weekday';
+  weekdaySelect.dataset.testid = 'board-report-schedule-weekday';
+  for (let d = 1; d <= 7; d++) {
+    weekdaySelect.add(new Option(boardReportWeekdayLabels[d], String(d), d === s.weekday, d === s.weekday));
+  }
+  weekdaySelect.value = String(s.weekday || 1);
+  const timeInput = input('time', s.time || '00:00', { type: 'time', required: true });
+  timeInput.value = s.time || '00:00';
+  timeInput.dataset.testid = 'board-report-schedule-time';
+
+  const tzInput = input('timezone', s.timezone || 'Asia/Shanghai', { placeholder: 'Asia/Shanghai', maxLength: 100, required: true });
+  tzInput.dataset.testid = 'board-report-schedule-timezone';
+  const tzListId = 'board-report-schedule-tz-list';
+  tzInput.setAttribute('list', tzListId);
+  const tzList = document.createElement('datalist');
+  tzList.id = tzListId;
+  for (const tz of ['Asia/Shanghai', 'UTC', 'Asia/Tokyo', 'Asia/Singapore', 'Europe/London', 'America/New_York', 'America/Los_Angeles']) {
+    const opt = document.createElement('option');
+    opt.value = tz;
+    tzList.append(opt);
+  }
+
+  const autoRollInput = document.createElement('input');
+  autoRollInput.type = 'checkbox';
+  autoRollInput.name = 'auto_rollover';
+  autoRollInput.checked = s.auto_rollover !== false;
+  autoRollInput.dataset.testid = 'board-report-schedule-auto-rollover';
+  const autoRollWrap = element('label', '', 'check');
+  autoRollWrap.append(autoRollInput, ' 到点自动封存上周并结转「下周计划」生成新周期（未完成遗留问题与质量加固任务自动延续）');
+
+  const grid = element('div', '', 'storage-windows');
+  const g1 = element('div');
+  g1.append(field('次周封存日', weekdaySelect), note('上周周期在次周哪一天到达封存边界，默认次周周一。'));
+  const g2 = element('div');
+  g2.append(field('封存时间（HH:MM）', timeInput), note('24 小时制本地时间，默认 00:00 准点切周。'));
+  const g3 = element('div');
+  g3.append(field('时区（IANA 时区）', tzInput), note('默认 Asia/Shanghai（北京时间，UTC+8）。'));
+  grid.append(g1, g2, g3);
+
+  const curPeriodText = s.current_period_key
+    ? `${s.current_period_key}${s.current_period_label ? `（${s.current_period_label}）` : ''}`
+    : '—';
+  const locksText = s.current_period_locks_at
+    ? `${formatBoardScheduleClock(s.current_period_locks_at, s.timezone)}（${tzLabel}）`
+    : '—';
+
+  const summary = facts([
+    ['当前生效规则', `每期于次周${boardReportWeekdayShort[s.weekday] || '周一'} ${s.time || '00:00'}（${tzLabel}）封存${s.auto_rollover !== false ? '并自动结转新周' : '（仅封存，不自动建新周）'}`],
+    ['当前活跃周期', curPeriodText],
+    ['本期封存时刻', locksText],
+  ]);
+
+  const form = actionForm([grid, tzList, autoRollWrap], '保存封存时间', async () => {
+    const payload = {
+      timezone: tzInput.value.trim(),
+      weekday: Number(weekdaySelect.value),
+      time: timeInput.value.trim(),
+      auto_rollover: autoRollInput.checked,
+    };
+    try {
+      const saved = await api('/api/public-board/report-schedule', 'PUT', payload);
+      view.reportScheduleState = saved.schedule;
+    } catch (err) {
+      throw new Error(boardReportScheduleError(err));
+    }
+    const next = view.reportScheduleState;
+    redraw(`已保存：每期于次周${boardReportWeekdayShort[next.weekday] || '周一'} ${next.time}（${next.timezone}）封存上周`);
+  });
+  form.dataset.testid = 'board-report-schedule-form';
+
+  return [
+    summary,
+    note('全局作用于所有项目的公开看板「项目管理」页签。到达封存时刻后，上一周期将自动固化当周 Roadmap、PR/Issue/CI/测试统计与专项测试摘要快照，整期进入永久只读归档且不可删除。'),
+    form,
+  ];
+}
