@@ -235,7 +235,7 @@ export async function buildDeliveryContext(store: Store, task: Row): Promise<Del
       : null;
     const issueLinkNote = targetIssueNumber
       ? ` including \`Closes #${targetIssueNumber}\` (or \`Fixes #${targetIssueNumber}\`) in the PR body when resolving Issue #${targetIssueNumber}—or \`Refs #${targetIssueNumber}\` for partial work that should not auto-close it—since the control plane does not auto-append closing keywords,`
-      : ' including `Closes #<N>` (or `Refs #<N>` for partial work) in the PR body when tied to an Issue, since the control plane does not auto-append closing keywords,';
+      : ' including `Closes #<N>` / `Fixes #<N>` in the PR body for every resolved Issue named in the contract or request (one per resolved Issue when a cohesive PR addresses multiple related Issues)—or `Refs #<N>` for partial work—and preserving all Issue links on `PATCH /pulls/{n}`, since the control plane does not auto-append closing keywords,';
     if (botPr?.number) {
       const prKind = botPr.draft === true ? 'existing draft bot PR' : 'existing bot PR';
       const headLabel = prBranch ? `branch '${prBranch}', ${shaLabel}` : shaLabel;

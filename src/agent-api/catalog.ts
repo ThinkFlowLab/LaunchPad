@@ -197,7 +197,7 @@ export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
     read_only: false,
     destructive: false,
     idempotent: false,
-    description: 'Create a governed task with an explicit goal/scope/criteria/endpoint contract (report, review, or reviewable_pull_request) within the project capability ceiling.',
+    description: 'Create a governed task with an explicit goal/scope/criteria/endpoint contract (report, review, or reviewable_pull_request) within the project capability ceiling; omit target when delivering one cohesive PR that resolves multiple closely related Issues (list all Issue numbers and Closes #<N> links in request and contract).',
     input_schema: schema({
       project: projectParam,
       request: { type: 'string', minLength: 1, description: 'Clear task brief for the executing role.' },

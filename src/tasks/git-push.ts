@@ -206,7 +206,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       : null;
     const issueLinkHint = targetIssueNum
       ? `include "Closes #${targetIssueNum}" (or "Fixes #${targetIssueNum}") in body when resolving Issue #${targetIssueNum}, or "Refs #${targetIssueNum}" for partial work; the control plane does not auto-append it; `
-      : 'include "Closes #<N>" (or "Refs #<N>" for partial work) in body when tied to an Issue; ';
+      : 'include "Closes #<N>" / "Fixes #<N>" in body for every resolved Issue named in the contract or request (one per Issue when resolving multiple related Issues), or "Refs #<N>" for partial work, and preserve all Issue links on PATCH /pulls/{n}; the control plane does not auto-append closing keywords; ';
     const resolvedBranch = await resolveTaskBotBranch(store, task, input, requestedBranch, github.defaultBranch, initialBaseBranch, policyBase);
     if (!resolvedBranch.ok) {
       return { error: resolvedBranch.error, detail: resolvedBranch.detail };

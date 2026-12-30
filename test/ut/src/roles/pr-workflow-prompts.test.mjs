@@ -688,3 +688,107 @@ test('PR review prompts, reviewer role, continuation context, and task request n
   assert.match(round2Note, /later same-head APPROVED review.*superseding their own earlier COMMENTED/i);
   assert.match(round2Note, /already passed cleanly with unchanged code.*never flip it back to blocking over other reviewers' ordinary comments.*missing edge-case unit tests \(medium\)/i);
 });
+
+test('multi-issue cohesive PR batching guidance is shared across management/group assistants, tool catalogs, and dev/review/dispatch prompts (#536)', async t => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const { commands } = await import('../../../../dist/management/catalog.js');
+  const { serviceTools } = await import('../../../../dist/channels/service-tool-catalog.js');
+  const { AGENT_TOOL_CATALOG } = await import('../../../../dist/agent-api/catalog.js');
+  const { multiIssueBatchingGuidance } = await import('../../../../dist/tasks/guidance.js');
+
+  // 1. Shared single source of truth in src/tasks/guidance.ts stays consistent English.
+  const sharedGuidance = multiIssueBatchingGuidance('management_command task.create');
+  assert.equal(/[\u4e00-\u9fff]/.test(sharedGuidance), false, 'multiIssueBatchingGuidance must stay consistent English');
+
+  // 2. Management assistant (normal turn) and delegating Feishu group assistant both receive the shared batching guidance;
+  //    strict read-only event subscriptions and non-delegating groups omit it.
+  const delegatingGroupPrompt = groupSystemPrompt({
+    ...groupTurn,
+    granted: { ...groupTurn.granted, delegation: 'allow' },
+  });
+  const readOnlyMgmtPrompt = managementSystemPrompt({ ...consoleTurn, eventSubscription: true });
+  const readOnlyGroupPrompt = groupSystemPrompt({
+    ...groupTurn,
+    granted: { ...groupTurn.granted, delegation: 'allow' },
+    eventSubscription: true,
+  });
+
+  for (const [label, content, expectedTool] of [
+    ['managementSystemPrompt', managementPrompt, 'management_command task.create'],
+    ['groupSystemPrompt(delegation=allow)', delegatingGroupPrompt, 'create_project_task'],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /Multi-Issue PR batching/i, `${label}: must include multi-Issue PR batching section`);
+    assert.match(normalized, /do NOT force batching for routine single-Issue work, independent features, or unrelated bugs/i, `${label}: must not force batching for routine single-Issue work`);
+    assert.match(normalized, /target:\s*\{\s*type:\s*"issue",\s*number\s*\}/i, `${label}: must preserve 1:1 target binding for routine single Issues`);
+    assert.match(normalized, /group them by module or shared files into a few cohesive development tasks/i, `${label}: must group closely related small Issues by module or shared files`);
+    assert.match(normalized, /Closes #<N> \/ Fixes #<N> for every resolved Issue.*Refs #<N>/i, `${label}: must require explicit Closes/Fixes per resolved Issue and Refs for partial work`);
+    assert.match(normalized, /Never bundle unrelated subsystems or high-risk large changes into a giant PR/i, `${label}: must forbid bundling unrelated or high-risk changes into giant PRs`);
+    assert.match(normalized, /exceed roughly 5 parallel PRs.*confirmation/i, `${label}: must guide confirming grouping when 1:1 fan-out exceeds ~5 parallel PRs`);
+    assert.match(normalized, /omit the single-Issue target.*request, contract\.goal, contract\.scope, and contract\.criteria/i, `${label}: must instruct omitting single-Issue target and listing all Issue details in request/contract`);
+    assert.ok(normalized.includes(expectedTool), `${label}: must name ${expectedTool}`);
+  }
+  assert.doesNotMatch(readOnlyMgmtPrompt, /Multi-Issue PR batching/i, 'read-only management event subscription must omit task batching instructions');
+  assert.doesNotMatch(groupPrompt, /Multi-Issue PR batching/i, 'non-delegating group assistant must omit task batching instructions');
+  assert.doesNotMatch(readOnlyGroupPrompt, /Multi-Issue PR batching/i, 'read-only group event subscription must omit task batching instructions');
+
+  // 3. Task creation tool catalogs all document omitting target for cohesive multi-Issue PRs.
+  assert.match(commands['task.create'].description, /多个相关 Issue.*省略 target.*Closes #<N>/);
+  const groupCreateTaskTool = serviceTools.find(tool => tool.function.name === 'create_project_task');
+  assert.ok(groupCreateTaskTool, 'create_project_task must exist in group service tool catalog');
+  assert.match(flat(groupCreateTaskTool.function.description), /multiple closely related Issues into one cohesive PR, omit target.*Closes #<N>/i);
+  const agentCreateTaskTool = AGENT_TOOL_CATALOG.find(tool => tool.name === 'task_create');
+  assert.ok(agentCreateTaskTool, 'task_create must exist in Agent API tool catalog');
+  assert.match(flat(agentCreateTaskTool.description), /omit target.*multiple closely related Issues.*Closes #<N>/i);
+
+  // 4. Development & delivery prompts align on listing one Closes #<N> / Fixes #<N> per resolved Issue and preserving all links on PATCH /pulls/{n}.
+  const requestSrc = readFileSync(new URL('../../../../src/tasks/request.ts', import.meta.url), 'utf8');
+  const deliveryContextSrc = readFileSync(new URL('../../../../src/tasks/delivery-context.ts', import.meta.url), 'utf8');
+  const gitPushSrc = readFileSync(new URL('../../../../src/tasks/git-push.ts', import.meta.url), 'utf8');
+  const dispatchManagerSrc = readFileSync(new URL('../../../../src/dispatch/manager.ts', import.meta.url), 'utf8');
+
+  for (const [label, content] of [
+    ['docs/prompts/issue-development.md', issueDevPrompt],
+    ['pool.dev', rolePrompts.dev],
+    ['pool.manager', rolePrompts.manager],
+    ['src/tasks/request.ts', requestSrc],
+    ['src/tasks/delivery-context.ts', deliveryContextSrc],
+    ['src/tasks/git-push.ts', gitPushSrc],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /multiple related Issues/i, `${label}: must cover cohesive PRs resolving multiple related Issues`);
+    assert.match(normalized, /Closes #<N>.*Fixes #<N>|Closes #<N>.*or.*Fixes #<N>/i, `${label}: must mention Closes #<N> / Fixes #<N>`);
+    assert.match(normalized, /PATCH \/pulls\/\{n\}/i, `${label}: must preserve all Issue links on PATCH /pulls/{n}`);
+  }
+  assert.match(flat(dispatchManagerSrc), /one or more Issues.*Closes #<N> \/ Fixes #<N> for every resolved Issue.*PATCH \/pulls\/\{n\}/i);
+  assert.match(flat(dispatchManagerSrc), /omit object_number when checking for target-less multi-issue development tasks.*read_project_task/i);
+  assert.match(flat(dispatchManagerSrc), /call list_project_tasks with status:"active" and NO object_number filter.*read_project_task.*github_read \(path: "\/pulls\?state=open"\)/i);
+
+  // 5. PR review prompts accept cohesive multi-issue PRs in the same module/shared files without demanding forced splits.
+  const prReviewPrompt = resolveRules({}, {}).files.find(file => file.path === '.bot/rules/pr-review.md')?.effective ?? '';
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+  assert.ok(Buffer.byteLength(issueDevPrompt, 'utf8') <= 16384, 'issue-development.md must stay <= 16384 bytes');
+  assert.ok(Buffer.byteLength(managerDispatchPrompt, 'utf8') <= 16384, 'manager-dispatch.md must stay <= 16384 bytes');
+  assert.equal(/[\u4e00-\u9fff]/.test(prReviewPrompt.replace(/```mermaid[\s\S]*?```/g, '')), false, 'pr-review.md prose must stay consistent English');
+
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+  const resolvedReviewer = await resolveRole(store, 'r', 'reviewer', 'task.request', { persist: false });
+
+  for (const [label, content] of [
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+    ['resolveRole(reviewer).system', resolvedReviewer.system],
+    ['workspaceProfile(review.pr)', workspaceProfile('review.pr', {}).system],
+    ['prReviewRoundNote(1)', prReviewRoundNote(1)],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /cohesive PR.*multiple (?:tightly|closely) related Issues in the same module or shared files/i, `${label}: must recognize cohesive multi-Issue PRs in same module/shared files`);
+    assert.match(normalized, /do not reject or demand splitting solely because one PR links multiple Issues/i, `${label}: must forbid rejecting or demanding split solely for multiple linked Issues`);
+    assert.match(normalized, /verify (?:that )?every claimed `?Closes #<N>`? \/ `?Fixes #<N>`? Issue is actually satisfied/i, `${label}: must verify every claimed closed Issue is satisfied`);
+  }
+});

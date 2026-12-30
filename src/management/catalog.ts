@@ -103,7 +103,7 @@ export const commands: Record<string, { capability: string; arguments: Json; des
       max_dispatches: { type: 'integer', minimum: 1, maximum: WORKFLOW_DISPATCH_LIMITS.max_dispatches_cap },
     }, ['allowed_workflows']),
     board_data_rule_ids: { type: 'array', minItems: 1, maxItems: 20, items: { ...str, maxLength: 80 } } }, ['request','contract']),
-    description: '创建有目标与验收条件的通用任务（可选绑定 PR、Issue、分支或提交检出对象）；执行者按授予的写入调用交付工具（交报告、开 PR、发检视、写 GitHub、单次重跑 Actions），都在项目权限上限和来源权限之内。contract.endpoint 取 report（书面报告）、review（正式检视）或 reviewable_pull_request（改代码并开 PR，开发任务必须用它），intent 与 endpoint 必须一致。' },
+    description: '创建有目标与验收条件的通用任务（可选绑定单个 PR、Issue、分支或提交检出对象；单个 PR 同时解决同模块多个相关 Issue 时可省略 target，并在 request 与 contract 中列清全部 Issue 编号及 Closes #<N> 要求）；执行者按授予的写入调用交付工具（交报告、开 PR、发检视、写 GitHub、单次重跑 Actions），都在项目权限上限和来源权限之内。contract.endpoint 取 report（书面报告）、review（正式检视）或 reviewable_pull_request（改代码并开 PR，开发任务必须用它），intent 与 endpoint 必须一致。' },
   ...Object.fromEntries(['pause','cancel','retry','adopt-config'].map(action => ['task.'+action, { capability: 'tasks.write', arguments: obj({}), description: action==='adopt-config'?'明确采用新配置：先暂停并等待旧 run 结束，创建新配置 revision 并使旧候选和验收失效。':'通过现有 Task 服务执行 '+action+' 并回读。' }])),
   'task.relate': {capability:'tasks.write',arguments:obj({task_id:str,key:str,relationship:{type:'string',enum:['same_problem','related','recurrence']},reason:str,evidence:str},['task_id','key','relationship','reason','evidence']),description:'登记同项目相似/关联/复现任务，保留证据；仅记录关联关系，不挂起任务，不按标题自动合并。'},
   'task.priority': {capability:'tasks.write',arguments:obj({priority:{type:'string',enum:['P0','P1','P2','P3']},reason:str},['priority','reason']),description:'按统一严重性标准调整任务优先级并记录证据与理由；改级进入新级队尾，严格更高优先级可抢占运行中的低优先级任务，被抢占任务保留原排队序号与尝试次数。'},

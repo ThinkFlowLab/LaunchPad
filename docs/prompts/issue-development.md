@@ -154,9 +154,11 @@ cons of each (omit alternatives for a single-path blocker). An unchanged tree pu
   `branch` and `remote_sha`), then open or update the bot PR via `github_write` (`POST /pulls` or
   `PATCH /pulls/{n}`) and finish with your delivery/report tool.
 - **PR-Issue linking (never auto-appended)**: the control plane does NOT auto-append `Closes #<N>` or
-  `Fixes #<N>`. Explicitly include `Closes #<N>` (or `Fixes #<N>`) when fully resolving Issue `#N`,
-  or `Refs #<N>` for partial work that should not auto-close it. Always preserve the existing
-  `Closes #<N>` / `Fixes #<N>` / `Refs #<N>` line on every `PATCH /pulls/{n}`.
+  `Fixes #<N>`. Explicitly include `Closes #<N>` (or `Fixes #<N>`) when fully resolving Issue `#N`—or
+  one `Closes #<N>` / `Fixes #<N>` line per resolved Issue when a cohesive PR resolves multiple related
+  Issues assigned in the contract/request—and use `Refs #<N>` for partial work that should not
+  auto-close an Issue. Always preserve all existing `Closes #<N>` / `Fixes #<N>` / `Refs #<N>` lines
+  on every `PATCH /pulls/{n}`.
 - **Confirmed remote SHAs only**: never put unpushed local commit SHAs in PR bodies, comments, image
   captions, or file links—push via `push_bot_branch` first and cite only confirmed `remote_sha`.
 - **Keep bot-owned PR/Issue bodies current**: always update bot-created PR/Issue bodies to the

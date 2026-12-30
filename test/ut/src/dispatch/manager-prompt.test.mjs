@@ -157,3 +157,16 @@ test('built-in Manager prompt stays restrained on already-passed same-head PRs w
     assert.ok(flat.includes(phrase), `missing #510 passed-same-head restraint phrase: ${phrase}`);
   }
 });
+
+test('built-in Manager prompt keeps routine single-Issue work 1:1 while aligning multi-Issue Closes #<N> PRs and avoiding duplicate parallel PRs (#536)', () => {
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 16384, 'manager-dispatch.md must stay <= 16384 bytes');
+  const flat = text.replace(/\s+/g, ' ');
+  for (const phrase of [
+    'Routine single-Issue work stays 1:1 without forced batching',
+    'cohesive multi-Issue PRs list `Closes #<N>`/`Fixes #<N>` per resolved Issue (`Refs #<N>` if partial) and preserve all links on `PATCH /pulls/{n}`',
+    'complete PR missing closing keyword holds `bot-developed`, gets one reminder (never rewrites PR body), settling only after keyword lands',
+    'before developing an Issue, call `list_project_tasks` with `status: "active"` without `object_number`, inspect target-less dev task contracts via `read_project_task`, and check open bot PR bodies via `github_read` for `Closes #<N>` to avoid duplicate parallel PRs',
+  ]) {
+    assert.ok(flat.includes(phrase), `missing #536 multi-Issue dispatch phrase: ${phrase}`);
+  }
+});

@@ -391,3 +391,131 @@ test('dispatch passes github.bot_login and every PR event explicitly reports fac
   assert.equal('bot_pull_request' in JSON.parse(issueEv.facts), false, 'issue events should not carry bot_pull_request');
   assert.ok(seenInputs.slice(1).every(input => input.github.bot_login === 'fixture-bot[bot]'), 'subsequent dispatches receive github.bot_login from github_actors');
 });
+
+test('event on a batched Issue reaches the Manager with target-less task contract before PR opens and open bot PR body after PR opens (#536)', async t => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { TaskRecords } = await import('../../../../dist/tasks/service.js');
+  const f = await fixture(t);
+  await f.admin('/api/repositories/101/policy', 'PATCH', { development_enabled: true });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  await seed(
+    f.h.store,
+    "UPDATE accounts SET type='github_app',app_id='77',credentials=? WHERE id=?",
+    f.h.store.secrets.seal({ private_key: pem }, `account:${f.a.id}`),
+    f.a.id,
+  );
+  await seed(f.h.store, "INSERT OR REPLACE INTO installed_repositories(account_id,repository_id,full_name,owner_id,installed,synced_at) VALUES(?,'101','fixture/project-101','10',1,'now')", f.a.id);
+
+  const openPulls = [];
+  const githubServer = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://fixture');
+    const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (url.pathname === '/user') return send({ id: 999, login: 'fixture-bot' });
+    if (url.pathname === '/app') return send({ id: 77, slug: 'fixture-app' });
+    if (url.pathname === '/installation/token' && req.method === 'DELETE') { res.writeHead(204); res.end(); return; }
+    if (url.pathname === '/app/installations/555/access_tokens' && req.method === 'POST') {
+      return send({ token: 'ghs_fixture_read_token', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { pull_requests: 'read', issues: 'read', contents: 'read', metadata: 'read' } }, 201);
+    }
+    if (url.pathname === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
+    if (url.pathname === '/repos/fixture/project-101/installation') {
+      return send({ id: 555, account: { id: 10, login: 'fixture' }, permissions: { pull_requests: 'read', issues: 'read', contents: 'read', metadata: 'read' } });
+    }
+    if (url.pathname === '/repos/fixture/project-101/pulls') return send(openPulls);
+    return send({ message: 'Not Found' }, 404);
+  });
+  githubServer.listen(0, '127.0.0.1');
+  await once(githubServer, 'listening');
+  t.after(() => new Promise(r => { githubServer.close(r); githubServer.closeAllConnections(); }));
+  const ghUrl = `http://127.0.0.1:${githubServer.address().port}`;
+  const dispatcher = new Dispatcher(f.h.store, (store, context) => managerDecision(store, context, ghUrl));
+  const runDispatch = async () => { dispatcher.tick(); await dispatcher.idle(); };
+
+  // Seed a target-less multi-issue cohesive batch task (object_number = null) covering #101 and #102.
+  const now = new Date().toISOString();
+  const batchTaskId = 'batch-536';
+  await seed(
+    f.h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,created_at,updated_at) VALUES(?,'101','task.request','running','Batch fix calc.mjs validation bugs','managed:batch-536',?,NULL,?,?)",
+    batchTaskId,
+    JSON.stringify({ generic: true, intent: 'development', request: 'Batch fix Issues #101 and #102 in calc.mjs via one PR with Closes #101 and Closes #102.' }),
+    now,
+    now,
+  );
+  await seed(f.h.store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', batchTaskId, JSON.stringify(['pull_request']), now);
+  await new TaskRecords(f.h.store).contract(batchTaskId, {
+    goal: 'Fix Issues #101 and #102 together in calc.mjs and open one PR closing both.',
+    scope: ['calc.mjs', 'Issues #101, #102'],
+    criteria: ['Fix #101 and #102', 'PR body includes Closes #101 and Closes #102'],
+    endpoint: 'reviewable_pull_request',
+  });
+
+  // Phase 1 (BEFORE PR opens): Issue #101 receives a development label event.
+  // Verify the Manager receives the Option A instructions, finds the target-less task via list_project_tasks(status:"active") without object_number,
+  // reads its full contract via read_project_task, and ignores the event without spawning a duplicate task.
+  let seenListedTasks = null;
+  let seenTaskDetail = null;
+  let seenListWithObjectFilter = null;
+  f.state.message = body => {
+    const toolMsgs = body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
+    if (toolMsgs.length === 0) return toolCall('list_project_tasks', { status: 'active', object_number: 101 }, 'c-obj');
+    if (toolMsgs.length === 1) {
+      seenListWithObjectFilter = toolMsgs[0];
+      return toolCall('list_project_tasks', { status: 'active' }, 'c-all');
+    }
+    if (toolMsgs.length === 2) {
+      seenListedTasks = toolMsgs[1];
+      const batch = seenListedTasks.tasks.find(x => x.object_number === null && x.writes.includes('pull_request'));
+      return toolCall('read_project_task', { task_id: batch.id }, 'c-read');
+    }
+    seenTaskDetail = toolMsgs[2];
+    return toolCall('ignore_event', { reason: '已有无 target 合批开发任务覆盖 #101 与 #102，不再另开平行 PR。' }, 'c-ign');
+  };
+  const issue101 = { ...issue, number: 101, title: 'calc.mjs rejects empty input', labels: [{ name: 'bot-develop' }], assignees: [] };
+  assert.equal(await queueWebhook(f.h.store, '101', 'issues', { action: 'labeled', label: { name: 'bot-develop' }, issue: issue101, sender: { ...alice, login: 'maintainer' } }, 'batch-before-pr-101'), 1);
+  await runDispatch();
+
+  const phase1System = f.requests[0].messages[0].content.replace(/\s+/g, ' ');
+  assert.match(phase1System, /call `list_project_tasks` with `status: "active"` without `object_number`.*`read_project_task`.*`github_read` for `Closes #<N>`/i);
+  assert.match(phase1System, /call list_project_tasks with status:"active" and NO object_number filter.*read_project_task.*github_read \(path: "\/pulls\?state=open"\)/i);
+  const listToolDesc = f.requests[0].tools.find(tool => tool.function.name === 'list_project_tasks').function.description;
+  assert.match(listToolDesc, /omit object_number when checking for target-less multi-issue development tasks/i);
+  assert.equal(seenListWithObjectFilter.tasks.length, 0, 'filtering by object_number: 101 alone misses target-less batch tasks');
+  assert.ok(seenListedTasks.tasks.some(x => x.id === batchTaskId && x.object_number === null && x.writes.includes('pull_request')));
+  assert.match(seenTaskDetail.task.goal, /#101.*#102/);
+  assert.equal(tasks(f.h).filter(x => x.id !== batchTaskId).length, 0, 'no duplicate development task created before PR opens');
+
+  // Phase 2 (AFTER PR opens): batch task settles to `pr_opened` and bot PR #50 is open with `Closes #101` and `Closes #102`.
+  await seed(f.h.store, "UPDATE tasks SET status='pr_opened',result=? WHERE id=?", JSON.stringify({ pr_number: 50, branch: `bot/task-${batchTaskId}` }), batchTaskId);
+  await seed(f.h.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',50,'pr-50','999','101',?,?,?,0)", `bot/task-${batchTaskId}`, head, batchTaskId);
+  openPulls.push({
+    number: 50,
+    state: 'open',
+    title: 'fix(calc): resolve #101 and #102',
+    body: 'Cohesive calc.mjs fix.\n\nCloses #101\nCloses #102',
+    user: { id: 999, login: 'fixture-bot' },
+    head: { ref: `bot/task-${batchTaskId}`, sha: head },
+    base: { ref: 'main', sha: head },
+  });
+
+  let seenActiveAfterOpen = null;
+  let seenOpenPrs = null;
+  f.state.message = body => {
+    const toolMsgs = body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
+    if (toolMsgs.length === 0) return toolCall('list_project_tasks', { status: 'active' }, 'c2-list');
+    if (toolMsgs.length === 1) {
+      seenActiveAfterOpen = toolMsgs[0];
+      return toolCall('github_read', { path: '/pulls?state=open' }, 'c2-prs');
+    }
+    seenOpenPrs = toolMsgs[1];
+    return toolCall('ignore_event', { reason: '开放中的 bot PR #50 正文已写明 Closes #102，不再重复派发开发。' }, 'c2-ign');
+  };
+  const issue102 = { ...issue, number: 102, title: 'calc.mjs trims whitespace', labels: [{ name: 'bot-develop' }], assignees: [] };
+  assert.equal(await queueWebhook(f.h.store, '101', 'issues', { action: 'labeled', label: { name: 'bot-develop' }, issue: issue102, sender: { ...alice, login: 'maintainer' } }, 'batch-after-pr-102'), 1);
+  await runDispatch();
+
+  assert.equal(seenActiveAfterOpen.tasks.length, 0, 'settled pr_opened batch task is no longer in status: active');
+  const openPrList = Array.isArray(seenOpenPrs) ? seenOpenPrs : seenOpenPrs?.body ?? seenOpenPrs?.data ?? [];
+  assert.ok(Array.isArray(openPrList) && openPrList.some(pr => pr.number === 50 && /Closes #102/.test(pr.body)), `Manager must observe open bot PR #50 body with Closes #102: ${JSON.stringify(seenOpenPrs)}`);
+  assert.equal(tasks(f.h).filter(x => x.id !== batchTaskId).length, 0, 'no duplicate development task created after PR opens');
+});
