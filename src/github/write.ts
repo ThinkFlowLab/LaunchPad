@@ -115,7 +115,7 @@ export interface WriteContext {
 type RouteTier = WriteTier | ((body: Record<string, unknown>) => WriteTier);
 type RouteTokenPermissions = WritePermissions | ((body: Record<string, unknown>) => WritePermissions);
 interface Route { methods: string[]; pattern: RegExp; resource: WriteResource | 'shared' | 'comment'; tier: RouteTier; operation?: WriteOperation; human?: 'text' | 'review'; base64?: 'always' | 'encoding'; dispatch?: boolean; merge?: boolean; move?: 'contents' | 'ref' | 'merges'; projectOnly?: boolean | ((body: Record<string, unknown>) => boolean); direct?: boolean; tokenPermissions?: RouteTokenPermissions }
-const n = '([1-9]\\d{0,9})', segment = '[^/]+';
+const n = '([1-9]\\d{0,9})', gid = '([1-9]\\d{0,18})', segment = '[^/]+';
 const route = (methods: string, path: string, resource: Route['resource'], tier: RouteTier, extra: Partial<Route> = {}): Route =>
   ({ methods: methods.split('|'), pattern: new RegExp('^' + path + '$'), resource, tier, ...extra });
 // Changing a pull request's base retargets the code it would merge; its title, body and state are an Issue-level edit,
@@ -127,8 +127,8 @@ const routes: Route[] = [
   route('POST', '/issues', 'issues', 'issue', { operation: 'create', human: 'text' }),
   route('PATCH', `/issues/${n}`, 'shared', 'issue', { human: 'text' }),
   route('POST', `/issues/${n}/comments`, 'shared', 'comment', { operation: 'reply', human: 'text' }),
-  route('PATCH', `/issues/comments/${n}`, 'comment', 'comment', { operation: 'reply', human: 'text' }),
-  route('DELETE', `/issues/comments/${n}`, 'comment', 'comment', { operation: 'reply' }),
+  route('PATCH', `/issues/comments/${gid}`, 'comment', 'comment', { operation: 'reply', human: 'text' }),
+  route('DELETE', `/issues/comments/${gid}`, 'comment', 'comment', { operation: 'reply' }),
   route('POST|PUT|DELETE', `/issues/${n}/labels`, 'shared', 'issue', { operation: 'labels' }),
   route('DELETE', `/issues/${n}/labels/${segment}`, 'shared', 'issue', { operation: 'labels' }),
   route('POST|DELETE', `/issues/${n}/assignees`, 'shared', 'issue'),
@@ -141,13 +141,13 @@ const routes: Route[] = [
   route('POST', '/pulls', 'pull_requests', 'develop', { operation: 'create', human: 'text', projectOnly: true, tokenPermissions: { pull_requests: 'write', contents: 'read' } }),
   route('PATCH', `/pulls/${n}`, 'pull_requests', body => retargets(body) ? 'develop' : 'issue', { human: 'text', projectOnly: retargets, tokenPermissions: body => retargets(body) ? { pull_requests: 'write', contents: 'read' } : { pull_requests: 'write' } }),
   route('POST', `/pulls/${n}/reviews`, 'pull_requests', 'comment', { operation: 'reply', human: 'review' }),
-  route('PUT', `/pulls/${n}/reviews/${n}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
-  route('POST', `/pulls/${n}/reviews/${n}/events`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
-  route('PUT', `/pulls/${n}/reviews/${n}/dismissals`, 'pull_requests', 'develop', { projectOnly: true }),
+  route('PUT', `/pulls/${n}/reviews/${gid}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('POST', `/pulls/${n}/reviews/${gid}/events`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('PUT', `/pulls/${n}/reviews/${gid}/dismissals`, 'pull_requests', 'develop', { projectOnly: true }),
   route('POST', `/pulls/${n}/comments`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
-  route('POST', `/pulls/${n}/comments/${n}/replies`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
-  route('PATCH', `/pulls/comments/${n}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
-  route('DELETE', `/pulls/comments/${n}`, 'pull_requests', 'comment', { operation: 'reply' }),
+  route('POST', `/pulls/${n}/comments/${gid}/replies`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('PATCH', `/pulls/comments/${gid}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('DELETE', `/pulls/comments/${gid}`, 'pull_requests', 'comment', { operation: 'reply' }),
   route('POST|DELETE', `/pulls/${n}/requested_reviewers`, 'pull_requests', 'issue'),
   route('PUT', `/pulls/${n}/update-branch`, 'pull_requests', 'develop', { projectOnly: true, tokenPermissions: { pull_requests: 'write', contents: 'write' } }),
   // Contents: files, Git objects and refs, merges. Merging a pull request is a Contents write on GitHub; its token also
@@ -159,12 +159,12 @@ const routes: Route[] = [
   // Actions: start a workflow by its file name or id (#1072), or rerun/cancel workflow runs and jobs (#1168). A rerun
   // repeats what already ran; starting or cancelling one changes what runs.
   route('POST', `/actions/workflows/${segment}/dispatches`, 'actions', 'develop', { dispatch: true }),
-  route('POST', `/actions/runs/${n}/rerun`, 'actions', 'issue'),
-  route('POST', `/actions/runs/${n}/rerun-failed-jobs`, 'actions', 'issue'),
-  route('POST', `/actions/runs/${n}/rerun-pending-jobs`, 'actions', 'issue'),
-  route('POST', `/actions/runs/${n}/cancel`, 'actions', 'develop'),
-  route('POST', `/actions/runs/${n}/force-cancel`, 'actions', 'develop'),
-  route('POST', `/actions/jobs/${n}/rerun`, 'actions', 'issue'),
+  route('POST', `/actions/runs/${gid}/rerun`, 'actions', 'issue'),
+  route('POST', `/actions/runs/${gid}/rerun-failed-jobs`, 'actions', 'issue'),
+  route('POST', `/actions/runs/${gid}/rerun-pending-jobs`, 'actions', 'issue'),
+  route('POST', `/actions/runs/${gid}/cancel`, 'actions', 'develop'),
+  route('POST', `/actions/runs/${gid}/force-cancel`, 'actions', 'develop'),
+  route('POST', `/actions/jobs/${gid}/rerun`, 'actions', 'issue'),
 ];
 const MARK_PR_READY_MUTATION = 'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{number isDraft state createdAt updatedAt headRefOid}}}';
 const CONVERT_PR_DRAFT_MUTATION = 'mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{number isDraft state createdAt updatedAt headRefOid}}}';
@@ -229,10 +229,10 @@ export const decodedPath = (path: string) => path.split('/').map(part => {
   return part;
 }).join('/');
 /** The route a write names, or null when no resource covers it. */
-export function writeRoute(method: string, path: string): (Route & { number?: number; comment?: number }) | null {
+export function writeRoute(method: string, path: string): (Route & { number?: number; comment?: string }) | null {
   for (const entry of routes) {
     const match = entry.methods.includes(method) ? entry.pattern.exec(path) : null;
-    if (match) return { ...entry, ...(entry.resource === 'shared' || entry.merge ? { number: Number(match[1]) } : entry.resource === 'comment' ? { comment: Number(match[1]) } : {}) };
+    if (match) return { ...entry, ...(entry.resource === 'shared' || entry.merge ? { number: Number(match[1]) } : entry.resource === 'comment' ? { comment: match[1] } : {}) };
   }
   return null;
 }

@@ -339,3 +339,103 @@ test('fetch_github_media Path B enforces GitHub domain allowlist, SSRF/redirect/
     assert.equal(cleaned.request.base64, '[redacted]', `${type} base64 must be redacted from manager trajectory`);
   }
 });
+
+test('fetch_github_media source_path accepts 11–19 digit global comment/review IDs and rejects invalid, 20-digit, or traversal paths', async t => {
+  const f = await releaseFixture(t);
+  const workspaceId = randomWorkspaceId();
+  const { workspace, redactor } = await setupTaskWorkspace(f, workspaceId);
+  const repo = copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
+
+  const commentId11 = '20512345678';
+  const globalId19 = '9223372036854775807';
+  const reviewId12 = '123456789012';
+  const signedHtml = '<p><img src="https://private-user-images.githubusercontent.com/999/private-64bit.png?jwt=signed-64bit" data-canonical-src="https://github.com/user-attachments/assets/private-64bit"></p>';
+
+  const apiHits = [];
+  f.state.custom = async ({ req, path, send }) => {
+    const accept = req.headers.accept || '';
+    apiHits.push({ path, accept });
+    if (accept.includes('html+json') && [
+      `/repos/fixture/project-101/issues/comments/${commentId11}`,
+      `/repos/fixture/project-101/issues/comments/${globalId19}`,
+      `/repos/fixture/project-101/pulls/12/reviews/${reviewId12}`,
+      `/repos/fixture/project-101/pulls/12/reviews/${globalId19}`,
+      `/repos/fixture/project-101/pulls/comments/${globalId19}`,
+    ].includes(path)) {
+      send({
+        issue_url: 'https://api.github.com/repos/fixture/project-101/issues/12',
+        body_html: signedHtml,
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const mockFetch = async input => {
+    const url = String(input);
+    if (url === 'https://github.com/user-attachments/assets/private-64bit') {
+      return new Response(null, { status: 302, headers: { Location: 'https://github.com/login?return_to=...' } });
+    }
+    if (url === 'https://private-user-images.githubusercontent.com/999/private-64bit.png?jwt=signed-64bit') {
+      return new Response(png, { status: 200, headers: { 'Content-Type': 'image/png', 'Content-Length': String(png.length) } });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const tokens = new ReadTokens(f.h.store, repo, redactor, async () => {}, f.apiUrl, ['issues', 'pull_requests'], () => ['issues', 'pull_requests']);
+  t.after(() => tokens.revoke());
+  const explorer = new RepositoryExplorer(tokens, redactor, async () => {}, undefined, {
+    writeChunk: (targetPath, data, offset, final) => workspace.writeMediaChunk(targetPath, data, offset, final),
+    truncate: targetPath => workspace.truncateMedia(targetPath),
+    canWriteCheckout: () => false,
+    fetchImpl: mockFetch,
+    lookup: publicLookup,
+  });
+
+  for (const sourcePath of [
+    `/issues/comments/${commentId11}`,
+    `/issues/comments/${globalId19}`,
+    `/pulls/12/reviews/${reviewId12}`,
+    `/pulls/12/reviews/${globalId19}`,
+    `/pulls/comments/${globalId19}`,
+  ]) {
+    const res = await explorer.execute('fetch_github_media', {
+      url: 'https://github.com/user-attachments/assets/private-64bit',
+      source_path: sourcePath,
+    });
+    assert.equal(res.source, 'github_download', `${sourcePath}: ${JSON.stringify(res)}`);
+    assert.equal(res.format, 'png', sourcePath);
+    assert.ok(
+      apiHits.some(h => h.path === `/repos/fixture/project-101${sourcePath}` && h.accept.includes('html+json')),
+      `expected HTML API hit for ${sourcePath}`,
+    );
+  }
+
+  // Negative cases: 0, leading 0, negative, non-digit, 20-digit overflow, 11-digit repo-local number, and path traversal.
+  const hitsBeforeInvalid = apiHits.length;
+  const overflow20 = '12345678901234567890';
+  for (const badSource of [
+    '/issues/comments/0',
+    '/issues/comments/01234567890',
+    '/issues/comments/-1',
+    '/issues/comments/abc',
+    `/issues/comments/${overflow20}`,
+    '/pulls/12/reviews/0',
+    '/pulls/12/reviews/01234567890',
+    `/pulls/12/reviews/${overflow20}`,
+    '/pulls/comments/0',
+    '/pulls/comments/01234567890',
+    `/pulls/comments/${overflow20}`,
+    '/issues/12345678901',
+    `/pulls/12345678901/reviews/${reviewId12}`,
+    `/issues/comments/${commentId11}/../1`,
+    `/issues/comments/${commentId11}%2f..%2f1`,
+  ]) {
+    const res = await explorer.execute('fetch_github_media', {
+      url: 'https://github.com/user-attachments/assets/private-64bit',
+      source_path: badSource,
+    });
+    assert.equal(res.error, 'invalid_arguments', `expected invalid_arguments for ${badSource}, got ${JSON.stringify(res)}`);
+  }
+  assert.equal(apiHits.length, hitsBeforeInvalid, 'invalid source_path must never trigger API calls');
+});

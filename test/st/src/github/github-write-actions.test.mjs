@@ -142,4 +142,31 @@ test('github_write supports native Actions run and job reruns and cancellations 
   f.setRole(updatePermissions(defaultPermissions('manager', 'controller'), { github_pull_requests: 'read', github_contents: 'read' }));
   assert.equal((await f.write({ method: 'POST', path: '/actions/runs/91/cancel', key: 'denied-cancel' })).error, 'github_write_tier_insufficient');
   assert.deepEqual(await f.write({ method: 'POST', path: '/actions/runs/92/rerun', key: 'issue-rerun' }), { status: 201 });
+
+  // 64-bit (>10 digit) Actions run_id and job_id work end-to-end; invalid/20-digit/traversal IDs are refused.
+  f.setRole(defaultPermissions('manager', 'controller'));
+  const runId11 = '20512345678';
+  const jobId12 = '123456789012';
+  assert.deepEqual(await f.write({ method: 'POST', path: `/actions/runs/${runId11}/rerun`, key: 'rerun-11d' }), { status: 201 });
+  assert.deepEqual(await f.write({ method: 'POST', path: `/actions/runs/${runId11}/rerun-failed-jobs`, key: 'rerun-failed-11d' }), { status: 201 });
+  assert.deepEqual(await f.write({ method: 'POST', path: `/actions/runs/${runId11}/cancel`, key: 'cancel-11d' }), { status: 202 });
+  assert.deepEqual(await f.write({ method: 'POST', path: `/actions/jobs/${jobId12}/rerun`, key: 'rerun-job-12d' }), { status: 201 });
+  const sentPaths = f.actionWrites().map(r => r.path);
+  assert.ok(sentPaths.includes(`/repos/fixture/r/actions/runs/${runId11}/rerun`));
+  assert.ok(sentPaths.includes(`/repos/fixture/r/actions/runs/${runId11}/rerun-failed-jobs`));
+  assert.ok(sentPaths.includes(`/repos/fixture/r/actions/runs/${runId11}/cancel`));
+  assert.ok(sentPaths.includes(`/repos/fixture/r/actions/jobs/${jobId12}/rerun`));
+
+  const writesBeforeInvalid = f.actionWrites().length;
+  for (const [key, badPath] of [
+    ['bad-zero', '/actions/runs/0/rerun'],
+    ['bad-lead-zero', '/actions/runs/020512345678/rerun'],
+    ['bad-alpha', '/actions/jobs/notanid/rerun'],
+    ['bad-20d-run', '/actions/runs/12345678901234567890/rerun-failed-jobs'],
+    ['bad-20d-job', '/actions/jobs/12345678901234567890/rerun'],
+  ]) {
+    assert.equal((await f.write({ method: 'POST', path: badPath, key })).error, 'github_write_route_unsupported', badPath);
+  }
+  assert.equal((await f.write({ method: 'POST', path: `/actions/runs/${runId11}/../cancel`, key: 'bad-traversal' })).error, 'invalid_arguments');
+  assert.equal(f.actionWrites().length, writesBeforeInvalid);
 });

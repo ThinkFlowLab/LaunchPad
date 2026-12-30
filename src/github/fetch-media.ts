@@ -358,10 +358,10 @@ function validateSourcePath(raw: string): { path: string; kind: 'issue_or_pr' | 
   if ((m = /^\/issues\/([1-9]\d{0,9})(?:\/comments)?$/.exec(raw))) {
     return { path: raw, kind: 'issue_or_pr', number: Number(m[1]) };
   }
-  if (/^\/issues\/comments\/([1-9]\d{0,9})$/.test(raw)) {
+  if (/^\/issues\/comments\/([1-9]\d{0,18})$/.test(raw)) {
     return { path: raw, kind: 'issue_comment' };
   }
-  if (/^\/pulls\/([1-9]\d{0,9})(?:\/(?:comments|reviews(?:\/[1-9]\d{0,9})?))?$|^\/pulls\/comments\/([1-9]\d{0,9})$/.test(raw)) {
+  if (/^\/pulls\/([1-9]\d{0,9})(?:\/(?:comments|reviews(?:\/[1-9]\d{0,18})?))?$|^\/pulls\/comments\/([1-9]\d{0,18})$/.test(raw)) {
     return { path: raw, kind: 'pr' };
   }
   return null;

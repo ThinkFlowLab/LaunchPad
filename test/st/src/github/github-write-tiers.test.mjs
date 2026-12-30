@@ -351,3 +351,32 @@ test('github_write surfaces GitHub 422 errors[] details to the caller', async t 
   assert.equal(result.error, 'github_http_422');
   assert.match(result.detail, /Validation Failed \(PullRequest: not all refs are readable\)/);
 });
+
+test('github_write preserves exact 19-digit comment_id and supports 64-bit review and PR comment IDs end-to-end', async t => {
+  const f = await fixture(t);
+  const commentId19 = '9223372036854775807';
+  const reviewId12 = '123456789012';
+  const prCommentId19 = '9223372036854775806';
+
+  const patched = await f.write(manager, 'comment', ['PATCH', `/issues/comments/${commentId19}`, { body: 'edited' }]);
+  assert.equal(patched.error, undefined, JSON.stringify(patched));
+  const deleted = await f.write(manager, 'comment', ['DELETE', `/issues/comments/${commentId19}`, undefined]);
+  assert.equal(deleted.error, undefined, JSON.stringify(deleted));
+  const reviewUpdated = await f.write(manager, 'comment', ['PUT', `/pulls/7/reviews/${reviewId12}`, { body: 'updated' }]);
+  assert.equal(reviewUpdated.error, undefined, JSON.stringify(reviewUpdated));
+  const reviewDismissed = await f.write(manager, 'develop', ['PUT', `/pulls/7/reviews/${commentId19}/dismissals`, { message: 'stale' }]);
+  assert.equal(reviewDismissed.error, undefined, JSON.stringify(reviewDismissed));
+  const replied = await f.write(manager, 'comment', ['POST', `/pulls/7/comments/${prCommentId19}/replies`, { body: 'reply' }]);
+  assert.equal(replied.error, undefined, JSON.stringify(replied));
+  const prCommentPatched = await f.write(manager, 'comment', ['PATCH', `/pulls/comments/${prCommentId19}`, { body: 'edited' }]);
+  assert.equal(prCommentPatched.error, undefined, JSON.stringify(prCommentPatched));
+
+  // Verify both the parent lookup GET and the mutating PATCH/DELETE used the exact uncorrupted 19-digit string.
+  assert.ok(f.requests.some(r => r.method === 'GET' && r.path === `/repos/fixture/r/issues/comments/${commentId19}`), 'GET comment lookup must keep exact 19-digit ID');
+  assert.ok(f.requests.some(r => r.method === 'PATCH' && r.path === `/repos/fixture/r/issues/comments/${commentId19}`), 'PATCH comment must keep exact 19-digit ID');
+  assert.ok(f.requests.some(r => r.method === 'DELETE' && r.path === `/repos/fixture/r/issues/comments/${commentId19}`), 'DELETE comment must keep exact 19-digit ID');
+  assert.ok(f.requests.some(r => r.method === 'PUT' && r.path === `/repos/fixture/r/pulls/7/reviews/${reviewId12}`));
+  assert.ok(f.requests.some(r => r.method === 'PUT' && r.path === `/repos/fixture/r/pulls/7/reviews/${commentId19}/dismissals`));
+  assert.ok(f.requests.some(r => r.method === 'POST' && r.path === `/repos/fixture/r/pulls/7/comments/${prCommentId19}/replies`));
+  assert.ok(f.requests.some(r => r.method === 'PATCH' && r.path === `/repos/fixture/r/pulls/comments/${prCommentId19}`));
+});

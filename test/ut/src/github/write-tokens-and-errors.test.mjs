@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { errorDetail } from '../../../../dist/github/client.js';
-import { routeTokenPermissions, writeRoute, writeTokenScopeValid } from '../../../../dist/github/write.js';
+import { routeTokenPermissions, writePath, writeRoute, writeTokenScopeValid } from '../../../../dist/github/write.js';
 
 test('routeTokenPermissions maps each route to minimal read/write GitHub permissions and never requests workflows', () => {
   const cases = [
@@ -143,4 +143,97 @@ test('errorDetail formats GitHub message and errors[] across object, string, emp
   }, redactor, token, 422);
   assert.ok(longErrors.length <= 320, String(longErrors.length));
   assert.ok(longErrors.endsWith('…'), longErrors);
+});
+
+test('writeRoute accepts 1–19 digit 64-bit GitHub global IDs, preserves comment ID precision as string, and rejects invalid or overlong IDs', () => {
+  const runId11 = '20512345678';
+  const jobId12 = '123456789012';
+  const globalId19 = '9223372036854775807';
+
+  // Actions run_id and job_id routes accept 11–19 digit global IDs.
+  for (const path of [
+    `/actions/runs/${runId11}/rerun`,
+    `/actions/runs/${runId11}/rerun-failed-jobs`,
+    `/actions/runs/${runId11}/rerun-pending-jobs`,
+    `/actions/runs/${runId11}/cancel`,
+    `/actions/runs/${runId11}/force-cancel`,
+    `/actions/runs/${globalId19}/rerun-failed-jobs`,
+    `/actions/jobs/${jobId12}/rerun`,
+    `/actions/jobs/${globalId19}/rerun`,
+  ]) {
+    const entry = writeRoute('POST', path);
+    assert.equal(entry?.resource, 'actions', `POST ${path}`);
+  }
+
+  // Issue/PR comment and review global ID routes accept 11–19 digit IDs; comment routes keep exact string precision.
+  for (const [method, path, expectedComment] of [
+    ['PATCH', `/issues/comments/${runId11}`, runId11],
+    ['DELETE', `/issues/comments/${globalId19}`, globalId19],
+  ]) {
+    const entry = writeRoute(method, path);
+    assert.equal(entry?.resource, 'comment', `${method} ${path}`);
+    assert.equal(typeof entry?.comment, 'string', `${method} ${path} comment must remain a string`);
+    assert.equal(entry?.comment, expectedComment, `${method} ${path} must preserve exact 64-bit ID`);
+  }
+
+  for (const [method, path] of [
+    ['PUT', `/pulls/7/reviews/${jobId12}`],
+    ['PUT', `/pulls/7/reviews/${globalId19}`],
+    ['POST', `/pulls/7/reviews/${globalId19}/events`],
+    ['PUT', `/pulls/7/reviews/${globalId19}/dismissals`],
+    ['POST', `/pulls/7/comments/${jobId12}/replies`],
+    ['POST', `/pulls/7/comments/${globalId19}/replies`],
+    ['PATCH', `/pulls/comments/${jobId12}`],
+    ['PATCH', `/pulls/comments/${globalId19}`],
+    ['DELETE', `/pulls/comments/${globalId19}`],
+  ]) {
+    const entry = writeRoute(method, path);
+    assert.equal(entry?.resource, 'pull_requests', `${method} ${path}`);
+  }
+
+  // Zero, leading zero, negative, non-digit, 20-digit global IDs, 11-digit repo-local numbers, and traversals are rejected.
+  const overflow20 = '12345678901234567890';
+  const overflowRepo11 = '12345678901';
+  for (const [method, path] of [
+    ['POST', '/actions/runs/0/rerun'],
+    ['POST', '/actions/runs/01234567890/rerun'],
+    ['POST', '/actions/runs/-1/rerun'],
+    ['POST', '/actions/runs/abc/rerun'],
+    ['POST', `/actions/runs/${overflow20}/rerun`],
+    ['POST', `/actions/runs/${overflow20}/rerun-failed-jobs`],
+    ['POST', `/actions/runs/${overflow20}/cancel`],
+    ['POST', '/actions/jobs/0/rerun'],
+    ['POST', '/actions/jobs/012345678901/rerun'],
+    ['POST', '/actions/jobs/job123/rerun'],
+    ['POST', `/actions/jobs/${overflow20}/rerun`],
+    ['PATCH', '/issues/comments/0'],
+    ['PATCH', '/issues/comments/01234567890'],
+    ['DELETE', '/issues/comments/abc'],
+    ['PATCH', `/issues/comments/${overflow20}`],
+    ['PUT', '/pulls/7/reviews/0'],
+    ['PUT', '/pulls/7/reviews/01234567890'],
+    ['PUT', `/pulls/7/reviews/${overflow20}`],
+    ['POST', `/pulls/7/reviews/${overflow20}/events`],
+    ['PUT', `/pulls/7/reviews/${overflow20}/dismissals`],
+    ['POST', `/pulls/7/comments/${overflow20}/replies`],
+    ['PATCH', '/pulls/comments/0'],
+    ['PATCH', '/pulls/comments/01234567890'],
+    ['DELETE', `/pulls/comments/${overflow20}`],
+    ['PATCH', `/issues/${overflowRepo11}`],
+    ['PATCH', `/pulls/${overflowRepo11}`],
+    ['PUT', `/pulls/${overflowRepo11}/reviews/${jobId12}`],
+    ['PATCH', `/milestones/${overflowRepo11}`],
+    ['POST', `/actions/runs/${runId11}/../cancel`],
+    ['PATCH', `/issues/comments/${runId11}/../1`],
+  ]) {
+    assert.equal(writeRoute(method, path), null, `expected rejected route: ${method} ${path}`);
+  }
+
+  for (const traversalPath of [
+    `/actions/runs/${runId11}/../cancel`,
+    `/actions/runs/${runId11}%2f..%2fcancel`,
+    `/issues/comments/${runId11}/%2e%2e/1`,
+  ]) {
+    assert.equal(writePath(traversalPath), null, `expected rejected path: ${traversalPath}`);
+  }
 });
