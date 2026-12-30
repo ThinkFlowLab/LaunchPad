@@ -1256,10 +1256,14 @@ export async function buildNormalizedWebhookContext(
     const isCompletedWorkflowEvent = (event === 'workflow_run' || event === 'workflow_job') && action === 'completed';
     if (event === 'workflow_job' && isCompletedWorkflowEvent) {
       const runId = posInt(p?.workflow_job?.run_id);
-      [resolvedJobMeta, scheduleGuardFallback] = await Promise.all([
+      const [jobMetaRes, guardRes] = await Promise.allSettled([
         resolveWorkflowJobMetadata(store, input.repositoryId, input.payload),
         findScheduleGuardFallbackByRunId(store, input.repositoryId, runId),
       ]);
+      if (jobMetaRes.status === 'rejected') throw jobMetaRes.reason;
+      if (guardRes.status === 'rejected') throw guardRes.reason;
+      resolvedJobMeta = jobMetaRes.value;
+      scheduleGuardFallback = guardRes.value;
       botDispatch = scheduleGuardFallback
         ? null
         : await matchBotDispatchedWebhook(store, input.repositoryId, event, input.payload, nowMs, {

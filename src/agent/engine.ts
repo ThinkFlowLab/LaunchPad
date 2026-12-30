@@ -82,16 +82,12 @@ const automaticRetry = new Set(['retry_wait', 'waiting_configuration', 'waiting_
 const retryCycleMs = 8 * 60 * 60 * 1000;
 // How often tick() checkpoints running task clocks (tasks.runtime_ms); a restart loses at most this much per running task.
 const metricsCheckpointMs = 30_000;
-const engineKindList = ['release.observe', 'release.notes', 'task.request', 'task.development'];
-// A task in one of these holds a claim while it runs; one without a live claim was left by a process that is gone.
-const activeStatuses = ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'];
-// A task stopped here waits for the installation projection, not for a person: the installation was suspended or
-// uninstalled, the repository left it, or its scope was being re-verified (scope_pending, set by every scope-changing
-// webhook and by the first sync after an upgrade). The GitHub client stops on the same check before each request.
-const installationWait = 'github_installation_access_revoked';
-// Each engine tick lets such tasks go once the projection allows their repository again, whether the sync finished
-// before or after a restart; while access stays denied they keep waiting. A released task is queued like any other, so
-// its next checkpoint still applies the project's policy (a project an administrator disabled ends it there).
+
+/**
+ * Checkpoints `tasks.runtime_ms` for currently active tasks one row at a time with `FOR UPDATE SKIP LOCKED`
+ * so rows held by running workers (`FOR SHARE` in `appendRunEvent` or `FOR UPDATE` in state transitions)
+ * are skipped immediately without blocking or causing multi-row lock interlocking.
+ */
 export async function checkpointActiveTaskRuntimes(store: Store): Promise<{ checked: number; updated: number; skipped: number }> {
   const activeRows = await store.pg.sql`SELECT id FROM tasks WHERE active_since IS NOT NULL ORDER BY id`;
   if (!activeRows.length) return { checked: 0, updated: 0, skipped: 0 };
@@ -99,10 +95,6 @@ export async function checkpointActiveTaskRuntimes(store: Store): Promise<{ chec
   let skipped = 0;
   for (const row of activeRows) {
     const taskId = String(row.id);
-    // Checkpoint one active task at a time with FOR UPDATE SKIP LOCKED so rows currently held by
-    // running workers (FOR SHARE in appendRunEvent or FOR UPDATE in state/claim transitions) are
-    // skipped immediately without blocking. All metric readers dynamically add `now() - active_since`,
-    // so deferring a contended task to the next 30 s tick has zero accuracy loss.
     const res = await store.pg.sql`UPDATE tasks SET runtime_ms = runtime_ms + greatest(0, (extract(epoch FROM now() - active_since) * 1000)::bigint), active_since = now()
       WHERE id = (SELECT id FROM tasks WHERE id = ${taskId} AND active_since IS NOT NULL FOR UPDATE SKIP LOCKED)
         AND active_since IS NOT NULL
@@ -113,6 +105,16 @@ export async function checkpointActiveTaskRuntimes(store: Store): Promise<{ chec
   return { checked: activeRows.length, updated, skipped };
 }
 
+const engineKindList = ['release.observe', 'release.notes', 'task.request', 'task.development'];
+// A task in one of these holds a claim while it runs; one without a live claim was left by a process that is gone.
+const activeStatuses = ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'];
+// A task stopped here waits for the installation projection, not for a person: the installation was suspended or
+// uninstalled, the repository left it, or its scope was being re-verified (scope_pending, set by every scope-changing
+// webhook and by the first sync after an upgrade). The GitHub client stops on the same check before each request.
+const installationWait = 'github_installation_access_revoked';
+// Each engine tick lets such tasks go once the projection allows their repository again, whether the sync finished
+// before or after a restart; while access stays denied they keep waiting. A released task is queued like any other, so
+// its next checkpoint still applies the project's policy (a project an administrator disabled ends it there).
 export async function resumeInstallationWaits(store: Store, active: (id: string) => boolean) {
   const denied = new Map<string, boolean>();
   for (const task of await store.pg.sql`SELECT id,repository_id FROM tasks WHERE kind=ANY(${engineKindList}) AND status='waiting_permission' AND error_code=${installationWait}`) {

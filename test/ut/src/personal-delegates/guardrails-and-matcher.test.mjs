@@ -732,3 +732,85 @@ test('evaluatePersonalDelegatesForWebhook handles issue_comment.created rebuttal
   assert.equal(reb3.queuedRunIds.length, 0);
   assert.equal(reb3.skipped[0].reason, 'rebuttal_round_cap_reached');
 });
+
+test('#549 evaluatePersonalDelegatesForWebhook enforces max_runs_per_day atomically across concurrent CI shards', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 12));
+  t.after(() => store.close());
+  const sql = store.pg.sql;
+  await createUser(sql, { id: 'p-erin', username: 'erin', passwordHash: 'x', role: 'project_admin' });
+  await sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+    VALUES ('id-erin-gh', 'p-erin', 'github', 'github.com', '', '', '6005', 'erin-gh', 'active', now())`;
+  const sealedAccCred = store.secrets.seal({ token: 'ghp_test_erin' }, 'account:acc-1');
+  await sql`INSERT INTO accounts (id, name, type, app_id, credentials, created_at) VALUES ('acc-1', 'WorkApp', 'github_app', '111', ${sealedAccCred}, '2026-12-21T00:00:00Z')`;
+  await sql`INSERT INTO repositories (id, account_id, full_name, owner_id) VALUES ('repo-1', 'acc-1', 'acme/app', '10')`;
+  await sql`INSERT INTO github_installations (ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login, status, updated_at)
+    VALUES ('inst-1', 'github.com', '111', '100', 'acc-1', '10', 'Organization', 'acme', 'active', now())`;
+  await sql`INSERT INTO installation_repositories (installation_ref, repository_id, full_name, owner_id, owner_login, private, present, last_success_at)
+    VALUES ('inst-1', 'repo-1', 'acme/app', '10', 'acme', false, true, now())`;
+  await sql`INSERT INTO github_repository_collaborators (installation_ref, repository_id, github_user_id, login, role)
+    VALUES ('inst-1', 'repo-1', '6005', 'erin-gh', 'maintain')`;
+  await store.directory.changed(['users', 'principals', 'external_identities', 'github_installations']);
+
+  const repo = { id: 'repo-1', account_id: 'acc-1', full_name: 'acme/app', owner_id: '10', owner_login: 'acme' };
+  const delegate = await createPersonalDelegate(store, 'p-erin', {
+    name: 'Erin Quota Delegate',
+    repository_ids: ['repo-1'],
+    trigger_events: ['check_run.completed'],
+    trigger_conditions: {
+      exclude_draft: true,
+      require_requested_reviewer: true,
+      require_no_changes_requested: true,
+    },
+    allowed_actions: ['review.comment'],
+    max_runs_per_day: 1,
+  });
+
+  const makeSnap = (prNumber, headSha) => ({
+    number: prNumber,
+    title: `PR #${prNumber}`,
+    body: 'Body',
+    htmlUrl: `https://github.com/acme/app/pull/${prNumber}`,
+    state: 'open',
+    draft: false,
+    headSha,
+    baseRef: 'main',
+    baseSha: '0'.repeat(40),
+    authorUserId: '9999',
+    authorLogin: 'dev-user',
+    labels: [],
+    requestedReviewerIds: ['6005'],
+    requestedReviewerLogins: ['erin-gh'],
+    requestedTeamSlugs: [],
+    changedFiles: ['src/index.ts'],
+    changedLines: 10,
+    checkConclusions: {},
+    latestReviewByUser: {},
+  });
+
+  const [r1, r2, r3] = await Promise.all([
+    evaluatePersonalDelegatesForWebhook(
+      store, repo, 'check_run',
+      { action: 'completed', check_run: { head_sha: '1'.repeat(40), pull_requests: [{ number: 101 }] } },
+      'd-quota-1',
+      { fetchSnapshot: async () => makeSnap(101, '1'.repeat(40)) },
+    ),
+    evaluatePersonalDelegatesForWebhook(
+      store, repo, 'check_run',
+      { action: 'completed', check_run: { head_sha: '2'.repeat(40), pull_requests: [{ number: 102 }] } },
+      'd-quota-2',
+      { fetchSnapshot: async () => makeSnap(102, '2'.repeat(40)) },
+    ),
+    evaluatePersonalDelegatesForWebhook(
+      store, repo, 'check_run',
+      { action: 'completed', check_run: { head_sha: '3'.repeat(40), pull_requests: [{ number: 103 }] } },
+      'd-quota-3',
+      { fetchSnapshot: async () => makeSnap(103, '3'.repeat(40)) },
+    ),
+  ]);
+  const totalQueued = r1.queuedRunIds.length + r2.queuedRunIds.length + r3.queuedRunIds.length;
+  const totalQuotaSkipped = [...r1.skipped, ...r2.skipped, ...r3.skipped].filter(s => s.reason === 'daily_quota_exceeded').length;
+  assert.equal(totalQueued, 1, 'max_runs_per_day=1 must enqueue strictly 1 run across concurrent CI shards');
+  assert.equal(totalQuotaSkipped, 2, 'the other 2 concurrent shards must report daily_quota_exceeded');
+  const [persisted] = await sql`SELECT count(*)::int AS n FROM personal_delegate_runs WHERE delegate_id = ${delegate.id}`;
+  assert.equal(Number(persisted.n), 1);
+});

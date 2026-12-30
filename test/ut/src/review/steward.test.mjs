@@ -248,3 +248,21 @@ test('recordEvent defers automatic PR maintenance while paused and queueWebhook 
   const after = await store.pg.sql`SELECT count(*)::int AS n FROM steward_pending_events WHERE repository_id='101'`;
   assert.equal(Number(after[0].n), 0);
 });
+
+test('#549 concurrent first default-branch checks across CI shards never collide with 23505 on steward_branch_health', async t => {
+  const store = await stewardStore(t);
+  await enable(store);
+  // Fire 4 concurrent first checks on a fresh repository with no steward_branch_health row yet.
+  const results = await Promise.all([
+    recordStewardDefaultBranchEvent(store, '101', 'check_run', checkRunPayload(SHA1, 'unit', 'success', 1), { nowMs: T0 + 1 }),
+    recordStewardDefaultBranchEvent(store, '101', 'check_run', checkRunPayload(SHA1, 'lint', 'failure', 2), { nowMs: T0 + 2 }),
+    recordStewardDefaultBranchEvent(store, '101', 'workflow_run', workflowPayload(SHA1, 'success', 9), { nowMs: T0 + 3 }),
+    recordStewardDefaultBranchEvent(store, '101', 'check_suite', checkSuitePayload(SHA1, 'success', 10), { nowMs: T0 + 4 }),
+  ]);
+  assert.equal(results.filter(Boolean).length, 4);
+  const pause = await stewardPauseState(store, '101');
+  assert.equal(pause.paused, true, 'failing lint check must leave default branch paused even under concurrent first inserts');
+  assert.equal(pause.status, 'red');
+  const checks = await store.pg.sql`SELECT check_key, status FROM steward_check_states WHERE repository_id='101' AND branch='main' AND head_sha=${SHA1}`;
+  assert.equal(checks.length, 4);
+});

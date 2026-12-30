@@ -131,8 +131,15 @@ export async function recordStewardDefaultBranchEvent(
   const nowIso = new Date(nowMs).toISOString();
 
   return store.pg.transaction(async sql => {
-    const [existing] = await sql`SELECT * FROM steward_branch_health
+    let [existing] = await sql`SELECT * FROM steward_branch_health
       WHERE repository_id=${repositoryId} AND branch=${branch} FOR UPDATE`;
+    if (!existing) {
+      // Two parallel CI shards can arrive before the branch health row exists; serialize first-row
+      // creation with a scoped advisory lock so neither shard hits 23505 or misses a peer push/check.
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'steward_branch_health:' + repositoryId + ':' + branch}, 0))`;
+      [existing] = await sql`SELECT * FROM steward_branch_health
+        WHERE repository_id=${repositoryId} AND branch=${branch} FOR UPDATE`;
+    }
     if (parsed.kind === 'push') {
       const paused = existing ? Number(existing.paused) === 1 : false;
       const pausedAt = paused && existing?.paused_at ? existing.paused_at : null;
@@ -150,17 +157,23 @@ export async function recordStewardDefaultBranchEvent(
       return { branch, headSha: parsed.headSha, status: 'pending', paused, changed: true, resumed: false, reason };
     }
 
+    if (!existing) {
+      const inserted = await sql`INSERT INTO steward_branch_health
+        (repository_id,branch,head_sha,status,paused,paused_at,resumed_at,reason,updated_at)
+        VALUES (${repositoryId},${branch},${parsed.headSha},'pending',0,NULL,NULL,'default_branch_check_pending',${nowIso})
+        ON CONFLICT (repository_id,branch) DO NOTHING
+        RETURNING *`;
+      if (!inserted.length) {
+        [existing] = await sql`SELECT * FROM steward_branch_health
+          WHERE repository_id=${repositoryId} AND branch=${branch} FOR UPDATE`;
+      }
+    }
     const currentHead = existing?.head_sha ? String(existing.head_sha) : null;
     if (currentHead && currentHead !== parsed.headSha) {
       return { branch, headSha: parsed.headSha, status: existing ? String(existing.status) as StewardHealthUpdate['status'] : 'pending',
         paused: existing ? Number(existing.paused) === 1 : false, changed: false, resumed: false, ignored: 'stale_head' };
     }
     const pausedBefore = existing ? Number(existing.paused) === 1 : false;
-    if (!existing) {
-      await sql`INSERT INTO steward_branch_health
-        (repository_id,branch,head_sha,status,paused,paused_at,resumed_at,reason,updated_at)
-        VALUES (${repositoryId},${branch},${parsed.headSha},'pending',0,NULL,NULL,'default_branch_check_pending',${nowIso})`;
-    }
     await sql`INSERT INTO steward_check_states (repository_id,branch,head_sha,check_key,status,updated_at)
       VALUES (${repositoryId},${branch},${parsed.headSha},${parsed.checkKey!},${parsed.checkStatus!},${nowIso})
       ON CONFLICT (repository_id,branch,head_sha,check_key) DO UPDATE SET status=EXCLUDED.status,updated_at=EXCLUDED.updated_at`;

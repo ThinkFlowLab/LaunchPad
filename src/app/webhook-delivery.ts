@@ -45,6 +45,23 @@ export interface WebhookProcessResult {
 }
 
 /**
+ * Awaits every concurrent task to settle before rethrowing the first rejection so a failing consumer
+ * never releases the delivery lane, `activeItems`, or `workingForProject()` while sibling consumers
+ * are still running in the background.
+ */
+async function settleAll<T extends readonly unknown[]>(
+  promises: { [K in keyof T]: Promise<T[K]> },
+): Promise<T> {
+  const settled = await Promise.allSettled(promises);
+  for (const entry of settled) {
+    if (entry.status === 'rejected') {
+      throw entry.reason;
+    }
+  }
+  return settled.map(entry => (entry as PromiseFulfilledResult<unknown>).value) as unknown as T;
+}
+
+/**
  * Process one accepted delivery. Read the payload and perform GitHub preflight outside the completion transaction.
  * Downstream writes can commit independently, so retries reuse their event keys. The final transaction checks the
  * lease again under a row lock before committing the response and marking the inbox row complete.
@@ -67,10 +84,10 @@ export async function processWebhookDelivery(
     const row = repoId ? await readRepository(store, repoId) : undefined;
     return row?.account_id === item.account_id ? row : undefined;
   };
-  const [delivery, owner] = await Promise.all([
+  const [delivery, owner] = await settleAll([
     readDelivery(store.pg.sql, item.delivery_record_id),
     project(),
-  ]);
+  ] as const);
   if (!delivery) {
     await store.pg.sql`DELETE FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id}`;
     return notProcessed;
@@ -115,12 +132,12 @@ export async function processWebhookDelivery(
 
   // Kept in PostgreSQL, the visibility the event reports commits before this delivery's transaction.
   // Run independent pre-fanout reads (visibility sync, lease probe, project/policy reload) concurrently.
-  const [wasPrivate, initialInbox, taskOwner, initialPolicy] = await Promise.all([
+  const [wasPrivate, initialInbox, taskOwner, initialPolicy] = await settleAll([
     boardVisibility(store, item.account_id, item.event, payload),
     inboxState(store.pg.sql),
     didPreflight ? project() : Promise.resolve(owner),
     !didPreflight && owner ? readPolicy(store, String(owner.id)) : Promise.resolve(undefined),
-  ]);
+  ] as const);
   if (unclaimed(initialInbox)) return notProcessed;
   // The tasks the delivery wakes or creates live in PostgreSQL and commit before the delivery's own transaction. A retry
   // after a failure in between finds them again by their unique and event keys.
@@ -159,7 +176,7 @@ export async function processWebhookDelivery(
     // The advisory approval gate starts background evaluations and returns at once; it never fails this delivery.
     const approvalPromise = approvalGateWebhook(store, ownerId, item.event, payload, { githubUrl: options.githubUrl });
     if (scheduleGuardFeedsNormalized) {
-      const [guardAndNorm] = await Promise.all([
+      const [guardAndNorm] = await settleAll([
         (async () => {
           const guardRes = await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs, { policy });
           const ctx = await buildNormalized();
@@ -168,17 +185,17 @@ export async function processWebhookDelivery(
         recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs),
         collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs),
         approvalPromise,
-      ]);
+      ] as const);
       scheduleGuardWake = guardAndNorm.wake;
       normalized = guardAndNorm.ctx;
     } else {
-      const [guardRes, , , , ctx] = await Promise.all([
+      const [guardRes, , , , ctx] = await settleAll([
         scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs, { policy }),
         recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs),
         collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs),
         approvalPromise,
         buildNormalized(),
-      ]);
+      ] as const);
       scheduleGuardWake = guardRes.wake;
       normalized = ctx;
     }
@@ -232,13 +249,14 @@ export async function processWebhookDelivery(
 
     if (isCiEvent) {
       // High-frequency CI consumers read/write disjoint tables; fan them out in parallel to cut per-delivery latency.
-      [subscriptionMatch, queueCreated, eventTriggerMatch, , delegateMatch] = await Promise.all([
+      // settleAll ensures every started consumer settles before rethrowing so retries never overlap an in-flight branch.
+      [subscriptionMatch, queueCreated, eventTriggerMatch, , delegateMatch] = await settleAll([
         runSubscriptions(),
         runQueue(),
         runTriggersAndActions(),
         runChannelIngest(),
         runPersonalDelegates(),
-      ]);
+      ] as const);
     } else {
       subscriptionMatch = await runSubscriptions();
       queueCreated = await runQueue();
@@ -268,10 +286,10 @@ export async function processWebhookDelivery(
       });
     }
   }
-  const [midInbox, freshOwner] = await Promise.all([
+  const [midInbox, freshOwner] = await settleAll([
     inboxState(store.pg.sql),
     project(),
-  ]);
+  ] as const);
   if (unclaimed(midInbox)) return notProcessed;
   // The public board's queue and the commit checks are written before the delivery's own transaction: a later attempt of
   // a delivery whose transaction below failed queues and upserts them again harmlessly.
@@ -284,12 +302,12 @@ export async function processWebhookDelivery(
     deliveryRecordId: item.delivery_record_id,
     nowMs,
   });
-  await Promise.all([
+  await settleAll([
     boardWebhook(store, item.account_id, item.event, payload, {}, wasPrivate),
     boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs, normalized: boardNormalized }),
     freshOwner ? recordCheckWebhook(store, String(freshOwner.id), item.event, payload) : Promise.resolve(),
     freshOwner ? recordPullRequestLinks(store, String(freshOwner.id), payload, nowMs) : Promise.resolve(),
-  ]);
+  ] as const);
   return store.pg.transaction(async sql => {
     if (unclaimed(await inboxState(sql, true))) return notProcessed;
     const response: Json = {

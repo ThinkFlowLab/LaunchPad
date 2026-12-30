@@ -14,6 +14,8 @@ import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { ChannelTurnMessages } from '../../../../dist/channels/turn-messages.js';
 import { ciWebhookShard, classifyProcessingError, WebhookProcessor, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
+import { saveEventTrigger } from '../../../../dist/triggers/service.js';
+import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
 import { DeliveryBodyError } from '../../../../dist/storage/webhook-bodies.js';
 import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
@@ -1637,4 +1639,213 @@ test('#549 CI affinity sharding parallelizes across 8 shards with 2 reserved hig
     true,
     'final delivery response + webhook_inbox completion must be combined into a single CTE statement',
   );
+});
+
+test('#549 parallel CI shards preserve action_mode=script cooldown and daily budget without duplicate GitHub writes, and settleAll keeps deliveries active until sibling consumers finish', async t => {
+  const issueCreates = [];
+  const ghUrls = [];
+  let issuePostDelayMs = 120;
+  let blockIssuePost = null;
+  let issuePostStarted = null;
+  let nextIssueNumber = 500;
+  const ghServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const url = req.url || '';
+    ghUrls.push(`${req.method} ${url}`);
+    if (req.method === 'GET' && url === '/user') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 77777, login: 'fixture-bot', type: 'User' }));
+      return;
+    }
+    if (req.method === 'GET' && (url === '/repos/fixture/project-101' || url === '/repositories/101')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 101, full_name: 'fixture/project-101', default_branch: 'main', private: false, owner: { id: 10, login: 'fixture' } }));
+      return;
+    }
+    if (req.method === 'POST' && url === '/repos/fixture/project-101/issues') {
+      const body = raw ? JSON.parse(raw) : {};
+      issueCreates.push(body);
+      issuePostStarted?.resolve();
+      if (blockIssuePost) {
+        await blockIssuePost.promise;
+      } else if (issuePostDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, issuePostDelayMs));
+      }
+      const num = ++nextIssueNumber;
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: num, number: num, html_url: `https://github.com/fixture/project-101/issues/${num}` }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  ghServer.listen(0, '127.0.0.1');
+  await once(ghServer, 'listening');
+  t.after(() => new Promise(resolve => { ghServer.close(resolve); ghServer.closeAllConnections(); }));
+  const githubUrl = `http://127.0.0.1:${ghServer.address().port}`;
+
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  await seed(h.store, "UPDATE policies SET enabled=1, capability_ceiling='issue' WHERE repository_id='101'");
+
+  // Pick 6 SHAs that deterministically hash onto 6 distinct CI shards.
+  const shardShas = [];
+  const usedShards = new Set();
+  for (let i = 1; shardShas.length < 6; i++) {
+    const candidate = (0x549000 + i).toString(16).padStart(40, '0');
+    const shard = ciWebhookShard(`sha:${candidate}`, 8);
+    if (!usedShards.has(shard)) {
+      usedShards.add(shard);
+      shardShas.push(candidate);
+    }
+  }
+
+  const [adminUser] = await h.store.pg.sql`SELECT id FROM users WHERE role='super_admin' LIMIT 1`;
+  const adminActor = resolvePrincipalActor(h.store, String(adminUser.id));
+  const scriptCode = `
+    async function run(event, helpers) {
+      const wr = await helpers.github.write({
+        method: 'POST',
+        path: '/issues',
+        body: { title: 'CI failure ' + event.dedup_key },
+        key: 'ci-fail:' + event.dedup_key,
+      });
+      if (!wr.ok) return { outcome: 'escalate', reason: 'write_failed:' + wr.error };
+      return { outcome: 'done', summary: 'created issue for ' + event.dedup_key };
+    }
+  `;
+
+  // 1. Cooldown guardrail (60 s): two concurrent workflow_run.completed deliveries on distinct CI shards
+  //    must execute the script and send POST /issues ONLY ONCE, recording one script_done + one skipped_cooldown.
+  const cooldownRule = await saveEventTrigger(h.store, adminActor, '101', {
+    name: 'CI Cooldown Script',
+    event: 'workflow_run',
+    action_mode: 'script',
+    actor_id: 'auto',
+    filters: { workflow: 'cooldown-ci', conclusions: ['failure'] },
+    permissions: { github_write_tier: 'issue', capabilities: [] },
+    guardrails: { cooldown_ms: 60_000, max_runs_per_day: 50 },
+    script: { code: scriptCode, self_heal_mode: 'disabled', fallback_role: 'dev' },
+  });
+
+  const proc = new WebhookProcessor(h.store, { githubUrl, concurrency: 8 });
+  t.after(() => proc.close());
+
+  const cd1 = await h.hookAsync(a.path, a.secret, '549-cd-1', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7001, run_attempt: 1, name: 'cooldown-ci', head_branch: 'feat-a', head_sha: shardShas[0], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  const cd2 = await h.hookAsync(a.path, a.secret, '549-cd-2', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7002, run_attempt: 1, name: 'cooldown-ci', head_branch: 'feat-b', head_sha: shardShas[1], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.notEqual(
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', cd1.value.record_id).queue_key,
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', cd2.value.record_id).queue_key,
+    'test deliveries must land on distinct CI shards',
+  );
+  await proc.drain();
+  const cdRuns = await h.store.pg.sql`SELECT status, reason, script_error_code, script_reason FROM project_event_trigger_runs WHERE trigger_id=${cooldownRule.trigger.id} ORDER BY status`;
+  assert.equal(
+    issueCreates.length,
+    1,
+    `cooldown must allow strictly 1 real POST /issues across parallel shards, saw ${issueCreates.length}; runs=${JSON.stringify(cdRuns)} ghUrls=${JSON.stringify(ghUrls)}`,
+  );
+  const cdStatuses = cdRuns.map(r => String(r.status));
+  assert.deepEqual(cdStatuses, ['script_done', 'skipped_cooldown']);
+
+  // 2. Daily budget guardrail (max_runs_per_day = 1, cooldown = 0): two concurrent deliveries on distinct CI shards
+  //    must send POST /issues ONLY ONCE and record one script_done + one skipped_budget.
+  issueCreates.length = 0;
+  const budgetRule = await saveEventTrigger(h.store, adminActor, '101', {
+    name: 'CI Budget Script',
+    event: 'workflow_run',
+    action_mode: 'script',
+    actor_id: 'auto',
+    filters: { workflow: 'budget-ci', conclusions: ['failure'] },
+    permissions: { github_write_tier: 'issue', capabilities: [] },
+    guardrails: { cooldown_ms: 0, max_runs_per_day: 1 },
+    script: { code: scriptCode, self_heal_mode: 'disabled', fallback_role: 'dev' },
+  });
+  await h.hookAsync(a.path, a.secret, '549-budget-1', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7011, run_attempt: 1, name: 'budget-ci', head_branch: 'feat-c', head_sha: shardShas[2], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  await h.hookAsync(a.path, a.secret, '549-budget-2', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7012, run_attempt: 1, name: 'budget-ci', head_branch: 'feat-d', head_sha: shardShas[3], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  await proc.drain();
+  assert.equal(issueCreates.length, 1, `daily budget must allow strictly 1 real POST /issues across parallel shards, saw ${issueCreates.length}`);
+  const budgetStatuses = (await h.store.pg.sql`SELECT status FROM project_event_trigger_runs WHERE trigger_id=${budgetRule.trigger.id} ORDER BY status`).map(r => String(r.status));
+  assert.deepEqual(budgetStatuses, ['script_done', 'skipped_budget']);
+
+  // 3. settleAll: when a sibling CI consumer fails while the script's GitHub write is still in flight,
+  //    WebhookProcessor MUST keep the delivery active (workingForProject & activeItems) until the script settles!
+  issueCreates.length = 0;
+  issuePostDelayMs = 0;
+  blockIssuePost = deferred();
+  issuePostStarted = deferred();
+  const settleRule = await saveEventTrigger(h.store, adminActor, '101', {
+    name: 'CI Settle Script',
+    event: 'workflow_run',
+    action_mode: 'script',
+    actor_id: 'auto',
+    filters: { workflow: 'settle-ci', conclusions: ['failure'] },
+    permissions: { github_write_tier: 'issue', capabilities: [] },
+    guardrails: { cooldown_ms: 0, max_runs_per_day: 50 },
+    script: { code: scriptCode, self_heal_mode: 'disabled', fallback_role: 'dev' },
+  });
+  await seed(h.store, "UPDATE policies SET steward_enabled=1, base_branch='main' WHERE repository_id='101'");
+  // Inject a one-shot failure on the first insert into steward_branch_health (triggered by runQueue)
+  // while runTriggersAndActions is blocked inside its in-flight GitHub POST /issues.
+  // A PostgreSQL sequence is non-transactional so nextval() stays incremented even after the rollback.
+  await h.store.pg.sql.unsafe(`
+    CREATE SEQUENCE steward_fail_once_seq;
+    CREATE FUNCTION fail_steward_insert_once() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF nextval('steward_fail_once_seq') = 1 THEN
+        RAISE EXCEPTION 'injected_steward_transient_failure';
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER trg_fail_steward_insert_once
+      BEFORE INSERT ON steward_branch_health
+      FOR EACH ROW EXECUTE FUNCTION fail_steward_insert_once();
+  `);
+
+  const settleHook = await h.hookAsync(a.path, a.secret, '549-settle-1', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101', default_branch: 'main' },
+    workflow_run: { id: 7021, run_attempt: 1, name: 'settle-ci', head_branch: 'main', head_sha: shardShas[4], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+
+  await proc.tick();
+  await issuePostStarted.promise;
+  // Give the failing sibling consumer (steward_branch_health) plenty of time to reject.
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(proc.stats().activeItems, 1, 'delivery must remain in activeItems while sibling script consumer is still in flight');
+  assert.equal(proc.workingForProject('101').length, 1, 'workingForProject must stay non-empty until all started consumers settle');
+
+  // Unblock the script write; first attempt fails and schedules retry, then retry completes cleanly without duplicate write.
+  blockIssuePost.resolve();
+  blockIssuePost = null;
+  issuePostStarted = null;
+  await proc.waitFor(settleHook.value.record_id);
+  assert.equal(proc.stats().activeItems, 0);
+  assert.equal(proc.workingForProject('101').length, 0);
+  // Make the scheduled retry immediately due and drain cleanly.
+  await seed(h.store, 'UPDATE webhook_inbox SET next_attempt_at=0 WHERE delivery_record_id=?', settleHook.value.record_id);
+  await proc.drain();
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', settleHook.value.record_id).state, 'completed');
+  assert.equal(issueCreates.length, 1, 'retry after first-attempt failure must never duplicate the already-settled script write');
+  const [settleRun] = await h.store.pg.sql`SELECT status FROM project_event_trigger_runs WHERE trigger_id=${settleRule.trigger.id}`;
+  assert.equal(String(settleRun?.status), 'script_done');
 });

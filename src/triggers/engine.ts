@@ -1386,88 +1386,33 @@ export async function executeDispatchScriptRule(
     options?: EvaluateTriggersOptions;
   },
 ): Promise<FireOutcome | null> {
+  const triggerId = String(row.id);
   const dedupKey = `dispatch:${input.dispatchEventId}`;
   const hit: TriggerHit = { dedupKey, facts: input.facts };
-  let actionScriptOutcome: { envelope: CanonicalEventEnvelope; scriptRevision: number; result: AutomationScriptRunResult } | null = null;
-  if (input.envelope && spec.script?.code) {
-    if (await shouldExecuteActionScript(store, row, spec, dedupKey, input.nowMs)) {
-      const triggerId = String(row.id);
-      const projectId = String(row.project_id);
-      const repository = (await readRepository(store, projectId)) ?? {
-        id: projectId,
-        full_name: String(store.directory.project(projectId)?.full_name ?? projectId),
-        account_id: '',
-      };
-      const permissions = resolveSpecPermissions(row, spec);
-      const scriptRevision = Math.max(1, Number(row.script_revision || 1));
-      const ruleContext: AutomationScriptRuleContext = {
-        id: triggerId,
-        name: spec.name,
-        revision: Number(row.revision || 1),
-        script_revision: scriptRevision,
-        dry_run: false,
-        project_id: projectId,
-        repository: String(repository.full_name),
-        permissions,
-      };
-      const session = input.options?.scriptHandlersFactory
-        ? input.options.scriptHandlersFactory({
-            triggerId,
-            scriptRevision,
-            dedupKey,
-            spec,
-            permissions,
-            envelope: input.envelope,
-          })
-        : createAutomationScriptHostHandlers({
-            store,
-            repository,
-            triggerId,
-            scriptRevision,
-            dedupKey,
-            spec,
-            permissions,
-            dryRun: false,
-            githubUrl: input.options?.githubUrl,
-            boards: input.options?.boards,
-            now: () => input.nowMs,
-          });
-      try {
-        const result = await runAutomationScript({
-          script: spec.script.code,
-          envelope: input.envelope,
-          rule: ruleContext,
-          handlers: session.handlers,
-          dryRun: false,
-        });
-        actionScriptOutcome = { envelope: input.envelope, scriptRevision, result };
-      } finally {
-        await session.dispose?.().catch(() => {});
-      }
-    }
-  } else {
-    actionScriptOutcome = await runActionScriptOutsideLock(store, row, spec, hit, {
+  const outcome = await withTriggerScriptLock(store, triggerId, async () => {
+    const actionScriptOutcome = await runActionScriptOutsideLock(store, row, spec, hit, {
       eventType: input.eventType,
       nowMs: input.nowMs,
+      envelope: input.envelope,
       options: input.options,
     });
-  }
-  // Always run fireSingleTrigger so dedup, auth, cooldown, and daily budget skips are recorded and returned
-  // instead of returning null and silently falling through to lower-priority rules or Manager AI.
-  const outcome = await fireSingleTrigger(store, String(row.id), {
-    eventType: input.eventType,
-    deliveryId: input.deliveryId,
-    match: () => hit,
-    bot: () => null,
-    scriptEval: null,
-    actionScriptOutcome,
-    nowMs: input.nowMs,
+    // Always run fireSingleTrigger so dedup, auth, cooldown, and daily budget skips are recorded and returned
+    // instead of returning null and silently falling through to lower-priority rules or Manager AI.
+    return fireSingleTrigger(store, triggerId, {
+      eventType: input.eventType,
+      deliveryId: input.deliveryId,
+      match: () => hit,
+      bot: () => null,
+      scriptEval: null,
+      actionScriptOutcome,
+      nowMs: input.nowMs,
+    });
   });
   if (outcome) {
     await store.pg.sql`
       UPDATE project_event_trigger_runs
          SET dispatch_event_id = ${input.dispatchEventId}
-       WHERE trigger_id = ${String(row.id)}
+       WHERE trigger_id = ${triggerId}
          AND dedup_key = ${dedupKey}
          AND dispatch_event_id IS NULL
     `;
@@ -1490,36 +1435,74 @@ export interface EvaluateTriggersOptions {
   }) => { handlers: AutomationScriptHostHandlers; dispose?: () => Promise<void> };
 }
 
+const triggerScriptLocks = new Map<string, Promise<void>>();
+
 /**
- * Pre-checks whether a deterministic action script should run (not duplicate, authorized, not in cooldown/budget).
- * Runs outside DB locks before invoking the QuickJS WASM worker so skipped deliveries spend zero sandbox/API cost.
+ * Serializes `action_mode="script"` admission, QuickJS execution, and locked settlement per trigger
+ * without holding a database transaction open while the script runs. Parallel CI webhook shards for
+ * the same repository therefore cannot pass the unlocked pre-check simultaneously and exceed cooldown
+ * or `max_runs_per_day` with duplicate external writes.
+ */
+async function withTriggerScriptLock<T>(store: Store, triggerId: string, fn: () => Promise<T>): Promise<T> {
+  const dbName = String((store.pg.pool as any)?.options?.database ?? '');
+  const key = `${dbName}:${triggerId}`;
+  const prev = triggerScriptLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  const tail = prev.catch(() => {}).then(() => current);
+  triggerScriptLocks.set(key, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (triggerScriptLocks.get(key) === tail) {
+      triggerScriptLocks.delete(key);
+    }
+  }
+}
+
+/**
+ * Re-reads the trigger row and checks whether a deterministic action script should run (active, not
+ * duplicate, authorized, not in cooldown/budget). Invoked inside `withTriggerScriptLock` without holding
+ * a DB transaction open so skipped deliveries spend zero sandbox/API cost and concurrent shards always
+ * observe the committed `last_triggered_at` and daily run count of earlier executions.
  */
 async function shouldExecuteActionScript(
   store: Store,
-  row: Row,
-  spec: EventTriggerSpec,
+  triggerId: string,
   dedupKey: string,
   nowMs: number,
-): Promise<boolean> {
-  const triggerId = String(row.id);
+): Promise<{ row: Row; spec: EventTriggerSpec } | null> {
+  const row = await oldSql(store.pg).get('SELECT * FROM project_event_triggers WHERE id=?', triggerId);
+  if (!row || row.state !== 'active') return null;
+  let spec: EventTriggerSpec;
+  try {
+    spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+  } catch {
+    return null;
+  }
+  if (!spec.enabled || resolveSpecActionMode(row, spec) !== 'script' || !spec.script?.code) {
+    return null;
+  }
   const [dup] = await store.pg.sql`SELECT 1 FROM project_event_trigger_runs WHERE trigger_id=${triggerId} AND dedup_key=${dedupKey} LIMIT 1`;
-  if (dup) return false;
+  if (dup) return null;
   try {
     await verifyTriggerExecutionActor(store, row, spec);
   } catch {
-    return false;
+    return null;
   }
   const lastAt = row.last_triggered_at != null ? Number(row.last_triggered_at) : 0;
   if (lastAt > 0 && spec.guardrails.cooldown_ms > 0 && nowMs - lastAt < spec.guardrails.cooldown_ms) {
-    return false;
+    return null;
   }
   const day = Math.floor(nowMs / 86_400_000);
   const [budget] = await store.pg.sql`SELECT count(*)::int AS count FROM project_event_trigger_runs
     WHERE trigger_id=${triggerId} AND day=${day} AND status IN ${store.pg.sql.unsafe(BUDGET_COUNTED_RUN_STATUSES)}`;
   if (Number(budget?.count ?? 0) >= spec.guardrails.max_runs_per_day) {
-    return false;
+    return null;
   }
-  return true;
+  return { row, spec };
 }
 
 async function runActionScriptOutsideLock(
@@ -1532,25 +1515,30 @@ async function runActionScriptOutsideLock(
     nowMs: number;
     botDispatched?: boolean;
     raw?: Json;
+    envelope?: CanonicalEventEnvelope;
     options?: EvaluateTriggersOptions;
   },
 ): Promise<{ envelope: CanonicalEventEnvelope; scriptRevision: number; result: AutomationScriptRunResult } | null> {
   const actionMode = resolveSpecActionMode(row, spec);
   if (actionMode !== 'script' || !spec.script?.code) return null;
-  if (!await shouldExecuteActionScript(store, row, spec, hit.dedupKey, input.nowMs)) return null;
-
   const triggerId = String(row.id);
-  const projectId = String(row.project_id);
+  const fresh = await shouldExecuteActionScript(store, triggerId, hit.dedupKey, input.nowMs);
+  if (!fresh) return null;
+  const freshRow = fresh.row;
+  const freshSpec = fresh.spec;
+  if (!freshSpec.script?.code) return null;
+
+  const projectId = String(freshRow.project_id);
   const repository = (await readRepository(store, projectId)) ?? {
     id: projectId,
     full_name: String(store.directory.project(projectId)?.full_name ?? projectId),
     account_id: '',
   };
   const repositoryName = String(repository.full_name);
-  const permissions = resolveSpecPermissions(row, spec);
-  const scriptRevision = Math.max(1, Number(row.script_revision || 1));
+  const permissions = resolveSpecPermissions(freshRow, freshSpec);
+  const scriptRevision = Math.max(1, Number(freshRow.script_revision || 1));
 
-  const envelope = fromProjectTriggerFacts({
+  const envelope = input.envelope ?? fromProjectTriggerFacts({
     project_id: projectId,
     repository: repositoryName,
     event_type: input.eventType,
@@ -1564,8 +1552,8 @@ async function runActionScriptOutsideLock(
 
   const ruleContext: AutomationScriptRuleContext = {
     id: triggerId,
-    name: spec.name,
-    revision: Number(row.revision || 1),
+    name: freshSpec.name,
+    revision: Number(freshRow.revision || 1),
     script_revision: scriptRevision,
     dry_run: false,
     project_id: projectId,
@@ -1578,7 +1566,7 @@ async function runActionScriptOutsideLock(
         triggerId,
         scriptRevision,
         dedupKey: hit.dedupKey,
-        spec,
+        spec: freshSpec,
         permissions,
         envelope,
       })
@@ -1588,7 +1576,7 @@ async function runActionScriptOutsideLock(
         triggerId,
         scriptRevision,
         dedupKey: hit.dedupKey,
-        spec,
+        spec: freshSpec,
         permissions,
         dryRun: false,
         githubUrl: input.options?.githubUrl,
@@ -1598,7 +1586,7 @@ async function runActionScriptOutsideLock(
 
   try {
     const result = await runAutomationScript({
-      script: spec.script.code,
+      script: freshSpec.script.code,
       envelope,
       rule: ruleContext,
       handlers: session.handlers,
@@ -1658,6 +1646,7 @@ export async function evaluateWebhookEventTriggers(
   for (const { row, spec } of rows) {
     const hit = match(spec);
     if (!hit) continue;
+    const triggerId = String(row.id);
     const botInfo = isWorkflowEvent && spec.guardrails.exclude_bot_dispatched ? await getBotMatch() : null;
     const scriptEval = botInfo
       ? null
@@ -1667,28 +1656,33 @@ export async function evaluateWebhookEventTriggers(
           botDispatched: Boolean(botInfo),
           raw: payload,
         });
-    const actionScriptOutcome = (!botInfo && (!scriptEval || scriptEval.proceed))
-      ? await runActionScriptOutsideLock(store, row, spec, hit, {
-          eventType: event,
-          nowMs,
-          botDispatched: Boolean(botInfo),
-          raw: payload,
-          options,
-        })
-      : null;
-    const outcome = await fireSingleTrigger(store, String(row.id), {
-      eventType: event,
-      deliveryId,
-      match,
-      bot: locked => (isWorkflowEvent && locked.guardrails.exclude_bot_dispatched ? getBotMatch() : null),
-      scriptEval,
-      actionScriptOutcome,
-      nowMs,
-    });
-    collectOutcome(result, String(row.id), outcome);
+    const runTrigger = async () => {
+      const actionScriptOutcome = (!botInfo && (!scriptEval || scriptEval.proceed))
+        ? await runActionScriptOutsideLock(store, row, spec, hit, {
+            eventType: event,
+            nowMs,
+            botDispatched: Boolean(botInfo),
+            raw: payload,
+            options,
+          })
+        : null;
+      return fireSingleTrigger(store, triggerId, {
+        eventType: event,
+        deliveryId,
+        match,
+        bot: locked => (isWorkflowEvent && locked.guardrails.exclude_bot_dispatched ? getBotMatch() : null),
+        scriptEval,
+        actionScriptOutcome,
+        nowMs,
+      });
+    };
+    const outcome = resolveSpecActionMode(row, spec) === 'script'
+      ? await withTriggerScriptLock(store, triggerId, runTrigger)
+      : await runTrigger();
+    collectOutcome(result, triggerId, outcome);
     if (isSettledTriggerOutcome(outcome)) {
       result.settled = true;
-      result.settledRuleId ??= String(row.id);
+      result.settledRuleId ??= triggerId;
       const stopOnMatch = row.stop_on_match === undefined || row.stop_on_match === null
         ? (spec.stop_on_match !== false)
         : Boolean(row.stop_on_match);
@@ -1775,24 +1769,29 @@ export async function evaluateBoardDataUploadedTriggers(
           eventType: 'board_data.uploaded',
           nowMs: notice.created_at_ms,
         });
-    const actionScriptOutcome = (!selfTriggered && (!scriptEval || scriptEval.proceed))
-      ? await runActionScriptOutsideLock(store, row, spec, hit, {
-          eventType: 'board_data.uploaded',
-          nowMs: notice.created_at_ms,
-          options,
-        })
-      : null;
-    const outcome = await fireSingleTrigger(store, triggerId, {
-      eventType: 'board_data.uploaded',
-      deliveryId: null,
-      match,
-      bot: () => selfTriggered
-        ? { dispatch_id: notice.upload_id, task_id: notice.task_id ?? null, trigger_id: notice.source_trigger_id ?? null, matched_by: 'self_trigger' }
-        : null,
-      scriptEval,
-      actionScriptOutcome,
-      nowMs: notice.created_at_ms,
-    });
+    const runTrigger = async () => {
+      const actionScriptOutcome = (!selfTriggered && (!scriptEval || scriptEval.proceed))
+        ? await runActionScriptOutsideLock(store, row, spec, hit, {
+            eventType: 'board_data.uploaded',
+            nowMs: notice.created_at_ms,
+            options,
+          })
+        : null;
+      return fireSingleTrigger(store, triggerId, {
+        eventType: 'board_data.uploaded',
+        deliveryId: null,
+        match,
+        bot: () => selfTriggered
+          ? { dispatch_id: notice.upload_id, task_id: notice.task_id ?? null, trigger_id: notice.source_trigger_id ?? null, matched_by: 'self_trigger' }
+          : null,
+        scriptEval,
+        actionScriptOutcome,
+        nowMs: notice.created_at_ms,
+      });
+    };
+    const outcome = resolveSpecActionMode(row, spec) === 'script'
+      ? await withTriggerScriptLock(store, triggerId, runTrigger)
+      : await runTrigger();
     collectOutcome(result, triggerId, outcome);
     if (isSettledTriggerOutcome(outcome)) {
       result.settled = true;

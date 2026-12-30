@@ -832,7 +832,8 @@ export async function evaluatePersonalDelegatesForWebhook(
         }
       }
 
-      // Enforce per-delegate 24-hour quota to protect model budget from push loops or noisy events.
+      // Fast unlocked pre-check of per-delegate 24-hour quota; re-checked atomically under a per-delegate
+      // transaction advisory lock before insert so parallel CI shards can never exceed `max_runs_per_day`.
       const [quotaRow] = await store.pg.sql`
         SELECT count(*)::int AS recent_runs
         FROM personal_delegate_runs
@@ -844,6 +845,8 @@ export async function evaluatePersonalDelegatesForWebhook(
         skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'daily_quota_exceeded' });
         continue;
       }
+
+      const quotaLockKey = `pd-quota:${delegate.id}`;
 
       if (eventKey === 'issue_comment.created' && triggerComment) {
         const redactor = configuredRedactor(store, repositoryId);
@@ -859,7 +862,18 @@ export async function evaluatePersonalDelegatesForWebhook(
         const lockKey = `pd-rebuttal:${delegate.id}:${repositoryId}:${prNumber}:${snapshot.headSha}`;
         const runId = randomId();
         const txRes = await store.pg.transaction(async sql => {
+          await sql`SELECT pg_advisory_xact_lock(hashtextextended(${quotaLockKey}, 0))`;
           await sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+          const [lockedQuota] = await sql`
+            SELECT count(*)::int AS recent_runs
+            FROM personal_delegate_runs
+            WHERE delegate_id = ${delegate.id}
+              AND created_at >= now() - interval '24 hours'
+              AND state <> 'skipped'
+          `;
+          if (Number(lockedQuota?.recent_runs ?? 0) >= delegate.max_runs_per_day) {
+            return { status: 'quota_exceeded' as const };
+          }
           const [dup] = await sql`
             SELECT id FROM personal_delegate_runs
             WHERE delegate_id = ${delegate.id}
@@ -928,6 +942,8 @@ export async function evaluatePersonalDelegatesForWebhook(
         if (txRes.status === 'queued') {
           matched++;
           queuedRunIds.push(txRes.id);
+        } else if (txRes.status === 'quota_exceeded') {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'daily_quota_exceeded' });
         } else if (txRes.status === 'cap_reached') {
           skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'rebuttal_round_cap_reached' });
         } else {
@@ -936,33 +952,52 @@ export async function evaluatePersonalDelegatesForWebhook(
         continue;
       }
 
-      matched++;
       const runId = randomId();
-      const inserted = await store.pg.sql`
-        INSERT INTO personal_delegate_runs (
-          id, delegate_id, owner_principal_id, repository_id, pr_number, head_sha,
-          attempt, trigger_event, delivery_id, mode, state,
-          script_decision, script_reason, script_tags,
-          script_error_code, script_error_line, script_error_fingerprint,
-          created_at
-        ) VALUES (
-          ${runId}, ${delegate.id}, ${delegate.owner_principal_id}, ${repositoryId},
-          ${prNumber}, ${snapshot.headSha}, 1, ${eventKey}, ${deliveryId},
-          ${delegate.mode}, 'queued',
-          ${scriptResult?.decision ?? null},
-          ${scriptResult?.reason ?? null},
-          ${JSON.stringify(scriptResult?.tags ?? [])}::text::jsonb,
-          ${scriptResult?.error_code ?? null},
-          ${scriptResult?.line ?? null},
-          ${scriptResult?.fingerprint ?? null},
-          now()
-        )
-        ON CONFLICT (delegate_id, repository_id, pr_number, head_sha, attempt) DO NOTHING
-        RETURNING id
-      `;
-      if (inserted.length) {
-        queuedRunIds.push(String(inserted[0]!.id));
+      const txRes = await store.pg.transaction(async sql => {
+        await sql`SELECT pg_advisory_xact_lock(hashtextextended(${quotaLockKey}, 0))`;
+        const [lockedQuota] = await sql`
+          SELECT count(*)::int AS recent_runs
+          FROM personal_delegate_runs
+          WHERE delegate_id = ${delegate.id}
+            AND created_at >= now() - interval '24 hours'
+            AND state <> 'skipped'
+        `;
+        if (Number(lockedQuota?.recent_runs ?? 0) >= delegate.max_runs_per_day) {
+          return { status: 'quota_exceeded' as const };
+        }
+        const inserted = await sql`
+          INSERT INTO personal_delegate_runs (
+            id, delegate_id, owner_principal_id, repository_id, pr_number, head_sha,
+            attempt, trigger_event, delivery_id, mode, state,
+            script_decision, script_reason, script_tags,
+            script_error_code, script_error_line, script_error_fingerprint,
+            created_at
+          ) VALUES (
+            ${runId}, ${delegate.id}, ${delegate.owner_principal_id}, ${repositoryId},
+            ${prNumber}, ${snapshot.headSha}, 1, ${eventKey}, ${deliveryId},
+            ${delegate.mode}, 'queued',
+            ${scriptResult?.decision ?? null},
+            ${scriptResult?.reason ?? null},
+            ${JSON.stringify(scriptResult?.tags ?? [])}::text::jsonb,
+            ${scriptResult?.error_code ?? null},
+            ${scriptResult?.line ?? null},
+            ${scriptResult?.fingerprint ?? null},
+            now()
+          )
+          ON CONFLICT (delegate_id, repository_id, pr_number, head_sha, attempt) DO NOTHING
+          RETURNING id
+        `;
+        return inserted.length
+          ? { status: 'queued' as const, id: String(inserted[0]!.id) }
+          : { status: 'duplicate' as const };
+      });
+      if (txRes.status === 'queued') {
+        matched++;
+        queuedRunIds.push(txRes.id);
+      } else if (txRes.status === 'quota_exceeded') {
+        skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'daily_quota_exceeded' });
       } else {
+        matched++;
         skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'duplicate_head_sha' });
       }
     }
