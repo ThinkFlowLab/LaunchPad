@@ -7,8 +7,9 @@ import { connect } from 'node:net';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { AGENT, AgentReader, EXTENSION, SshAgentBroker, agentFrame, sshString } from '../../../runner/ssh-agent.mjs';
+import { AGENT, AgentReader, EXTENSION, SshAgentBroker, agentFrame, peerCredentials, sshString } from '../../../runner/ssh-agent.mjs';
 import { renderSshConfig, validSshGrant } from '../../../runner/ssh-config.mjs';
 
 const agentModule = fileURLToPath(new URL('../../../runner/ssh-agent.mjs', import.meta.url));
@@ -132,6 +133,12 @@ test('an agent process passes its grant to the groups of its direct children, no
   assert.deepEqual(nested.keys, []);
 });
 
+// Make the real lookup outlast both former client deadlines (200 and 300 ms), even on an idle host.
+async function delayedPeer(socket) {
+  const [credentials] = await Promise.all([peerCredentials(socket), delay(425)]);
+  return credentials;
+}
+
 // End the request only after the complete reply. An oversized length instead makes the broker close first.
 async function exchange(socket, request) {
   const client = connect(socket);
@@ -150,7 +157,7 @@ async function exchange(socket, request) {
 }
 
 test('password askpass extension is completely removed from agent broker and environment', async t => {
-  const { broker, socket } = await fixture(t);
+  const { broker, socket } = await fixture(t, { broker: { peer: delayedPeer } });
   assert.equal(Object.hasOwn(EXTENSION, 'askpass'), false);
   assert.deepEqual(broker.environment(), { BOT_SSH_BROKER: '1', SSH_AUTH_SOCK: socket });
   const reply = await exchange(socket,
@@ -191,7 +198,7 @@ test('tunnels carry bytes for allowed registered target ids only, within the per
 });
 
 test('the agent socket answers malformed or unknown messages with a failure or by closing', async t => {
-  const { socket } = await fixture(t);
+  const { socket } = await fixture(t, { broker: { peer: delayedPeer } });
   assert.deepEqual([...await exchange(socket, agentFrame(17))], [0, 0, 0, 1, AGENT.FAILURE]);
   const oversized = Buffer.alloc(4); oversized.writeUInt32BE(512 * 1024);
   assert.equal((await exchange(socket, oversized)).length, 0);
