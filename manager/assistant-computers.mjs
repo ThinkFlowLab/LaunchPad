@@ -95,7 +95,7 @@ function makeHolder(turn, workspaceId, now, harness, exclusive = false) {
 }
 
 function validateCall(call, harness = false) {
-  if(harness&&(call?.type==='workspace_init'||call?.type==='reap'||call?.type?.startsWith('workspace_agent_')||call?.type?.startsWith('workspace_harness_'))){validateProjectCall(call);return;}
+  if(harness&&(call?.type==='workspace_init'||call?.type==='reap'||call?.type==='tasks_remove'||call?.type?.startsWith('workspace_agent_')||call?.type?.startsWith('workspace_harness_'))){validateProjectCall(call);return;}
   if (!call || typeof call !== 'object' || !types.includes(call.type) || Object.keys(call).some(k => k !== 'type' && !keys[call.type].includes(k))) throw new ManagerError('invalid_runner_request', 400);
   if (call.timeout_ms != null && !(Number.isSafeInteger(call.timeout_ms) && call.timeout_ms > 0)) throw new ManagerError('invalid_runner_request', 400);
   if (call.keep_background !== undefined && typeof call.keep_background !== 'boolean') throw new ManagerError('invalid_runner_request', 400);
@@ -777,7 +777,15 @@ export class AssistantComputers {
     if (writing && this.disk?.check()?.low) throw new ManagerError('disk_full', 507);
     const command = input.request.type === 'command';
     let runnerRequest = input.request;
-    if (command) {
+    if (input.request.type === 'tasks_remove') {
+      const otherWorkspaces = new Set();
+      for (const other of lease.holders.values()) {
+        if (other !== holder) for (const wsId of other.workspace_ids) otherWorkspaces.add(wsId);
+      }
+      if (input.request.entries.some(entry => !holder.workspace_ids.has(entry.name) || otherWorkspaces.has(entry.name))) {
+        throw new ManagerError('invalid_runner_request', 400);
+      }
+    } else if (command) {
       const wsId = input.request.workspace_id || holder.workspace_id;
       holder.workspace_ids.add(wsId);
       runnerRequest = { ...input.request, workspace_id: wsId };

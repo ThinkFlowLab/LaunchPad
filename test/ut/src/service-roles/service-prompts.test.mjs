@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
-import { callbackReplyTargetInstructions, replyTargetInstructions } from '../../../../dist/channels/reply-target.js';
+import { callbackReplyTargetInstructions, replyTargetInstructions, replyTargetTool } from '../../../../dist/channels/reply-target.js';
 import { credentialSafetyInstructions, scheduledStageMessageInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
 import { consoleTurn, groupTurn } from '../../../fixtures/service-prompt-turns.mjs';
@@ -40,6 +40,39 @@ test('group task callbacks omit send_message while group timers offer multi-mess
   assert.ok(!callback.includes(scheduledStageMessageInstructions));
   assert.ok(callback.includes(callbackReplyTargetInstructions));
   assert.ok(!timer.includes(callbackReplyTargetInstructions));
+});
+
+test('group prompt guides parallel first-turn read-only batching, parallel set_reply_target, and isolated automated session semantics (#537)', () => {
+  // Interactive turn: persistent Pi session + parallel read-only batching + parallel first-turn set_reply_target without auto-attach.
+  assert.match(groupPrompt, /batch those independent read-only tool calls in parallel in your first turn/i);
+  assert.doesNotMatch(groupPrompt, /list_open_pull_requests/);
+  assert.match(groupPrompt, /Your Pi session persists across turns in this group/);
+  assert.match(replyTargetInstructions, /never automatically attaches your replies/i);
+  assert.match(replyTargetInstructions, /call set_reply_target in parallel with your first batch of read-only tool calls/i);
+  assert.match(replyTargetTool.function.description, /The platform NEVER auto-attaches a reply target or thread/);
+  assert.match(replyTargetTool.function.description, /call this tool in parallel with your first batch of read-only tool calls/i);
+  assert.match(callbackReplyTargetInstructions, /call it in parallel with any first-turn read-only calls/i);
+
+  // With pull_requests read permission, groupSystemPrompt includes the list_open_pull_requests hint.
+  const withPrRead = groupSystemPrompt({ ...groupTurn, granted: { ...groupTurn.granted, github_pull_requests: 'read' } });
+  assert.match(withPrRead, /batch those independent read-only tool calls in parallel in your first turn/i);
+  assert.match(withPrRead, /prefer a single list_open_pull_requests call/i);
+
+  // Group timers and read-only event subscriptions declare isolated fresh cold_start sessions backed by the shared ledger,
+  // and never tell the model that human chat messages arrive mid-turn.
+  const timer = groupSystemPrompt({ ...groupTurn, scheduled: true, replyTarget: false });
+  const eventSub = groupSystemPrompt({ ...groupTurn, eventSubscription: true, replyTarget: false });
+  for (const prompt of [timer, eventSub]) {
+    assert.match(prompt, /isolated fresh session seeded with session_mode="cold_start"/);
+    assert.doesNotMatch(prompt, /Your Pi session persists across turns in this group/);
+    assert.doesNotMatch(prompt, /Messages that arrive in this group while you work/);
+  }
+  assert.match(timer, /scheduled_timers/);
+  assert.doesNotMatch(timer, /or group member requests join this turn/);
+  assert.doesNotMatch(eventSub, /incoming_during_turn/);
+  const taskCb = groupSystemPrompt({ ...groupTurn, taskResult: true });
+  assert.match(taskCb, /Your Pi session persists across turns in this group/);
+  assert.match(taskCb, /Messages that arrive in this group while you work/);
 });
 
 test('Feishu attachment access and GitHub media posting are independent in a private chat', () => {

@@ -583,3 +583,128 @@ test('an extreme channel_chat_busy race defers a one-shot group timer cleanly wi
   await f.service.tick();
   assert.ok(cards(f, group).some(c => c.includes('顺延后执行成功')));
 });
+
+test('a human message arriving during an isolated group timer or read-only event subscription stays queued and runs on its own full-permission turn afterward (#537)', async t => {
+  const { f, group } = await setupGroup(t);
+  const now = { value: Date.UTC(2026, 11, 25, 2, 0, 0) };
+  f.service.schedules.clock = () => now.value;
+
+  const sched = (await timer(f.admin, group, { name: '孤立巡检定时', prompt: '先查数据再汇报。', cron: '0 10 * * *' })).value.schedule;
+  const subRes = await f.admin(`/api/channels/chats/${group.id}/event-subscriptions`, 'POST', {
+    name: '只读事件监听',
+    delivery_mode: 'assistant_readonly',
+    prompt: '只读分析事件并汇报。',
+    projects: ['101'],
+    events: ['review.published'],
+    timezone: 'Asia/Shanghai',
+  });
+  assert.equal(subRes.status, 201, JSON.stringify(subRes.value));
+  const sub = subRes.value.subscription;
+
+  // 1. Human @mention arrives mid-turn while group timer is blocked inside a tool call -> stays queued (never merged),
+  // while a co-firing second timer STILL merges into the timer turn.
+  const t2 = (await timer(f.admin, group, { name: '并发合并定时', prompt: '顺便提醒封板。', cron: undefined, run_at: now.value + 60_000 })).value.schedule;
+  const timerHold = gate(t);
+  let inTimerTool = false, sawHumanTurn = false, humanTurnHadReplyTarget = false;
+  f.service.serviceSessions.own.invoke = async () => {
+    inTimerTool = true;
+    await timerHold.wait;
+    return { conclusion: '巡检完成' };
+  };
+  let timerSteps = 0;
+  f.modelState.respond = async (body, res) => {
+    const sys = body.messages[0].content;
+    if (sys.includes("started by one of this group's timers")) {
+      timerSteps++;
+      // Human message must never be merged into the isolated timer turn.
+      assert.equal(incoming(body).some(b => b.messages?.length), false, 'human message must NOT merge into an isolated timer turn');
+      if (timerSteps === 1) return call(res, 'start_own_task', { title: 'timer', instruction: 'check' }, 'call-t1');
+      assert.equal(incoming(body).some(b => b.scheduled_timers?.some(s => s.name === '并发合并定时')), true, 'concurrent timer still merges');
+      return say(res, '定时巡检与封板提醒均已完成。');
+    }
+    sawHumanTurn = true;
+    humanTurnHadReplyTarget = (body.tools ?? []).some(tool => tool.function.name === 'set_reply_target');
+    return say(res, '已收到你的提问，主会话完整回复。');
+  };
+
+  await due(f, sched.id, now.value);
+  await f.service.schedules.tick();
+  await until(() => inTimerTool);
+
+  assert.equal(f.service.turnMessages.accepting(group.id), false, 'isolated timer must not accept human messages');
+  assert.equal(f.service.turnMessages.acceptingSchedules(group.id), true, 'isolated timer still accepts concurrent timers');
+
+  // Human sends @bot during timer -> stays queued, NOT merged.
+  const humanReceipt = await post(f.h, f.id, inGroup('请帮我看看 PR #77', 'ou_alice'));
+  assert.equal(humanReceipt.value.state, 'queued');
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', humanReceipt.value.operation_id)).state, 'queued');
+
+  // Second timer arrives -> merges into the timer turn!
+  now.value += 60_000;
+  await f.service.schedules.tick();
+  await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_turn_schedule_inputs WHERE schedule_id=?', t2.id))?.state === 'pending');
+
+  timerHold.release();
+  await f.service.schedules.drain();
+  assert.equal((await settled(f, sched.id)).state, 'completed');
+  assert.equal((await settled(f, t2.id)).state, 'completed');
+
+  // Queued human message immediately runs in its own interactive turn with full tools (including set_reply_target).
+  const humanDone = await finished(f.h, humanReceipt.value.operation_id);
+  assert.equal(humanDone.state, 'completed');
+  assert.equal(sawHumanTurn, true);
+  assert.equal(humanTurnHadReplyTarget, true);
+  await until(() => cards(f, group).some(c => c.includes('已收到你的提问，主会话完整回复')));
+
+  // 2. Human @mention arrives mid-turn during read-only event subscription -> stays queued, runs in full interactive turn afterward.
+  const subHold = gate(t);
+  let inSubTool = false, sawHumanAfterSub = false, sawWriteToolOnHuman = false;
+  f.service.serviceSessions.own.invoke = async () => {
+    inSubTool = true;
+    await subHold.wait;
+    return { conclusion: '只读分析完毕' };
+  };
+  let subSteps = 0;
+  f.modelState.respond = async (body, res) => {
+    const sys = body.messages[0].content;
+    if (sys.includes('STRICT READ-ONLY MODE')) {
+      subSteps++;
+      assert.equal(incoming(body).some(b => b.messages?.length), false, 'human message must NOT merge into read-only event subscription turn');
+      if (subSteps === 1) return call(res, 'start_own_task', { title: 'ro', instruction: 'ro' }, 'call-ro');
+      return say(res, '只读事件分析汇报完成。');
+    }
+    sawHumanAfterSub = true;
+    sawWriteToolOnHuman = (body.tools ?? []).some(tool => tool.function.name === 'set_reply_target');
+    return say(res, '事件订阅后的人类提问独立回复完成。');
+  };
+
+  await emitReviewPublishedChannelEvent(f.h.store, {
+    repositoryId: '101',
+    taskId: 'task-ro-human-wait',
+    targetType: 'pr',
+    targetNumber: 99,
+    conclusion: 'approve',
+    findingsCount: 0,
+    actionableFindingsCount: 0,
+    requiresHumanDecision: false,
+    summary: 'LGTM',
+    reviewedSha: 'cafebabe1234',
+  });
+  await f.service.eventSubscriptions.tick();
+  await until(() => inSubTool);
+
+  assert.equal(f.service.turnMessages.accepting(group.id), false);
+  assert.equal(f.service.turnMessages.acceptingSchedules(group.id), false);
+
+  const humanDuringSub = await post(f.h, f.id, inGroup('帮我处理一下线上问题', 'ou_alice'));
+  assert.equal(humanDuringSub.value.state, 'queued');
+
+  subHold.release();
+  await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_event_deliveries WHERE subscription_id=?', sub.id))?.state === 'delivered');
+
+  const humanSubDone = await finished(f.h, humanDuringSub.value.operation_id);
+  assert.equal(humanSubDone.state, 'completed');
+  assert.equal(sawHumanAfterSub, true);
+  assert.equal(sawWriteToolOnHuman, true);
+  await until(() => cards(f, group).some(c => c.includes('事件订阅后的人类提问独立回复完成')));
+});

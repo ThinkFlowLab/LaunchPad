@@ -18,6 +18,9 @@ export const groupTurnMessageInstructions = ' Messages that arrive in this group
   + ' When one answer covers several people, make clear whom each part is for. You never need to wait for further messages.'
   + ' Additional scheduled timers of this group that become due while you work may also arrive inside incoming_during_turn under scheduled_timers.'
   + ' Each item in scheduled_timers is an independent scheduled task of this group (not a chat message from a member): complete each one within list_projects and your current permissions, and you may use send_message to deliver each timer\'s completed result as its own separate Feishu message (clearly identifying the timer topic) rather than merging unrelated timers into one message.' + recovered;
+/** Mid-turn merge guidance for isolated group scheduled timer turns (#537): human chat messages stay queued for the main session, while co-firing timers still merge under scheduled_timers. */
+export const groupScheduledTurnMessageInstructions = ' Additional scheduled timers of this group that become due while you work may arrive before your next step as a user message marked incoming_during_turn under scheduled_timers.'
+  + ' Each item in scheduled_timers is an independent scheduled task of this group (not a chat message from a member): complete each one within list_projects and your current permissions, and you may use send_message to deliver each timer\'s completed result as its own separate Feishu message (clearly identifying the timer topic) rather than merging unrelated timers into one message.' + recovered;
 // Whether a group message asks for something, in the working mode that answers questions (#534). A question mark anywhere
 // outside a link or code counts, not only at its end: "这个怎么弄？谢谢" is the same question. People also ask without one
 // ("这个怎么办", "报错了，帮我看下"), so a narrow set of interrogatives and requests for help counts too. Statements,
@@ -94,6 +97,8 @@ export interface TurnMessageSource {
   senderName?: (event: ChannelEvent) => string | undefined | Promise<string | undefined>;
   /** The message that started this turn, when it was started by one. */
   request?: ChannelEvent;
+  /** Whether this turn merges arriving human chat messages (default true; false for isolated ephemeral timers and read-only event subscriptions so human messages wait for the main persistent group session). */
+  acceptMessages?: boolean;
   /** Whether this turn accepts merged group scheduled timers (false for read-only eventSubscription, taskResult, and private chats). */
   acceptSchedules?: boolean;
   /** Captures due or pending-dispatch group schedules waiting for this chat when admission opens or resumes. */
@@ -117,6 +122,7 @@ export const assistantMessage = (event: ChannelEvent, received = Date.now()): bo
 export class ChannelTurnMessages {
   private readonly active = new Map<string, {
     turn: string;
+    acceptsMessages: boolean;
     acceptsSchedules: boolean;
     merge: (source: Row, reply: boolean) => boolean;
     mergeSchedule: (item: TurnScheduleItem) => boolean;
@@ -146,8 +152,8 @@ export class ChannelTurnMessages {
   }
   event(source: Row): ChannelEvent { return this.store.secrets.open(source.payload, 'channel-event:' + source.id) as unknown as ChannelEvent; }
   merge(chat: string, source: Row, reply: boolean): boolean { return this.active.get(chat)?.merge(source, reply) ?? false; }
-  /** Whether a turn of `chat` takes messages in now (open, not sealed or paused). */
-  accepting(chat: string): boolean { return this.active.has(chat); }
+  /** Whether a turn of `chat` takes human chat messages in now (open, not sealed or paused, and accepting messages). */
+  accepting(chat: string): boolean { return this.active.get(chat)?.acceptsMessages === true; }
   /** Whether a turn of `chat` is open and compatible with merging group scheduled timers. */
   acceptingSchedules(chat: string): boolean { return this.active.get(chat)?.acceptsSchedules === true; }
   /** Merges as `merge` does and resolves once the merge is recorded, so a receipt that says `merged` matches the inbox row. */
@@ -171,7 +177,7 @@ export class ChannelTurnMessages {
    * the chat's waiting messages; later waiting messages are read in the background (`capture`) for the next step.
    */
   async open(chat: Row, turn: string, conversation: string, source: string, options: TurnMessageSource): Promise<TurnMessages> {
-    const { needsReply, guard, verify, senderName, request, acceptSchedules = false, captureSchedules, verifySchedule, loadSchedules } = options;
+    const { needsReply, guard, verify, senderName, request, acceptMessages = true, acceptSchedules = false, captureSchedules, verifySchedule, loadSchedules } = options;
     let sealed = false, paused = false, written: Promise<unknown> = Promise.resolve();
     // Each write is its own transaction, never part of whatever transaction the change was decided in.
     const persist = (write: () => Promise<unknown>) => {
@@ -259,7 +265,7 @@ export class ChannelTurnMessages {
       return settle();
     };
     const merge = (row: Row, reply: boolean): boolean => {
-      if (sealed || paused || row.id === source) return false;
+      if (!acceptMessages || sealed || paused || row.id === source) return false;
       const event = this.event(row);
       if (!assistantMessage(event,row.created_at) || event.chat_id !== chat.chat_id || event.app_id !== chat.app_id || event.installation_tenant !== chat.installation_tenant) return false;
       if (inputs.has(String(row.id))) return true;
@@ -309,13 +315,15 @@ export class ChannelTurnMessages {
       return true;
     };
     // Reopening admission also reads the messages and schedules that queued while it was closed, before later ones merge past them.
-    const resume = () => { if (!sealed) { paused = false; this.active.set(chat.id,{turn,acceptsSchedules:acceptSchedules,merge,mergeSchedule,settle}); void capture(); } };
+    const resume = () => { if (!sealed) { paused = false; this.active.set(chat.id,{turn,acceptsMessages:acceptMessages,acceptsSchedules:acceptSchedules,merge,mergeSchedule,settle}); void capture(); } };
     // A live message joins through merge (accept, the tick); this finds the ones no merge reached (queued before the turn
     // opened or while it was paused). One read at a time; the model loop takes what it found at its next step.
     let capturing: Promise<void> | undefined;
     const capture = (): Promise<void> => capturing ??= (async () => {
-      const found = await channelAll(this.store, "SELECT * FROM channel_inbox WHERE chat_ref=? AND state='queued' ORDER BY created_at,seq", chat.id);
-      for (const row of found) merge(row, needsReply(this.event(row)));
+      if (acceptMessages) {
+        const found = await channelAll(this.store, "SELECT * FROM channel_inbox WHERE chat_ref=? AND state='queued' ORDER BY created_at,seq", chat.id);
+        for (const row of found) merge(row, needsReply(this.event(row)));
+      }
       if (acceptSchedules && captureSchedules && !sealed && !paused) {
         const captured = await captureSchedules(String(chat.id), turn);
         if (captured.length) {

@@ -1,9 +1,9 @@
 import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { channelFixture, repositoryAssistant, boundGroup, privateChat, envelope, inGroup, post, until } from '../../../fixtures/channel-fixture.mjs';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -11,6 +11,7 @@ import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 
 import { seed } from '../../../fixtures/store.mjs';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
+import { emitReviewPublishedChannelEvent } from '../../../../dist/channels/event-ingest.js';
 // The management assistant and group assistants on Pi (#1253) work their turns as the native loop does: the console shows
 // the answer as it is written, the group's context is the native one, merged messages join the turn and stay_silent ends it.
 const piSkip = !existsSync('runner/node_modules/@earendil-works/pi-coding-agent/package.json') && process.env.BOT_REQUIRE_PI !== '1'
@@ -498,4 +499,149 @@ test('a Pi group turn hitting upstream HTTP 422 records model_http_422 + redacte
   assert.match(dmText, /model not found: deepseek-flash/);
   assert.match(dmText, new RegExp(`https://console\\.example\\.test/#/conversations/${f.chat.id}`));
   assert.ok(!dmText.includes('fixture-provider-key') && !dmText.includes('帮我查下最近的 PR'));
+});
+
+test('Pi group timers and read-only event subscriptions run in isolated ephemeral sessions backed by channel_messages without bloating the persistent group Pi session (#537)', { skip: piSkip, timeout: 240000 }, async t => {
+  const f = await piGroup(t);
+  const bodies = [];
+  const listSessions = () => copyAll(f.h.store, 'SELECT id,state FROM service_harness_sessions ORDER BY updated_at DESC')
+    .map(r => ({ id: r.id, state: JSON.parse(r.state) }));
+
+  // Turn 1 (interactive): establishes the persistent group Pi session + transcript file + cursor.
+  let mode = 'human-1';
+  f.modelState.respond = async (body, res) => {
+    bodies.push({ mode, body });
+    if (mode === 'human-1') return say(res, '主会话第一轮已建立。');
+    if (mode === 'timer-silent') return call(res, 'stay_silent', { reason: '巡检无异常' });
+    if (mode === 'timer-post') return say(res, '巡检提醒：PR #537 已准备好合入。');
+    if (mode === 'event-sub') return say(res, '只读事件汇报：PR #537 检视已通过。');
+    return say(res, '主会话已感知定时与事件汇报，继续跟进。');
+  };
+
+  const first = await post(f.h, f.id, inGroup('第一轮建立群主会话 anchor-msg-1', 'ou_alice'));
+  assert.equal((await done(f, first)).state, 'completed');
+  await until(async () => (await channelAll(f.h.store, 'SELECT state FROM channel_outbox WHERE source_event=?', first.value.operation_id)),
+    rows => rows.length > 0 && rows.every(r => r.state === 'sent'), 60000);
+
+  const sessionsAfterTurn1 = listSessions();
+  assert.equal(sessionsAfterTurn1.length, 1);
+  const mainSession = sessionsAfterTurn1[0];
+  assert.ok(mainSession.state.sessionId && mainSession.state.transcript && existsSync(mainSession.state.transcript));
+  const transcriptSizeBefore = statSync(mainSession.state.transcript).size;
+  const cursorBefore = { ...mainSession.state.cursor };
+  const eventsCountBefore = copyGet(f.h.store, 'SELECT count(*) n FROM service_harness_events').n;
+
+  // Seed a topic summary so we can verify isolated timers read topic_summaries_index from the shared ledger.
+  const fence = await f.service.serviceBindings.fence(f.chat.id);
+  const sealedSummary = f.h.store.secrets.seal(
+    { title: '共享话题纪要-PR537', summary: '群内已讨论 PR #537 优化方案', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: [] },
+    'channel-topic-summary:' + f.chat.id + ':ts-537',
+  );
+  await seed(
+    f.h.store,
+    `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+     VALUES('ts-537',?,'w-537',?,'2026-12-30',1,2,'m0','m0',1,2,'m0','m0',1,0,1,1,?)`,
+    f.chat.id, fence, sealedSummary,
+  );
+
+  // Create group timer and read-only event subscription.
+  const schedRes = await f.admin(`/api/channels/chats/${f.chat.id}/schedules`, 'POST', {
+    name: 'PR 巡检定时器',
+    prompt: '巡检 PR 状态，无异常保持安静，有异常则发消息。',
+    timezone: 'Asia/Shanghai',
+    interval_minutes: 20,
+  });
+  assert.equal(schedRes.status, 201, JSON.stringify(schedRes.value));
+  const sched = schedRes.value.schedule;
+
+  const subRes = await f.admin(`/api/channels/chats/${f.chat.id}/event-subscriptions`, 'POST', {
+    name: 'PR 检视只读订阅',
+    delivery_mode: 'assistant_readonly',
+    prompt: '只读总结检视结论。',
+    projects: ['101'],
+    events: ['review.published'],
+    timezone: 'Asia/Shanghai',
+  });
+  assert.equal(subRes.status, 201, JSON.stringify(subRes.value));
+  const sub = subRes.value.subscription;
+
+  // 2. Silent group timer runs in isolated ephemeral session: cold_start with recent_messages + topic_summaries_index,
+  //    does NOT touch persistent main Pi session or leak DB rows.
+  mode = 'timer-silent';
+  await f.admin(`/api/channels/schedules/${sched.id}/run`, 'POST', {});
+  const runSilent = await until(
+    async () => (await channelAll(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=? ORDER BY created_at,seq', sched.id)).at(-1),
+    r => r && r.state !== 'running',
+    60000,
+  );
+  assert.equal(runSilent.state, 'silent', runSilent.error);
+  const silentSeed = JSON.parse(users(bodies.at(-1).body)[0]);
+  assert.equal(silentSeed.session_mode, 'cold_start');
+  assert.ok(silentSeed.context.recent_messages.some(m => m.content.includes('anchor-msg-1')), 'isolated timer sees group ledger messages');
+  assert.ok(silentSeed.context.topic_summaries_index?.some(item => item.title === '共享话题纪要-PR537'), 'isolated timer sees topic summaries index');
+  assert.equal(listSessions().length, 1, 'no leaked ephemeral service_harness_sessions row after silent timer');
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM service_harness_events').n, eventsCountBefore, 'no leaked ephemeral service_harness_events');
+  assert.equal(statSync(mainSession.state.transcript).size, transcriptSizeBefore, 'persistent group Pi transcript must NOT grow on silent timer');
+
+  // 3. Posting group timer sends a message into channel_messages without touching the persistent main Pi transcript.
+  mode = 'timer-post';
+  await f.admin(`/api/channels/schedules/${sched.id}/run`, 'POST', {});
+  const runPost = await until(
+    async () => (await channelAll(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=? ORDER BY created_at,seq', sched.id)).at(-1),
+    r => r && r.id !== runSilent.id && r.state !== 'running',
+    60000,
+  );
+  assert.equal(runPost.state, 'completed', runPost.error);
+  await until(() => sent(f).some(s => s.includes('PR #537 已准备好合入')), Boolean, 60000);
+  await until(async () => (await channelAll(f.h.store, "SELECT state FROM channel_outbox WHERE id=?", runPost.outbox_id)).every(r => r.state === 'sent'), Boolean, 60000);
+
+  // 4. Read-only event subscription also runs in isolated ephemeral session, posts to channel_messages, leaves main session untouched.
+  mode = 'event-sub';
+  await emitReviewPublishedChannelEvent(f.h.store, {
+    repositoryId: '101',
+    taskId: 'task-pi-537',
+    targetType: 'pr',
+    targetNumber: 537,
+    conclusion: 'approve',
+    findingsCount: 0,
+    actionableFindingsCount: 0,
+    requiresHumanDecision: false,
+    summary: 'Approved',
+    reviewedSha: 'deadbeef5370',
+  });
+  await f.service.eventSubscriptions.tick();
+  const delivery = await until(
+    async () => (await channelGet(f.h.store, 'SELECT * FROM channel_event_deliveries WHERE subscription_id=?', sub.id)),
+    r => r && r.state === 'delivered',
+    60000,
+  );
+  await until(() => sent(f).some(s => s.includes('只读事件汇报：PR #537 检视已通过')), Boolean, 60000);
+  await until(async () => (await channelAll(f.h.store, "SELECT state FROM channel_outbox WHERE id=?", delivery.outbox_id)).every(r => r.state === 'sent'), Boolean, 60000);
+
+  const eventSeed = JSON.parse(users(bodies.at(-1).body)[0]);
+  assert.equal(eventSeed.session_mode, 'cold_start');
+  assert.ok(eventSeed.context.recent_messages.some(m => m.content.includes('PR #537 已准备好合入')), 'event subscription sees timer message posted to ledger');
+  assert.equal(listSessions().length, 1, 'no leaked ephemeral session rows after timer + event sub');
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM service_harness_events').n, eventsCountBefore, 'no leaked ephemeral harness events');
+  assert.equal(statSync(mainSession.state.transcript).size, transcriptSizeBefore, 'main Pi transcript byte size unchanged across all automated turns');
+  assert.equal(readdirSync(dirname(mainSession.state.transcript)).length, 1, 'no extra Pi session files created in main session dir');
+  assert.equal(readdirSync(resolve(dirname(mainSession.state.transcript), '../../../../..')).length, 1, 'ephemeral task directories must be removed from disk');
+  assert.deepEqual(listSessions()[0].state.cursor, cursorBefore, 'main session cursor unchanged until next interactive turn');
+
+  // 5. Turn 2 (interactive): resumes the EXACT SAME persistent Pi sessionId incrementally and automatically perceives
+  //    both the timer message and the event subscription message from channel_messages without any timer tool bloat!
+  mode = 'human-2';
+  const second = await post(f.h, f.id, inGroup('刚才定时和订阅报的 PR #537 帮我再确认一下', 'ou_alice'));
+  assert.equal((await done(f, second)).state, 'completed');
+  const sessionsAfterTurn2 = listSessions();
+  assert.equal(sessionsAfterTurn2.length, 1);
+  assert.equal(sessionsAfterTurn2[0].state.sessionId, mainSession.state.sessionId, 'interactive turn 2 must natively resume main Pi session');
+  const turn2Prompt = JSON.parse(users(bodies.at(-1).body).at(-1));
+  assert.equal(turn2Prompt.session_mode, 'incremental');
+  assert.ok(turn2Prompt.context.new_messages.some(m => m.content.includes('PR #537 已准备好合入')), 'main session incrementally receives posted timer message');
+  assert.ok(turn2Prompt.context.new_messages.some(m => m.content.includes('只读事件汇报：PR #537 检视已通过')), 'main session incrementally receives posted event subscription message');
+  assert.ok(turn2Prompt.context.new_messages.some(m => m.content.includes('刚才定时和订阅报的 PR #537')));
+  // Main session history does NOT contain the silent timer's prompt or tool calls.
+  const turn2FullRequest = JSON.stringify(bodies.at(-1).body);
+  assert.ok(!turn2FullRequest.includes('巡检无异常'), 'silent timer stay_silent reason must never pollute main Pi session');
 });

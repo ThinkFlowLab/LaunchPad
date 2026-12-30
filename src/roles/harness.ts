@@ -109,8 +109,9 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
  // Claude Code's and Codex's state does (persistentCliStateWorkspaceId), so a later round or retry in another workspace or
  // worktree finds them; it is recorded with the task and removed with the task's directories. The binding saved when the
  // session started (harness_state) names the session and file the runner opens again.
- const sessionStore=!spec.roleRun?.ephemeral&&spec.roleRun?.instance_id?persistentCliStateWorkspaceId(spec.roleRun.instance_id):undefined;
- const bound=spec.harnessState?.value?.harness==='pi'&&typeof spec.harnessState.value.sessionId==='string'?spec.harnessState.value:undefined;
+ const ephemeral=Boolean(spec.roleRun?.ephemeral||env.ephemeral);
+ const sessionStore=!ephemeral&&spec.roleRun?.instance_id?persistentCliStateWorkspaceId(spec.roleRun.instance_id):undefined;
+ const bound=!ephemeral&&spec.harnessState?.value?.harness==='pi'&&typeof spec.harnessState.value.sessionId==='string'?spec.harnessState.value:undefined;
  // The session store's registration and the configured command timeout are read from the database when the run starts.
  const configure=async()=>{
   if(sessionStore)await useWorkspace(spec.store,{...env.workspace.task,workspace_id:sessionStore},'workspace_harness_start');
@@ -124,7 +125,7 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
    github_host:githubHostFromApiUrl(spec.containerOptions?.githubApiUrl),
    ...(spec.containerOptions?.allowHttpGit?{allow_http_git:true}:{}),
    system:spec.system,prompt:spec.prompt,accept_turn_result:!!spec.onTurnEnd,...(skillSetConfig?{skill_set:skillSetConfig}:{}),tools,control_tools:control,workspace_id:spec.roleWorkspace?.task.workspace_id??env.workspace.task.workspace_id,...(spec.harnessAccess?{native_access:spec.harnessAccess,native_workspace_id:spec.roleWorkspace?.task.workspace_id,...(spec.containerOptions?.nativeCwd?{native_cwd:spec.containerOptions.nativeCwd}:{}),native_fresh:(spec.roleRun?.role==='qa'||spec.roleRun?.recovery_mode==='fresh_evaluation')&&!spec.resumeMessage}:{}),
-   ...(bound?{native_session:{id:bound.sessionId,file:bound.transcript}}:{}),...(sessionStore?{session_store:sessionStore}:{}),session_key:spec.roleRun?.ephemeral?`ephemeral-${env.workspace.task.workspace_id}`:(spec.roleRun?.instance_id??spec.harnessSessionKey),
+   ...(bound?{native_session:{id:bound.sessionId,file:bound.transcript}}:{}),...(ephemeral?{ephemeral_session:true}:{}),...(sessionStore?{session_store:sessionStore}:{}),session_key:ephemeral?`ephemeral-${env.workspace.task.workspace_id}`:(spec.roleRun?.instance_id??spec.harnessSessionKey),
    // A run paused for maintenance (#1463) continues its reopened session with this message instead of its full prompt.
    ...(bound&&spec.resumeMessage?{resume:{message:spec.resumeMessage}}:{}),
    // Every role run has the steering conversation: Pi delivers human live steering at its next safe tool boundary.
@@ -150,7 +151,9 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
    env.workspace.log(event);
    if(event.type!=='tool'||event.phase&&nativeToolSet.has(event.name))spec.onHarnessEvent?.(event);
    if(event.type==='session_bound'){
-    binding=true;spec.harnessState?.save({harness:'pi',sessionId:event.session_id,transcript:event.transcript,recoveryMode:event.recoveryMode,workspaceId:config.native_workspace_id??config.workspace_id,...(sessionStore?{stateWorkspaceId:sessionStore}:{})});
+    if(!ephemeral){
+     binding=true;spec.harnessState?.save({harness:'pi',sessionId:event.session_id,transcript:event.transcript,recoveryMode:event.recoveryMode,workspaceId:config.native_workspace_id??config.workspace_id,...(sessionStore?{stateWorkspaceId:sessionStore}:{})});
+    }
     // The run records what the session actually did, as Claude Code and Codex runs do: reopened, or rebuilt because the
     // bound file is gone. A new session keeps the start mode the run was prepared with.
     const runId=spec.task.trace_run_id;

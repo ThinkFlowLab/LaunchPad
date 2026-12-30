@@ -14,7 +14,7 @@ import {chatContextBytes} from '../agent/tool-context.js';
 import {staySilentName} from '../service-roles/stay-silent.js';
 import {traceEvent} from '../tasks/trace.js';
 import { callbackWrites } from '../roles/role-run.js';
-import { startServiceHarnessTurn, withServiceHarnessTurn } from '../service-roles/repo.js';
+import { deleteServiceHarnessSession, startServiceHarnessTurn, withServiceHarnessTurn } from '../service-roles/repo.js';
 import {configuredRedactor} from '../core/redaction.js';
 import {progressText,serviceProgressReader,type ServiceProgress} from './service-progress.js';
 import {isPaused,maintenanceResumeMessage,safeShutdown} from '../maintenance/safe-shutdown.js';
@@ -63,6 +63,10 @@ export interface ServiceTurnControl {
  resume?: boolean;
  /** false for a timer's turn, which runs to its end during a safe shutdown instead of pausing: its run is not resumable. */
  pausable?: boolean;
+ /** Run this turn in an isolated ephemeral session: unique binding scope, in-memory Pi transcript with no HOME session
+  * files, and cleanup of the temporary `service_harness_sessions` / `service_harness_events` / `service_role_operations`
+  * rows plus task workspace directory once the turn ends. */
+ ephemeral?: boolean;
 }
 // Thrown within an attempt whose source changed; serviceHarnessTurn catches it and starts again, it never ends a turn.
 const sourceEdited='service_turn_source_edited';
@@ -73,14 +77,17 @@ export async function serviceHarnessTurn(
 ):Promise<string>{
  if(!computer)return stop('harness_environment_required','waiting_environment','所选 Harness 需要助手会话运行环境。');
  const driver=roleHarness(String(role.harness)),digest=(v:string)=>createHash('sha256').update(v).digest('hex');
- const binding=digest(scope+':'+role.id+':'+role.revision);
+ const ephemeral=Boolean(control?.ephemeral);
+ const bindingScope=ephemeral?`${scope}:ephemeral:${spec.task.id}:${randomId()}`:scope;
+ const binding=digest(bindingScope+':'+role.id+':'+role.revision);
  const turnId=spec.task.id+':'+binding;
  await spec.guard();
- const held=await startServiceHarnessTurn(spec.store,binding,String(role.id),turnId),writes=callbackWrites(spec.store);
+ const held=await startServiceHarnessTurn(spec.store,binding,String(role.id),turnId,{ephemeral}),writes=callbackWrites(spec.store);
  let state=JSON.parse(held.state);
  spec={...spec,task:{...spec.task,id:turnId,service_session_id:binding}};
  const workspaceId=digest('workspace:'+binding).slice(0,48);
  const save=(value:Record<string,any>)=>{
+  if(ephemeral)return;
   state=scrubProfileData(spec.redactor.clean(value));
   const encoded=JSON.stringify(state);
   writes.write(()=>withServiceHarnessTurn(spec.store,binding,turnId,async()=>{
@@ -109,7 +116,7 @@ export async function serviceHarnessTurn(
   let silenced=false;
   let initialIncoming:string[]=[];
   let usedColdFallback=false;
-  const resumingNative=Boolean(steered?.resume&&state.harness===driver.id&&typeof state.sessionId==='string');
+  const resumingNative=Boolean(!ephemeral&&steered?.resume&&state.harness===driver.id&&typeof state.sessionId==='string');
   const edited=()=>{if(steered?.source&&!Object.is(steered.source.version(),version))throw new TaskError(sourceEdited,'retry_wait');};
   const merge=():string[]=>{const added=steered?.incoming?.take(chatContextBytes);if(!added)return [];steered!.merged?.(added);return [JSON.stringify(added.content)];};
   const service:PiServiceTurn|undefined=steered&&{
@@ -186,7 +193,7 @@ export async function serviceHarnessTurn(
    // Safe shutdown (#1463): a Pi turn pauses at its next model request; continued, it reopens its session with a short message.
    ...(steered&&steered.pausable!==false?{pause:{requested:()=>safeShutdown.pausing,onLimit:(cut:()=>void)=>safeShutdown.onLimit(cut),onPause:(listener:()=>void)=>safeShutdown.onPause(listener)}}:{}),
    ...(resumingNative?{resumeMessage:maintenanceResumeMessage}:{}),
-   pi:{workspace,key:'service:'+binding+':'+randomId(),resume:false,runtime:{version:driver.version,report:event=>record({type:'runtime',...event})},...(service?{service}:{})},
+   pi:{workspace,key:'service:'+binding+':'+randomId(),resume:false,...(ephemeral?{ephemeral:true}:{}),runtime:{version:driver.version,report:event=>record({type:'runtime',...event})},...(service?{service}:{})},
   };
   if(driver.prepare)await driver.prepare(current);
   await traceEvent(spec.store,spec.task.id,'harness_session',{binding,harness:driver.id,workspace_id:workspaceId,access:current.harnessAccess});
@@ -200,25 +207,34 @@ export async function serviceHarnessTurn(
    const text=await driver.adapter(current)(nativeServices).catch(error=>{if(!silenced&&!isPaused(error))edited();throw error;});
    await recorded;await guard();
    if(!silenced)edited();
-   if(steered?.incremental&&state.harness)save({...state,cursor:steered.incremental.cursor({resumedNative:resumingNative&&!usedColdFallback})});
+   if(!ephemeral&&steered?.incremental&&state.harness)save({...state,cursor:steered.incremental.cursor({resumedNative:resumingNative&&!usedColdFallback})});
    await writes.flush();
    return text;
-  }finally{await writes.settle();await workspace.release(false);}
+  }finally{await recorded.catch(()=>{});await writes.settle();await workspace.release(false,{remove:ephemeral});}
  };
- const resumingIncremental=Boolean(steered?.resume&&state.harness===driver.id&&typeof state.sessionId==='string');
- let prompt=steered?.incremental
-  ?(resumingIncremental&&steered.incremental.resume?await steered.incremental.resume(state):await steered.incremental.prompt(state))
-  :spec.prompt,version=steered?.source?.seen;
- for(;;){
-  try{return await attempt(prompt,version);}
-  catch(error){
-   if(!(error instanceof TaskError&&error.code===sourceEdited))throw error;
-   // The request was edited: a new session answers the edited request, never the one built on the old request, and the
-   // messages merged so far are offered to it again.
-   await traceEvent(spec.store,spec.task.id,'harness_event',{type:'source_edited'});
-   try{steered!.progress?.({kind:'notice',notice:'restarted'});}catch{}
-   // The version is read first: an edit made while the context is rebuilt starts the turn once more.
-   save({});version=steered!.source!.version();prompt=await steered!.source!.prompt();await steered!.incoming?.refresh?.();
+ try{
+  const resumingIncremental=Boolean(!ephemeral&&steered?.resume&&state.harness===driver.id&&typeof state.sessionId==='string');
+  let prompt=steered?.incremental
+   ?(resumingIncremental&&steered.incremental.resume?await steered.incremental.resume(state):await steered.incremental.prompt(state))
+   :spec.prompt,version=steered?.source?.seen;
+  for(;;){
+   try{return await attempt(prompt,version);}
+   catch(error){
+    if(!(error instanceof TaskError&&error.code===sourceEdited))throw error;
+    // The request was edited: a new session answers the edited request, never the one built on the old request, and the
+    // messages merged so far are offered to it again.
+    await traceEvent(spec.store,spec.task.id,'harness_event',{type:'source_edited'});
+    try{steered!.progress?.({kind:'notice',notice:'restarted'});}catch{}
+    // The version is read first: an edit made while the context is rebuilt starts the turn once more.
+    save({});version=steered!.source!.version();prompt=await steered!.source!.prompt();await steered!.incoming?.refresh?.();
+   }
+  }
+ }finally{
+  if(ephemeral){
+   await writes.settle();
+   await deleteServiceHarnessSession(spec.store,binding,turnId).catch(error=>{
+    console.warn(`[service-session] failed to clean up ephemeral harness session ${binding}:`,error instanceof Error?error.message:String(error));
+   });
   }
  }
 }

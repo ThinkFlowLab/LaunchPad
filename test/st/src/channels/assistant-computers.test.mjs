@@ -486,3 +486,28 @@ test('in an assistant computer, HOME is the persistent mount and package caches 
   assert.deepEqual(paths(assistant), { assistant: true, sessions: '/tmp/.bot/pi-sessions/k' }, 'the agent process keeps its sessions in HOME');
   assert.deepEqual(paths(project), { assistant: false, sessions: '/workspace/tasks/x/cli-state/pi/k/sessions' });
 });
+
+test('harness assistant computer allows tasks_remove strictly for the calling holder\'s own unshared workspace_ids (#537)', async t => {
+  const f = await fixture(t), id = f.owner();
+  await f.acquire(id, 'turn-a', { harness: true });
+  await f.acquire(id, 'turn-b', { harness: true });
+  const wsA = opId(), wsB = opId(), wsUnknown = opId();
+  assert.equal((await f.computers.execute(id, { turn: 'turn-a', operation_id: opId(), request: { type: 'workspace_init', workspace_id: wsA } })).ok, true);
+  assert.equal((await f.computers.execute(id, { turn: 'turn-b', operation_id: opId(), request: { type: 'workspace_init', workspace_id: wsB } })).ok, true);
+
+  // Holder A cannot remove an unknown workspace or Holder B's workspace.
+  await assert.rejects(
+    f.computers.execute(id, { turn: 'turn-a', operation_id: opId(), request: { type: 'tasks_remove', entries: [{ name: wsUnknown, active_at: 1 }] } }),
+    /invalid_runner_request/,
+  );
+  await assert.rejects(
+    f.computers.execute(id, { turn: 'turn-a', operation_id: opId(), request: { type: 'tasks_remove', entries: [{ name: wsB, active_at: 1 }] } }),
+    /invalid_runner_request/,
+  );
+
+  // Holder A CAN remove its own unshared workspace.
+  const removed = await f.computers.execute(id, { turn: 'turn-a', operation_id: opId(), request: { type: 'tasks_remove', entries: [{ name: wsA, active_at: Number.MAX_SAFE_INTEGER }] } });
+  assert.equal(removed.ok, true);
+  assert.equal(f.docker.runs.at(-1).type, 'tasks_remove');
+  assert.deepEqual(f.docker.runs.at(-1).entries, [{ name: wsA, active_at: Number.MAX_SAFE_INTEGER }]);
+});

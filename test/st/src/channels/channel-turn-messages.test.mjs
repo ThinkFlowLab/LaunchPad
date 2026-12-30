@@ -253,30 +253,43 @@ test('private management messages join the natural next step and remain in subse
   await done(f, await post(f.h, f.id, envelope('接着刚才的问题')));
 });
 
-test('group timers absorb incoming questions and still publish one named timer result (#458)', async t => {
+test('group timers keep incoming human questions queued for the persistent main session and still publish one named timer result (#458, #537)', async t => {
   const held = gate(t), f = await group(t); let calls = 0, executing = false;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '巡检完成' }; };
   f.modelState.respond = async (body, res) => {
     calls++;
-    assert.match(body.messages[0].content, /started by one of this group's timers/);
-    if (calls === 1) return call(res, 'start_own_task');
-    assert.ok(String(incoming(body)[0].messages[0].content).endsWith('也核对一下我的问题')); assert.equal('same_sender_as_request' in incoming(body)[0].messages[0], false);
-    return say(res, '定时检查和群友问题均已核对');
+    if (calls <= 2) {
+      assert.match(body.messages[0].content, /started by one of this group's timers/);
+      if (calls === 1) return call(res, 'start_own_task');
+      assert.equal(incoming(body).length, 0, 'isolated timer turn must not absorb human messages');
+      return say(res, '定时巡检已完成');
+    }
+    assert.doesNotMatch(body.messages[0].content, /started by one of this group's timers/);
+    assert.ok(String(JSON.parse(body.messages[1].content).request).endsWith('也核对一下我的问题'));
+    f.wire.state.sendFailures = 1;
+    return say(res, '已结合定时巡检核对你的问题');
   };
   const schedule = (await f.admin(`/api/channels/chats/${f.chat.id}/schedules`, 'POST', { name: '巡检', prompt: '检查项目', timezone: 'UTC', interval_minutes: 5 })).value.schedule;
   await f.admin(`/api/channels/schedules/${schedule.id}/run`, 'POST', {}); await until(() => executing);
-  const extraEvent = inGroup('也核对一下我的问题'), extra = await post(f.h, f.id, extraEvent); assert.equal((await row(f, extra)).state, 'merged');
-  await indicator(f, extra, 'active'); f.wire.state.sendFailures = 1; held.release();
+  const extraEvent = inGroup('也核对一下我的问题'), extra = await post(f.h, f.id, extraEvent);
+  assert.equal((await row(f, extra)).state, 'queued');
+  await indicator(f, extra, 'active'); held.release();
   const run = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id)), r => r?.state === 'completed');
-  await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE id=?', run.outbox_id)), r => r.state === 'retry');
-  await f.service.reactions.tick(); assert.equal((await indicator(f, extra, 'active')).state, 'active');
-  await seed(f.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', run.outbox_id);
-  await done(f, extra); await until(() => sent(f).some(s => s.includes('定时检查和群友问题')));
-  await indicator(f, extra, 'done');
-  assert.deepEqual(f.wire.state.reactionRequests.filter(r => r.message === extraEvent.event.message.message_id).map(r => r.method), ['POST', 'DELETE']);
+  await until(() => sent(f).some(s => s.includes('定时巡检已完成')));
   const delivery = f.h.store.secrets.open((await channelGet(f.h.store, 'SELECT payload FROM channel_outbox WHERE id=?', run.outbox_id)).payload, 'channel-outbox:' + run.outbox_id);
   assert.equal(delivery.delivery.reply_to, undefined); assert.match(JSON.stringify(delivery.delivery.content), /定时任务「巡检」/);
-  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_service_turns')).n, 1);
+  // After the isolated timer finishes, the queued human question runs in its own main-session turn; Typing stays active across outbox retry until delivered.
+  await done(f, extra);
+  const humanOutbox = await until(async () => (await channelGet(f.h.store, 'SELECT id,state FROM channel_outbox WHERE idempotency_key=?', extra.value.operation_id + ':business-result')), r => r?.state === 'retry');
+  await f.service.reactions.tick(); assert.equal((await indicator(f, extra, 'active')).state, 'active');
+  await seed(f.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', humanOutbox.id);
+  await f.service.tick();
+  await until(() => sent(f).some(s => s.includes('已结合定时巡检核对你的问题')));
+  await indicator(f, extra, 'done');
+  assert.deepEqual(f.wire.state.reactionRequests.filter(r => r.message === extraEvent.event.message.message_id).map(r => r.method), ['POST', 'DELETE']);
+  const turns = await channelAll(f.h.store, 'SELECT id,source_message FROM channel_service_turns ORDER BY created_at,id');
+  assert.deepEqual(turns.map(turn => turn.source_message.startsWith('schedule:')), [true, false]);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_turn_inputs WHERE turn_id=?', turns[0].id)).n, 0);
 });
 
 test('an active agent accepts more than 32 messages beyond two minutes without interrupting its tool (#458)', async t => {

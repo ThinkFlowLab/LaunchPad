@@ -253,10 +253,14 @@ export class Workspace {
   }
   // Ends the processes this task left, kept background work included. Other tasks on the computer keep theirs; the last
   // task to finish (idle) clears every leftover process, so the next task starts on a clean project computer.
-  async release(idle=true){
+  async release(idle=true,{remove=false}:{remove?:boolean}={}){
     if(!this.task.generation||!this.task.workspace_id)return;
     await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,{operation_id:randomId(),generation:this.task.generation,
       request:{type:'reap',workspace_id:this.task.workspace_id,...(idle?{idle:true}:{})}}).catch(()=>{});
+    if(remove){
+      await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,{operation_id:randomId(),generation:this.task.generation,
+        request:{type:'tasks_remove',entries:[{name:String(this.task.workspace_id),active_at:Number.MAX_SAFE_INTEGER}]}}).catch(()=>{});
+    }
   }
   async write(key:string,path:string,data:Buffer,mode='100644',snapshot=false,hash?:string){
     snapshot?safePath(path):workspaceToolPath(path);

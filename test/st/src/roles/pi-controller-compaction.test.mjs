@@ -593,3 +593,117 @@ test('Pi compaction sends x-bot-compaction to gateway, suppressing service.text/
   assert.doesNotMatch(combinedStream, /INTERNAL_COMPACTION_SUMMARY_MUST_NOT_STREAM/, 'compaction summary must never stream to service.text');
   assert.equal(compactionCalledResponded, false, 'onResponseComplete must not call service.responded for compaction responses');
 });
+
+test('Pi compaction wire budget preserves 32K headroom for unbounded chat-completions reasoning and retries 12288 -> 32768 for non-reasoning service turns (#537)', { skip, timeout: 90000 }, async t => {
+  const { saveModelMetadata } = await import('../../../../dist/models/catalog.js');
+  const runCase = async ({ reasoning, serviceTurn = true, expectAttemptMaxTokens }) => {
+    const root = mkdtempSync(join(tmpdir(), `bot-pi-compact-cap-${serviceTurn ? 'svc' : 'proj'}-${reasoning ? 'reason' : 'plain'}-`));
+    const store = await createPiTestStore(root), manager = new LocalManager('101', root);
+    const logs = [], summarizerRequests = [];
+    let mainTurn = 0;
+
+    const sendSse = (res, delta, finishReason, usage, modelName) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'chatcmpl-cap', object: 'chat.completion.chunk', model: modelName, choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: 'chatcmpl-cap', object: 'chat.completion.chunk', model: modelName, choices: [{ index: 0, delta: {}, finish_reason: finishReason }], usage })}\n\n`);
+      res.end('data: [DONE]\n\n');
+    };
+
+    const inspectTool = {
+      type: 'function',
+      function: {
+        name: 'inspect_chunk',
+        description: 'Inspect a fixture chunk.',
+        parameters: { type: 'object', properties: { step: { type: 'integer' } }, required: ['step'], additionalProperties: false },
+      },
+    };
+
+    const model = createServer(async (req, res) => {
+      let raw = ''; for await (const chunk of req) raw += chunk; const body = JSON.parse(raw);
+      const isSummarizer = !body.tools?.length && text(body.messages?.[0]?.content).includes('context summarization assistant');
+      if (isSummarizer) {
+        const requestedMax = body.max_completion_tokens ?? body.max_tokens;
+        summarizerRequests.push({ max_tokens: requestedMax, reasoning_effort: body.reasoning_effort ?? null });
+        // Simulate a summary requiring 14000 output tokens when reasoning_effort is not constrained.
+        if (requestedMax < 14000) {
+          sendSse(res, { content: '## Goal\nPartial truncated summary' }, 'length', { prompt_tokens: 3000, completion_tokens: requestedMax }, body.model);
+          return;
+        }
+        sendSse(res, { content: '## Goal\nFULL_MODEL_COMPACTION_SUMMARY_14K' }, 'stop', { prompt_tokens: 3000, completion_tokens: 14000 }, body.model);
+        return;
+      }
+      mainTurn++;
+      if (mainTurn <= 4) {
+        replyChatCompletion(res, call('inspect_chunk', { step: mainTurn }), { stream: Boolean(body.stream), usage: { prompt_tokens: 1500 * mainTurn, completion_tokens: 40 }, model: body.model });
+        return;
+      }
+      if (mainTurn === 5) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'This model\'s maximum context length is 65536 tokens. However, your messages resulted in 70000 tokens.' } }));
+        return;
+      }
+      // Verify the resumed main request received the model-written summary (not deterministic fallback).
+      const serialized = JSON.stringify(body.messages);
+      assert.match(serialized, /FULL_MODEL_COMPACTION_SUMMARY_14K/);
+      assert.doesNotMatch(serialized, /Context Compaction Fallback Notice/);
+      if (serviceTurn) {
+        sendSse(res, { content: 'FINAL_WIRE_VERIFIED_REPLY' }, 'stop', { prompt_tokens: 1800, completion_tokens: 20 }, body.model);
+      } else {
+        replyChatCompletion(res, call('finish_review', { summary: 'FINAL_WIRE_VERIFIED_REPLY', findings: [] }), { stream: Boolean(body.stream), usage: { prompt_tokens: 1800, completion_tokens: 20 }, model: body.model });
+      }
+    });
+    model.listen(0, '127.0.0.1'); await once(model, 'listening');
+    try {
+      await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+      await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+      await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'wide-model', store.secrets.seal({ value: 'svc-fixture-key' }, 'model:m'), 'now');
+      await saveModelMetadata(store, 'm', { capabilities: { context_window: 600000, max_output_tokens: 65536, reasoning } });
+      await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
+      const environment = await manager.call('PUT', '/v1/projects/101');
+      await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'service compaction wire cap', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+      const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
+      assert.equal((await workspace.call('init', { type: 'workspace_init' })).initialized, true);
+
+      const out = await runAgent({
+        store, task, redactor, guard, system: serviceTurn ? 'Service assistant.' : 'Project reviewer.', prompt: 'Inspect chunks 1..4 then answer.',
+        tools: serviceTurn ? [inspectTool] : [inspectTool, finishReviewTool],
+        adapter: piAdapter({
+          store, taskId: task.id, task, guard, workspace, redactor,
+          maxRequests: 6,
+          config: {
+            system: serviceTurn ? 'Service assistant.' : 'Project reviewer.', prompt: 'Inspect chunks 1..4 then answer.',
+            accept_turn_result: serviceTurn,
+            tools: serviceTurn ? [inspectTool] : [inspectTool, finishReviewTool],
+            finish_tools: serviceTurn ? [] : ['finish_review'],
+            control_tools: ['inspect_chunk'],
+            workspace_id: task.workspace_id,
+            capabilities: { workspace: { read: false, write: false, notes: false, shell: false }, github: { permissions: {}, publication: 'none' }, agents: false, writes: [] },
+          },
+          offered: name => name === 'inspect_chunk' || (!serviceTurn && name === 'finish_review'),
+          control: async (_name, args) => ({ result: { file: `results/svc-${args.step}.utf8`, bytes: 30000, truncated: true, head: 'd'.repeat(24000), tail: 'end' } }),
+          ...(serviceTurn ? { service: { steer: () => [], boundary: async () => ({}), text: async () => {}, responded: () => {}, retry: async () => {} } } : {}),
+          complete: state => state.result,
+        }),
+      });
+      assert.match(String(out?.summary ?? out?.text ?? out), /FINAL_WIRE_VERIFIED_REPLY/);
+      assert.deepEqual(summarizerRequests.map(r => r.max_tokens), expectAttemptMaxTokens);
+      assert.ok(summarizerRequests.every(r => r.reasoning_effort === null), 'openai-chat-completions disables reasoning_effort on the wire');
+      assert.equal(logs.some(e => e.type === 'compaction_fallback'), false, 'must keep the model summary without degrading to deterministic fallback');
+      if (expectAttemptMaxTokens.length === 2) {
+        assert.equal(logs.some(e => e.type === 'compaction_retry' && e.max_tokens === 32768), true, 'must record 32K expansion retry');
+      }
+    } finally {
+      await manager.recover();
+      await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); });
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  // 1. Chat-completions reasoning service turn (supportsReasoningEffort: false) keeps 32768 on attempt 1 and never loses its 14K model summary.
+  await runCase({ reasoning: true, serviceTurn: true, expectAttemptMaxTokens: [32768] });
+  // 2. Chat-completions non-reasoning service turn tries 12288 first, and if truncated expands once to 32768 and still gets the model summary.
+  await runCase({ reasoning: false, serviceTurn: true, expectAttemptMaxTokens: [12288, 32768] });
+  // 3. Project role (serviceTurn: false) always keeps 32768 headroom even for non-reasoning models.
+  await runCase({ reasoning: false, serviceTurn: false, expectAttemptMaxTokens: [32768] });
+});

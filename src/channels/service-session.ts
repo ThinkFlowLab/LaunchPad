@@ -758,6 +758,11 @@ export class ChannelServiceSessions {
             run: async input => serviceHarnessTurn({ ...turnSpec, system: input.system, prompt: input.prompt, tools: input.tools, guard: input.check,
               ...(!readOnlyTurn && computing && permitsTool(granted, 'run_command') ? { assistantSsh: { ...groupSshProvider, subject: groupSshProvider.subject + ':own:' + input.scope, verify:input.check, live: () => groupSshProvider.live() && !ownTaskStopped(this.store, input.scope) } } : {}),
               execute: async (name, args) => execute(name, args, 'harness:' + randomId(), input.scope) } as import('../agent/runtime.js').AgentSpec<string>, services, harnessRole, computers, chat.id + ':' + fence + ':' + input.scope, media) };
+          // Group scheduled timers and read-only event subscriptions run in isolated ephemeral short sessions so
+          // high-frequency automation and raw tool dumps do not bloat the group's persistent Pi session (#537).
+          // They cold-start from the shared `channel_messages` ledger + `topic_summaries_index`, and any message
+          // posted to the group enters `channel_messages` where the persistent main session observes it incrementally.
+          const isolatedSession = Boolean(turn.schedule || turn.eventSubscription);
           // The harness runs the tools itself; each call is still a step of this turn.
           const harnessTurn = (spec: Partial<import('../agent/runtime.js').AgentSpec<unknown>>, control?: ServiceTurnControl) =>
             serviceHarnessTurn({ ...turnSpec, ...spec, execute: async (name: string, args: unknown) => {
@@ -765,7 +770,7 @@ export class ChannelServiceSessions {
               try { const result = await execute(name, args, 'harness:' + randomId()) as Json; event(result?.error ? 'tool_error' : 'tool_result', name, call); return result; }
               catch (error) { event('tool_error', name, call); throw error; }
             } } as import('../agent/runtime.js').AgentSpec<string>, services, harnessRole, computers, chat.id + ':' + fence, media, control);
-          if (!steersServiceTurns(harness)) { reply = await harnessTurn({}); return; }
+          if (!steersServiceTurns(harness)) { reply = await harnessTurn({}, isolatedSession ? { ephemeral: true } : undefined); return; }
           const currentMessage = turn.event ? {
             message_id: turn.event.message_id,
             sender_id: turn.event.actor_id,
@@ -954,8 +959,9 @@ export class ChannelServiceSessions {
           try {
             reply = redactor.text(await harnessTurn({ prompt: '' }, {
               incoming,
-              resume: !!resumed,
-              pausable: !turn.schedule && !turn.eventSubscription,
+              ephemeral: isolatedSession,
+              resume: !isolatedSession && !!resumed,
+              pausable: !isolatedSession,
               merged: batch => {
                 mustReply ||= batch.direct;
                 const msgs = (batch.content as Json)?.messages;
@@ -968,7 +974,7 @@ export class ChannelServiceSessions {
               },
               incremental: {
                 prompt: state => {
-                  const cursor = parseGroupCursor(state?.harness === 'pi' ? state.cursor : undefined);
+                  const cursor = !isolatedSession ? parseGroupCursor(state?.harness === 'pi' ? state.cursor : undefined) : null;
                   return cursor ? buildIncrementalPrompt(cursor) : buildColdPrompt();
                 },
                 resume: async state => {

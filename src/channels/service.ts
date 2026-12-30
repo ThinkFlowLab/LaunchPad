@@ -13,6 +13,7 @@ import { githubProof } from '../identity/github.js';
 import { commands } from '../management/catalog.js';
 import { lastEvent, messageCommands, readMessage } from '../management/repo.js';
 import { managementAssistant } from '../service-roles/roles.js';
+import { pruneEphemeralServiceHarnessSessions } from '../service-roles/repo.js';
 import { classifyChannelDelivery } from './delivery-class.js';
 import { DEFAULT_PLATFORM_ALERT_PUSH_INTERVAL_MS } from '../core/platform-alerts.js';
 import { lastPlatformAlertPush, platformAlertDelivery, receivesPlatformAlerts, recordPlatformAlertPush } from './platform-alerts.js';
@@ -208,17 +209,24 @@ export class ChannelService {
       const person = { id: event.actor_id, tenant: event.actor_tenant };
       return (await this.members.namer(chat, [person]))(person);
     };
-    this.serviceSessions.incomingMessages = (turn, id) => this.turnMessages.open(turn.chat, id, turn.chat.id, turn.source_message, {
-      needsReply: event => this.needsReply(event, turn.binding),
-      guard: (_row, event) => { this.source(event); },
-      verify: (_row, event) => this.employees.currentMessage(turn.chat, event),
-      senderName: senderName(turn.chat),
-      request: turn.event,
-      acceptSchedules: Boolean((turn.schedule || turn.event) && !turn.eventSubscription && !turn.taskResult && turn.stage),
-      captureSchedules: (chatId, turnId) => this.schedules.captureForTurn(chatId, turnId),
-      verifySchedule: item => this.schedules.verifyMergedRun(item.schedule_id, item.run_id),
-      loadSchedules: turnId => this.schedules.loadForTurn(turnId),
-    });
+    this.serviceSessions.incomingMessages = (turn, id) => {
+      // Isolated ephemeral turns (group timers and read-only event subscriptions) do not merge human chat messages so
+      // arriving member requests wait cleanly for the group's persistent main Pi session without losing cursor consistency
+      // or being downgraded into a timer/read-only turn (#537). Co-firing/mid-turn group timers still merge together (#379).
+      const isolated = Boolean(turn.schedule || turn.eventSubscription);
+      return this.turnMessages.open(turn.chat, id, turn.chat.id, turn.source_message, {
+        needsReply: event => this.needsReply(event, turn.binding),
+        guard: (_row, event) => { this.source(event); },
+        verify: (_row, event) => this.employees.currentMessage(turn.chat, event),
+        senderName: senderName(turn.chat),
+        request: turn.event,
+        acceptMessages: !isolated,
+        acceptSchedules: Boolean((turn.schedule || turn.event) && !turn.eventSubscription && !turn.taskResult && turn.stage),
+        captureSchedules: (chatId, turnId) => this.schedules.captureForTurn(chatId, turnId),
+        verifySchedule: item => this.schedules.verifyMergedRun(item.schedule_id, item.run_id),
+        loadSchedules: turnId => this.schedules.loadForTurn(turnId),
+      });
+    };
     management.incomingMessages = async (actor,conversation,input,id) => {
       const source=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(input.source_message).replace(/^feishu:/,''),conversation));
       if(!source||!input.content)return;
@@ -460,6 +468,7 @@ export class ChannelService {
     const store = this.store;
     await this.sources();
     await ChannelServiceSessions.interruptRunning(store);
+    await pruneEphemeralServiceHarnessSessions(store);
     await this.turnMessages.recover();
     await this.schedules.recover();
     await this.eventSubscriptions.recover();
@@ -1443,7 +1452,7 @@ export class ChannelService {
   /** Serializes turns, including timers; the active turn may absorb incoming messages before its final answer. */
   exclusive<T>(chat: string, work: () => Promise<T>): Promise<T> {
     if (this.business.has(chat)) return fail(409, 'channel_chat_busy');
-    const result = work(), settled = result.then(() => {}, () => {}).finally(() => this.business.delete(chat));
+    const result = work(), settled = result.then(() => {}, () => {}).finally(() => { this.business.delete(chat); this.wake(); });
     this.business.set(chat, settled); return result;
   }
   /** A project notification destination (#312): a private chat of its own bound owner, or a bound group a manager of its binding
@@ -1629,7 +1638,7 @@ export class ChannelService {
           if(this.stopped)return;
           await channelRun(this.store, "UPDATE channel_inbox SET state='failed',error=? WHERE id=?",errorCode(error),row.id);
           await this.handleGroupServiceFailure(row,e,chat,binding,error,turn?.error_detail?String(turn.error_detail):undefined,mergedDirect,turn?.id?String(turn.id):undefined);
-        }).catch(error=>console.error('[channels] group message failure not recorded:',errorCode(error))).finally(()=>this.business.delete(chat.id));
+        }).catch(error=>console.error('[channels] group message failure not recorded:',errorCode(error))).finally(()=>{this.business.delete(chat.id);this.wake();});
         this.business.set(chat.id,work);return;
       }
       await reply('本群尚未绑定群聊助手。已绑定飞书的维护人可以在控制台「个人设置 → 我的飞书」点击「创建群绑定」为本群配置项目范围、权限、模型与提示词；个人绑定请在机器人私聊发送任意消息或「绑定」。');

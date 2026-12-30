@@ -59,7 +59,7 @@ export const replyTargetTool = {
   type: 'function',
   function: {
     name: replyTargetToolName,
-    description: 'Choose (or clear) which Feishu message or thread your final reply (plain Markdown, attachments, or staged Feishu card) will reply to. The platform NEVER auto-attaches a reply target or thread: if you do not call this tool (and do not pass reply target fields on set_feishu_card), your final reply posts directly to the main chat stream. Pass reply_to_message_id to quote-reply a specific message (add reply_in_thread: true to reply inside its thread), pass thread_id to reply inside an existing Feishu thread, or pass { clear: true } to revert to the main chat stream. Validated immediately against this chat\'s local visible history.',
+    description: 'Choose (or clear) which Feishu message or thread your final reply (plain Markdown, attachments, or staged Feishu card) will reply to. The platform NEVER auto-attaches a reply target or thread: if you do not call this tool (and do not pass reply target fields on set_feishu_card), your final reply posts directly to the main chat stream. Pass reply_to_message_id to quote-reply a specific message (add reply_in_thread: true to reply inside its thread), pass thread_id to reply inside an existing Feishu thread, or pass { clear: true } to revert to the main chat stream. Validated immediately against this chat\'s local visible history. When you already know the target message or thread (such as current_message.message_id or current_message.thread_id), call this tool in parallel with your first batch of read-only tool calls rather than spending a separate turn on set_reply_target after lookups finish.',
     parameters: {
       type: 'object',
       properties: {
@@ -82,11 +82,12 @@ export const replyTargetInstructions =
   + ' when answering a specific message in a busy chat, pass reply_to_message_id to quote-reply it (add reply_in_thread: true only when you intend to reply inside or start a thread);'
   + ' when posting a general announcement, summary, or combined answer, leave the target unset to post directly to the main stream—or when answering multiple people/questions in one turn, use send_message with each person\'s reply_to_message_id / thread_id and set your final reply target separately.'
   + ` Call ${replyTargetToolName} to set or clear the target for your final reply (plain Markdown, attachments, or staged card), or pass optional reply_to_message_id / thread_id / reply_in_thread directly on set_feishu_card or send_message.`
+  + ` Efficiency: current_message.message_id and current_message.thread_id are already known on the first turn—when you intend to quote-reply or reply in thread (and are not passing target fields directly on set_feishu_card), call ${replyTargetToolName} in parallel with your first batch of read-only tool calls instead of spending a separate standalone turn on ${replyTargetToolName} after finishing lookups.`
   + ' Only real, non-recalled messages in this chat\'s local visible history may be targeted; synthetic card-act-* IDs cannot be replied to directly (use the card message\'s parent_id or post directly to the main stream).';
 
 export const callbackReplyTargetInstructions =
   ' Feishu reply targeting: the platform never automatically attaches your reply to a specific message or thread—without an explicit target, your final reply posts directly to the main chat stream.'
-  + ` You may call ${replyTargetToolName} (or pass optional reply_to_message_id / thread_id / reply_in_thread directly on set_feishu_card) to reply to the original triggering message or inside its Feishu thread when helpful, or leave the target unset to post directly to the main stream.`
+  + ` You may call ${replyTargetToolName} (or pass optional reply_to_message_id / thread_id / reply_in_thread directly on set_feishu_card) to reply to the original triggering message or inside its Feishu thread when helpful, or leave the target unset to post directly to the main stream; when using ${replyTargetToolName} for a known source_message_ref, call it in parallel with any first-turn read-only calls rather than spending a separate turn.`
   + ' Only real, non-recalled messages in this chat\'s local visible history may be targeted.';
 
 const isUsableRow = (row?: Row): row is Row =>

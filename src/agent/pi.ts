@@ -743,6 +743,8 @@ export interface PiRoleEnvironment {
   session?: Pick<PiSession<any>, 'config' | 'conversation' | 'platform' | 'repository' | 'token' | 'createPullRequest' | 'publication' | 'complete'>;
   conversation?: PiConversation;
   resume?: boolean;
+  /** Run Pi in an in-memory ephemeral session without writing persistent HOME session files. */
+  ephemeral?: boolean;
   key?: string;
   runtime?: PiSession<any>['runtime'];
   service?: PiServiceTurn;

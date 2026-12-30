@@ -830,9 +830,12 @@ export class AssistantComputer {
     try { owner=await this.computer(true); }
     catch (error) { if (error instanceof Refusal) throw refusalToTaskError(error); throw error; }
     const transport={call:async(method:string,path:string,input?:Json)=>{
-      await this.options.check();
+      const reqType = input?.request && typeof input.request === 'object' ? (input.request as Json).type : undefined;
+      const cleanup = method === 'POST' && (reqType === 'reap' || reqType === 'tasks_remove');
+      if (!cleanup) await this.options.check();
       if(method==='GET')return {state:'ready',generation:this.home!.generation,computer:{egress:this.egress}};
       if(method!=='POST'||!input?.request)fail(400,'invalid_runner_request');
+      if (cleanup && (this.closed || !this.held)) return { ok: true, result: {} };
       let result:Json;
       try {
         result=await this.service.manager!.call('POST',`/v1/assistant-computers/${owner}/execute`,{turn:this.options.turn,operation_id:input!.operation_id,request:input!.request,...(input!.ssh?{ssh:input!.ssh}:{}),...(input!.secrets?{secrets:input!.secrets}:{})});
@@ -842,7 +845,7 @@ export class AssistantComputer {
         }
         throw error;
       }
-      await this.options.check();
+      if (!cleanup) await this.options.check();
       if (result && typeof result === 'object' && !result.ok && result.error === 'disk_full') {
         const extra = typeof result.detail === 'string' && result.detail.trim() ? `（${result.detail.trim().slice(0, 200)}）` : '';
         throw new TaskError('assistant_computer_disk_full', 'failed', assistantComputerDiskFullExecuteDetail + extra);

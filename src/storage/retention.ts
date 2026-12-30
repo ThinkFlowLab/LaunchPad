@@ -28,6 +28,7 @@ import { ChannelInteractiveCards, sweepOrphanChannelCards } from '../channels/ca
 import { pruneExpiredFeedback, sweepOrphanFeedbackFiles } from '../feedback/storage.js';
 import { pruneCaretakingRuns, sweepOrphanCaretakingFiles } from '../caretaking/storage.js';
 import { pruneUnusedSkillSets } from '../roles/skill-store.js';
+import { pruneEphemeralServiceHarnessSessions } from '../service-roles/repo.js';
 import { pruneSyncData } from '../sync/storage.js';
 import { removeDeliveryBody } from './webhook-bodies.js';
 import {
@@ -436,8 +437,17 @@ export class RetentionCleanup {
         await setImmediate();
       }
     } catch (error) { processedDeliveries.failed = 1; this.failure('processed_deliveries', error); }
+    const ephemeralServiceSessions = { count: 0, failed: 0 };
+    try {
+      while (!this.stopped) {
+        const removed = await pruneEphemeralServiceHarnessSessions(this.store, { maxAgeMs: 2 * 3600_000, now: this.now(), limit: 500 });
+        ephemeralServiceSessions.count += removed;
+        if (removed < 500) break;
+        await setImmediate();
+      }
+    } catch (error) { ephemeralServiceSessions.failed = 1; this.failure('ephemeral_service_sessions', error); }
     if (this.stopped) return {};
-    return await this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, caretaking, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_events: dispatchEvents, dispatch_failures: dispatchFailures, dispatch_threads: dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, webhook_inbox: webhookInbox, processed_deliveries: processedDeliveries, manager_window: manager, last_error: this.lastError });
+    return await this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, caretaking, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_events: dispatchEvents, dispatch_failures: dispatchFailures, dispatch_threads: dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, webhook_inbox: webhookInbox, processed_deliveries: processedDeliveries, ephemeral_service_sessions: ephemeralServiceSessions, manager_window: manager, last_error: this.lastError });
   }
 
   private async projectNotesHistory(settings: RetentionSettings): Promise<Removed & { versions: number }> {

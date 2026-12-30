@@ -208,13 +208,16 @@ test('a console management turn sets up a daily push in a bound group the person
   assert.deepEqual([paused.cron, paused.prompt, paused.revision], ['30 8 * * *', ask.prompt, 2]);
 });
 
-test('a group timer holds the chat while its grantors are re-verified; a group message arriving meanwhile joins the timer\'s turn (#857, #851)', async t => {
+test('a group timer holds the chat while its grantors are re-verified; a group message arriving meanwhile waits and runs in its own turn after the timer (#857, #851, #537)', async t => {
   // Released before the fixture's teardown, which waits for the held timer run, also when an assertion fails.
   let release = () => {}; t.after(() => release());
   const f = await channelFixture(t); await repositoryAssistant(f);
   const group = await boundGroup(f, ['101']);
-  let request;
-  scriptedModel(f, [(done, context) => { request = context.request; return '定时巡检结果'; }]);
+  const requests = [];
+  scriptedModel(f, [(done, context) => {
+    requests.push(context.request);
+    return context.request.includes('群巡检任务') ? '定时巡检结果' : '群主会话答复';
+  }]);
   const s = (await timer(f.admin, group, { name: '群巡检', prompt: '群巡检任务：汇总本群仓库的情况。' })).value.schedule;
   // Re-verifying the grantors' GitHub proofs (#846) takes a while: the timer already holds the chat.
   const renewal = f.service.renewal.bind(f.service); let renewing = 0;
@@ -229,13 +232,15 @@ test('a group timer holds the chat while its grantors are re-verified; a group m
   assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', receipt.value.operation_id)).state, 'queued');
   release();
   const run = await settled(f, s.id); assert.equal(run.state, 'completed', run.error);
-  // When the timer's turn opens it takes in the message already waiting for the chat (#458): one turn answers both, in order.
+  // The isolated timer finishes first, then the queued human message runs in its own persistent main-session turn (#537).
   assert.equal((await finished(f.h, receipt.value.operation_id)).state, 'completed');
-  const turns = (await channelAll(f.h.store, 'SELECT id,source_message FROM channel_service_turns WHERE chat_id=?', group.id));
-  assert.deepEqual(turns.map(turn => turn.source_message.startsWith('schedule:')), [true]);
-  assert.ok((await channelGet(f.h.store, 'SELECT 1 FROM channel_turn_inputs WHERE turn_id=? AND source_event=?', turns[0].id, receipt.value.operation_id)), 'the message joined the timer turn');
-  assert.match(request, /群巡检任务/);
+  const turns = (await channelAll(f.h.store, 'SELECT id,source_message FROM channel_service_turns WHERE chat_id=? ORDER BY created_at,id', group.id));
+  assert.deepEqual(turns.map(turn => turn.source_message.startsWith('schedule:')), [true, false]);
+  assert.equal(await channelGet(f.h.store, 'SELECT 1 FROM channel_turn_inputs WHERE turn_id=? AND source_event=?', turns[0].id, receipt.value.operation_id), undefined, 'the human message must not join the isolated timer turn');
+  assert.match(requests[0], /群巡检任务/);
+  assert.match(requests[1], /现在情况怎么样/);
   await until(() => cards(f, group).find(c => c.includes('定时巡检结果')));
+  await until(() => cards(f, group).find(c => c.includes('群主会话答复')));
 });
 
 test('two groups each run their own timers by their own assistant and answer in their own chat; a member moves one to 10:00 from the chat (#1027)', async t => {

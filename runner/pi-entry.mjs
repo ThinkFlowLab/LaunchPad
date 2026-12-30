@@ -40,9 +40,11 @@ const cwd=hasNativeCwd?await resolveWorkspaceCwd(config.native_cwd):defaultRepoC
 const sessionStore=/^[a-f0-9]{48}$/.test(config.session_store??'')?join(dirname(root),config.session_store):dirname(defaultRepoCwd);
 const sessionKey=String(config.session_key??'session').replace(/[^a-zA-Z0-9_-]/g,'');
 const nativeDir=join(sessionStore,'cli-state','pi',sessionKey);
+const ephemeralSession=config.ephemeral_session===true;
 const sessionDir=await piSessionDirectory({assistant,home:homeDirectory,nativeDir,key:sessionKey});
 // Sessions in an assistant's persistent HOME are not removed with the turn: keep only the one this turn uses.
-const sessionsInHome=sessionDir!==join(nativeDir,'sessions');
+// Ephemeral turns (e.g. group timers and read-only event subscriptions) run in memory and never touch HOME session files.
+const sessionsInHome=!ephemeralSession&&sessionDir!==join(nativeDir,'sessions');
 // It marks its directory in use and removes other conversations' directories there that no turn used for a week (keys
 // change with fences and own tasks).
 if(sessionsInHome)prepareSessionDirectory(sessionDir);
@@ -235,7 +237,7 @@ try{
   // control plane's prompt carries what the task records keep), and always for QA. A sub-agent's session is never
   // continued, so it is not stored.
   function openSession(agent){
-    if(agent)return {manager:SessionManager.inMemory(cwd),mode:'new_session'};
+    if(agent||ephemeralSession)return {manager:SessionManager.inMemory(cwd),mode:'new_session'};
     const bound=config.native_session,file=typeof bound?.file==='string'?resolve(bound.file):'';
     if(!config.native_fresh&&file.endsWith('.jsonl')&&dirname(file)===resolve(sessionDir)&&existsSync(file))try{
       const manager=SessionManager.open(file,sessionDir,cwd);
@@ -267,7 +269,7 @@ try{
     if(native)await loader.reload();
     const guard={check:async(_id,_name,value)=>value},tools=makeTools(cfg,agent,guard);
     const {manager:sessionManager,mode}=openSession(agent);
-    const bgStatePath=!agent?join(sessionDir,'background-jobs.json'):null;
+    const bgStatePath=!agent&&!ephemeralSession?join(sessionDir,'background-jobs.json'):null;
     const bgPidsPath=!agent?join(dir,'bg-pids.json'):null;
     if(!agent){
       nativeSessionId=sessionManager.getSessionId();recovery=mode;
@@ -320,7 +322,7 @@ try{
       // workspace_agent_stop cleans up sub-agent detached groups and sub-agents cannot bypass the session cap.
       const bgJobs=sharedBgJobs??=(createBackgroundJobManager({
         maxActive:maxBackgroundJobs,
-        statePath:join(sessionDir,'background-jobs.json'),
+        statePath:bgStatePath,
         pidsPath:join(dir,'bg-pids.json'),
         sessionId:nativeSessionId??null,
         cleanText:cleanBgText,
@@ -681,6 +683,7 @@ try{
       settingsManager,
       modelCapabilities,
       outputReserve,
+      serviceTurn:serviceTurn&&!agent,
       isReasoningObserved:()=>observedReasoning,
       cleanText:value=>secrets.text(String(value??'')),
       writeEvent:event=>writeEvent(agent?{...event,agent}:event),

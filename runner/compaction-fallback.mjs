@@ -1,5 +1,7 @@
 export const DEFAULT_MODEL_MAX_OUTPUT_TOKENS = 32768;
 export const COMPACTION_SUMMARY_MAX_TOKENS = 32768;
+export const SERVICE_COMPACTION_SUMMARY_MAX_TOKENS = 12288;
+export const SERVICE_TURN_MAX_CONTEXT_TOKENS = 160000;
 export const MAX_FALLBACK_SUMMARY_CHARS = 16000;
 export const COMPACTION_TRANSIENT_EXTRA_RETRIES = 1;
 export const COMPACTION_TRANSIENT_RETRY_DELAY_MS = 1500;
@@ -49,17 +51,41 @@ const SUMMARY_LENGTH_OR_EMPTY_RE = /hit the token cap|summary is incomplete|empt
 
 /**
  * Coordinates Pi's proactive compaction thresholds with the model's context window and output reserve.
+ * For wide-context conversational service turns (`serviceTurn: true`), caps the proactive compaction trigger
+ * at `SERVICE_TURN_MAX_CONTEXT_TOKENS` (160K) so 600K–1M sessions compact smoothly without 70s+ stalls while
+ * preserving prompt cache reuse across interactive turns.
  * Explicit user/modelOverrides settings in SettingsManager always take precedence.
  */
-export function computeCompactionSettings(baseSettings, { contextWindow, outputReserve, hasExplicitReserve = false, hasExplicitKeepRecent = false }) {
+export function computeCompactionSettings(
+  baseSettings,
+  {
+    contextWindow,
+    outputReserve,
+    hasExplicitReserve = false,
+    hasExplicitKeepRecent = false,
+    serviceTurn = false,
+    maxContextTokens,
+  },
+) {
   const ctx = Number.isSafeInteger(contextWindow) && contextWindow > 0 ? contextWindow : 128000;
   const out = Number.isSafeInteger(outputReserve) && outputReserve > 0 ? outputReserve : DEFAULT_MODEL_MAX_OUTPUT_TOKENS;
   const baseReserve = Number.isSafeInteger(baseSettings?.reserveTokens) ? baseSettings.reserveTokens : 16384;
   const baseKeepRecent = Number.isSafeInteger(baseSettings?.keepRecentTokens) ? baseSettings.keepRecentTokens : 20000;
 
-  const reserveTokens = hasExplicitReserve
-    ? baseReserve
-    : Math.min(Math.max(baseReserve, Math.min(COMPACTION_SUMMARY_MAX_TOKENS, out)), Math.max(4096, Math.floor(ctx * 0.3)));
+  const baseComputedReserve = Math.min(
+    Math.max(baseReserve, Math.min(DEFAULT_MODEL_MAX_OUTPUT_TOKENS, out)),
+    Math.max(4096, Math.floor(ctx * 0.3)),
+  );
+  const effectiveMaxContext = Number.isSafeInteger(maxContextTokens) && maxContextTokens > 0
+    ? maxContextTokens
+    : serviceTurn
+      ? SERVICE_TURN_MAX_CONTEXT_TOKENS
+      : null;
+  const computedReserve = effectiveMaxContext !== null && ctx - baseComputedReserve > effectiveMaxContext
+    ? ctx - effectiveMaxContext
+    : baseComputedReserve;
+
+  const reserveTokens = hasExplicitReserve ? baseReserve : computedReserve;
 
   const keepRecentTokens = hasExplicitKeepRecent
     ? baseKeepRecent
@@ -85,21 +111,53 @@ export function computeCompactionSummaryReserve({ contextWindow, outputReserve }
 }
 
 /**
+ * Returns whether Pi actually transmits a thinking/reasoning effort bound on the wire for this model.
+ * Notably, LaunchPad registers default `openai-chat-completions` (`api: 'openai-completions'`) models with
+ * `compat.supportsReasoningEffort: false`, so Pi omits `reasoning_effort` for those endpoints.
+ */
+export function supportsCompactionThinkingBound(model) {
+  if (!model || typeof model !== 'object') return false;
+  if (model.api === 'openai-completions') {
+    return model.compat?.supportsReasoningEffort !== false;
+  }
+  return true;
+}
+
+/**
  * Prepares the compaction summarization model and request options:
- * - Preserves sufficient output room (up to 32768 tokens) so reasoning models do not truncate at 8192,
- *   while capping runaway very large catalog ceilings (e.g. 393216) on summarization calls.
- * - Lowers reasoning effort to 'low' during compaction when the model declares reasoning support so
- *   chain-of-thought does not consume the whole summary budget.
+ * - Project roles (`serviceTurn: false`) keep full `COMPACTION_SUMMARY_MAX_TOKENS` (32768) headroom so long
+ *   coding/review trajectories do not truncate while capping runaway catalog ceilings (e.g. 393216).
+ * - Conversational service turns (`serviceTurn: true`) use the tighter `SERVICE_COMPACTION_SUMMARY_MAX_TOKENS` (12288)
+ *   whenever the model is non-reasoning or the provider supports sending a thinking bound on the wire; when an
+ *   `openai-completions` endpoint disables `supportsReasoningEffort` for a reasoning (or observed-reasoning) model,
+ *   full 32768 headroom is retained so unbounded chain-of-thought does not truncate the summary.
+ * - Lowers reasoning effort to 'low' during compaction whenever reasoning is declared or observed AND the provider
+ *   forwards the bound (including when thinkingLevel is unset, while preserving explicit 'off'/'minimal'/'low'),
+ *   promoting `model.reasoning = true` on the summary copy when reasoning was observed in-session.
  * - Marks the request with `x-bot-compaction: 1` for control-plane gateway awareness (not forwarded upstream).
  */
-export function selectCompactionModelOptions(requestModel, thinkingLevel, requestHeaders, { observedReasoning = false } = {}) {
+export function selectCompactionModelOptions(
+  requestModel,
+  thinkingLevel,
+  requestHeaders,
+  { observedReasoning = false, serviceTurn = false, summaryMaxTokens } = {},
+) {
   const configuredMax = Number.isSafeInteger(requestModel?.maxTokens) && requestModel.maxTokens > 0
     ? requestModel.maxTokens
     : DEFAULT_MODEL_MAX_OUTPUT_TOKENS;
-  const maxTokens = Math.min(configuredMax, COMPACTION_SUMMARY_MAX_TOKENS);
-  const model = requestModel ? { ...requestModel, maxTokens } : requestModel;
-  const highThinking = thinkingLevel === 'medium' || thinkingLevel === 'high' || thinkingLevel === 'xhigh' || thinkingLevel === 'max';
-  const effectiveThinking = (model?.reasoning || observedReasoning) && highThinking ? 'low' : thinkingLevel;
+  const isReasoning = Boolean(requestModel?.reasoning || observedReasoning);
+  const thinkingBoundSupported = supportsCompactionThinkingBound(requestModel);
+  const cap = Number.isSafeInteger(summaryMaxTokens) && summaryMaxTokens > 0
+    ? summaryMaxTokens
+    : serviceTurn && (!isReasoning || thinkingBoundSupported)
+      ? SERVICE_COMPACTION_SUMMARY_MAX_TOKENS
+      : COMPACTION_SUMMARY_MAX_TOKENS;
+  const maxTokens = Math.min(configuredMax, cap);
+  const model = requestModel
+    ? { ...requestModel, maxTokens, ...(isReasoning && thinkingBoundSupported && !requestModel.reasoning ? { reasoning: true } : {}) }
+    : requestModel;
+  const shouldLowerThinking = !thinkingLevel || thinkingLevel === 'medium' || thinkingLevel === 'high' || thinkingLevel === 'xhigh' || thinkingLevel === 'max';
+  const effectiveThinking = isReasoning && thinkingBoundSupported && shouldLowerThinking ? 'low' : thinkingLevel;
   const headers = { ...(requestHeaders && typeof requestHeaders === 'object' ? requestHeaders : {}), 'x-bot-compaction': '1' };
   return { model, thinkingLevel: effectiveThinking, headers };
 }
@@ -372,6 +430,8 @@ export function installCompactionSafeguard({
   settingsManager,
   modelCapabilities,
   outputReserve,
+  serviceTurn = false,
+  maxContextTokens,
   isReasoningObserved,
   cleanText = value => String(value ?? ''),
   writeEvent,
@@ -394,6 +454,8 @@ export function installCompactionSafeguard({
         outputReserve,
         hasExplicitReserve,
         hasExplicitKeepRecent,
+        serviceTurn,
+        maxContextTokens,
       });
     };
   }
@@ -416,7 +478,12 @@ export function installCompactionSafeguard({
       : undefined;
     const initial = selectCompactionModelOptions(request.model, request.thinkingLevel, request.headers, {
       observedReasoning: Boolean(isReasoningObserved?.()),
+      serviceTurn,
     });
+    const configuredMax = Number.isSafeInteger(request.model?.maxTokens) && request.model.maxTokens > 0
+      ? request.model.maxTokens
+      : DEFAULT_MODEL_MAX_OUTPUT_TOKENS;
+    const expandedMaxTokens = Math.min(configuredMax, COMPACTION_SUMMARY_MAX_TOKENS);
 
     const runAttempt = async (summaryModel, thinkingLevel) => {
       const result = await compactFn(
@@ -447,18 +514,20 @@ export function installCompactionSafeguard({
       const kind = classifyCompactionError(error, signal);
       if (kind === 'abort' || kind === 'fatal') throw error;
 
+      let retryModel = initial.model;
       let retryThinkingLevel = initial.thinkingLevel;
       let shouldRetry = false;
       let retryDelayMs = 0;
 
-      if (
-        kind === 'summary_length_or_empty'
-        && initial.model?.api !== 'openai-completions'
-        && initial.thinkingLevel
-        && initial.thinkingLevel !== 'off'
-      ) {
-        retryThinkingLevel = 'off';
-        shouldRetry = true;
+      if (kind === 'summary_length_or_empty') {
+        const canDisableThinking = supportsCompactionThinkingBound(initial.model)
+          && Boolean(initial.thinkingLevel && initial.thinkingLevel !== 'off');
+        const canExpandCap = Boolean(initial.model && initial.model.maxTokens < expandedMaxTokens);
+        if (canDisableThinking || canExpandCap) {
+          if (canDisableThinking) retryThinkingLevel = 'off';
+          if (canExpandCap) retryModel = { ...initial.model, maxTokens: expandedMaxTokens };
+          shouldRetry = true;
+        }
       } else if (kind === 'transient_unretried' && COMPACTION_TRANSIENT_EXTRA_RETRIES > 0) {
         retryDelayMs = transientRetryDelayMs;
         shouldRetry = true;
@@ -472,11 +541,12 @@ export function installCompactionSafeguard({
           attempt: 1,
           delay_ms: retryDelayMs,
           thinking_level: retryThinkingLevel ?? 'off',
+          ...(retryModel?.maxTokens ? { max_tokens: retryModel.maxTokens } : {}),
           error: errMsg,
         });
         if (retryDelayMs > 0) await abortableSleep(retryDelayMs, signal, sleepFn);
         try {
-          return await runAttempt(initial.model, retryThinkingLevel);
+          return await runAttempt(retryModel, retryThinkingLevel);
         } catch (retryError) {
           lastError = retryError;
           const retryKind = classifyCompactionError(retryError, signal);
