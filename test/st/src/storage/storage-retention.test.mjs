@@ -264,7 +264,8 @@ test('the cleanup reads deliveries through their indexes', async t => {
   const deliveries = await pgPlan(store, 'SELECT id, received_at, payload FROM deliveries WHERE payload_removed_at IS NULL AND received_at < $1 AND (received_at, id) > ($2, $3) ORDER BY received_at, id LIMIT $4');
   assert.match(deliveries, /delivery_body_kept/, deliveries); assert.doesNotMatch(deliveries, /Sort/, deliveries);
   const inboxPending = await pgPlan(store, "SELECT delivery_record_id FROM webhook_inbox WHERE delivery_record_id = ANY($1::text[]) AND state IN ('pending', 'processing')");
-  assert.match(inboxPending, /webhook_inbox_delivery_record_id_key|Index/, inboxPending);
+  assert.match(inboxPending, /webhook_inbox_(?:delivery_record_id_key|queue_open)/, inboxPending);
+  assert.doesNotMatch(inboxPending, /Seq Scan/, inboxPending);
 });
 
 test('browser evidence cleanup counts real file bytes and leaves unsanitized names alone', async t => {
