@@ -175,7 +175,7 @@ export const postReviewTool = fn(
     verdict: {
       type: 'string',
       enum: ['pass', 'veto'],
-      description: 'Optional (Pull Request reviews only): explicit pass/veto signal for the PR Check Run when project instructions or skills define veto criteria. Passing "pass" never overrides actionable findings or deterministic security pre-scan hits. Put any scoring or workflow guidance directly in summary.',
+      description: 'Optional (Pull Request reviews only): explicit pass/veto signal for the PR Check Run when project instructions or skills define veto criteria (including holding the merge gate for a verified unblocked high-severity peer-raised defect without duplicating inline comments). Passing "pass" never overrides actionable findings or deterministic security pre-scan hits. Put any scoring, peer attribution, or workflow guidance directly in summary.',
     },
     review_event: {
       type: 'string',
@@ -262,7 +262,7 @@ export interface NormalizedReviewDelivery {
   compliance?: IssueCompliance[];
 }
 
-const allowedReviewKeys = new Set([
+export const allowedReviewKeys = new Set([
   'target',
   'pull_number',
   'issue_number',

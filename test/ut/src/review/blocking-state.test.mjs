@@ -257,6 +257,43 @@ test('querySameHeadBotReviewBlocking detects active blocking deliveries, active 
   assert.deepEqual(state8.pending_blockers, [
     { title: 'Confirm breaking API change is intentional', severity: 'high', needs_human: true },
   ]);
+
+  // 7. Peer-attributed veto-only blocking review with 0 findings and no human_decision synthesizes summary blocker
+  //    and remains blocking during round-2 fallback when tasks.result is cleared and previous_result carries verdict/blocking (#546).
+  await seedReviewTask(store, {
+    id: 'rev-8b',
+    prNumber: 12,
+    headSha: HEAD_A,
+    status: 'queued',
+    result: null,
+    input: {
+      generic: true,
+      intent: 'review',
+      round: 2,
+      target: { type: 'pr', number: 12, ref: HEAD_A },
+      previous_result: {
+        round: 1,
+        reviewed_sha: HEAD_A,
+        finished_at: '2026-12-26T01:00:00.000Z',
+        verdict: 'veto',
+        blocking: true,
+        summary: 'Holding launchpad/code-review for verified high-severity SQL injection raised by @peer.',
+        findings: [],
+        published: [],
+      },
+    },
+  });
+  const state12 = await querySameHeadBotReviewBlocking(store, '101', 12, HEAD_A);
+  assert.ok(state12);
+  assert.equal(state12.blocking, true);
+  assert.equal(state12.has_blocking_check_run, true);
+  assert.deepEqual(state12.pending_blockers, [
+    {
+      title: 'Holding launchpad/code-review for verified high-severity SQL injection raised by @peer.',
+      severity: 'high',
+      needs_human: false,
+    },
+  ]);
 });
 
 test('querySameHeadBotReviewBlocking respects human dismissal waivers (#389), post-waiver re-blocks, findings, commit_checks, and bot PR exclusions', async t => {

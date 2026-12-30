@@ -605,6 +605,7 @@ export async function publishReviewDelivery(
       ...(normalized.target.type === 'pr' ? {
         blocking: isBlocking,
         review_event: effectiveReviewEvent,
+        ...(normalized.verdict ? { verdict: normalized.verdict } : {}),
         ...(publishedCheckRun ? { check_run: publishedCheckRun } : {}),
       } : {}),
       outputs,

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateReviewDelivery } from '../../../../dist/review/post-review-input.js';
+import { allowedReviewKeys, validateReviewDelivery } from '../../../../dist/review/post-review-input.js';
 import { validateReview } from '../../../../dist/review/findings.js';
+import { findingsSchema } from '../../../../dist/roles/catalog.js';
+import { toReviewDeliveryPayload } from '../../../../dist/roles/team.js';
 
 const pr = { kind: 'review.pr', object_number: 7 };
 const files = [{
@@ -210,4 +212,67 @@ test('validateReview enforces the same suggestion shape on finish_review results
     bad.findings[0] = mutate(bad.findings[0]);
     assert.throws(() => validateReview(bad), /model_finding_invalid/);
   }
+});
+
+test('post_review accepts verdict veto with empty findings or one consolidated discussion finding, and team nomination preserves all allowedReviewKeys (#546)', () => {
+  const vetoEmpty = validateReviewDelivery(pr, {
+    summary: 'No independent defects found by LaunchPad; holding merge gate for verified high-severity auth bypass raised by @peer in https://github.invalid/pull/7#pullrequestreview-11.',
+    findings: [],
+    verdict: 'veto',
+  }, files);
+  assert.equal(vetoEmpty.ok, true);
+  assert.equal(vetoEmpty.value.verdict, 'veto');
+  assert.deepEqual(vetoEmpty.value.findings, []);
+
+  const consolidatedDiscussion = validateReviewDelivery(pr, {
+    summary: 'Holding merge gate for verified high-severity defect raised by @peer.',
+    findings: [{
+      id: 'F1',
+      title: 'Auth bypass reported by @peer remains unfixed',
+      severity: 'high',
+      rule_id: 'review.security',
+      format: 'discussion',
+      actionable: true,
+      body: 'Verified against src/new.ts that missing permission check lets unauthenticated callers mutate state (originally raised by @peer).',
+    }],
+    verdict: 'veto',
+  }, files);
+  assert.equal(consolidatedDiscussion.ok, true);
+  assert.equal(consolidatedDiscussion.value.findings.length, 1);
+  assert.equal(consolidatedDiscussion.value.findings[0].format, 'discussion');
+  assert.equal(consolidatedDiscussion.value.findings[0].actionable, true);
+  assert.equal(consolidatedDiscussion.value.verdict, 'veto');
+
+  // Team review nomination reuses allowedReviewKeys and never strips verdict, review_event, check_name, walkthrough, or compliance.
+  const nominated = toReviewDeliveryPayload({
+    summary: 'Nominated veto review.',
+    findings: [],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    check_name: 'launchpad/code-review',
+    walkthrough: { layers: [{ title: 'Core', summary: 'Updates handler', files: ['src/new.ts'] }], impact: 'Low' },
+    compliance: [{ issue_number: 546, requirements: [{ requirement: 'Avoid duplicate inline comments', status: 'covered', evidence: 'verified' }] }],
+    unrelated_internal_field: 'dropped',
+  });
+  for (const key of ['verdict', 'review_event', 'check_name', 'walkthrough', 'compliance']) {
+    assert.ok(allowedReviewKeys.has(key), `allowedReviewKeys must contain ${key}`);
+    assert.ok(nominated[key] !== undefined, `toReviewDeliveryPayload must preserve ${key}`);
+  }
+  assert.equal(nominated.unrelated_internal_field, undefined);
+
+  // Observer submit_role_result schema exposes optional verdict ("pass" | "veto") while staying strict.
+  assert.equal(findingsSchema.additionalProperties, false);
+  assert.deepEqual(findingsSchema.properties.verdict?.enum, ['pass', 'veto']);
+  assert.equal(findingsSchema.required.includes('verdict'), false);
+
+  // Delegated observer findings converted via toReviewDeliveryPayload preserve severity and stay discussion/actionable.
+  const mappedObserver = toReviewDeliveryPayload({
+    summary: 'Consolidated peer high-severity defect.',
+    findings: [{ description: 'Missing auth check', evidence: ['src/new.ts:2'], severity: 'high' }],
+    verdict: 'veto',
+  });
+  assert.equal(mappedObserver.verdict, 'veto');
+  assert.equal(mappedObserver.findings[0].format, 'discussion');
+  assert.equal(mappedObserver.findings[0].actionable, true);
+  assert.equal(mappedObserver.findings[0].severity, 'high');
 });

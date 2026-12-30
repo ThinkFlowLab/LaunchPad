@@ -170,3 +170,15 @@ test('built-in Manager prompt keeps routine single-Issue work 1:1 while aligning
     assert.ok(flat.includes(phrase), `missing #536 multi-Issue dispatch phrase: ${phrase}`);
   }
 });
+
+test('built-in Manager prompt defaults to ignore_event on peer new/edited COMMENTED reviews when same-head PR is already blocking (#546)', () => {
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 16384, 'manager-dispatch.md must stay <= 16384 bytes');
+  const flat = text.replace(/\s+/g, ' ');
+  for (const phrase of [
+    'facts.bot_review_blocking.blocking === true',
+    'Default to `ignore_event` on another reviewer\'s new or edited `COMMENTED` review/inline comment (no `pull_request.synchronize`, no `@bot`, neither maintainer `APPROVED`/waiver nor new evidence addressing `pending_blockers`) and wait for the author\'s next commit.',
+    'Automation rules come from admins/offline suggestions, never dispatch.',
+  ]) {
+    assert.ok(flat.includes(phrase), `missing #546 blocked same-head peer COMMENTED restraint phrase: ${phrase}`);
+  }
+});

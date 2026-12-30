@@ -220,3 +220,31 @@ test('previousResult preserves finding id, title, severity, rule_id, and resolve
     },
   ]);
 });
+
+test('previousResult preserves verdict and blocking state for veto-only reviews with empty findings (#546)', () => {
+  const head = 'b'.repeat(40);
+  const fromReviewDelivery = previousResult({
+    head_sha: head,
+    updated_at: '2026-12-30T01:00:00Z',
+    result: JSON.stringify({
+      summary: 'Holding gate for verified high-severity defect raised by @peer.',
+      reviewed_sha: head,
+      blocking: true,
+      review_delivery: { verdict: 'veto', findings: [] },
+      findings: [],
+      outputs: [{ html_url: 'https://github.invalid/pull/7#issuecomment-20' }],
+    }),
+  }, 1);
+  assert.equal(fromReviewDelivery.verdict, 'veto');
+  assert.equal(fromReviewDelivery.blocking, true);
+  assert.deepEqual(fromReviewDelivery.findings, []);
+
+  // Legacy results without verdict/blocking omit both keys cleanly.
+  const legacy = previousResult({
+    head_sha: head,
+    updated_at: '2026-12-30T01:00:00Z',
+    result: JSON.stringify({ summary: 'Clean.', reviewed_sha: head, findings: [], outputs: [] }),
+  }, 1);
+  assert.equal('verdict' in legacy, false);
+  assert.equal('blocking' in legacy, false);
+});

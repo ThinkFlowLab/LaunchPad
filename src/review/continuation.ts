@@ -54,7 +54,13 @@ export function previousResult(task: Row, round: number) {
       }
     }
   }
-  return { round, reviewed_sha: result?.reviewed_sha ?? task.head_sha ?? null, finished_at: task.updated_at ?? null, summary: clip(result?.summary, 4000),
+  const verdict = typeof (result?.verdict ?? result?.review_delivery?.verdict) === 'string' && String(result?.verdict ?? result?.review_delivery?.verdict).trim()
+    ? String(result?.verdict ?? result?.review_delivery?.verdict).trim()
+    : null;
+  return { round, reviewed_sha: result?.reviewed_sha ?? task.head_sha ?? null, finished_at: task.updated_at ?? null,
+    ...(verdict ? { verdict } : {}),
+    ...(typeof result?.blocking === 'boolean' ? { blocking: result.blocking } : {}),
+    summary: clip(result?.summary, 4000),
     findings: (Array.isArray(result?.findings) ? result.findings : []).slice(0, 40).map((f: any) => {
       const explicitCid = Number(f?.comment_id);
       const commentId = Number.isSafeInteger(explicitCid) && explicitCid > 0
@@ -91,6 +97,7 @@ export function continuationContext(input: any, head: string, pr: boolean, resum
       + (pr
         ? ' Prioritize verifying and closing each blocker raised in the prior round first, and do not re-litigate or nitpick untouched older code or evidence across rounds; raise new blocking findings only for defects or regressions introduced by new commits or newly exposed by freshly submitted evidence (if a genuinely missed high-severity must-fix defect on unchanged code is found, briefly acknowledge/apologize for the oversight and surface every remaining missed blocker at once instead of drip-feeding).'
           + ' Treat a later same-head APPROVED review (even empty) from the same verified maintainer or matching Code Owner (per trusted_participants.json) as superseding their own earlier COMMENTED remarks on that head (including assistant-signed *-bot comments)—never use their earlier comment to override their later approval absent an objective high-severity defect.'
+          + ' Never copy issues already raised by other reviewers (maintainers, Code Owners, or colleague *-bot assistants) into new format: "inline" comments—reserve inline comments strictly for code defects LaunchPad discovered independently; do not duplicate blockers when a peer already submitted REQUEST_CHANGES or only raised medium/low suggestions (mention neutrally in summary), and only for an unblocked peer COMMENTED review with a verified unfixed/unwaived high-severity hard defect hold launchpad/code-review via verdict: "veto" (or at most one consolidated format: "discussion" actionable: true item) while crediting the source reviewer and linking their review in summary.'
           + (moved
             ? ' If the new commits in changed_since only merge or rebase the base branch (e.g., merge/rebase main) or resolve merge conflicts, focus on the conflict-resolution files, interactions with replayed changes, affected call sites, and any open prior blockers—do not re-scan unaffected older files or re-run full test suites for unchanged modules.'
             : ' When this head already passed cleanly with unchanged code (especially after maintainer approval or once downstream gates start), never flip it back to blocking over other reviewers\' ordinary comments, missing edge-case unit tests (medium), or deferrable optimizations—flip only for a genuinely missed, unwaived high-severity hard defect (security, data loss/corruption, deterministic crash, or core breakage), keeping lesser follow-ups non-blocking (actionable: false).')

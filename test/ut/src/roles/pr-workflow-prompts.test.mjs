@@ -792,3 +792,51 @@ test('multi-issue cohesive PR batching guidance is shared across management/grou
     assert.match(normalized, /verify (?:that )?every claimed `?Closes #<N>`? \/ `?Fixes #<N>`? Issue is actually satisfied/i, `${label}: must verify every claimed closed Issue is satisfied`);
   }
 });
+
+test('PR review prompts, continuation context, reviewer role, and post_review schema forbid duplicating peer inline comments while holding the gate only for unblocked verified high defects (#546)', async t => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const { postReviewTool } = await import('../../../../dist/review/post-review-input.js');
+  const loadedRule = resolveRules({}, {}).files.find(file => file.path === '.bot/rules/pr-review.md');
+  assert.equal(loadedRule?.source, 'builtin');
+  const prReviewPrompt = loadedRule?.effective ?? '';
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+  assert.equal(/[\u4e00-\u9fff]/.test(prReviewPrompt.replace(/```mermaid[\s\S]*?```/g, '')), false, 'pr-review.md prose must stay consistent English');
+
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+  const resolvedReviewer = await resolveRole(store, 'r', 'reviewer', 'task.request', { persist: false });
+
+  for (const [label, content] of [
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+    ['resolveRole(reviewer).system', resolvedReviewer.system],
+    ['workspaceProfile(review.pr)', workspaceProfile('review.pr', {}).system],
+    ['prReviewRoundNote(1)', prReviewRoundNote(1)],
+    ['prReviewRoundNote(2)', prReviewRoundNote(2)],
+    ['continuationContext(pr, sameHead)', continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'a'.repeat(40), true, false).instruction],
+    ['continuationContext(pr, movedHead)', continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'b'.repeat(40), true, false).instruction],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /never copy issues already raised by (?:another reviewer|other reviewers).*\*?-bot.*new `?format: "inline"`? comments/i, `${label}: must forbid copying peer reviewer issues into new inline comments`);
+    assert.match(normalized, /reserve (?:`?format: "inline"`?|inline comments) (?:solely|strictly) for (?:code )?defects LaunchPad (?:found|discovered) independently/i, `${label}: must reserve inline comments for LaunchPad independent defects`);
+    assert.match(normalized, /REQUEST_CHANGES.*medium.*low.*do not duplicate|do not duplicate blockers when a peer already submitted REQUEST_CHANGES or only raised medium\/low suggestions/i, `${label}: must not duplicate blockers when peer already sent REQUEST_CHANGES or only raised medium/low suggestions`);
+    assert.match(normalized, /COMMENTED.*(?:verif(?:y|ies|ied|ication)|confirms).*unfixed.*unwaived `?high`?.*hold `?launchpad\/code-review`?.*`?verdict: "veto"`?.*consolidated `?format: "discussion"`? `?actionable: true`?/i, `${label}: must hold merge gate only for unblocked peer COMMENTED verified high defects via veto or one consolidated discussion item`);
+    assert.match(normalized, /credit(?:ing)? the source reviewer.*(?:original review link|link(?:ing)?(?: to)? their(?: original)? review)/i, `${label}: must attribute source reviewer and link their review in summary`);
+  }
+
+  // Issue continuation omits PR-only peer-review inline deduplication wording.
+  const issueCont = continuationContext({ round: 2, previous_result: {} }, 'a'.repeat(40), false, false);
+  assert.doesNotMatch(issueCont.instruction, /never copy issues already raised by other reviewers/i);
+
+  // post_review verdict tool description documents holding the merge gate without duplicating inline comments.
+  assert.match(flat(postReviewTool.function.parameters.properties.verdict.description), /holding the merge gate.*peer-raised defect without duplicating inline comments/i);
+
+  // Guard against trimming away trust-boundary clauses in docs/prompts/pr-review.md.
+  const flatPrReview = flat(prReviewPrompt);
+  assert.match(flatPrReview, /Never run newly added PR scripts\/binaries/i);
+  assert.match(flatPrReview, /never turning repo-owned process gates into blockers or trusting PR-edited gate rules/i);
+});

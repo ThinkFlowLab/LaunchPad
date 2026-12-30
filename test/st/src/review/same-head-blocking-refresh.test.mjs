@@ -6,15 +6,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { publishReviewDelivery } from '../../../../dist/review/publish-delivery.js';
+import { postReviewTool, validateReviewDelivery } from '../../../../dist/review/post-review-input.js';
 import { handleHumanReviewDismissal } from '../../../../dist/review/human-override.js';
 import { querySameHeadBotReviewBlocking } from '../../../../dist/review/blocking-state.js';
 import { Redactor } from '../../../../dist/agent/common.js';
+import { Workspace } from '../../../../dist/agent/workspace.js';
+import { LocalManager } from '../../../../dist/projects/local-manager.js';
+import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { runTeam } from '../../../../dist/roles/team.js';
+import { roleWorkspaces } from '../../../../dist/roles/workspace.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import '../../../fixtures/scripted-driver.mjs';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
@@ -77,6 +88,7 @@ async function createDispatchFixture(t) {
         state: body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
         commit_id: body.commit_id,
         body: body.body,
+        comments: Array.isArray(body.comments) ? body.comments : [],
       };
       ghState.reviews.push(review);
       return send(review, 200);
@@ -830,4 +842,347 @@ test('passed same-head PR injects bot_review_passed for other reviewers\' COMMEN
   const headBEvent = copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE delivery_id='del-commented-on-unreviewed-b'");
   assert.equal('bot_review_passed' in JSON.parse(headBEvent.facts), false);
   assert.equal('bot_review_blocking' in JSON.parse(headBEvent.facts), false);
+});
+
+test('veto-only (0 inline) and single consolidated discussion reviews drive blocking state, restrain peer COMMENTED/edited reviews, and unblock via continuation pass or native Dismiss (#546)', async t => {
+  const f = await createDispatchFixture(t);
+  const pr = {
+    number: 7,
+    state: 'open',
+    draft: false,
+    title: 'Add parser fallback',
+    body: 'Initial PR body',
+    user: author,
+    head: { sha: HEAD_A, ref: 'fix/parser' },
+    base: { ref: 'main' },
+  };
+
+  // 1. Round 1 publishes verdict: "veto" with 0 findings (no duplicated peer inline comments).
+  const taskId = 'rev-veto-546';
+  const at1 = '2026-12-30T01:00:00.000Z';
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at)
+     VALUES(?, '101', 'task.request', 'running', 'Review PR #7', ?, 7, ?, ?, ?)`,
+    taskId,
+    JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: HEAD_A } }),
+    HEAD_A,
+    at1,
+    at1,
+  );
+  await setGrant(f.h.store, { id: taskId, repository_id: '101' }, ['review'], 'role:manager', null);
+  const taskRow = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const vetoDelivery = {
+    target: { type: 'pr', number: 7 },
+    summary: 'No independent defects found by LaunchPad; holding launchpad/code-review for the verified high-severity parser crash raised by @carol (https://github.invalid/pull/7#pullrequestreview-900).',
+    findings: [],
+    verdict: 'veto',
+    resolved_comments: [],
+    labels: [],
+    key: 'veto-r1',
+  };
+  const pub1 = await publishReviewDelivery(f.h.store, taskRow, vetoDelivery, new Redactor(), async () => {}, () => {}, f.githubUrl);
+  assert.equal(pub1.ok, true);
+  assert.equal(pub1.blocking, true);
+  assert.equal(pub1.verdict, 'veto');
+  assert.equal(pub1.review_event, 'REQUEST_CHANGES');
+  assert.equal(pub1.check_run?.conclusion, 'action_required');
+  assert.equal(f.ghState.reviews.length, 1);
+  assert.equal(f.ghState.reviews[0].state, 'CHANGES_REQUESTED');
+  assert.equal(f.ghState.comments.length, 1);
+
+  const finalResult1 = { review_delivery: vetoDelivery, ...pub1, reviewed_sha: HEAD_A };
+  await seed(
+    f.h.store,
+    "UPDATE tasks SET status='succeeded', phase='done', result=?, updated_at=? WHERE id=?",
+    JSON.stringify(finalResult1),
+    at1,
+    taskId,
+  );
+  await seed(
+    f.h.store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES(?,'delivery','framework','task_history:veto-r1','[]',?,?)`,
+    taskId,
+    JSON.stringify(finalResult1),
+    at1,
+  );
+
+  const blocked = await querySameHeadBotReviewBlocking(f.h.store, '101', 7, HEAD_A);
+  assert.ok(blocked);
+  assert.equal(blocked.blocking, true);
+  assert.equal(blocked.has_changes_requested, true);
+  assert.equal(blocked.has_blocking_check_run, true);
+  assert.equal(blocked.pending_blockers.length, 1);
+  assert.match(blocked.pending_blockers[0].title, /@carol/);
+
+  // 2. Peer submits and then edits a COMMENTED review on the already-blocked same HEAD_A (no new commit, no @bot).
+  //    Control plane delivers both with facts.bot_review_blocking so Manager ignores them without spawning a new round.
+  const seenTriggers = [];
+  f.state.decide = payload => {
+    seenTriggers.push({
+      reason: payload.event.facts.trigger?.reason,
+      edited: Boolean(payload.event.facts.trigger?.edited),
+      state: payload.event.facts.trigger?.state,
+      blocking: payload.event.facts.bot_review_blocking?.blocking,
+    });
+    return call('ignore_event', { reason: '当前 head 已处于阻断态，他人新增/编辑 COMMENTED 评审默认等待作者新提交统一复核。' }, 'm-546-' + seenTriggers.length);
+  };
+
+  assert.equal(await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: reviewer2,
+      pull_request: pr,
+      review: { id: 901, state: 'commented', body: 'Also please rename variable x.', author_association: 'MEMBER', user: reviewer2 },
+    },
+    'del-peer-commented-on-blocked',
+  ), 1);
+  assert.equal(await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'edited',
+      repository: { id: 101 },
+      sender: reviewer2,
+      pull_request: pr,
+      changes: { body: { from: 'Also please rename variable x.' } },
+      review: { id: 901, state: 'commented', body: 'Also please rename variable x and add a docstring.', author_association: 'MEMBER', user: reviewer2 },
+    },
+    'del-peer-commented-edited-on-blocked',
+  ), 1);
+  await f.drain();
+  assert.deepEqual(seenTriggers, [
+    { reason: 'review_submitted', edited: false, state: 'commented', blocking: true },
+    { reason: 'review_edited', edited: true, state: 'commented', blocking: true },
+  ]);
+  assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', taskId).status, 'succeeded', 'ignored peer COMMENTED reviews must not wake the finished review task');
+
+  // 3. Same-head maintainer APPROVED wakes Round 2 via continuation, preserving previous_result.verdict/blocking,
+  //    and Round 2 pass dismisses CHANGES_REQUESTED + flips launchpad/code-review green.
+  f.state.decide = payload => call('continue_task', { task_id: taskId, reason: '维护者 APPROVED，续接同 head 复核解阻。' }, 'm-546-approve');
+  assert.equal(await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: 902, state: 'approved', body: '', author_association: 'MEMBER', user: maintainer },
+    },
+    'del-maintainer-approved-veto',
+  ), 1);
+  await f.drain();
+  const round2Task = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(round2Task.status, 'queued');
+  const round2Input = JSON.parse(round2Task.input);
+  assert.equal(round2Input.round, 2);
+  assert.equal(round2Input.previous_result?.verdict, 'veto');
+  assert.equal(round2Input.previous_result?.blocking, true);
+
+  const passOut = await publishReviewDelivery(f.h.store, round2Task, {
+    target: { type: 'pr', number: 7 },
+    summary: 'Maintainer approved and signed off on the remaining concern.',
+    findings: [],
+    verdict: 'pass',
+    resolved_comments: [],
+    labels: [],
+    key: 'veto-r2-pass',
+  }, new Redactor(), async () => {}, () => {}, f.githubUrl);
+  assert.equal(passOut.ok, true);
+  assert.equal(passOut.blocking, false);
+  assert.equal(passOut.check_run?.conclusion, 'success');
+  assert.equal(f.ghState.dismissals.length, 1);
+
+  // 4. Consolidated single format: "discussion" (actionable: true) on HEAD_B also drives blocking state cleanly
+  //    with 0 inline comments and unlocks immediately via native GitHub Dismiss review.
+  f.ghState.headSha = HEAD_B;
+  const discTaskId = 'rev-disc-546';
+  const at2 = '2026-12-30T01:20:00.000Z';
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at)
+     VALUES(?, '101', 'task.request', 'running', 'Review PR #7 on HEAD_B', ?, 7, ?, ?, ?)`,
+    discTaskId,
+    JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: HEAD_B } }),
+    HEAD_B,
+    at2,
+    at2,
+  );
+  await setGrant(f.h.store, { id: discTaskId, repository_id: '101' }, ['review'], 'role:manager', null);
+  const discRow = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', discTaskId);
+  const discDelivery = {
+    target: { type: 'pr', number: 7 },
+    summary: 'No independent defects found by LaunchPad; holding gate for verified high-severity defect raised by @carol.',
+    findings: [{
+      id: 'F1',
+      title: 'Unfixed null dereference reported by @carol',
+      severity: 'high',
+      rule_id: 'review.logic',
+      format: 'discussion',
+      actionable: true,
+      body: 'Verified against src/parser.ts (raised in @carol review): fallback crashes deterministically on empty input.',
+    }],
+    resolved_comments: [],
+    labels: [],
+    key: 'disc-r1',
+  };
+  const discPub = await publishReviewDelivery(f.h.store, discRow, discDelivery, new Redactor(), async () => {}, () => {}, f.githubUrl);
+  assert.equal(discPub.ok, true);
+  assert.equal(discPub.blocking, true);
+  assert.equal(discPub.review_event, 'REQUEST_CHANGES');
+  assert.equal(discPub.check_run?.conclusion, 'action_required');
+  const discResult = { review_delivery: discDelivery, ...discPub, reviewed_sha: HEAD_B };
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', phase='done', result=?, updated_at=? WHERE id=?", JSON.stringify(discResult), at2, discTaskId);
+  await seed(f.h.store, `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at) VALUES(?,'delivery','framework','task_history:disc-r1','[]',?,?)`, discTaskId, JSON.stringify(discResult), at2);
+
+  const activeBlockingReview = f.ghState.reviews.find(r => r.state === 'CHANGES_REQUESTED');
+  assert.ok(activeBlockingReview);
+  const dismissRes = await handleHumanReviewDismissal(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'dismissed',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: { ...pr, head: { sha: HEAD_B, ref: 'fix/parser' } },
+      review: { id: activeBlockingReview.id, user: { id: 999, login: 'fixture-bot' }, state: 'dismissed' },
+      dismissal_message: 'Risk accepted by maintainer',
+    },
+    'del-dismiss-546',
+    { githubUrl: f.githubUrl, nowMs: Date.parse('2026-12-30T01:25:00.000Z') },
+  );
+  assert.equal(dismissRes.handled, true);
+  assert.equal(f.ghState.checkRuns.at(-1)?.conclusion, 'success');
+  assert.equal(await querySameHeadBotReviewBlocking(f.h.store, '101', 7, HEAD_B), null);
+});
+
+test('delegated team reviewer submit_role_result with verdict: veto flows through nominate_delivery to a blocking Check Run with zero inline comments (#546)', { timeout: 90000 }, async t => {
+  const f = await createDispatchFixture(t);
+  const root = mkdtempSync(join(tmpdir(), 'bot-delegated-veto-'));
+  const manager = new LocalManager('101', root);
+  t.after(async () => {
+    await manager.recover();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const env = await manager.call('PUT', '/v1/projects/101');
+  const taskId = 'rev-delegated-veto-546';
+  const at = '2026-12-30T02:00:00.000Z';
+  const input = {
+    generic: true,
+    intent: 'review',
+    execution_mode: 'team',
+    target: { type: 'pr', number: 7, ref: HEAD_A },
+  };
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,generation,workspace_id,created_at,updated_at)
+     VALUES(?, '101', 'task.request', 'running', 'model', 'Team review PR #7', ?, 7, ?, 1, ?, ?, ?, ?)`,
+    taskId,
+    JSON.stringify(input),
+    HEAD_A,
+    env.generation,
+    randomBytes(24).toString('hex'),
+    at,
+    at,
+  );
+  await new TaskRecords(f.h.store).contract(taskId, {
+    goal: 'Review PR #7 without duplicating peer inline comments',
+    scope: ['src/parser.ts'],
+    criteria: ['Hold launchpad/code-review if peer COMMENTED raised an unfixed verified high defect'],
+    endpoint: 'review',
+  });
+  await setGrant(f.h.store, { id: taskId, repository_id: '101' }, ['review'], 'role:manager', null);
+
+  const taskRow = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const redactor = new Redactor();
+  const guard = async () => {};
+  const workspace = new Workspace(f.h.store, manager, taskRow, redactor, guard, () => {});
+  await workspace.call('init', { type: 'workspace_init' });
+  await workspace.write('seed-file', 'src/parser.ts', Buffer.from('const a = 1;\nconst b = 2;\nexport { a };\n'));
+  assert.equal((await workspace.call('seed-git', {
+    type: 'workspace_command',
+    command: 'git init -q && git add src/parser.ts && git -c user.name=Fixture -c user.email=fixture@example.test commit -qm baseline',
+    timeout_ms: 10000,
+  })).exit_code, 0);
+
+  const spaces = roleWorkspaces(workspace);
+  let offeredSubmitSchema = null;
+  let seq = 0;
+  f.state.decide = (_payload, body) => {
+    const toolNames = (body.tools ?? []).map(tool => tool.function.name);
+    if (toolNames.includes('nominate_delivery')) {
+      const receipts = body.messages
+        .filter(m => m.role === 'tool')
+        .map(m => JSON.parse(typeof m.content === 'string' ? m.content : m.content.map(c => c.text ?? '').join('')));
+      const delegated = receipts.find(r => r.result_ref);
+      if (delegated) return call('nominate_delivery', { result_ref: delegated.result_ref }, 'm-nom-' + ++seq);
+      return call('delegate_role', { role: 'reviewer', purpose: 'Review PR #7 and verify peer high-severity defect', refs: [] }, 'm-del-' + ++seq);
+    }
+    const submitTool = (body.tools ?? []).find(tool => tool.function.name === 'submit_role_result');
+    assert.ok(submitTool, 'delegated reviewer must receive submit_role_result');
+    offeredSubmitSchema = submitTool.function.parameters;
+    return call('submit_role_result', {
+      summary: 'No independent defects found by LaunchPad; holding merge gate for verified unfixed high-severity defect raised by @carol in https://github.invalid/fixture/project-101/pull/7#pullrequestreview-901.',
+      findings: [],
+      verdict: 'veto',
+      inspected_scope: ['src/parser.ts'],
+      unknowns: [],
+    }, 'r-sub-' + ++seq);
+  };
+
+  const nominated = await runTeam({
+    store: f.h.store,
+    task: taskRow,
+    redactor,
+    guard,
+    system: 'Coordinate PR review',
+    prompt: JSON.stringify({ target: { type: 'pr', number: 7 } }),
+    tools: [postReviewTool],
+    execute: async () => ({ error: 'unexpected_tool' }),
+    finish: {
+      name: 'post_review',
+      validate: value => {
+        const checked = validateReviewDelivery(taskRow, value);
+        if (checked.ok === false) throw new Error(JSON.stringify(checked.error));
+        return { summary: checked.value.summary, delivery: 'review', review_delivery: checked.value };
+      },
+    },
+    finalizationTools: ['post_review'],
+  }, { ...spaces, workspace, entry: 'review' });
+
+  assert.ok(offeredSubmitSchema, 'delegated reviewer must have run');
+  assert.equal(offeredSubmitSchema.additionalProperties, false);
+  assert.deepEqual(offeredSubmitSchema.properties.verdict?.enum, ['pass', 'veto']);
+  assert.equal(nominated.delivery, 'review');
+  assert.equal(nominated.review_delivery.verdict, 'veto');
+  assert.deepEqual(nominated.review_delivery.findings, []);
+
+  const published = await publishReviewDelivery(f.h.store, taskRow, nominated.review_delivery, redactor, guard, () => {}, f.githubUrl);
+  assert.equal(published.ok, true);
+  assert.equal(published.blocking, true);
+  assert.equal(published.verdict, 'veto');
+  assert.equal(published.review_event, 'REQUEST_CHANGES');
+  assert.equal(published.check_run?.conclusion, 'action_required');
+  assert.equal(f.ghState.reviews.some(r => r.state === 'CHANGES_REQUESTED'), true);
+  assert.equal(f.ghState.reviews.every(r => (r.comments ?? []).length === 0), true, 'delegated veto-only review must publish 0 inline comments');
+
+  const finalResult = { ...nominated, ...published, reviewed_sha: HEAD_A };
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', phase='done', result=?, updated_at=? WHERE id=?", JSON.stringify(finalResult), at, taskId);
+  await seed(f.h.store, `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at) VALUES(?,'delivery','framework','task_history:delegated-veto','[]',?,?)`, taskId, JSON.stringify(finalResult), at);
+
+  const blocking = await querySameHeadBotReviewBlocking(f.h.store, '101', 7, HEAD_A);
+  assert.ok(blocking && blocking.blocking === true, 'delegated veto must activate same-head blocking state');
+  assert.equal(blocking.has_changes_requested, true);
+  assert.equal(blocking.has_blocking_check_run, true);
+  assert.equal(blocking.pending_blockers.length, 1);
 });
