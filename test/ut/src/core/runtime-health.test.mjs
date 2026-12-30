@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { parse as parseYaml } from 'yaml';
 import {
   DEFAULT_PROGRESS_LOOP_ATTEMPTS_PER_MIN,
+  DEFAULT_PROGRESS_STALE_DURATION_MS,
+  DEFAULT_PROGRESS_STALE_THRESHOLD,
   formatHeapSpacesSummary,
   formatMemoryDiagnosticLine,
   formatTopGaugesSummary,
@@ -193,6 +197,13 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT: '0' }));
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS: '500' }));
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_PROGRESS_LOOP_ATTEMPTS_PER_MIN: '0' }));
+
+  // docker/compose.yaml fallback defaults must stay synchronized with code defaults so deployments inherit them.
+  const compose = parseYaml(readFileSync('docker/compose.yaml', 'utf8'));
+  const botEnv = compose?.services?.bot?.environment ?? {};
+  assert.equal(botEnv.BOT_PROGRESS_STALE_THRESHOLD, `\${BOT_PROGRESS_STALE_THRESHOLD:-${DEFAULT_PROGRESS_STALE_THRESHOLD}}`);
+  assert.equal(botEnv.BOT_PROGRESS_STALE_DURATION_MS, `\${BOT_PROGRESS_STALE_DURATION_MS:-${DEFAULT_PROGRESS_STALE_DURATION_MS}}`);
+  assert.equal(botEnv.BOT_PROGRESS_LOOP_ATTEMPTS_PER_MIN, `\${BOT_PROGRESS_LOOP_ATTEMPTS_PER_MIN:-${DEFAULT_PROGRESS_LOOP_ATTEMPTS_PER_MIN}}`);
 });
 
 test('memory high-water requires 3 consecutive samples, deduplicates in cooldown, reminds with incremented sequence, and recovers', async () => {

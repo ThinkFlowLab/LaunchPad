@@ -36,8 +36,23 @@ function spyDatabase(db) {
   const wrapQueryable = target => new Proxy(target, {
     apply(fn, thisArg, args) {
       const first = args[0];
-      if (Array.isArray(first) && 'raw' in first) queries.push(first.join('?').replace(/\s+/g, ' ').trim());
-      return Reflect.apply(fn, thisArg, args);
+      const pending = Reflect.apply(fn, thisArg, args);
+      if (Array.isArray(first) && 'raw' in first) {
+        const text = first.join('?').replace(/\s+/g, ' ').trim();
+        // Count tagged-template queries only when actually awaited/executed so nested postgres.js SQL fragments
+        // composed inside one outer statement are not double-counted as separate wire queries.
+        if (pending && typeof pending.then === 'function') {
+          const origThen = pending.then.bind(pending);
+          let counted = false;
+          pending.then = (onFulfilled, onRejected) => {
+            if (!counted) { counted = true; queries.push(text); }
+            return origThen(onFulfilled, onRejected);
+          };
+        } else {
+          queries.push(text);
+        }
+      }
+      return pending;
     },
     get(obj, prop, receiver) {
       if (prop === 'unsafe') {
