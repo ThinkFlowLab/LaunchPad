@@ -241,6 +241,8 @@ docker compose up -d
 
 单机部署默认自动启用内置 `local` 节点，零额外配置即可开箱即用。需要横向扩展多台 Linux Docker 算力主机时，可在控制面保持单点的前提下接入多个远端 `node-agent` 节点（无需 Kubernetes，也绝不暴露任何 Docker TCP 端口）：
 
+助手首次分配会参考在线节点最近上报的空闲内存、繁忙容器数和负载。只更新连接状态的长轮询会保留这些指标。节点进入排水后，收到心跳仍保持排水状态。
+
 1. **签发一次性配对令牌**：超级管理员在控制台「系统设置 → 计算节点与 SSH」（`#/settings/nodes`，旧 `#/settings/compute-nodes` 兼容跳转）填写节点名称、可选调度标签与令牌有效期，获取一次性 `bnode_...` 配对令牌与启动命令。
 2. **启动远端节点**：在目标 Linux Docker 主机使用 [`docker/compose.node.yaml`](../../docker/compose.node.yaml) 启动（直接复用已发布的 `bot-computer-manager:${BOT_IMAGE_TAG}` 与 `bot-project-computer:${BOT_IMAGE_TAG}` 镜像）：
 

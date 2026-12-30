@@ -825,42 +825,38 @@ export class ClusterStore {
       agentVersion?: string;
     },
   ): Promise<ComputeNodeRecord> {
-    const node = (await this.pgNode(nodeId));
-    if (!node) return fail(404, 'node_not_found');
-    if (node.status === 'revoked') return fail(403, 'node_revoked');
-
-    const nowIso = new Date(this.now()).toISOString();
-    const nextStatus: NodeStatus = node.status === 'draining' ? 'draining' : 'online';
-    const nextMetrics = input.metrics && typeof input.metrics === 'object' ? input.metrics : node.metrics;
-    const nextTransport = input.transport ?? node.transport;
-    const nextOs = input.os ? normalizeNodeOs(input.os) : node.os;
-    const nextArch = input.arch ? normalizeNodeArch(input.arch) : node.arch;
-    const nextAgentVersion = input.agentVersion ? String(input.agentVersion).slice(0, 128) : node.agent_version;
-
-    await this.store.pg.transaction(async () => {
-      (await clusterSql.run(this.store,
+    return this.store.pg.transaction(async () => {
+      const nowIso = new Date(this.now()).toISOString();
+      // A transport-only poll can overlap a metrics heartbeat or a drain. Keep omitted fields from the row we update.
+      const { rows: [row] } = await clusterSql.run(this.store,
         `UPDATE compute_nodes
-         SET status=?, transport=?, os=?, arch=?, agent_version=?, last_heartbeat_at=?, metrics=?, updated_at=?
-         WHERE id=?`,
-        nextStatus,
-        nextTransport,
-        nextOs,
-        nextArch,
-        nextAgentVersion,
+         SET status=CASE WHEN status='draining' THEN status ELSE 'online' END,
+             transport=COALESCE(?, transport), os=COALESCE(?, os), arch=COALESCE(?, arch),
+             agent_version=COALESCE(?, agent_version), metrics=COALESCE(?, metrics),
+             last_heartbeat_at=?, updated_at=?
+         WHERE id=? AND status<>'revoked' RETURNING *`,
+        input.transport ?? null,
+        input.os ? normalizeNodeOs(input.os) : null,
+        input.arch ? normalizeNodeArch(input.arch) : null,
+        input.agentVersion ? String(input.agentVersion).slice(0, 128) : null,
+        input.metrics && typeof input.metrics === 'object' ? JSON.stringify(input.metrics) : null,
         nowIso,
-        JSON.stringify(nextMetrics),
         nowIso,
         nodeId,
-      ));
-      if (nextStatus === 'online') {
-        (await clusterSql.run(this.store,
+      );
+      if (!row) {
+        if (!await this.pgNode(nodeId)) return fail(404, 'node_not_found');
+        return fail(403, 'node_revoked');
+      }
+      if (row.status === 'online') {
+        await clusterSql.run(this.store,
           "UPDATE repository_node_bindings SET state='active', updated_at=? WHERE node_id=? AND state='offline'",
           nowIso,
           nodeId,
-        ));
+        );
       }
+      return rowToNode(row);
     });
-    return (await this.pgNode(nodeId))!;
   }
 
   async markNodeOffline(nodeId: string): Promise<ComputeNodeRecord | null> {

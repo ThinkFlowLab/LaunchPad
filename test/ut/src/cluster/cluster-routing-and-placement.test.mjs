@@ -121,6 +121,42 @@ test('classifyManagerRoute keeps notes/file-tree authoritative, separates notes/
   }
 });
 
+test('a transport-only poll preserves metrics committed before its heartbeat write', async t => {
+  const store = await tempStore(t);
+  const cs = new ClusterStore(store);
+  await cs.createRemoteNode({ id: 'node-a', name: 'Node A', actor: 'admin' });
+  await cs.createRemoteNode({ id: 'node-b', name: 'Node B', actor: 'admin' });
+  await cs.recordHeartbeat('node-a', { metrics: { memory_free_mb: 32000 } });
+  await cs.recordHeartbeat('node-b', { metrics: { memory_free_mb: 64000 } });
+
+  // A metrics heartbeat commits while the poll is waiting to start its write transaction.
+  const transaction = store.pg.transaction.bind(store.pg);
+  const beforeWrite = t.mock.method(store.pg, 'transaction', async (...args) => {
+    beforeWrite.mock.restore();
+    await cs.recordHeartbeat('node-b', { metrics: { memory_free_mb: 8000 } });
+    return transaction(...args);
+  });
+  const node = await cs.recordHeartbeat('node-b', { transport: 'long_poll' });
+  assert.equal(node.transport, 'long_poll');
+  const placement = await cs.selectAssistantNode('1'.repeat(32), new Set(['node-a', 'node-b']));
+  assert.deepEqual([node.metrics.memory_free_mb, placement?.nodeId], [8000, 'node-a']);
+});
+
+test('heartbeats preserve draining and reject revoked or unknown nodes', async t => {
+  const cs = new ClusterStore(await tempStore(t));
+  await assert.rejects(cs.recordHeartbeat('node-a', {}), { status: 404, code: 'node_not_found' });
+  await cs.createRemoteNode({ id: 'node-a', name: 'Node A', actor: 'admin' });
+  await cs.recordHeartbeat('node-a', { agentVersion: '1', metrics: { memory_free_mb: 8000 } });
+  await cs.startDrain('node-a', { actor: 'admin' });
+  const drained = await cs.recordHeartbeat('node-a', { metrics: {} });
+  assert.equal(drained.status, 'draining');
+  assert.equal(drained.agent_version, '1');
+  assert.deepEqual(drained.metrics, {});
+  await cs.revokeNode('node-a', { actor: 'admin' });
+  await assert.rejects(cs.recordHeartbeat('node-a', {}), { status: 403, code: 'node_revoked' });
+  assert.equal(cs.getNode('node-a').status, 'revoked');
+});
+
 test('ClusterStore assistant single-writer CAS fence, warm affinity, and safe cross-node migration lock', async t => {
   let now = 1_700_000_000_000;
   const store = await tempStore(t);
