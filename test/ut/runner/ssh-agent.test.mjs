@@ -132,19 +132,29 @@ test('an agent process passes its grant to the groups of its direct children, no
   assert.deepEqual(nested.keys, []);
 });
 
+// End the request only after the complete reply. An oversized length instead makes the broker close first.
+async function exchange(socket, request) {
+  const client = connect(socket);
+  client.setTimeout(5000, () => client.destroy(new Error('agent reply stalled')));
+  let reply = Buffer.alloc(0);
+  try {
+    client.write(request);
+    for await (const chunk of client) {
+      reply = Buffer.concat([reply, chunk]);
+      if (!client.writableEnded && reply.length >= 4 && reply.length >= 4 + reply.readUInt32BE(0)) client.end();
+    }
+    return reply;
+  } finally {
+    client.destroy();
+  }
+}
+
 test('password askpass extension is completely removed from agent broker and environment', async t => {
   const { broker, socket } = await fixture(t);
   assert.equal(Object.hasOwn(EXTENSION, 'askpass'), false);
   assert.deepEqual(broker.environment(), { BOT_SSH_BROKER: '1', SSH_AUTH_SOCK: socket });
-  const reply = await new Promise(resolve => {
-    const s = connect(socket); let got = Buffer.alloc(0);
-    s.on('data', chunk => { got = Buffer.concat([got, chunk]); });
-    s.on('close', () => resolve(got)); s.on('error', () => {});
-    s.on('connect', () => {
-      s.write(agentFrame(AGENT.EXTENSION, sshString('askpass@bot-runner'), sshString("root@box's password: ")));
-      setTimeout(() => s.end(), 200);
-    });
-  });
+  const reply = await exchange(socket,
+    agentFrame(AGENT.EXTENSION, sshString('askpass@bot-runner'), sshString("root@box's password: ")));
   assert.deepEqual([...reply], [0, 0, 0, 1, AGENT.FAILURE]);
 });
 
@@ -182,16 +192,10 @@ test('tunnels carry bytes for allowed registered target ids only, within the per
 
 test('the agent socket answers malformed or unknown messages with a failure or by closing', async t => {
   const { socket } = await fixture(t);
-  const exchange = data => new Promise(resolve => {
-    const s = connect(socket); let got = Buffer.alloc(0);
-    s.on('data', chunk => { got = Buffer.concat([got, chunk]); });
-    s.on('close', () => resolve(got)); s.on('error', () => {});
-    s.on('connect', () => { s.write(data); setTimeout(() => s.end(), 300); });
-  });
-  assert.deepEqual([...await exchange(agentFrame(17))], [0, 0, 0, 1, AGENT.FAILURE]);
+  assert.deepEqual([...await exchange(socket, agentFrame(17))], [0, 0, 0, 1, AGENT.FAILURE]);
   const oversized = Buffer.alloc(4); oversized.writeUInt32BE(512 * 1024);
-  assert.equal((await exchange(oversized)).length, 0);
-  const reply = await exchange(agentFrame(AGENT.EXTENSION, sshString('check@bot-runner'), sshString(id(1))));
+  assert.equal((await exchange(socket, oversized)).length, 0);
+  const reply = await exchange(socket, agentFrame(AGENT.EXTENSION, sshString('check@bot-runner'), sshString(id(1))));
   assert.equal(reply[4], AGENT.EXTENSION_FAILURE);
   assert.equal(new AgentReader(reply.subarray(4), 1).string().toString(), 'ssh_target_denied');
 });
