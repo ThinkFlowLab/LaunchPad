@@ -22,6 +22,7 @@ test('unified event feed ingests all 11 newly added GitHub events with schema co
   let now = Date.parse('2026-12-24T08:00:00Z');
   let scheduleWorker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { scheduleWorker = s; },
   });

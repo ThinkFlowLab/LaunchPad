@@ -51,6 +51,7 @@ test('single-pass webhook intake executes workflow_job enrichment lookups at mos
   let now = Date.parse('2026-12-23T08:00:00Z');
   let scheduleWorker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { scheduleWorker = s; },
   });
@@ -238,6 +239,7 @@ test('unified event feed serves concurrent multi-consumer cursors, ci.failed->ci
   let now = Date.parse('2026-12-23T09:00:00Z');
   let scheduleWorker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { scheduleWorker = s; },
   });
@@ -380,9 +382,11 @@ test('unified event feed serves concurrent multi-consumer cursors, ci.failed->ci
 });
 
 test('migration 0086 backfills unread/recent schedule_events and maps notification subscription cursors seamlessly', async t => {
-  let now = Date.parse('2026-12-23T10:00:00Z');
+  // Anchor seeded schedule_events relative to wall clock because migration 0086 filters recent rows against PostgreSQL clock_timestamp() - 14 days.
+  let now = Date.now();
   let scheduleWorker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { scheduleWorker = s; },
   });

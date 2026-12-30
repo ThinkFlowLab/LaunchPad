@@ -111,6 +111,7 @@ test('p2p all_accessible + personal_filters (direct_template): mentions, review 
 
   let now = Date.parse('2026-12-24T08:00:00Z');
   let worker;
+  // Keep channels.clock on wall clock here: live DM post() mints a binding credential checked against Date.now().
   const f = await channelFixture(t, {
     channels: { githubUrl: ghUrl },
     schedules: { clock: () => now, automatic: false },
@@ -466,6 +467,7 @@ test('strict boundaries: group rejects all_accessible & personal_filters, unboun
   let now = Date.parse('2026-12-24T08:00:00Z');
   let worker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { worker = s; },
   });
@@ -639,7 +641,10 @@ test('strict boundaries: group rejects all_accessible & personal_filters, unboun
 
 test('preview_dry_run supports all_accessible + personal_filters with zero-API CODEOWNERS warning and EXPLAIN verifies partial index on all_accessible', async t => {
   const now = Date.parse('2026-12-24T08:00:00Z');
-  const f = await channelFixture(t, { schedules: { clock: () => now, automatic: false } });
+  const f = await channelFixture(t, {
+    channels: { clock: () => now },
+    schedules: { clock: () => now, automatic: false },
+  });
   const dm = await privateChat(f);
   await bindGitHub(f.h.store, f.principal, '1001', 'alice');
 

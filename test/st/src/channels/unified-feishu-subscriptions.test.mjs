@@ -45,6 +45,7 @@ test('direct_template supports all 33 events, QuickJS filter_script (0 LLM), 7-d
   let now = Date.parse('2026-12-23T08:00:00Z');
   let worker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { worker = s; },
   });
@@ -237,6 +238,7 @@ test('direct_template preserves 0077 personal quiet-hours dual clocks and pauses
   let now = Date.parse('2026-12-23T15:30:00Z');
   let worker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { worker = s; },
   });
@@ -305,6 +307,7 @@ test('migrateNotificationSubscriptions idempotently migrates legacy rows with ze
   let now = Date.parse('2026-12-23T08:00:00Z');
   let worker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { worker = s; },
   });
@@ -418,6 +421,7 @@ test('dual-view API, conversation_subscriptions tool, multi-project direct_templ
   let now = Date.parse('2026-12-23T08:00:00Z');
   let worker;
   const f = await channelFixture(t, {
+    channels: { clock: () => now },
     schedules: { clock: () => now, automatic: false },
     onSchedules: s => { worker = s; },
   });

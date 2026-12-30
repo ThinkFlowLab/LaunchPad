@@ -296,7 +296,8 @@ test('M2: Priority single-match deduplication eliminates duplicate workflow_run 
 
 test('M2: 0-LLM offline rule suggestion miner (14d / retention clamp / thresholds / dismiss cooldown / auto-invalidation) & adoption flow', async t => {
   const { h, admin, adminActor, query, cmd } = await makeProjectFixture(t, 'comment');
-  const nowMs = Date.parse('2026-12-26T08:00:00Z');
+  // Anchor seeded history relative to wall clock because `cmd('rule_suggestion.adopt')` runs its 7-day dry-run against `Date.now`.
+  const nowMs = Date.now();
 
   const insertDecided = async (id, opts) => {
     const atIso = new Date(nowMs - (opts.daysAgo ?? 1) * 86_400_000).toISOString();
