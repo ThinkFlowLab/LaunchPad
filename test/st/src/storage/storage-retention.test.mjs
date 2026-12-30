@@ -5,7 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { openStore, pgPlan, seed } from '../../../fixtures/store.mjs';
-import { RetentionCleanup, retentionSettings, saveRetention, trajectoryDays } from '../../../../dist/storage/retention.js';
+import {
+  CI_DELIVERY_EVENTS,
+  CI_DELIVERY_PAYLOAD_RETENTION_DAYS,
+  CI_DELIVERY_ROW_RETENTION_DAYS,
+  resolveCiDeliveryRetentionFromEnv,
+  RetentionCleanup,
+  retentionSettings,
+  saveRetention,
+  trajectoryDays,
+} from '../../../../dist/storage/retention.js';
+import {
+  PROCESSED_DELIVERIES_RETENTION_DAYS,
+  WEBHOOK_INBOX_RETENTION_DAYS,
+  WEBHOOK_PRUNE_BATCH_SIZE,
+} from '../../../../dist/app/webhook-processor.js';
+import { dispatchPayloads, storeDispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 import { executeSubmitFeedback } from '../../../../dist/feedback/tool.js';
 import { getFeedbackEntry } from '../../../../dist/feedback/storage.js';
 import { runScope, TrajectoryError } from '../../../../dist/storage/trajectories.js';
@@ -73,6 +88,7 @@ test('only super administrators read and change the settings through the console
   const h = await harness(t), { admin } = await setup(h);
   const view = await admin('/api/storage/retention');
   assert.equal(view.status, 200); assert.equal(view.value.settings.manager_payload_days, 2); assert.deepEqual(view.value.bounds.webhook_payload_days, [7, 3650]);
+  assert.deepEqual(view.value.ci_deliveries, { payload_days: 3, row_days: 7 });
   assert.equal((await admin('/api/storage/retention', 'PUT', { trajectory_days: 0 })).value.error, 'storage_retention_invalid');
   const saved = await admin('/api/storage/retention', 'PUT', { trajectory_days: 14 });
   assert.equal(saved.status, 200); assert.equal(saved.value.settings.trajectory_days, 14);
@@ -438,18 +454,18 @@ test('#301 hot tables enforce safe default retention when trajectory_days is nul
     ('101:event:subscription.check:legacy-shell','101','event',NULL,'[]','shell',NULL,${agoIso(1)}),
     ('101:event:subscription.check:live','101','event',NULL,'[]','live',NULL,${agoIso(1)})`;
 
-  // 5. webhook_inbox (terminal 7d, active protected).
+  // 5. webhook_inbox (terminal 3d, active protected).
   await sql`INSERT INTO webhook_inbox(delivery_record_id,queue_key,account_id,endpoint_id,repository_id,delivery_id,event,action,state,created_at,updated_at) VALUES
-    ('del-old-1','repo:101','a','ep','101','d-old-1','issues','opened','completed',${agoMs(8)},${agoMs(8)}),
+    ('del-old-1','repo:101','a','ep','101','d-old-1','issues','opened','completed',${agoMs(4)},${agoMs(4)}),
     ('del-old-2','repo:101','a','ep','101','d-old-2','issues','opened','failed',${agoMs(8)},${agoMs(8)}),
-    ('del-fresh','repo:101','a','ep','101','d-fresh','issues','opened','completed',${agoMs(6)},${agoMs(6)}),
+    ('del-fresh','repo:101','a','ep','101','d-fresh','issues','opened','completed',${agoMs(2)},${agoMs(2)}),
     ('del-pend','repo:101','a','ep','101','d-pend','issues','opened','pending',${agoMs(20)},${agoMs(20)}),
     ('del-proc','repo:101','a','ep','101','d-proc','issues','opened','processing',${agoMs(20)},${agoMs(20)})`;
 
-  // 6. processed_deliveries (default 14d, protecting receipts still queued in webhook_inbox).
+  // 6. processed_deliveries (default 7d, protecting receipts still queued in webhook_inbox).
   await sql`INSERT INTO processed_deliveries(account_id,endpoint_id,delivery_id,created_at) VALUES
-    ('a','ep','pd-15d',${agoDate(15)}),
-    ('a','ep','pd-13d',${agoDate(13)}),
+    ('a','ep','pd-8d',${agoDate(8)}),
+    ('a','ep','pd-6d',${agoDate(6)}),
     ('a','ep','d-pend',${agoDate(20)}),
     ('a','ep','d-proc',${agoDate(20)})`;
 
@@ -499,7 +515,7 @@ test('#301 hot tables enforce safe default retention when trajectory_days is nul
   assert.deepEqual((await sql`SELECT delivery_id FROM processed_deliveries ORDER BY delivery_id`).map(r => r.delivery_id), [
     'd-pend',
     'd-proc',
-    'pd-13d',
+    'pd-6d',
   ]);
 
   // Historical archive & ledger tables remain 100% untouched when trajectory_days / webhook_payload_days are null.
@@ -591,4 +607,236 @@ test('#432 retention preserves dispatch_threads with recent filtered/decided/fai
   assert.deepEqual(second.memory_consolidation_runs, { count: 1, failed: 0 });
   assert.ok((await sql`SELECT 1 FROM memory_consolidation_runs WHERE id='run-proj-105d'`).length === 1);
   assert.ok((await sql`SELECT 1 FROM memory_consolidation_runs WHERE id='run-proj-125d'`).length === 0);
+});
+
+test('#550 high-volume CI deliveries enforce tiered payload stripping and safe row pruning with reference guards and indexed plans', async t => {
+  assert.equal(WEBHOOK_INBOX_RETENTION_DAYS, 3);
+  assert.equal(PROCESSED_DELIVERIES_RETENTION_DAYS, 7);
+  assert.equal(WEBHOOK_PRUNE_BATCH_SIZE, 2000);
+  assert.equal(CI_DELIVERY_PAYLOAD_RETENTION_DAYS, 3);
+  assert.equal(CI_DELIVERY_ROW_RETENTION_DAYS, 7);
+  assert.deepEqual([...CI_DELIVERY_EVENTS], ['check_run', 'workflow_job', 'workflow_run', 'check_suite']);
+  assert.deepEqual(resolveCiDeliveryRetentionFromEnv({}), { payloadDays: 3, rowDays: 7 });
+  assert.deepEqual(resolveCiDeliveryRetentionFromEnv({ BOT_CI_DELIVERY_PAYLOAD_DAYS: '0', BOT_CI_DELIVERY_RETENTION_DAYS: '0' }), { payloadDays: null, rowDays: null });
+  assert.deepEqual(resolveCiDeliveryRetentionFromEnv({ BOT_CI_DELIVERY_PAYLOAD_DAYS: '2', BOT_CI_DELIVERY_RETENTION_DAYS: '10' }), { payloadDays: 2, rowDays: 10 });
+  assert.throws(() => resolveCiDeliveryRetentionFromEnv({ BOT_CI_DELIVERY_PAYLOAD_DAYS: '-1' }));
+  assert.throws(() => resolveCiDeliveryRetentionFromEnv({ BOT_CI_DELIVERY_RETENTION_DAYS: '3651' }));
+
+  const { store } = await fixture(t);
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+  const agoDate = days => new Date(nowMs - days * day);
+  const agoIso = days => agoDate(days).toISOString();
+  const agoMs = days => nowMs - days * day;
+  const sql = store.pg.sql;
+
+  const insertFileDelivery = async (key, event, ageDays, payloadObj) => {
+    const body = Buffer.from(JSON.stringify(payloadObj));
+    const stored = await writeDeliveryBody(store, '101', key, body);
+    await seed(store, `INSERT INTO deliveries(id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response,
+      payload_ref,payload_sha256,payload_bytes,payload_summary) VALUES(?,'a',NULL,'101',?,?,?, 'accepted',0,?,200,'{}',x'',1,'{}',?,?,?,?)`,
+      key, 'gh-' + key, event, event + '.completed', agoIso(ageDays), stored.ref, stored.sha256, stored.bytes, deliverySummary(body));
+    return { ...stored, path: join(store.webhookBodiesDir, stored.ref) };
+  };
+  const bigBody = tag => ({ action: 'completed', repository: { id: 101, full_name: 'fixture/project-101' }, check_run: { id: 1, status: 'completed', conclusion: 'success' }, pad: tag + 'x'.repeat(3000) });
+
+  // Core business deliveries (20d old): MUST stay intact when webhook_payload_days is null.
+  const coreIssue = await insertFileDelivery('core-issue-20d', 'issues', 20, { action: 'opened', repository: { full_name: 'fixture/project-101' }, pad: 'c'.repeat(3000) });
+  const corePr = await insertFileDelivery('core-pr-20d', 'pull_request', 20, { action: 'opened', repository: { full_name: 'fixture/project-101' }, pad: 'p'.repeat(3000) });
+
+  // CI deliveries across all age bands & reference protection cases:
+  const ciFresh1d = await insertFileDelivery('ci-fresh-1d', 'check_run', 1, bigBody('fresh'));
+  const ciStrip4d = await insertFileDelivery('ci-strip-4d', 'workflow_job', 4, bigBody('strip4d'));
+  const ciStrip4dPending = await insertFileDelivery('ci-strip-4d-pending', 'workflow_run', 4, bigBody('strip4dpend'));
+  const ciPrune9dFile = await insertFileDelivery('ci-prune-9d-file', 'check_run', 9, bigBody('prune9dfile'));
+  const ciPrune9dSuite = await insertFileDelivery('ci-prune-9d-suite', 'check_suite', 9, bigBody('prune9dsuite'));
+  const ciPrune9dPending = await insertFileDelivery('ci-prune-9d-pending', 'workflow_job', 9, bigBody('prune9dpend'));
+  const ciPrune9dDispatch = await insertFileDelivery('ci-prune-9d-dispatch', 'workflow_run', 9, bigBody('prune9ddisp'));
+  const ciPrune9dTask = await insertFileDelivery('ci-prune-9d-task', 'check_run', 9, bigBody('prune9dtask'));
+  // Inline CI delivery aged 9d with no external file:
+  const inlineText = JSON.stringify({ action: 'completed', check_run: { id: 99, status: 'completed' } });
+  await seed(store, `INSERT INTO deliveries(id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
+    VALUES('ci-prune-9d-inline','a',NULL,'101','gh-inline','check_run','check_run.completed','accepted',0,?,200,'{}',?,1,'{}')`,
+    agoIso(9), Buffer.from(inlineText));
+
+  // Pending webhook_inbox rows protecting ci-strip-4d-pending and ci-prune-9d-pending:
+  await sql`INSERT INTO webhook_inbox(delivery_record_id,queue_key,account_id,endpoint_id,repository_id,delivery_id,event,action,state,created_at,updated_at) VALUES
+    ('ci-strip-4d-pending','repo:101:ci','a','ep','101','gh-ci-strip-4d-pending','workflow_run','completed','pending',${agoMs(4)},${agoMs(4)}),
+    ('ci-prune-9d-pending','repo:101:ci','a','ep','101','gh-ci-prune-9d-pending','workflow_job','completed','processing',${agoMs(9)},${agoMs(9)})`;
+
+  // Active dispatch_events row referencing ci-prune-9d-dispatch via $dispatchDelivery:
+  const dispatchStored = await storeDispatchPayloads(
+    store,
+    '101',
+    'ci-prune-9d-dispatch',
+    [{ id: 'opt1', title: 'opt1', work: 'reply', spec: { type: 'generic', number: 1, delivery: 'ci-prune-9d-dispatch', input: bigBody('prune9ddisp') } }],
+    null,
+    bigBody('prune9ddisp'),
+  );
+  await sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,delivery_id,summary,facts,options,merge,state,thread_key,created_at)
+    VALUES('ev-ci-9d','101','ev-ci-9d','actions.failed','github','workflow',1,'ci-prune-9d-dispatch','ci fail','{}',${dispatchStored.options},${dispatchStored.merge},'pending','101:workflow:1',${agoIso(9)})`;
+
+  // Task referencing ci-prune-9d-task via tasks.source_delivery_id:
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,source_delivery_id,updated_at,created_at)
+    VALUES('task-from-ci','101','actions.failures','succeeded','ci task',1,'ci-prune-9d-task',?,?)`, agoIso(9), agoIso(9));
+
+  // Verify default webhook_payload_days is null, yet CI tiered retention still runs automatically.
+  assert.equal(retentionSettings(store).webhook_payload_days, null);
+  const cleanup = new RetentionCleanup(store, undefined, { now: () => nowMs, batch: 2 });
+  t.after(() => cleanup.stop());
+  const pass1 = await cleanup.run();
+
+  // 1. Unreferenced 9d CI deliveries (file + suite + inline) were deleted directly, and their body files unlinked!
+  assert.equal(pass1.ci_deliveries_pruned.failed, 0);
+  assert.equal(pass1.ci_deliveries_pruned.count, 3);
+  assert.equal(pass1.ci_deliveries_pruned.bytes, ciPrune9dFile.bytes + ciPrune9dSuite.bytes + Buffer.byteLength(inlineText));
+  for (const goneId of ['ci-prune-9d-file', 'ci-prune-9d-suite', 'ci-prune-9d-inline']) {
+    assert.equal(copyGet(store, 'SELECT count(*) n FROM deliveries WHERE id=?', goneId).n, 0, `${goneId} must be pruned`);
+  }
+  assert.equal(existsSync(ciPrune9dFile.path), false);
+  assert.equal(existsSync(ciPrune9dSuite.path), false);
+
+  // 2. 4d unreferenced CI delivery + 9d dispatch-referenced + 9d task-referenced had payloads stripped (with archival blob for dispatch)!
+  assert.equal(pass1.deliveries.failed, 0);
+  assert.equal(pass1.deliveries.count, 3);
+  assert.equal(existsSync(ciStrip4d.path), false);
+  assert.equal(existsSync(ciPrune9dDispatch.path), false);
+  assert.equal(existsSync(ciPrune9dTask.path), false);
+  const stripped4d = copyGet(store, "SELECT * FROM deliveries WHERE id='ci-strip-4d'");
+  assert.ok(stripped4d && stripped4d.payload_removed_at && stripped4d.payload_ref === null && stripped4d.payload_sha256 === ciStrip4d.sha256);
+  // dispatchPayloads still restores the archived CI delivery payload cleanly after body stripping!
+  const evRow = copyGet(store, "SELECT * FROM dispatch_events WHERE id='ev-ci-9d'");
+  const dp = dispatchPayloads(store, evRow);
+  await dp.load();
+  assert.equal(dp.options()[0].spec.input.pad, bigBody('prune9ddisp').pad);
+
+  // 3. Fresh 1d CI delivery, pending inbox CI deliveries, and 20d core business deliveries stayed 100% intact!
+  for (const [keptId, fileInfo] of [
+    ['ci-fresh-1d', ciFresh1d],
+    ['ci-strip-4d-pending', ciStrip4dPending],
+    ['ci-prune-9d-pending', ciPrune9dPending],
+    ['core-issue-20d', coreIssue],
+    ['core-pr-20d', corePr],
+  ]) {
+    const r = copyGet(store, 'SELECT payload_ref, payload_removed_at FROM deliveries WHERE id=?', keptId);
+    assert.ok(r && r.payload_ref && r.payload_removed_at === null, `${keptId} payload must remain intact`);
+    assert.equal(existsSync(fileInfo.path), true, `${keptId} body file must remain on disk`);
+  }
+  // Task-referenced CI delivery stays protected and does NOT pollute ci_deliveries_prune_skipped.
+  assert.equal(copyGet(store, "SELECT count(*) n FROM deliveries WHERE id='ci-prune-9d-task'").n, 1);
+  assert.ok(!cleanup.state().ci_deliveries_prune_skipped.includes('ci-prune-9d-task'));
+  assert.ok(cleanup.state().ci_deliveries_prune_skipped.includes('ci-prune-9d-pending'));
+  assert.ok(cleanup.state().ci_deliveries_prune_skipped.includes('ci-prune-9d-dispatch'));
+
+  // 4. Release pending inbox + dispatch_events references -> next pass revisits skipped sets and cleans them up!
+  await sql`UPDATE webhook_inbox SET state='completed', updated_at=${agoMs(1)} WHERE delivery_record_id IN ('ci-strip-4d-pending','ci-prune-9d-pending')`;
+  await sql`DELETE FROM dispatch_events WHERE id='ev-ci-9d'`;
+  const pass2 = await cleanup.run();
+  assert.equal(pass2.ci_deliveries_pruned.count, 2, 'released pending + dispatch CI rows must be pruned on next pass');
+  assert.equal(pass2.ci_deliveries_pruned.failed, 0);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM deliveries WHERE id='ci-prune-9d-pending'").n, 0);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM deliveries WHERE id='ci-prune-9d-dispatch'").n, 0);
+  assert.equal(existsSync(ciPrune9dPending.path), false);
+  assert.equal(pass2.deliveries.count, 1, 'released 4d pending CI row payload must be stripped on next pass');
+  assert.equal(existsSync(ciStrip4dPending.path), false);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM deliveries WHERE id='ci-prune-9d-task'").n, 1, 'task-referenced CI row remains protected');
+  assert.equal(copyGet(store, "SELECT count(*) n FROM deliveries WHERE id IN ('core-issue-20d','core-pr-20d')").n, 2, 'core deliveries remain protected');
+  assert.deepEqual(cleanup.state().ci_deliveries_prune_skipped, []);
+  assert.deepEqual(cleanup.state().ci_deliveries_skipped, []);
+
+  // 5. EXPLAIN plan verification: cursor scan uses delivery_time with zero Sort, and guarded DELETE uses indexes with zero Seq Scan.
+  const scanPlan = await pgPlan(
+    store,
+    `SELECT id, event, status, to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS received_at_iso
+     FROM deliveries WHERE received_at < $1 AND (received_at, id) > ($2::timestamptz, $3) ORDER BY received_at, id LIMIT $4`,
+  );
+  assert.match(scanPlan, /delivery_time/, scanPlan);
+  assert.doesNotMatch(scanPlan, /Sort/, scanPlan);
+  assert.doesNotMatch(scanPlan, /Seq Scan on deliveries/, scanPlan);
+
+  const deletePlan = await pgPlan(
+    store,
+    `DELETE FROM deliveries d
+     WHERE d.id = ANY($1::text[])
+       AND d.event = ANY($2::text[])
+       AND d.status = 'accepted'
+       AND d.received_at < $3
+       AND NOT EXISTS (SELECT 1 FROM webhook_inbox w WHERE w.delivery_record_id = d.id AND w.state IN ('pending', 'processing'))
+       AND NOT EXISTS (SELECT 1 FROM dispatch_events e WHERE e.delivery_id = d.id)
+       AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.source_delivery_id = d.id)`,
+  );
+  assert.doesNotMatch(deletePlan, /Seq Scan/, deletePlan);
+});
+
+test('#550 CI delivery pruning and payload stripping never leak skipped rows when exceeding the 10,000-entry retry cap', async t => {
+  const { store } = await fixture(t);
+  const baseMs = Date.parse('2026-12-30T12:00:00.000Z');
+  let nowMs = baseMs;
+  const sql = store.pg.sql;
+
+  // 1. Real >10,000-row regression test (exact reviewer scenario): 10,500 workflow_run deliveries aged 9d
+  // referenced by decided dispatch_events (retained 30d), plus 50 newer unreferenced check_run deliveries aged 8d.
+  const aged9d = new Date(baseMs - 9 * day);
+  const aged8d = new Date(baseMs - 8 * day);
+  await sql`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status, request_headers, payload, body_complete, response)
+    SELECT 'ci-ref-' || lpad(n::text, 6, '0'), 'a', NULL, '101', 'gh-ci-ref-' || n, 'workflow_run', 'workflow_run.completed', 'accepted', 0,
+      ${aged9d}::timestamptz + (n || ' milliseconds')::interval, 200, '{}', ${Buffer.from('{}')}, 1, '{}'
+    FROM generate_series(1, 10500) n`;
+  await sql`INSERT INTO dispatch_events(id, repository_id, event_key, type, source, object_type, object_number, delivery_id, summary, facts, options, merge, state, thread_key, created_at, decided_at)
+    SELECT 'ev-ref-' || lpad(n::text, 6, '0'), '101', 'ev-ref-' || n, 'actions.failed', 'github', 'workflow', n, 'ci-ref-' || lpad(n::text, 6, '0'),
+      'ci fail', '{}', '[]', NULL, 'decided', '101:workflow:' || n,
+      ${aged9d}::timestamptz + (n || ' milliseconds')::interval, ${aged9d}::timestamptz + (n || ' milliseconds')::interval
+    FROM generate_series(1, 10500) n`;
+  await sql`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status, request_headers, payload, body_complete, response)
+    SELECT 'ci-free-' || lpad(n::text, 4, '0'), 'a', NULL, '101', 'gh-ci-free-' || n, 'check_run', 'check_run.completed', 'accepted', 0,
+      ${aged8d}::timestamptz + (n || ' milliseconds')::interval, 200, '{}', ${Buffer.from('{}')}, 1, '{}'
+    FROM generate_series(1, 50) n`;
+
+  const cleanup = new RetentionCleanup(store, undefined, { now: () => nowMs });
+  t.after(() => cleanup.stop());
+
+  // Pass 1 (day 9): all 10,500 referenced rows stay protected (10,000 tracked in skipped, cursor frozen before #10,001),
+  // while all 50 trailing unreferenced rows behind them are STILL deleted immediately in Pass 1!
+  const pass1 = await cleanup.run();
+  assert.equal(pass1.ci_deliveries_pruned.failed, 0);
+  assert.equal(pass1.ci_deliveries_pruned.count, 50, 'trailing unreferenced CI rows must still be pruned despite skipped cap saturation');
+  assert.equal(cleanup.state().ci_deliveries_prune_skipped.length, 10_000);
+  assert.equal(cleanup.state().ci_deliveries_prune_after[1], 'ci-ref-010000', 'persisted cursor must freeze strictly before the first untracked row');
+  assert.equal(Number((await sql`SELECT count(*) AS n FROM deliveries`)[0].n), 10_500);
+
+  // Move clock +40 days forward so decided dispatch_events expire (>30d), then run Pass 2:
+  // all 10,000 tracked skipped rows AND the 500 overflow rows beyond the frozen cursor must be pruned with ZERO leaks!
+  nowMs = baseMs + 40 * day;
+  const pass2 = await cleanup.run();
+  assert.equal(pass2.dispatch_events.count, 10_500);
+  assert.equal(pass2.ci_deliveries_pruned.failed, 0);
+  assert.equal(pass2.ci_deliveries_pruned.count, 10_500, 'all 10,500 previously referenced CI rows must be deleted once references expire');
+  assert.equal(Number((await sql`SELECT count(*) AS n FROM deliveries`)[0].n), 0, 'zero CI rows may be leaked past the 10,000 skipped cap');
+  assert.deepEqual(cleanup.state().ci_deliveries_prune_skipped, []);
+
+  // 2. Verify CI payload-stripping pass also freezes its persisted cursor on skippedLimit overflow (zero leaked payloads).
+  const stripBaseMs = nowMs;
+  const aged4d = new Date(stripBaseMs - 4 * day);
+  for (let i = 1; i <= 5; i++) {
+    const id = `ci-strip-ovf-${i}`;
+    await sql`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status, request_headers, payload, body_complete, response)
+      VALUES (${id}, 'a', NULL, '101', ${'gh-' + id}, 'check_run', 'check_run.completed', 'accepted', 0, ${new Date(aged4d.getTime() + i * 1000)}, 200, '{}', ${Buffer.from('{"check_run":1}')}, 1, '{}')`;
+    await sql`INSERT INTO webhook_inbox(delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, created_at, updated_at)
+      VALUES (${id}, 'repo:101:ci', 'a', 'ep', '101', ${'gh-' + id}, 'check_run', 'completed', 'pending', ${aged4d.getTime()}, ${aged4d.getTime()})`;
+  }
+  await sql`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status, request_headers, payload, body_complete, response)
+    VALUES ('ci-strip-ovf-free', 'a', NULL, '101', 'gh-ci-strip-ovf-free', 'check_run', 'check_run.completed', 'accepted', 0, ${new Date(aged4d.getTime() + 10_000)}, 200, '{}', ${Buffer.from('{"check_run":99}')}, 1, '{}')`;
+
+  const stripCleanup = new RetentionCleanup(store, undefined, { now: () => stripBaseMs, batch: 2, skippedLimit: 3, ciDeliveryRowDays: null });
+  t.after(() => stripCleanup.stop());
+  const stripPass1 = await stripCleanup.run();
+  assert.equal(stripPass1.deliveries.count, 1, 'unreferenced trailing CI payload must still be stripped');
+  assert.equal(stripCleanup.state().ci_deliveries_skipped.length, 3);
+  assert.equal(stripCleanup.state().ci_deliveries_after[1], 'ci-strip-ovf-3');
+
+  // Release all 5 pending inbox rows -> Pass 2 strips all 5 (3 tracked + 2 overflow) with zero leaked bodies.
+  await sql`UPDATE webhook_inbox SET state='completed', updated_at=${stripBaseMs} WHERE delivery_record_id LIKE 'ci-strip-ovf-%'`;
+  const stripPass2 = await stripCleanup.run();
+  assert.equal(stripPass2.deliveries.count, 5);
+  assert.equal(Number((await sql`SELECT count(*) AS n FROM deliveries WHERE id LIKE 'ci-strip-ovf-%' AND payload_removed_at IS NULL`)[0].n), 0);
+  assert.deepEqual(stripCleanup.state().ci_deliveries_skipped, []);
 });

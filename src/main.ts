@@ -36,7 +36,7 @@ import { ResourceMetrics } from './core/resource-metrics.js';
 import { slowStatements } from './storage/sql-telemetry.js';
 import { WorkspaceCleanup } from './projects/workspace-cleanup.js';
 import { StorageReport } from './app/storage.js';
-import { RetentionCleanup } from './storage/retention.js';
+import { resolveCiDeliveryRetentionFromEnv, RetentionCleanup } from './storage/retention.js';
 import { resolveTrajectoryOrphanSweepMs } from './storage/trajectories.js';
 import { recoverConversationPurges } from './management/purge.js';
 import { sweepExpiredManagementResources } from './management/resources.js';
@@ -221,6 +221,9 @@ const trajectorySweep = trajectoryOrphanSweepMs > 0
   ? setInterval(() => runTrajectorySweep('orphan sweep'), trajectoryOrphanSweepMs)
   : undefined;
 trajectorySweep?.unref?.();
+// Validate CI delivery tiered retention environment overrides on startup before scheduling daily sweeps.
+try { resolveCiDeliveryRetentionFromEnv(process.env); }
+catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); }
 // The approval gate's sweep is the retention cleanup's second daily task; the two never affect each other.
 const retention = new RetentionCleanup(store, manager, { daily: () => runApprovalStickinessSweep({ store }) });
 const projectToolsRoot = process.env.BOT_PROJECT_TOOLS_DIR || DEFAULT_PROJECT_TOOLS_ROOT;

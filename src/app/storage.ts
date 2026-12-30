@@ -7,7 +7,7 @@ import { runApprovalStickinessSweep } from '../approval/gate/sweep.js';
 import type { SettingValue } from './platform-settings.js';
 import type { Manager } from '../projects/service.js';
 import { superAdmin, type Actor } from './auth.js';
-import { RetentionCleanup, retentionBounds, retentionDefaults, retentionSettings, saveRetention } from '../storage/retention.js';
+import { RetentionCleanup, resolveCiDeliveryRetentionFromEnv, retentionBounds, retentionDefaults, retentionSettings, saveRetention } from '../storage/retention.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import type { StallMonitor } from '../core/stalls.js';
 import type { DispatchBacklogMonitor } from '../dispatch/backlog.js';
@@ -392,7 +392,10 @@ export class StorageReport {
     } else if (method !== 'GET') fail(405, 'method_not_allowed');
     const cleanup = (this.store.settings.get('retention_cleanup') ?? null) as Json | null;
     const chats: Json | null = (await channelGet(this.store, 'SELECT count(*) AS chats,count(retention_days) AS configured,min(retention_days) AS min_days,max(retention_days) AS max_days FROM channel_chats')) ?? null;
-    return { settings: retentionSettings(this.store), defaults: retentionDefaults, bounds: retentionBounds, last_cleanup: cleanup, reclaim: this.reclaim.state(), chats,
+    const ci = resolveCiDeliveryRetentionFromEnv();
+    return { settings: retentionSettings(this.store), defaults: retentionDefaults, bounds: retentionBounds,
+      ci_deliveries: { payload_days: ci.payloadDays, row_days: ci.rowDays },
+      last_cleanup: cleanup, reclaim: this.reclaim.state(), chats,
       projects: this.store.directory.projects().map(row => ({ id: row.id, name: row.full_name })) };
   }
 

@@ -241,11 +241,12 @@ export async function readWebhookInbox(sql: Queryable, recordId: string): Promis
   return row ? inboxRow(row) : undefined;
 }
 
-export const WEBHOOK_INBOX_RETENTION_DAYS = 7;
-export const PROCESSED_DELIVERIES_RETENTION_DAYS = 14;
+export const WEBHOOK_INBOX_RETENTION_DAYS = 3;
+export const PROCESSED_DELIVERIES_RETENTION_DAYS = 7;
+export const WEBHOOK_PRUNE_BATCH_SIZE = 2000;
 
 /** Removes terminal webhook_inbox rows older than beforeMs in bounded batches using webhook_inbox_terminal. */
-export async function pruneWebhookInbox(store: Store, beforeMs: number, limit = 500): Promise<number> {
+export async function pruneWebhookInbox(store: Store, beforeMs: number, limit = WEBHOOK_PRUNE_BATCH_SIZE): Promise<number> {
   const removed = await store.pg.sql`DELETE FROM webhook_inbox WHERE seq IN (
       SELECT seq FROM webhook_inbox WHERE state IN ('completed', 'failed') AND updated_at < ${beforeMs}
       ORDER BY updated_at, seq LIMIT ${limit})`;
@@ -253,7 +254,7 @@ export async function pruneWebhookInbox(store: Store, beforeMs: number, limit = 
 }
 
 /** Removes webhook idempotency receipts older than `before` in bounded batches using processed_deliveries_created. */
-export async function pruneProcessedDeliveries(store: Store, before: Date | number, limit = 500): Promise<number> {
+export async function pruneProcessedDeliveries(store: Store, before: Date | number, limit = WEBHOOK_PRUNE_BATCH_SIZE): Promise<number> {
   const cutoff = before instanceof Date ? before : new Date(before);
   const removed = await store.pg.sql`DELETE FROM processed_deliveries p USING (
       SELECT d.account_id, d.endpoint_id, d.delivery_id FROM processed_deliveries d

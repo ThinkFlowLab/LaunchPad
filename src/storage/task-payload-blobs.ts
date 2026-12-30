@@ -143,21 +143,42 @@ function mapCandidateSlots<T>(candidate: T, map: (value: unknown, files: boolean
 
 // A blob never changes once written (its name is its hash), and bodies are read with every record read: the values of
 // the most recently read ones are kept per store, and each reader gets its own copy.
-const bodyCache = new WeakMap<Store, Map<string, { value: unknown; bytes: number }>>();
+interface BodyCacheState {
+  map: Map<string, { value: unknown; bytes: number }>;
+  totalBytes: number;
+}
+const bodyCache = new WeakMap<Store, BodyCacheState>();
 const bodyCacheBytes = 16 * 1024 * 1024;
 function slotValue(store: Store, ref: { $blob: string; bytes: number }): unknown {
-  let cache = bodyCache.get(store);
-  if (!cache) bodyCache.set(store, cache = new Map());
+  let state = bodyCache.get(store);
+  if (!state) bodyCache.set(store, state = { map: new Map(), totalBytes: 0 });
+  const cache = state.map;
   const hit = cache.get(ref.$blob);
   if (hit) { cache.delete(ref.$blob); cache.set(ref.$blob, hit); return structuredClone(hit.value); }
   const value = store.trajectories.getBlob(ref.$blob);
   if (ref.bytes <= 256 * 1024) {
+    const prev = cache.get(ref.$blob);
+    if (prev) { state.totalBytes -= prev.bytes; cache.delete(ref.$blob); }
     cache.set(ref.$blob, { value, bytes: ref.bytes });
-    let total = 0; for (const entry of cache.values()) total += entry.bytes;
-    for (const [hash, entry] of cache) { if (total <= bodyCacheBytes) break; cache.delete(hash); total -= entry.bytes; }
+    state.totalBytes += ref.bytes;
+    for (const [hash, entry] of cache) {
+      if (state.totalBytes <= bodyCacheBytes) break;
+      cache.delete(hash);
+      state.totalBytes -= entry.bytes;
+    }
     return structuredClone(value);
   }
   return value;
+}
+
+/** O(1) diagnostic snapshot of the per-store task/candidate blob body LRU cache. */
+export function getTaskPayloadBodyCacheStats(store?: Store): { entries: number; bytes: number; maxBytes: number } {
+  const state = store ? bodyCache.get(store) : undefined;
+  return {
+    entries: state?.map.size ?? 0,
+    bytes: state?.totalBytes ?? 0,
+    maxBytes: bodyCacheBytes,
+  };
 }
 
 /** A candidate with every value over 2 KiB replaced by a blob reference; the same object when nothing is moved. */

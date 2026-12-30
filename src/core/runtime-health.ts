@@ -25,6 +25,7 @@ import { getActionScriptSandboxStats } from '../events/action-script-sandbox.js'
 import { getBoardRedactionWorkerPoolStats } from '../public-board/redaction-worker.js';
 import { getPublicBoardCacheUsage } from '../public-board/serve.js';
 import { getModelGatewayStats } from '../harness/model-gateway.js';
+import { getTaskPayloadBodyCacheStats } from '../storage/task-payload-blobs.js';
 
 const MIB = 1024 * 1024;
 const HOUR_MS = 3_600_000;
@@ -39,6 +40,9 @@ export const DEFAULT_MEMORY_RSS_CGROUP_RATIO = 0.75;
 export const DEFAULT_MEMORY_RSS_HEAP_LIMIT_MULTIPLIER = 1.25;
 export const DEFAULT_MEMORY_LEAK_WINDOW_MS = 60 * 60_000;
 export const DEFAULT_MEMORY_LEAK_GROWTH_BYTES = 512 * MIB;
+export const DEFAULT_MEMORY_WATCH_HEAP_RATIO = 0.5;
+export const DEFAULT_MEMORY_WATCH_RSS_BYTES = 2048 * MIB;
+export const DEFAULT_MEMORY_DIAG_LOG_INTERVAL_MS = 15 * 60_000;
 
 export const DEFAULT_WEBHOOK_INBOX_PENDING_THRESHOLD = 500;
 export const DEFAULT_WEBHOOK_INBOX_AGE_MS = 5 * 60_000;
@@ -69,6 +73,12 @@ export interface RuntimeHealthConfig {
   rssAnonThresholdBytes: number | null;
   leakWindowMs: number;
   leakGrowthBytes: number;
+  /** Heap ratio (0..1) above which concise V8 heap-space & top-gauge diagnostics are logged periodically. */
+  memoryWatchHeapRatio: number;
+  /** Absolute RSS / RssAnon byte threshold (0 disables) above which diagnostic snapshots are logged periodically. */
+  memoryWatchRssBytes: number;
+  /** Minimum interval (ms) between elevated-memory diagnostic snapshot log lines (0 disables watch logs). */
+  memoryDiagLogIntervalMs: number;
   webhookInboxPendingThreshold: number;
   webhookInboxAgeMs: number;
   webhookInboxExpiredLeaseAgeMs: number;
@@ -111,6 +121,12 @@ export function runtimeHealthConfigFromEnv(env: NodeJS.ProcessEnv = process.env)
   const rssAnonMib = envInt(env, 'BOT_RUNTIME_HEALTH_RSS_ANON_MIB', 0, 0);
   const heapRatioPct = envInt(env, 'BOT_RUNTIME_HEALTH_HEAP_RATIO_PCT', Math.round(DEFAULT_MEMORY_HEAP_RATIO_THRESHOLD * 100), 1, 99);
   const leakGrowthMib = envInt(env, 'BOT_RUNTIME_HEALTH_LEAK_GROWTH_MIB', Math.round(DEFAULT_MEMORY_LEAK_GROWTH_BYTES / MIB), 1);
+  const memoryWatchHeapPct = envInt(env, 'BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT', Math.round(DEFAULT_MEMORY_WATCH_HEAP_RATIO * 100), 1, 99);
+  const memoryWatchRssMib = envInt(env, 'BOT_RUNTIME_HEALTH_MEMORY_WATCH_RSS_MIB', Math.round(DEFAULT_MEMORY_WATCH_RSS_BYTES / MIB), 0);
+  const rawDiagInterval = envInt(env, 'BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS', DEFAULT_MEMORY_DIAG_LOG_INTERVAL_MS, 0);
+  if (rawDiagInterval > 0 && rawDiagInterval < 1000) {
+    throw new Error(`BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS must be 0 or >= 1000, got ${JSON.stringify(env.BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS)}`);
+  }
   const pushIntervalMs = envInt(env, 'BOT_RUNTIME_HEALTH_COOLDOWN_MS', DEFAULT_PLATFORM_ALERT_PUSH_INTERVAL_MS, 1000);
   return {
     enabled: envBool(env, 'BOT_RUNTIME_HEALTH_ENABLED', true),
@@ -124,6 +140,9 @@ export function runtimeHealthConfigFromEnv(env: NodeJS.ProcessEnv = process.env)
     rssAnonThresholdBytes: rssAnonMib > 0 ? rssAnonMib * MIB : null,
     leakWindowMs: envInt(env, 'BOT_RUNTIME_HEALTH_LEAK_WINDOW_MS', DEFAULT_MEMORY_LEAK_WINDOW_MS, 60_000),
     leakGrowthBytes: leakGrowthMib * MIB,
+    memoryWatchHeapRatio: memoryWatchHeapPct / 100,
+    memoryWatchRssBytes: memoryWatchRssMib * MIB,
+    memoryDiagLogIntervalMs: rawDiagInterval,
     webhookInboxPendingThreshold: envInt(env, 'BOT_WEBHOOK_INBOX_PENDING_THRESHOLD', DEFAULT_WEBHOOK_INBOX_PENDING_THRESHOLD, 1),
     webhookInboxAgeMs: envInt(env, 'BOT_WEBHOOK_INBOX_AGE_MS', DEFAULT_WEBHOOK_INBOX_AGE_MS, 1000),
     webhookInboxExpiredLeaseAgeMs: DEFAULT_WEBHOOK_INBOX_EXPIRED_LEASE_AGE_MS,
@@ -439,6 +458,13 @@ export interface RuntimeHealthStatus {
       cooldown_ms: number;
     };
     current: MemorySnapshot | null;
+    diagnostics: {
+      heap_spaces_summary: string;
+      top_gauges_summary: string;
+      watch_heap_ratio: number;
+      watch_rss_bytes: number;
+      diag_log_interval_ms: number;
+    };
     hours: MemoryHourSummary[];
     alerts: {
       high_water: PlatformAlertState & { reasons: MemoryHighWaterReason[] };
@@ -493,6 +519,44 @@ function formatSec(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(1)}s`;
 }
 
+function formatMiBAscii(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return 'n/a';
+  return `${(bytes / MIB).toFixed(1)}MiB`;
+}
+
+/** Concise top V8 heap-space usage summary (`name=used/sizeMiB`) for non-intrusive memory diagnostics. */
+export function formatHeapSpacesSummary(spaces: readonly HeapSpaceMetric[], limit = 4): string {
+  if (!spaces.length) return 'none';
+  const sorted = [...spaces]
+    .sort((a, b) => b.used_bytes - a.used_bytes || b.size_bytes - a.size_bytes || a.name.localeCompare(b.name));
+  const nonZero = sorted.filter(s => s.used_bytes > 0 || s.size_bytes > 0);
+  const picked = (nonZero.length ? nonZero : sorted).slice(0, Math.max(1, limit));
+  return picked.map(s => `${s.name}=${(s.used_bytes / MIB).toFixed(1)}/${(s.size_bytes / MIB).toFixed(1)}MiB`).join(', ');
+}
+
+/** Concise top active internal runtime gauges summary (`key=value(bytesMiB)`) for non-intrusive memory diagnostics. */
+export function formatTopGaugesSummary(gauges: readonly RuntimeGaugeEntry[], limit = 5): string {
+  const active = gauges
+    .filter(g => g.value > 0 || (g.bytes ?? 0) > 0)
+    .sort((a, b) => ((b.bytes ?? 0) - (a.bytes ?? 0)) || (b.value - a.value) || a.key.localeCompare(b.key))
+    .slice(0, Math.max(1, limit));
+  if (!active.length) return 'none';
+  return active
+    .map(g => g.bytes != null && g.bytes > 0 ? `${g.key}=${g.value}(${(g.bytes / MIB).toFixed(1)}MiB)` : `${g.key}=${g.value}`)
+    .join(', ');
+}
+
+/** Single-line secret-free memory diagnostic snapshot with V8 heap spaces and top internal gauges. */
+export function formatMemoryDiagnosticLine(
+  snapshot: MemorySnapshot,
+  gauges: readonly RuntimeGaugeEntry[],
+  reason: string,
+): string {
+  const heapSpaces = formatHeapSpacesSummary(snapshot.heap_spaces);
+  const topGauges = formatTopGaugesSummary(gauges);
+  return `[runtime-health] memory snapshot (${reason}): rss=${formatMiBAscii(snapshot.rss_bytes)} rss_anon=${formatMiBAscii(snapshot.rss_anon_bytes)} heap=${formatMiBAscii(snapshot.heap_used_bytes)}/${formatMiBAscii(snapshot.heap_size_limit_bytes)} (${formatPct(snapshot.heap_used_ratio)}) external=${formatMiBAscii(snapshot.external_bytes)} array_buffers=${formatMiBAscii(snapshot.array_buffers_bytes)} malloced=${formatMiBAscii(snapshot.malloced_memory_bytes)} fds=${snapshot.open_fds ?? 'n/a'} heap_spaces=[${heapSpaces}] top_gauges=[${topGauges}]`;
+}
+
 interface LeakSample {
   at: number;
   heapUsed: number;
@@ -521,6 +585,7 @@ export class RuntimeHealthMonitor {
   private readonly dispatchBacklog?: DispatchBacklogMonitor;
   private readonly firstDelayMs: number;
   private readonly now: () => number;
+  private readonly logFn: (level: 'warn' | 'info', line: string) => void;
   private readonly respectSafeShutdown: boolean;
   private readonly readMemoryFn: () => NodeV8MemoryRaw;
   private readonly readProcFn: () => Promise<LinuxProcMetrics>;
@@ -539,6 +604,7 @@ export class RuntimeHealthMonitor {
   private readonly slowSqlTracker: PlatformAlertTracker<SlowSqlAlertReason>;
 
   private latestMemory: MemorySnapshot | null = null;
+  private lastMemoryDiagLogAt: number | null = null;
   private consecutiveHeapBreaches = 0;
   private consecutiveRssBreaches = 0;
 
@@ -566,6 +632,10 @@ export class RuntimeHealthMonitor {
     this.dispatchBacklog = options.dispatchBacklog;
     this.firstDelayMs = Math.max(0, Math.floor(options.firstDelayMs ?? this.config.intervalMs));
     this.now = options.now ?? (() => Date.now());
+    this.logFn = options.log ?? ((level, line) => {
+      if (level === 'warn') console.warn(line);
+      else console.log(line);
+    });
     this.respectSafeShutdown = options.respectSafeShutdown ?? true;
     this.readMemoryFn = options.readMemory ?? readNodeV8Memory;
     this.readProcFn = options.readProc ?? (() => readLinuxProcMetrics());
@@ -977,6 +1047,8 @@ export class RuntimeHealthMonitor {
       .slice(0, 4)
       .map(g => `${g.label} ${g.bytes != null ? `${g.value}（${formatMiB(g.bytes)}）` : g.value}`)
       .join('、');
+    const heapSpacesLog = formatHeapSpacesSummary(snapshot.heap_spaces);
+    const topGaugesLog = formatTopGaugesSummary(gauges);
 
     const hwSummary = hwBreached
       ? `V8 堆 ${formatMiB(snapshot.heap_used_bytes)} / ${formatMiB(snapshot.heap_size_limit_bytes)}（${formatPct(snapshot.heap_used_ratio)}）`
@@ -1017,7 +1089,7 @@ export class RuntimeHealthMonitor {
         `本次高水位持续约 ${formatAlertMinutes(durationMs)} 分钟。`,
       ].join('\n'),
       formatAlertLog: (alertCount, incidentId) =>
-        `[runtime-health] memory high-water ${alertCount > 1 ? `reminder #${alertCount}` : 'alert'} (${incidentId}): reasons=${hwReasons.join(',')} heap=${formatMiB(snapshot.heap_used_bytes)}/${formatMiB(snapshot.heap_size_limit_bytes)} (${formatPct(snapshot.heap_used_ratio)}) rss_anon=${formatMiB(snapshot.rss_anon_bytes)}`,
+        `[runtime-health] memory high-water ${alertCount > 1 ? `reminder #${alertCount}` : 'alert'} (${incidentId}): reasons=${hwReasons.join(',')} heap=${formatMiB(snapshot.heap_used_bytes)}/${formatMiB(snapshot.heap_size_limit_bytes)} (${formatPct(snapshot.heap_used_ratio)}) rss_anon=${formatMiB(snapshot.rss_anon_bytes)} heap_spaces=[${heapSpacesLog}] top_gauges=[${topGaugesLog}]`,
       formatRecoveredLog: (durationMs, incidentId) =>
         `[runtime-health] memory high-water recovered (${incidentId}): heap=${formatMiB(snapshot.heap_used_bytes)} (${formatPct(snapshot.heap_used_ratio)}) duration_min=${formatAlertMinutes(durationMs)}`,
     });
@@ -1043,6 +1115,7 @@ export class RuntimeHealthMonitor {
           header,
           `触发条件：最近 ${leakWindowMin} 分钟内堆内存基线单调上升且净增长 ${formatMiB(leakEval.growthBytes)}（阈值 >= ${formatMiB(this.config.leakGrowthBytes)}）`,
           `当前内存：V8 堆 ${formatMiB(snapshot.heap_used_bytes)} / ${formatMiB(snapshot.heap_size_limit_bytes)}（${formatPct(snapshot.heap_used_ratio)}），RSS ${formatMiB(snapshot.rss_bytes)}`,
+          ...(topSpacesText ? [`Top 堆空间：${topSpacesText}`] : []),
           `窗口内增长最快的内部指标：${leakGaugeHint}`,
           '建议前往「系统设置 → 监控与存储」核对 24h 内存趋势与内部缓存/队列水位。',
         ].join('\n');
@@ -1053,10 +1126,30 @@ export class RuntimeHealthMonitor {
         `本次持续爬升预警持续约 ${formatAlertMinutes(durationMs)} 分钟。`,
       ].join('\n'),
       formatAlertLog: (alertCount, incidentId) =>
-        `[runtime-health] memory leak-trend ${alertCount > 1 ? `reminder #${alertCount}` : 'alert'} (${incidentId}): growth=${formatMiB(leakEval.growthBytes)} heap=${formatMiB(snapshot.heap_used_bytes)}`,
+        `[runtime-health] memory leak-trend ${alertCount > 1 ? `reminder #${alertCount}` : 'alert'} (${incidentId}): growth=${formatMiB(leakEval.growthBytes)} heap=${formatMiB(snapshot.heap_used_bytes)} heap_spaces=[${heapSpacesLog}] top_gauges=[${topGaugesLog}]`,
       formatRecoveredLog: (durationMs, incidentId) =>
         `[runtime-health] memory leak-trend recovered (${incidentId}): heap=${formatMiB(snapshot.heap_used_bytes)} duration_min=${formatAlertMinutes(durationMs)}`,
     });
+
+    const watchReasons: string[] = [];
+    if (snapshot.heap_size_limit_bytes > 0 && snapshot.heap_used_ratio >= this.config.memoryWatchHeapRatio) {
+      watchReasons.push('heap_watch');
+    }
+    if (this.config.memoryWatchRssBytes > 0 && Math.max(snapshot.rss_bytes, snapshot.rss_anon_bytes ?? 0) >= this.config.memoryWatchRssBytes) {
+      watchReasons.push('rss_watch');
+    }
+    if (hwBreached) watchReasons.push('high_water');
+    if (leakEval.breached) watchReasons.push('leak_trend');
+
+    if (watchReasons.length > 0) {
+      if (
+        this.config.memoryDiagLogIntervalMs > 0
+        && (this.lastMemoryDiagLogAt === null || nowMs - this.lastMemoryDiagLogAt >= this.config.memoryDiagLogIntervalMs)
+      ) {
+        this.lastMemoryDiagLogAt = nowMs;
+        this.logFn('info', formatMemoryDiagnosticLine(snapshot, gauges, watchReasons.join(',')));
+      }
+    }
 
     return { snapshot, highWaterAction, leakAction };
   }
@@ -1599,6 +1692,7 @@ export class RuntimeHealthMonitor {
       .sort()
       .at(-1) ?? null;
 
+    const gaugeItems = this.collectGauges();
     return {
       memory: {
         enabled: this.config.enabled,
@@ -1613,6 +1707,13 @@ export class RuntimeHealthMonitor {
           cooldown_ms: this.config.cooldownMs,
         },
         current: currentMemory,
+        diagnostics: {
+          heap_spaces_summary: currentMemory ? formatHeapSpacesSummary(currentMemory.heap_spaces) : '',
+          top_gauges_summary: formatTopGaugesSummary(gaugeItems),
+          watch_heap_ratio: this.config.memoryWatchHeapRatio,
+          watch_rss_bytes: this.config.memoryWatchRssBytes,
+          diag_log_interval_ms: this.config.memoryDiagLogIntervalMs,
+        },
         hours: this.memoryHours(nowMs),
         alerts: {
           high_water: this.memoryHighWaterTracker.state(),
@@ -1626,7 +1727,7 @@ export class RuntimeHealthMonitor {
       },
       gauges: {
         sampled_at: new Date(nowMs).toISOString(),
-        items: this.collectGauges(),
+        items: gaugeItems,
       },
       alerts: {
         active_count: activeAlerts.length,
@@ -1764,6 +1865,33 @@ export function registerDefaultRuntimeGauges(monitor: RuntimeHealthMonitor, deps
       unit: 'count',
       limit: s.concurrency || null,
       detail: `活跃车道 ${s.activeQueues}` + (s.concurrency ? `，并发上限 ${s.concurrency}` : ''),
+    };
+  });
+
+  register('task_payload_body_cache', () => {
+    const s = getTaskPayloadBodyCacheStats(deps.store);
+    return {
+      key: 'task_payload_body_cache',
+      label: '任务载荷正文缓存',
+      value: s.entries,
+      unit: 'count',
+      bytes: s.bytes,
+      limit: s.maxBytes,
+      detail: `LRU 缓存 ${s.entries} 条（${formatMiB(s.bytes)} / ${formatMiB(s.maxBytes)}）`,
+    };
+  });
+
+  register('store_audit_queue', () => {
+    const s = deps.store?.getAuditQueueStats?.();
+    return {
+      key: 'store_audit_queue',
+      label: '后台审计写队列',
+      value: s ? s.pendingRows + s.activeWrites : 0,
+      unit: 'count',
+      limit: s?.maxPendingRows ?? null,
+      detail: s
+        ? `待写 ${s.pendingRows}/${s.maxPendingRows}，在途批次 ${s.activeWrites}/${s.maxConcurrentWrites}` + (s.droppedRows > 0 ? `，溢出丢弃 ${s.droppedRows}` : '')
+        : '未挂载存储',
     };
   });
 }

@@ -357,7 +357,7 @@ export class GitHubIdentity implements InstallationIdentity {
         if (await this.commitPrincipalReconcile(principal, { login, verifiedAt, fromUserCheck: true }) === 'done') return;
       }
     })().finally(() => {
-      this.finished.set(principal, Date.now());
+      this.markFinished(principal);
       if (this.refreshing.get(principal) === promise) { this.refreshing.delete(principal); this.progress.delete(principal); }
     });
     this.refreshing.set(principal, promise);
@@ -545,7 +545,7 @@ export class GitHubIdentity implements InstallationIdentity {
       if (reactivate) await this.reactivate(principal);
       for (let attempt = 0; attempt < 5; attempt++) if (await this.verifyPermissions(principal, false, options) === 'done') return;
     })().finally(() => {
-      this.finished.set(principal, Date.now());
+      this.markFinished(principal);
       if (this.refreshing.get(principal) === promise) { this.refreshing.delete(principal); this.progress.delete(principal); }
     });
     this.refreshing.set(principal, promise); return promise;
@@ -626,6 +626,19 @@ export class GitHubIdentity implements InstallationIdentity {
     if (this.rateLimitedUntil > now) return false;
     if (identity.status !== 'active' && now - (this.finished.get(principal) ?? 0) < retryPause) return false;
     return true;
+  }
+
+  private markFinished(principal: string, now = Date.now()): void {
+    for (const [k, at] of this.finished) {
+      if (now - at >= retryPause) this.finished.delete(k);
+    }
+    this.finished.delete(principal);
+    this.finished.set(principal, now);
+    while (this.finished.size > 4096) {
+      const oldest = this.finished.keys().next().value;
+      if (oldest === undefined) break;
+      this.finished.delete(oldest);
+    }
   }
 
   private async verifyPermissions(principal: string, checkAll: boolean, options?: { confined?: boolean }): Promise<'done' | 'retry'> {

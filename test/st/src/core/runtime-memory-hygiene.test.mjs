@@ -19,6 +19,21 @@ import {
   setBotWakeRecheckDelaysForTest,
 } from '../../../../dist/review/bot-pr-wake.js';
 import {
+  clearLiveSyncSeenForTest,
+  getLiveSyncSeenSizeForTest,
+  setLiveSyncSeenLimitForTest,
+  taskChecksApi,
+} from '../../../../dist/tasks/external-links.js';
+import {
+  clearTokenRevocationsForTest,
+  getTokenRevocationsSizeForTest,
+  recordTokenRevocationForTest,
+  revokedByBot,
+  setTokenRevocationsLimitForTest,
+} from '../../../../dist/github/gateway.js';
+import { LoginAttemptLimiter } from '../../../../dist/server.js';
+import { WebSearchLimits } from '../../../../dist/service-roles/web-search.js';
+import {
   getFaultedPermissionWaitsCountForTest,
   permissionWaitCode,
   resumePermissionWaits,
@@ -506,4 +521,98 @@ test('bot-pr-wake cleans pendingSuiteFlushes on disabled policy, strictly bounds
   assert.equal(getBotWakePendingCountsForTest().pendingSuiteFlushes, 1, 'transient error must keep pendingSuiteFlushes available for sibling webhook');
   await new Promise(resolve => setTimeout(resolve, 240));
   assert.equal(getBotWakePendingCountsForTest().pendingSuiteFlushes, 0, 'preserved entry still expires cleanly after TTL');
+});
+
+test('#550 residual in-memory maps stay strictly bounded (LoginAttemptLimiter, liveSyncSeen, token revocations, WebSearchLimits)', async t => {
+  // 1. LoginAttemptLimiter: enforces strict ceiling (no off-by-one), fails closed for unseen IPs when full,
+  // allows already-tracked IPs below maxAttempts, and prunes expired buckets cleanly.
+  let clock = Date.parse('2026-12-30T10:00:00.000Z');
+  const limiter = new LoginAttemptLimiter({ maxBuckets: 3, maxAttempts: 2, windowMs: 60_000, now: () => clock });
+  assert.equal(limiter.consume('ip-1'), true);
+  assert.equal(limiter.consume('ip-2'), true);
+  assert.equal(limiter.consume('ip-3'), true);
+  assert.equal(limiter.size, 3);
+  assert.equal(limiter.consume('ip-4'), false, 'unseen IP must fail closed once maxBuckets is reached');
+  assert.equal(limiter.size, 3, 'size must never exceed maxBuckets');
+  assert.equal(limiter.consume('ip-1'), true, 'tracked IP below maxAttempts can still try');
+  assert.equal(limiter.consume('ip-1'), false, 'tracked IP hitting maxAttempts is rate limited');
+  limiter.reset('ip-2');
+  assert.equal(limiter.size, 2);
+  assert.equal(limiter.consume('ip-4'), true);
+  clock += 61_000;
+  assert.equal(limiter.consume('ip-5'), true, 'expired buckets prune automatically');
+  assert.equal(limiter.size, 1);
+  limiter.clear();
+  assert.equal(limiter.size, 0);
+
+  // 2. github/gateway.ts revocations: bounded by both 2h TTL and LRU cap.
+  clearTokenRevocationsForTest();
+  setTokenRevocationsLimitForTest(2);
+  t.after(() => {
+    setTokenRevocationsLimitForTest(null);
+    clearTokenRevocationsForTest();
+  });
+  recordTokenRevocationForTest('tok-a', 'test', clock);
+  recordTokenRevocationForTest('tok-b', 'test', clock + 1000);
+  recordTokenRevocationForTest('tok-c', 'test', clock + 2000);
+  assert.equal(getTokenRevocationsSizeForTest(clock + 2000), 2, 'revocations stays capped at LRU limit');
+  assert.equal(revokedByBot('tok-a', clock + 2000), undefined, 'oldest revocation evicted');
+  assert.ok(revokedByBot('tok-c', clock + 2000));
+  assert.equal(revokedByBot('tok-c', clock + 2 * 3600_000 + 3000), undefined, 'expired revocation returns undefined');
+  assert.equal(getTokenRevocationsSizeForTest(clock + 2 * 3600_000 + 3000), 0);
+
+  // 3. external-links.ts liveSyncSeen: bounded by LRU ceiling across rapid distinct commits.
+  const store = await openStore(':memory:', randomBytes(32));
+  clearLiveSyncSeenForTest();
+  setLiveSyncSeenLimitForTest(2);
+  t.after(async () => {
+    setLiveSyncSeenLimitForTest(null);
+    clearLiveSyncSeenForTest();
+    await store.closeAsync();
+  });
+  const api = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/user') return res.end(JSON.stringify({ id: 1, login: 'bot' }));
+    if (req.url === '/repositories/101') return res.end(JSON.stringify({ id: 101, full_name: 'acme/links', default_branch: 'main', owner: { id: 10 } }));
+    if ((req.url || '').includes('/check-runs')) return res.end(JSON.stringify({ check_runs: [] }));
+    if ((req.url || '').includes('/status')) return res.end(JSON.stringify({ statuses: [] }));
+    res.writeHead(404); res.end('{}');
+  });
+  api.listen(0, '127.0.0.1');
+  await once(api, 'listening');
+  t.after(() => new Promise(resolve => { api.close(resolve); api.closeAllConnections?.(); }));
+  const apiUrl = `http://127.0.0.1:${api.address().port}`;
+  await seed(
+    store,
+    "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-l','Links','bot_account',?,'now')",
+    store.secrets.seal({ token: 'tok-links-12345678' }, 'account:acc-l'),
+  );
+  await seed(store, "INSERT INTO repositories(id,account_id,full_name,owner_id) VALUES('101','acc-l','acme/links','10')");
+  const superUser = { id: 'admin', role: 'super_admin', repositories: ['101'] };
+  for (const [idx, ch] of ['1', '2', '3'].entries()) {
+    const sha = ch.repeat(40);
+    const taskId = `task-sync-${idx}`;
+    await seed(
+      store,
+      `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input,result,created_at,updated_at)
+       VALUES(?,'101','review.pr','succeeded','s',?,?,'{}',?,'2026-12-30T00:00:00Z','2026-12-30T00:00:00Z')`,
+      taskId,
+      idx + 1,
+      sha,
+      JSON.stringify({ sha }),
+    );
+    const res = await taskChecksApi(store, superUser, 'GET', new URL(`http://localhost/api/tasks/${taskId}/checks?sync=1`), apiUrl);
+    assert.equal(res.synced, true);
+  }
+  assert.ok(getLiveSyncSeenSizeForTest() <= 2, `liveSyncSeen exceeded cap 2: ${getLiveSyncSeenSizeForTest()}`);
+
+  // 4. WebSearchLimits: prunes stale owners and caps map size cleanly.
+  let wsClock = Date.parse('2026-12-30T11:00:00.000Z');
+  const wsLimits = new WebSearchLimits(20, 10_000, () => wsClock);
+  for (let i = 0; i < 600; i++) {
+    assert.equal(wsLimits.admit(`owner-${i}`), null);
+  }
+  wsClock += 61_000;
+  assert.equal(wsLimits.admit('owner-fresh'), null);
+  assert.equal(wsLimits.admit('owner-fresh-2'), null);
 });

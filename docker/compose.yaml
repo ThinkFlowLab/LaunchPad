@@ -126,7 +126,9 @@ services:
     environment:
       TMPDIR: /tmp
       # Limit glibc malloc arenas under multi-thread/WASM workloads and expose a configurable V8 old-space cap.
-      # When setting a container mem_limit in an override, tune BOT_NODE_OPTIONS (e.g. 60%-75% of mem_limit) for native headroom.
+      # Keep --max-old-space-size right-sized (default 4096 MiB): setting it excessively high delays major GC,
+      # holds multi-GiB anonymous pages, and amplifies GC pause jitter. When setting a container mem_limit in an
+      # override, tune BOT_NODE_OPTIONS (e.g. 60%-75% of mem_limit) for native headroom.
       MALLOC_ARENA_MAX: "2"
       NODE_OPTIONS: "${BOT_NODE_OPTIONS:---max-old-space-size=4096}"
       BOT_APPROVAL_GATE_MAX_CONCURRENCY: "${BOT_APPROVAL_GATE_MAX_CONCURRENCY:-4}"
@@ -196,6 +198,11 @@ services:
       BOT_RUNTIME_HEALTH_RSS_ANON_MIB: "${BOT_RUNTIME_HEALTH_RSS_ANON_MIB:-0}"
       BOT_RUNTIME_HEALTH_LEAK_WINDOW_MS: "${BOT_RUNTIME_HEALTH_LEAK_WINDOW_MS:-3600000}"
       BOT_RUNTIME_HEALTH_LEAK_GROWTH_MIB: "${BOT_RUNTIME_HEALTH_LEAK_GROWTH_MIB:-512}"
+      BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT: "${BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT:-50}"
+      BOT_RUNTIME_HEALTH_MEMORY_WATCH_RSS_MIB: "${BOT_RUNTIME_HEALTH_MEMORY_WATCH_RSS_MIB:-2048}"
+      BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS: "${BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS:-900000}"
+      BOT_CI_DELIVERY_PAYLOAD_DAYS: "${BOT_CI_DELIVERY_PAYLOAD_DAYS:-3}"
+      BOT_CI_DELIVERY_RETENTION_DAYS: "${BOT_CI_DELIVERY_RETENTION_DAYS:-7}"
       BOT_WEBHOOK_INBOX_PENDING_THRESHOLD: "${BOT_WEBHOOK_INBOX_PENDING_THRESHOLD:-500}"
       BOT_WEBHOOK_INBOX_AGE_MS: "${BOT_WEBHOOK_INBOX_AGE_MS:-300000}"
       BOT_PROGRESS_STALE_THRESHOLD: "${BOT_PROGRESS_STALE_THRESHOLD:-20}"

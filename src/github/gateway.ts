@@ -99,20 +99,59 @@ export interface GithubGatewayResult {
 }
 
 // Installation tokens this process revoked, by digest (never the value) and for two hours, so that GitHub refusing one
-// can be told apart from a token the bot itself revoked while something still held it (#711).
+// can be told apart from a token the bot itself revoked while something still held it (#711). Bounded by TTL + LRU cap.
+const TOKEN_REVOCATION_TTL_MS = 2 * 3600_000;
+const DEFAULT_MAX_TOKEN_REVOCATIONS = 10_000;
+let maxTokenRevocations = DEFAULT_MAX_TOKEN_REVOCATIONS;
 const revocations = new Map<string, { at: number; by: string }>();
 
-export function revokedByBot(token: string): { at: number; by: string } | undefined {
-  return revocations.get(digest(token));
-}
-
-function recordTokenRevocation(token: string, by: string): void {
-  const now = Date.now();
+function pruneTokenRevocations(now = Date.now()): void {
   for (const [key, value] of revocations) {
-    if (now - value.at < 2 * 3600_000) break;
+    if (now - value.at < TOKEN_REVOCATION_TTL_MS) break;
     revocations.delete(key);
   }
-  revocations.set(digest(token), { at: now, by });
+  while (revocations.size > maxTokenRevocations) {
+    const oldest = revocations.keys().next().value;
+    if (oldest === undefined) break;
+    revocations.delete(oldest);
+  }
+}
+
+export function revokedByBot(token: string, now = Date.now()): { at: number; by: string } | undefined {
+  const key = digest(token);
+  const entry = revocations.get(key);
+  if (!entry) return undefined;
+  if (now - entry.at >= TOKEN_REVOCATION_TTL_MS) {
+    revocations.delete(key);
+    return undefined;
+  }
+  return entry;
+}
+
+function recordTokenRevocation(token: string, by: string, now = Date.now()): void {
+  const key = digest(token);
+  revocations.delete(key);
+  revocations.set(key, { at: now, by });
+  pruneTokenRevocations(now);
+}
+
+/** Diagnostic and test helpers for the bounded token-revocation cache. */
+export function getTokenRevocationsSizeForTest(now = Date.now()): number {
+  pruneTokenRevocations(now);
+  return revocations.size;
+}
+
+export function setTokenRevocationsLimitForTest(limit: number | null): void {
+  maxTokenRevocations = limit === null ? DEFAULT_MAX_TOKEN_REVOCATIONS : Math.max(1, Math.floor(limit));
+  pruneTokenRevocations();
+}
+
+export function clearTokenRevocationsForTest(): void {
+  revocations.clear();
+}
+
+export function recordTokenRevocationForTest(token: string, by: string, now = Date.now()): void {
+  recordTokenRevocation(token, by, now);
 }
 
 /** Validates and resolves a GitHub API path against `apiUrl`, refusing cross-origin or control-char injection. */

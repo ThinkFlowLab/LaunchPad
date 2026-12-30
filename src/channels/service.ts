@@ -946,7 +946,16 @@ export class ChannelService {
       // Asked again after the lapse check: another message may have started the same check meanwhile.
       if (!this.renewals.has(principal) && !this.renewed.has(principal) && await github.lapsed(principal, options) && !this.renewals.has(principal))
         this.renewals.set(principal, github.renewIfLapsed(principal, options).then(() => {}, () => {})
-          .finally(() => { this.renewals.delete(principal); this.renewed.set(principal, Date.now()); }));
+          .finally(() => {
+            this.renewals.delete(principal);
+            this.renewed.delete(principal);
+            this.renewed.set(principal, Date.now());
+            while (this.renewed.size > 1024) {
+              const oldest = this.renewed.keys().next().value;
+              if (oldest === undefined) break;
+              this.renewed.delete(oldest);
+            }
+          }));
       const work = this.renewals.get(principal);
       if (work) waits.push(work);
     }
@@ -1784,9 +1793,19 @@ export class ChannelService {
   private pruneFailureCooldowns(now:number):void {
     if(this.groupFailureNotices.size>256){
       for(const [k,at] of this.groupFailureNotices)if(now-at>=GROUP_FAILURE_NOTICE_COOLDOWN_MS)this.groupFailureNotices.delete(k);
+      while(this.groupFailureNotices.size>1024){
+        const oldest=this.groupFailureNotices.keys().next().value;
+        if(oldest===undefined)break;
+        this.groupFailureNotices.delete(oldest);
+      }
     }
     if(this.maintainerFailureAlerts.size>256){
       for(const [k,entry] of this.maintainerFailureAlerts)if(now-entry.at>=MAINTAINER_FAILURE_ALERT_COOLDOWN_MS)this.maintainerFailureAlerts.delete(k);
+      while(this.maintainerFailureAlerts.size>1024){
+        const oldest=this.maintainerFailureAlerts.keys().next().value;
+        if(oldest===undefined)break;
+        this.maintainerFailureAlerts.delete(oldest);
+      }
     }
   }
   private async turnHasDirectMention(turnId:string):Promise<boolean> {

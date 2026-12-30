@@ -13,8 +13,43 @@ const passingConclusions = new Set(['success', 'neutral', 'skipped']);
 const checkRetentionMs = 30 * 24 * 3600_000;
 const opportunisticPruneIntervalMs = 10 * 60_000;
 const liveSyncCooldownMs = 15_000;
+const DEFAULT_MAX_LIVE_SYNC_SEEN = 4096;
+let maxLiveSyncSeen = DEFAULT_MAX_LIVE_SYNC_SEEN;
 let lastOpportunisticPruneAt = 0;
 const liveSyncSeen = new Map<string, number>();
+
+function pruneLiveSyncSeen(now = Date.now()): void {
+  for (const [k, at] of liveSyncSeen) {
+    if (now - at >= liveSyncCooldownMs) liveSyncSeen.delete(k);
+  }
+  while (liveSyncSeen.size > maxLiveSyncSeen) {
+    const oldest = liveSyncSeen.keys().next().value;
+    if (oldest === undefined) break;
+    liveSyncSeen.delete(oldest);
+  }
+}
+
+function recordLiveSyncSeen(cacheKey: string, now = Date.now()): void {
+  pruneLiveSyncSeen(now);
+  liveSyncSeen.delete(cacheKey);
+  liveSyncSeen.set(cacheKey, now);
+  pruneLiveSyncSeen(now);
+}
+
+/** Diagnostic and test helpers for the bounded live check-sync cooldown map. */
+export function getLiveSyncSeenSizeForTest(now = Date.now()): number {
+  pruneLiveSyncSeen(now);
+  return liveSyncSeen.size;
+}
+
+export function setLiveSyncSeenLimitForTest(limit: number | null): void {
+  maxLiveSyncSeen = limit === null ? DEFAULT_MAX_LIVE_SYNC_SEEN : Math.max(1, Math.floor(limit));
+  pruneLiveSyncSeen();
+}
+
+export function clearLiveSyncSeenForTest(): void {
+  liveSyncSeen.clear();
+}
 
 // The commit checks live in PostgreSQL (design/postgresql W9a), as do the board's objects the links read their titles and
 // states from: a write upserts one check at a time, and the readers below batch what a page of tasks needs.
@@ -597,9 +632,7 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
   const repoId = String(row.repository_id);
   const cacheKey = `${repoId}:${headSha}`;
   const now = Date.now();
-  for (const [k, at] of liveSyncSeen) {
-    if (now - at >= liveSyncCooldownMs) liveSyncSeen.delete(k);
-  }
+  pruneLiveSyncSeen(now);
   if ((liveSyncSeen.get(cacheKey) ?? 0) > now - liveSyncCooldownMs) {
     return { actions: initial, synced: false, cached: true };
   }
@@ -640,7 +673,7 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
     store.checkAuthorization();
     await recordMergeChecks(store, repoId, headSha, runs, contexts);
     partialError = runsError ?? statusError;
-    if (!partialError) liveSyncSeen.set(cacheKey, Date.now());
+    if (!partialError) recordLiveSyncSeen(cacheKey, Date.now());
   } catch (err) {
     if (err instanceof TaskError) return fail(err.code === 'github_rate_limited' ? 429 : 502, err.code);
     throw err;

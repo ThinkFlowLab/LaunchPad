@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { StallMonitor } from '../../../../dist/core/stalls.js';
 import { SlowStatements, sqlFingerprint } from '../../../../dist/storage/sql-telemetry.js';
+import { isLongRunningStreamRequest } from '../../../../dist/server.js';
 
 test('a blocked event loop is logged with the requests in flight, and a slow request with its path only', async t => {
   const lines = [], monitor = new StallMonitor({ stallMs: 500, slowMs: 1000, log: line => lines.push(line) });
@@ -118,4 +119,21 @@ test('PostgreSQL telemetry ranks slow queries and evicts old hours', () => {
   assert.deepEqual([summary.totals.count, summary.totals.total_ms, summary.totals.max_ms], [3, 1050, 600]);
   assert.deepEqual(summary.top_statements.map(row => [row.command, row.count, row.total_ms]), [['SELECT', 1, 600], ['SELECT', 2, 450]]);
   assert.doesNotMatch(JSON.stringify(summary), /old-secret/);
+});
+
+test('isLongRunningStreamRequest exempts SSE, management /events?stream=1 long-poll, cluster poll, and model-proxy without exempting normal APIs', () => {
+  assert.equal(isLongRunningStreamRequest('GET', '/api/agent/v1/events/stream'), true);
+  assert.equal(isLongRunningStreamRequest('GET', '/api/agent/v1/events/stream?after_seq=10'), true);
+  assert.equal(isLongRunningStreamRequest('GET', '/api/management/conversations/0123456789abcdef/events?stream=1&after=0'), true);
+  assert.equal(isLongRunningStreamRequest('GET', '/api/management/conversations/abcdef0123456789/events?after=5&stream=1'), true);
+  // Non-streaming history queries and mutations on /events remain monitored so real slow queries are caught.
+  assert.equal(isLongRunningStreamRequest('GET', '/api/management/conversations/0123456789abcdef/events?after=0'), false);
+  assert.equal(isLongRunningStreamRequest('GET', '/api/management/conversations/0123456789abcdef/events?before=10&limit=50'), false);
+  assert.equal(isLongRunningStreamRequest('GET', '/api/management/conversations/0123456789abcdef/events?stream=0'), false);
+  assert.equal(isLongRunningStreamRequest('POST', '/api/management/conversations/0123456789abcdef/events?stream=1'), false);
+  assert.equal(isLongRunningStreamRequest('GET', '/cluster/nodes/poll?resume=1'), true);
+  assert.equal(isLongRunningStreamRequest('POST', '/cluster/nodes/poll'), false);
+  assert.equal(isLongRunningStreamRequest('POST', '/cluster/nodes/model-proxy?path=/v1/messages'), true);
+  assert.equal(isLongRunningStreamRequest('GET', '/api/storage'), false);
+  assert.equal(isLongRunningStreamRequest('POST', '/hooks/github/a/b'), false);
 });

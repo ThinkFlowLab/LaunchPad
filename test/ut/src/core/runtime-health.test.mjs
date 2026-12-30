@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  formatHeapSpacesSummary,
+  formatMemoryDiagnosticLine,
+  formatTopGaugesSummary,
   parseCgroupMemoryLimit,
   parseProcSelfStatus,
   readLinuxProcMetrics,
@@ -132,6 +135,9 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
   assert.equal(defaults.heapRatioThreshold, 0.75);
   assert.equal(defaults.heapConsecutiveSamples, 3);
   assert.equal(defaults.rssAnonThresholdBytes, null);
+  assert.equal(defaults.memoryWatchHeapRatio, 0.5);
+  assert.equal(defaults.memoryWatchRssBytes, 2048 * MIB);
+  assert.equal(defaults.memoryDiagLogIntervalMs, 15 * 60_000);
   // One variable limits the pushes (#506). Reminders in the log and the audit keep their own pace, unless pushes are
   // asked for more often than that.
   const paces = env => { const { pushIntervalMs, cooldownMs } = runtimeHealthConfigFromEnv(env); return [pushIntervalMs / 60_000, cooldownMs / 60_000]; };
@@ -148,6 +154,9 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
     BOT_WEBHOOK_INBOX_PENDING_THRESHOLD: '250',
     BOT_STALL_ALERT_SINGLE_MS: '8000',
     BOT_SLOW_SQL_ALERT_WINDOW_COUNT: '15',
+    BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT: '60',
+    BOT_RUNTIME_HEALTH_MEMORY_WATCH_RSS_MIB: '3072',
+    BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS: '300000',
   });
   assert.equal(custom.enabled, false);
   assert.equal(custom.intervalMs, 15_000);
@@ -157,10 +166,22 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
   assert.equal(custom.webhookInboxPendingThreshold, 250);
   assert.equal(custom.stallSingleMs, 8000);
   assert.equal(custom.slowSqlWindowCount, 15);
+  assert.equal(custom.memoryWatchHeapRatio, 0.6);
+  assert.equal(custom.memoryWatchRssBytes, 3072 * MIB);
+  assert.equal(custom.memoryDiagLogIntervalMs, 300_000);
+
+  const disabledDiag = runtimeHealthConfigFromEnv({
+    BOT_RUNTIME_HEALTH_MEMORY_WATCH_RSS_MIB: '0',
+    BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS: '0',
+  });
+  assert.equal(disabledDiag.memoryWatchRssBytes, 0);
+  assert.equal(disabledDiag.memoryDiagLogIntervalMs, 0);
 
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_ENABLED: 'maybe' }));
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_HEAP_RATIO_PCT: '100' }));
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_INTERVAL_MS: '500' }));
+  assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT: '0' }));
+  assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS: '500' }));
 });
 
 test('memory high-water requires 3 consecutive samples, deduplicates in cooldown, reminds with incremented sequence, and recovers', async () => {
@@ -331,6 +352,8 @@ test('internal gauge registry collects built-in default gauges and isolates thro
     'model_gateway_sessions',
     'open_trajectories',
     'webhook_processor_active',
+    'task_payload_body_cache',
+    'store_audit_queue',
   ]) {
     assert.ok(keys.has(expected), `expected gauge ${expected} to be registered`);
   }
@@ -635,4 +658,95 @@ test('StallMonitor burst coalesces alert evaluation and stop() cancels any pendi
   assert.equal(evalCalls, 1, 'stop() must cancel queued follow-up stall evaluation');
   assert.equal(notices.length, 1);
   assert.equal(notices[0].alertKey, 'event_loop_stall');
+});
+
+test('#550 elevated-memory watch logs concise V8 heapSpaces and Top gauges summaries with rate limiting and status exposure', async () => {
+  const baseMs = Date.parse('2026-12-30T10:00:00.000Z');
+  let clock = baseMs;
+  let mem = fakeMemory({ rssMib: 600, heapUsedMib: 400, heapTotalMib: 512, heapLimitMib: 8192 });
+  let proc = fakeProc({ rssAnonMib: 520, openFds: 64 });
+  const logs = [];
+  const monitor = new RuntimeHealthMonitor({
+    now: () => clock,
+    config: {
+      heapRatioThreshold: 0.75,
+      memoryWatchHeapRatio: 0.5,
+      memoryWatchRssBytes: 2048 * MIB,
+      memoryDiagLogIntervalMs: 15 * 60_000,
+    },
+    log: (level, line) => { logs.push({ level, line }); },
+    readMemory: () => mem,
+    readProc: async () => proc,
+  });
+  monitor.registerGauge('public_board_caches', () => ({ key: 'public_board_caches', label: '公开看板缓存', value: 18, unit: 'count', bytes: 12 * MIB }));
+  monitor.registerGauge('open_trajectories', () => ({ key: 'open_trajectories', label: '打开的轨迹文件', value: 7, unit: 'count' }));
+  monitor.registerGauge('zero_queue', () => ({ key: 'zero_queue', label: '空队列', value: 0, unit: 'count' }));
+
+  // 1. Normal memory (< 50% heap and < 2048 MiB RSS): silent, but status().memory.diagnostics still exposes concise summaries.
+  await monitor.sampleMemory(clock);
+  assert.equal(logs.length, 0, 'normal memory must not emit diagnostic snapshot logs');
+  const normalStatus = monitor.status(clock);
+  assert.match(normalStatus.memory.diagnostics.heap_spaces_summary, /old_space=340\.0\/512\.0MiB/);
+  assert.match(normalStatus.memory.diagnostics.top_gauges_summary, /public_board_caches=18\(12\.0MiB\), open_trajectories=7/);
+  assert.ok(!normalStatus.memory.diagnostics.top_gauges_summary.includes('zero_queue'));
+
+  // 2. Production-like 5 GiB residency under 8 GiB heap limit (62.5% < 75% alert threshold, but >= 50% watch & >= 2 GiB RSS):
+  // emits an immediate concise diagnostic log with heap_spaces and top_gauges without spamming.
+  clock += 60_000;
+  mem = fakeMemory({ rssMib: 5200, heapUsedMib: 5120, heapTotalMib: 5400, heapLimitMib: 8192 });
+  proc = fakeProc({ rssAnonMib: 5050, openFds: 96 });
+  const elevated = await monitor.sampleMemory(clock);
+  assert.equal(elevated.highWaterAction, 'ok');
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].level, 'info');
+  assert.match(logs[0].line, /\[runtime-health\] memory snapshot \(heap_watch,rss_watch\):/);
+  assert.match(logs[0].line, /rss=5200\.0MiB rss_anon=5050\.0MiB heap=5120\.0MiB\/8192\.0MiB \(62\.5%\)/);
+  assert.match(logs[0].line, /heap_spaces=\[old_space=4352\.0\/5400\.0MiB/);
+  assert.match(logs[0].line, /top_gauges=\[public_board_caches=18\(12\.0MiB\), open_trajectories=7\]/);
+
+  // 3. Within 15-minute interval -> suppressed.
+  clock += 5 * 60_000;
+  await monitor.sampleMemory(clock);
+  assert.equal(logs.length, 1);
+
+  // 4. After 15-minute interval -> emits next periodic diagnostic snapshot.
+  clock += 10 * 60_000;
+  await monitor.sampleMemory(clock);
+  assert.equal(logs.length, 2);
+
+  // 5. Oscillating below watch thresholds and back above within 15 minutes must STILL respect the 15-minute rate limit.
+  clock += 60_000;
+  mem = fakeMemory({ rssMib: 500, heapUsedMib: 300, heapTotalMib: 400, heapLimitMib: 8192 });
+  proc = fakeProc({ rssAnonMib: 450, openFds: 50 });
+  await monitor.sampleMemory(clock);
+  assert.equal(logs.length, 2);
+
+  clock += 60_000;
+  mem = fakeMemory({ rssMib: 2500, heapUsedMib: 1500, heapTotalMib: 1800, heapLimitMib: 8192 });
+  proc = fakeProc({ rssAnonMib: 2300, openFds: 70 });
+  await monitor.sampleMemory(clock);
+  assert.equal(logs.length, 2, 'brief dip below watch thresholds must not reset the 15-minute rate limit');
+
+  // After a genuinely quiet period >= 15 minutes since the last log, crossing back above logs immediately.
+  clock += 14 * 60_000;
+  await monitor.sampleMemory(clock);
+  assert.equal(logs.length, 3);
+  assert.match(logs[2].line, /memory snapshot \(rss_watch\):/);
+
+  // 6. High-water alert log itself also carries heap_spaces and top_gauges.
+  mem = fakeMemory({ rssMib: 7000, heapUsedMib: 6600, heapTotalMib: 7000, heapLimitMib: 8192 });
+  proc = fakeProc({ rssAnonMib: 6800, openFds: 110 });
+  for (let i = 0; i < 3; i++) {
+    clock += 60_000;
+    await monitor.sampleMemory(clock);
+  }
+  const hwWarn = logs.find(entry => entry.level === 'warn' && entry.line.includes('memory high-water alert'));
+  assert.ok(hwWarn, 'expected high-water warning log');
+  assert.match(hwWarn.line, /heap_spaces=\[old_space=/);
+  assert.match(hwWarn.line, /top_gauges=\[public_board_caches=18\(12\.0MiB\)/);
+
+  // Pure helper edge cases.
+  assert.equal(formatHeapSpacesSummary([]), 'none');
+  assert.equal(formatTopGaugesSummary([{ key: 'k', label: 'l', value: 0, unit: 'count' }]), 'none');
+  assert.match(formatMemoryDiagnosticLine(normalStatus.memory.current, [], 'manual'), /top_gauges=\[none\]/);
 });

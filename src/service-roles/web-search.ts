@@ -33,6 +33,7 @@ export function searchServiceUrl(env: NodeJS.ProcessEnv = process.env): string |
 }
 
 /** Sliding one-minute windows, one per assistant owner and one for the whole control plane. */
+const MAX_WEB_SEARCH_OWNERS = 4096;
 export class WebSearchLimits {
   private readonly owners = new Map<string, number[]>();
   private total: number[] = [];
@@ -41,11 +42,25 @@ export class WebSearchLimits {
   admit(owner: string): number | null {
     const now = this.now(), since = now - 60_000;
     this.total = this.total.filter(at => at > since);
+    if (this.owners.size > 512) {
+      for (const [k, times] of this.owners) {
+        const kept = times.filter(at => at > since);
+        if (kept.length) this.owners.set(k, kept);
+        else this.owners.delete(k);
+      }
+    }
     const calls = (this.owners.get(owner) ?? []).filter(at => at > since);
     if (calls.length) this.owners.set(owner, calls); else this.owners.delete(owner);
     const full = [calls.length >= this.perOwner ? calls : null, this.total.length >= this.perDeployment ? this.total : null].filter(Boolean) as number[][];
     if (full.length) return Math.max(1, Math.ceil((Math.max(...full.map(window => window[0]!)) + 60_000 - now) / 1000));
-    calls.push(now); this.total.push(now); this.owners.set(owner, calls);
+    calls.push(now); this.total.push(now);
+    this.owners.delete(owner);
+    this.owners.set(owner, calls);
+    while (this.owners.size > MAX_WEB_SEARCH_OWNERS) {
+      const oldest = this.owners.keys().next().value;
+      if (oldest === undefined) break;
+      this.owners.delete(oldest);
+    }
     return null;
   }
 }

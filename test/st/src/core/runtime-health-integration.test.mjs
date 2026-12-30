@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RuntimeHealthMonitor } from '../../../../dist/core/runtime-health.js';
+import { StallMonitor } from '../../../../dist/core/stalls.js';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { DispatchBacklogMonitor } from '../../../../dist/dispatch/backlog.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
@@ -331,4 +332,53 @@ test('GET /api/storage exposes full runtime health to platform super_admin only 
   const memberRes = await member('/api/storage');
   assert.equal(memberRes.status, 200);
   assert.equal(memberRes.value.runtime, undefined, 'non-super-admin must never receive runtime health diagnostics');
+});
+
+test('GET /api/management/conversations/:id/events?stream=1 long-poll does not emit [slow] alerts (#550)', async t => {
+  const slowLogs = [];
+  const stalls = new StallMonitor({ slowMs: 40, log: line => { slowLogs.push(line); } });
+  const h = await harness(t, undefined, { stalls });
+  const { admin } = await setup(h);
+
+  const created = await admin('/api/management/conversations', 'POST', { scope: 'platform' });
+  assert.equal(created.status, 201);
+  const convId = created.value.conversation.id;
+  const principalId = created.value.conversation.principal_id;
+  const [principalRow] = await h.store.pg.sql`SELECT authorization_revision FROM principals WHERE id=${principalId}`;
+  const authRev = Number(principalRow?.authorization_revision ?? 0);
+
+  // Seed an active turn so stream() holds the NDJSON long-poll open across multiple 200ms poll ticks (> slowMs=40ms).
+  const nowIso = new Date().toISOString();
+  await h.store.pg.sql`INSERT INTO management_messages(id, conversation_id, source_message, input, state, authorization_revision, created_at, updated_at)
+    VALUES ('msg-stream-550', ${convId}, 'src-1', '{}', 'running', ${authRev}, ${nowIso}, ${nowIso})`;
+
+  // Clear any slow-request baseline from password hashing during setup() before measuring the stream request itself.
+  slowLogs.length = 0;
+  const slowCountBefore = stalls.summary().totals.slow_request_count;
+
+  const startedAt = Date.now();
+  const streamPromise = fetch(`${h.admin}/api/management/conversations/${convId}/events?stream=1&after=0`, {
+    headers: { Cookie: admin.cookie(), Connection: 'close' },
+  }).then(async res => ({
+    status: res.status,
+    contentType: res.headers.get('content-type') ?? '',
+    body: await res.text(),
+  }));
+
+  // Hold the active turn open past slowMs (40ms), then complete it so stream() ends cleanly on the next 200ms poll.
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await h.store.pg.sql`UPDATE management_messages SET state='completed', updated_at=${new Date().toISOString()} WHERE id='msg-stream-550'`;
+
+  const streamRes = await streamPromise;
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(streamRes.status, 200);
+  assert.match(streamRes.contentType, /application\/x-ndjson/);
+  assert.ok(elapsedMs >= 100, `expected long-poll to stay open past slowMs=40ms, got ${elapsedMs}ms`);
+  assert.equal(slowLogs.length, 0, `expected zero [slow] logs for management stream long-poll, got: ${slowLogs.join('; ')}`);
+  assert.equal(stalls.summary().totals.slow_request_count, slowCountBefore);
+
+  // Non-streaming history endpoint still works normally.
+  const historyRes = await admin(`/api/management/conversations/${convId}/events?after=0`);
+  assert.equal(historyRes.status, 200);
+  assert.equal(historyRes.value.conversation_id, convId);
 });

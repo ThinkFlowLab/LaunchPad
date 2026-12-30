@@ -310,10 +310,12 @@ describe('storage-retention-labels', () => {
     const retentionUi = loadConsole(['static/app.js', 'static/views/widgets.js', 'static/project/fields.js', 'static/costs.js', 'static/settings.js'],
       (_m, path) => path === '/api/storage/retention' ? [200, {
         ...retention(),
+        ci_deliveries: { payload_days: 3, row_days: 7 },
         last_cleanup: {
           finished_at: '2026-12-23T04:00:00.000Z',
           trajectories: { count: 0, bytes: 0, failed: 0 },
-          deliveries: { count: 0, bytes: 0, failed: 0 },
+          deliveries: { count: 12, bytes: 4096, failed: 0 },
+          ci_deliveries_pruned: { count: 500, bytes: 102400, failed: 2 },
           evidence: { count: 0, bytes: 0, failed: 0 },
           feedback: { count: 0, bytes: 0, failed: 0 },
           dispatch_events: { count: 120, failed: 0 },
@@ -329,11 +331,24 @@ describe('storage-retention-labels', () => {
       }] : [200, {}]);
     const retSection = await retentionUi.run('retentionCard(String, String, String)');
     const retText = textOf(retSection);
+    assert.match(retText, /高频 CI 投递/);
+    assert.match(retText, /3 天清正文、7 天删无活跃引用行/);
+    assert.match(retText, /CI 投递行 500 条（102400）/);
+    assert.match(retText, /2 项没能清理，下次再试/);
     assert.match(retText, /分派事件 120 条/);
     assert.match(retText, /分派线程 15 条/);
     assert.match(retText, /分派失败 3 条/);
     assert.match(retText, /Webhook 队列 40 条/);
     assert.match(retText, /Webhook 去重 80 条/);
+
+    const disabledCiUi = loadConsole(['static/app.js', 'static/views/widgets.js', 'static/project/fields.js', 'static/costs.js', 'static/settings.js'],
+      (_m, path) => path === '/api/storage/retention' ? [200, {
+        ...retention(),
+        ci_deliveries: { payload_days: null, row_days: null },
+        last_cleanup: null,
+      }] : [200, {}]);
+    const disabledCiSection = await disabledCiUi.run('retentionCard(String, String, String)');
+    assert.match(textOf(disabledCiSection), /已由环境变量关闭/);
   });
 
   test('#307 shell dispatch backlog banner renders for super_admin only, updates on recovery, and dispatchCard renders repository queue_summary', async () => {

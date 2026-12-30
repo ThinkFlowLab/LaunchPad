@@ -93,6 +93,12 @@ export class ChannelBindings {
     const key = this.rateLimitKey(e);
     const recent = (this.redeemFailures.get(key) ?? []).filter(ts => ts > cutoff);
     recent.push(now);
+    this.redeemFailures.delete(key);
+    while (this.redeemFailures.size >= BINDING_RATE_LIMIT_MAX_BUCKETS) {
+      const oldest = this.redeemFailures.keys().next().value;
+      if (oldest === undefined) break;
+      this.redeemFailures.delete(oldest);
+    }
     this.redeemFailures.set(key, recent);
   }
   private clearRedeemFailures(e: ChannelEvent): void {

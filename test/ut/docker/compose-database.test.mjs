@@ -46,4 +46,9 @@ test('bot control-plane sets glibc malloc arena limit, configurable Node.js heap
   assert.equal(bot.environment.NODE_OPTIONS, '${BOT_NODE_OPTIONS:---max-old-space-size=4096}');
   assert.equal(bot.environment.BOT_APPROVAL_GATE_MAX_CONCURRENCY, '${BOT_APPROVAL_GATE_MAX_CONCURRENCY:-4}');
   assert.equal(bot.environment.BOT_APPROVAL_GATE_MAX_QUEUE, '${BOT_APPROVAL_GATE_MAX_QUEUE:-128}');
+  assert.equal(bot.environment.BOT_CI_DELIVERY_PAYLOAD_DAYS, '${BOT_CI_DELIVERY_PAYLOAD_DAYS:-3}');
+  assert.equal(bot.environment.BOT_CI_DELIVERY_RETENTION_DAYS, '${BOT_CI_DELIVERY_RETENTION_DAYS:-7}');
+  assert.equal(bot.environment.BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT, '${BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT:-50}');
+  assert.equal(bot.environment.BOT_RUNTIME_HEALTH_MEMORY_WATCH_RSS_MIB, '${BOT_RUNTIME_HEALTH_MEMORY_WATCH_RSS_MIB:-2048}');
+  assert.equal(bot.environment.BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS, '${BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS:-900000}');
 });

@@ -331,6 +331,7 @@ export async function invalidateGitHubTeamMembers(
 
 const TEAM_SYNC_BACKOFF_MS = 5 * 60_000;
 const MAX_TEAM_MEMBER_PAGES = 3;
+const MAX_TEAM_SYNC_BACKOFF_ENTRIES = 2048;
 const teamSyncBackoffByStore = new WeakMap<Store, Map<string, number>>();
 
 function getStoreTeamBackoff(store: Store): Map<string, number> {
@@ -340,6 +341,19 @@ function getStoreTeamBackoff(store: Store): Map<string, number> {
     teamSyncBackoffByStore.set(store, map);
   }
   return map;
+}
+
+function setTeamSyncBackoff(map: Map<string, number>, key: string, untilMs: number, nowMs: number): void {
+  for (const [k, exp] of map) {
+    if (exp <= nowMs) map.delete(k);
+  }
+  map.delete(key);
+  map.set(key, untilMs);
+  while (map.size > MAX_TEAM_SYNC_BACKOFF_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
 }
 
 function clearTeamSyncBackoff(store: Store, orgId: string, teamSlug: string | null): void {
@@ -418,7 +432,7 @@ export async function syncGitHubTeamMembersOnDemand(
       const granted = parseJsonPermissions(instRows[0]!.permissions);
       // Fail-closed with zero GitHub API calls when cached installation permissions explicitly omit `members`.
       if (granted && !granted.members) {
-        for (const slug of missing) backoff.set(`${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS);
+        for (const slug of missing) setTeamSyncBackoff(backoff, `${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS, nowMs);
         return existing;
       }
     }
@@ -460,12 +474,12 @@ export async function syncGitHubTeamMembersOnDemand(
         await upsertGitHubTeamMembers(store, installationRef, orgId, slug, members);
         backoff.delete(`${orgId}:${slug}`);
       } else {
-        backoff.set(`${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS);
+        setTeamSyncBackoff(backoff, `${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS, nowMs);
       }
     }
   } catch {
     for (const slug of missing) {
-      backoff.set(`${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS);
+      setTeamSyncBackoff(backoff, `${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS, nowMs);
     }
     return existing;
   } finally {

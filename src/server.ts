@@ -214,6 +214,90 @@ async function notesReport(store: Store, options: Options): Promise<ReclaimRepor
     retrying: 0, abandoned: 0, trajectory_orphans: orphanTrajectoryDirectories(store).length,
     over_threshold: intents.length > threshold, over_age: oldest !== null && oldest * 1000 > maxAgeMs };
 }
+/**
+ * Whether an HTTP request targets a route that intentionally holds the response open (SSE, NDJSON/HTTP long-polling,
+ * or streaming model proxy) and therefore must be excluded from `StallMonitor.request(...)` `[slow]` request alerts.
+ */
+export function isLongRunningStreamRequest(method: string | undefined, rawUrl: string | undefined): boolean {
+  const m = (method || 'GET').toUpperCase();
+  let path = '/';
+  let query = '';
+  try {
+    const parsed = new URL(rawUrl || '/', 'http://localhost');
+    path = parsed.pathname;
+    query = parsed.search;
+  } catch {
+    const [p = '/', q = ''] = (rawUrl || '/').split('?', 2);
+    path = p;
+    query = q ? '?' + q : '';
+  }
+  if (path === '/api/agent/v1/events/stream') return true;
+  if (m === 'GET' && /^\/api\/management\/conversations\/[a-f0-9]+\/events$/.test(path)) {
+    return new URLSearchParams(query).get('stream') === '1';
+  }
+  if (m === 'GET' && path === '/cluster/nodes/poll') return true;
+  if (path === '/cluster/nodes/model-proxy') return true;
+  return false;
+}
+
+export const DEFAULT_MAX_LOGIN_ATTEMPT_BUCKETS = 10_000;
+export const DEFAULT_LOGIN_ATTEMPT_WINDOW_MS = 15 * 60_000;
+export const DEFAULT_LOGIN_MAX_ATTEMPTS = 20;
+
+/**
+ * Fail-closed bounded in-memory rate limiter for `/api/auth/login` buckets.
+ * Prunes expired buckets on check, guarantees `size <= maxBuckets`, and rejects unseen keys with
+ * `429 login_rate_limited` when full while allowing already-tracked keys below `maxAttempts` to proceed.
+ */
+export class LoginAttemptLimiter {
+  private readonly buckets = new Map<string, { n: number; until: number }>();
+  readonly maxBuckets: number;
+  readonly windowMs: number;
+  readonly maxAttempts: number;
+  private readonly now: () => number;
+
+  constructor(options: { maxBuckets?: number; windowMs?: number; maxAttempts?: number; now?: () => number } = {}) {
+    this.maxBuckets = Math.max(1, Math.floor(options.maxBuckets ?? DEFAULT_MAX_LOGIN_ATTEMPT_BUCKETS));
+    this.windowMs = Math.max(1000, Math.floor(options.windowMs ?? DEFAULT_LOGIN_ATTEMPT_WINDOW_MS));
+    this.maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_LOGIN_MAX_ATTEMPTS));
+    this.now = options.now ?? Date.now;
+  }
+
+  get size(): number {
+    return this.buckets.size;
+  }
+
+  prune(now = this.now()): void {
+    for (const [ip, count] of this.buckets) {
+      if (count.until <= now) this.buckets.delete(ip);
+    }
+  }
+
+  /** Consumes one attempt for `key`; returns false when rate-limited (fail-closed if full for an unseen key). */
+  consume(key: string, now = this.now()): boolean {
+    this.prune(now);
+    const existing = this.buckets.get(key);
+    if (existing) {
+      if (existing.n >= this.maxAttempts) return false;
+      existing.n++;
+      this.buckets.delete(key);
+      this.buckets.set(key, existing);
+      return true;
+    }
+    if (this.buckets.size >= this.maxBuckets) return false;
+    this.buckets.set(key, { n: 1, until: now + this.windowMs });
+    return true;
+  }
+
+  reset(key: string): void {
+    this.buckets.delete(key);
+  }
+
+  clear(): void {
+    this.buckets.clear();
+  }
+}
+
 // Deployment-level trust for the password-login limit, kept out of the shared options object: only the login route
 // reads it, and it never travels with requests into the rest of the control plane.
 export function createControlPlane(options: Options, security: { trustedProxies?: readonly string[] } = {}) {
@@ -361,7 +445,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls, dispatchBacklog, runtimeHealth,
     new ResourceMetrics({ store, manager: options.projects?.manager, runtimeHealth, dispatchBacklog }));
   const releases = options.releases || new ReleaseService(store, options.githubUrl);
-  const loginAttempts = new Map<string, { n: number; until: number }>();
+  const loginAttempts = new LoginAttemptLimiter();
   const requestOrigin = (req: IncomingMessage) => `${options.secureCookies ? 'https' : 'http'}://${req.headers.host}`;
   const deploymentOrigin = (req: IncomingMessage) => options.publicOrigin || requestOrigin(req);
   const agentApiOrigin = (req: IncomingMessage) => githubLogin.entry || githubLogin.savedOrigin || deploymentOrigin(req);
@@ -408,8 +492,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const initialized = () => store.directory.users().some(u => u.role === 'super_admin');
   // Errors contain stable codes only: never echo a request, credential, SQL statement or stack.
   const wrap = (fn: (req: IncomingMessage, res: ServerResponse) => Promise<void>) => async (req: IncomingMessage, res: ServerResponse) => {
-    const reqPath = (req.url || '/').split('?')[0];
-    const done = reqPath === '/api/agent/v1/events/stream'
+    const done = isLongRunningStreamRequest(req.method, req.url)
       ? undefined
       : options.stalls?.request(req.method || 'GET', req.url?.includes('/pr-media') ? '/pr-media' : req.url);
     if (done) res.on('close', done);
@@ -764,18 +847,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const username = text(input.username, 100), value = password(input.password);
       // A reverse proxy hides every client behind its own address; the configured proxies name the real one.
       const key = loginBucket(req, security.trustedProxies || []);
-      const now = Date.now();
-      for (const [ip, count] of loginAttempts) if (count.until <= now) loginAttempts.delete(ip);
-      const attempt = loginAttempts.get(key) || { n: 0, until: now + 15 * 60_000 };
-      if (attempt.n >= 20 || loginAttempts.size > 10000) fail(429, 'login_rate_limited');
-      attempt.n++; loginAttempts.set(key, attempt);
+      if (!loginAttempts.consume(key)) fail(429, 'login_rate_limited');
       // Usernames are unique in any letter case, so the sign-in matches them that way too.
       const [row] = await store.pg.sql<{ id: string; password_hash: string }[]>`SELECT id, password_hash FROM users WHERE lower(username) = lower(${username}) AND active`;
       const valid = row ? await verifyPassword(value, row.password_hash) : (await hashPassword(value), false);
       if (!valid) fail(401, 'invalid_login');
       // A concurrent administrator may have disabled this user during hashing.
       if (!(await store.pg.sql`SELECT 1 FROM users WHERE id = ${row!.id} AND active`).length) fail(401, 'invalid_login');
-      const credentials = await createSession(store, row!.id); loginAttempts.delete(key);
+      const credentials = await createSession(store, row!.id); loginAttempts.reset(key);
       // A local account bound to GitHub reads valid cached derived grants directly (#1158); only a cold cache or a
       // pending proof triggers a non-blocking background check.
       if (githubIdentity) {
@@ -1110,6 +1189,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     closing = true;
     clearInterval(connectionTimer);
     unfollowConnections?.();
+    loginAttempts.clear();
     unbindStoreClusterHub(store, cluster.hub);
     channels.close();
     channelConnections.close();
