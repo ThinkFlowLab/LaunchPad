@@ -34,3 +34,28 @@ test('board upload rules distinguish workflow events from task data file extensi
   assert.throws(() => validate(task, { allowed_extensions: ['.js'] }), { code: 'invalid_management_arguments' });
   assert.throws(() => validate(task, { events: ['push'] }), { code: 'unexpected_management_field' });
 });
+
+test('board report schemas validate filter_groups, legacy_issues, and quality_tasks cleanly', () => {
+  const roadmapSchema = commands['board.report.roadmap.save'].arguments;
+  validate(roadmapSchema, {
+    filter_groups: {
+      prs: [{
+        title: '高优缺陷 PR',
+        scope: 'open',
+        rule: { op: 'and', rules: [{ op: 'label', label: 'type/bug' }, { op: 'not', rule: { op: 'label', label: 'wip' } }] },
+        max_items: 20,
+      }],
+      issues: [{
+        title: '开放安全项',
+        scope: 'all',
+        rule: { op: 'or', rules: [{ op: 'label', label: 'security' }, { op: 'label', label: 'priority/p0' }] },
+      }],
+    },
+  });
+  const periodSchema = commands['board.report.period.save'].arguments;
+  validate(periodSchema, {
+    period_key: '2026-W53',
+    legacy_issues: [{ title: '跨区超时遗留', status: 'at_risk', progress: 40, owner: '内核组', refs: ['#29'] }],
+    quality_tasks: [{ title: '补齐长稳内存压测', status: 'in_progress', progress: 60, owner: '质量组', refs: ['#30'] }],
+  });
+});

@@ -189,13 +189,18 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
     # The ordinary tabs/board show current work; archived objects are retrieved
     # by shard in History. Never prune canonical records when creating previews.
     issues["preview_total"] = len(issues["items"])
+    issues["closed_recent_total"] = len(issues["closed_recent"])
     prs["preview_total"] = len(prs["items"])
     # Daily flow for the trend charts comes from the aggregate's day counts, not from the records.
     for kind, data in (("issues", issues), ("prs", prs)):
         data["trend"] = daily_trend(history.aggregate, kind, stamp(sync.now)[:10],
                                     complete=progress["backfill"].get(kind, {}).get("complete", False))
     issues["items"] = issues["items"][:200]
-    issues["closed_recent"] = issues["closed_recent"][:100]
+    issues["closed_recent"] = sorted(
+        issues["closed_recent"],
+        key=lambda i: i.get("closed_at") or i.get("updated_at") or "",
+        reverse=True,
+    )[:100]
     prs["items"] = prs["items"][:200]
 
     # Index rows written before runs kept their linked PRs, and PRs their

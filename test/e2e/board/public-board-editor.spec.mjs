@@ -217,14 +217,22 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await expect(page.getByTestId('board-editor-split')).toHaveClass(/is-mgmt-canvas/);
     await expect(previewFrame.getByTestId('mgmt-inline-editor-canvas')).toBeVisible({ timeout: 15000 });
 
-    // Edit an elapsed period (2026-W52) directly on the board canvas: summary, next-week commitment, and full-width custom module.
+    // Edit an elapsed period (2026-W52) directly on the board canvas: summary, legacy issue, next-week commitment, quality task, Issue label filter group, and full-width custom module.
     await previewFrame.getByTestId('ie-period-key').fill('2026-W52');
     await previewFrame.getByTestId('ie-period-label').fill('12/21 – 12/27');
     await previewFrame.getByTestId('ie-exec-summary').fill('本周完成看板页面直接编辑与承诺留痕闭环。');
+    await previewFrame.getByTestId('ie-add-legacy').click();
+    await previewFrame.getByTestId('ie-legacy-title-0').fill('历史遗留队列超时排查');
     await previewFrame.getByTestId('ie-add-next-week').click();
     await previewFrame.getByTestId('ie-nw-title-0').fill('完成全链路性能回归');
     await previewFrame.getByTestId('ie-nw-target-0').fill('吞吐不降级');
     await previewFrame.getByTestId('ie-nw-owner-0').fill('核心研发组');
+    await previewFrame.getByTestId('ie-add-quality').click();
+    await previewFrame.getByTestId('ie-quality-title-0').fill('补齐 Nightly 稳定性压测用例');
+    await previewFrame.getByTestId('ie-add-fg-issues').click();
+    await previewFrame.getByTestId('ie-fg-title-issues-0').fill('待关注非排除 Issue');
+    await previewFrame.getByTestId('ie-fg-neg-issues-0-r-0').click();
+    await previewFrame.getByTestId('ie-fg-label-issues-0-r-0').fill('wontfix');
     await previewFrame.getByTestId('ie-add-tpl-items').click();
     await previewFrame.getByTestId('ie-sec-title-0').fill('生态建设');
     await previewFrame.getByTestId('ie-sec-0-it-title-0').fill('开源文档');
@@ -264,9 +272,12 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await page.getByTestId('board-mgmt-save-btn').click();
     await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2026-W53 项目管理汇报', { timeout: 15000 });
 
-    // Switch to read-only preview mode -> pure public board rendering with transparent audit log & zero admin labels!
+    // Switch to read-only preview mode -> pure public board rendering with transparent audit log, carried legacy/quality items, filter group & zero admin labels!
     await page.getByTestId('board-mgmt-mode-preview').click();
-    await expect(previewFrame.locator('#tab-management')).toContainText('承接自 2026-W52', { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-management')).toContainText('历史遗留队列超时排查', { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-management')).toContainText('补齐 Nightly 稳定性压测用例');
+    await expect(previewFrame.locator('#tab-management')).toContainText('待关注非排除 Issue');
+    await expect(previewFrame.locator('#tab-management')).toContainText('承接自 2026-W52');
     await expect(previewFrame.locator('#tab-management')).toContainText('已完成 80% 集群压测验证');
     await expect(previewFrame.locator('#tab-management')).toContainText('配合外部压测机维护窗口顺延两天');
     await expect(previewFrame.locator('#tab-management')).toContainText('生态建设');

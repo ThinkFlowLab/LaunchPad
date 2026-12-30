@@ -12,6 +12,7 @@ import {
   buildPublicBoardReportPayload,
   computeNextWeekPlanLock,
   deleteBoardReportPeriod,
+  evaluateBoardReportLabelRule,
   isoWeekEndUtcMs,
   readBoardReportBundle,
   readPublishedExtensionSummaries,
@@ -685,4 +686,94 @@ test('public-board serve caches enforce byte ceilings, proactive TTL sweeps, and
   assert.equal(usage.reportBytes, 0);
   assert.equal(usage.metaEntries, 0);
   assert.equal(usage.metaBytes, 0);
+});
+
+test('board reports persist legacy_issues, quality_tasks, and project-level boolean filter_groups with rollover carry-over, depth/secret validation, and public payload exposure', async t => {
+  const store = await setupRepoFixture(t);
+
+  // 1. Save project-level PR & Issue boolean filter_groups (AND / OR / NOT)
+  const ruleBugHigh = {
+    op: 'and',
+    rules: [
+      { op: 'label', label: 'type/bug' },
+      { op: 'or', rules: [{ op: 'label', label: 'priority/p0' }, { op: 'label', label: 'priority/p1' }] },
+      { op: 'not', rule: { op: 'label', label: 'wontfix' } },
+    ],
+  };
+  assert.equal(evaluateBoardReportLabelRule(ruleBugHigh, ['Type/Bug', 'priority/p1']), true);
+  assert.equal(evaluateBoardReportLabelRule(ruleBugHigh, ['type/bug', 'priority/p0', 'wontfix']), false);
+
+  const savedSettings = await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 1,
+    roadmap: [{ id: 'rm_1', title: 'M1 稳定性', target_date: '2027-01', status: 'on_track', progress: 50, summary: '' }],
+    filter_groups: {
+      prs: [{ id: 'prg_1', title: '高优缺陷 PR', scope: 'open', rule: ruleBugHigh, max_items: 25 }],
+      issues: [{ id: 'isg_1', title: '高优缺陷 Issue', scope: 'all', rule: ruleBugHigh, max_items: 30 }],
+    },
+  }, 'u-admin', { requireExpectedRevision: true });
+  assert.equal(savedSettings.filter_groups.prs.length, 1);
+  assert.equal(savedSettings.filter_groups.prs[0].title, '高优缺陷 PR');
+  assert.equal(savedSettings.filter_groups.issues[0].scope, 'all');
+  assert.equal(savedSettings.filter_groups.issues[0].max_items, 30);
+
+  // Reject over-deep rule AST (> max_filter_rule_depth = 5)
+  const tooDeep = {
+    op: 'not',
+    rule: { op: 'not', rule: { op: 'not', rule: { op: 'not', rule: { op: 'not', rule: { op: 'label', label: 'deep' } } } } },
+  };
+  await assert.rejects(
+    () => saveBoardReportRoadmap(store, '101', {
+      expected_revision: savedSettings.revision,
+      filter_groups: { prs: [{ title: '过深规则', scope: 'open', rule: tooDeep }] },
+    }, 'u-admin', { requireExpectedRevision: true }),
+    err => err.status === 400 && err.code === 'invalid_board_report_field',
+  );
+
+  // Reject secrets inside filter group title (fail-closed)
+  await assert.rejects(
+    () => saveBoardReportRoadmap(store, '101', {
+      expected_revision: savedSettings.revision,
+      filter_groups: {
+        prs: [{ title: 'ghp_1234567890abcdefghijklmnopqrstuvwxyz', scope: 'open', rule: { op: 'label', label: 'bug' } }],
+      },
+    }, 'u-admin', { requireExpectedRevision: true }),
+    err => err.status === 400 && err.code === 'board_report_secret_blocked',
+  );
+
+  // 2. Save period with legacy_issues and quality_tasks
+  const savedPeriod = await saveBoardReportPeriod(store, '101', '2026-W52', {
+    expected_revision: 0,
+    period_label: '12/21 – 12/27',
+    health_status: 'on_track',
+    executive_summary: '遗留问题与质量加固验证',
+    legacy_issues: [
+      { id: 'leg_open', title: '跨区心跳偶发超时', status: 'at_risk', progress: 40, owner: '内核组', note: '持续抓包', refs: ['#29'] },
+      { id: 'leg_done', title: '旧版日志轮转泄漏', status: 'done', progress: 100, owner: '运维组', note: '已彻底修复', refs: ['#28'] },
+    ],
+    weekly_plan: [{ id: 'wp_1', title: '推进主干稳定性', status: 'done', progress: 100, note: '', refs: [] }],
+    next_week_plan: [{ id: 'nw_1', title: '完成压测验收', target: 'P99 < 50ms', owner: '发版组' }],
+    quality_tasks: [
+      { id: 'qt_active', title: '补齐长稳内存压测门禁', status: 'in_progress', progress: 60, owner: '质量组', note: '24h 压测', refs: ['#30'] },
+      { id: 'qt_closed', title: '清理过时测试用例', status: 'closed', progress: 100, owner: '质量组', note: '已收口', refs: [] },
+    ],
+  }, 'u-admin');
+  assert.equal(savedPeriod.report.legacy_issues.length, 2);
+  assert.equal(savedPeriod.report.quality_tasks.length, 2);
+
+  // 3. Rollover carries unfinished legacy_issues & quality_tasks while dropping done/closed items
+  const rolled = await rolloverBoardReportPeriod(store, '101', '2026-W53', {
+    source_period_key: '2026-W52',
+    period_label: '12/28 – 1/3',
+  }, 'u-admin');
+  assert.deepEqual(rolled.report.legacy_issues.map(i => i.id), ['leg_open']);
+  assert.deepEqual(rolled.report.quality_tasks.map(i => i.id), ['qt_active']);
+  assert.equal(rolled.report.weekly_plan.length, 1);
+  assert.equal(rolled.report.weekly_plan[0].locked_plan, true);
+
+  // 4. Public report.json payload exposes filter_groups, legacy_issues, and quality_tasks
+  const pub = await buildPublicBoardReportPayload(store, '101', 'acme/sci', null, '2026-W53');
+  assert.equal(pub.filter_groups.prs.length, 1);
+  assert.equal(pub.filter_groups.issues.length, 1);
+  assert.deepEqual(pub.report?.legacy_issues.map(i => i.id), ['leg_open']);
+  assert.deepEqual(pub.report?.quality_tasks.map(i => i.id), ['qt_active']);
 });

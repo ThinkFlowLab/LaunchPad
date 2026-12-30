@@ -17,6 +17,15 @@ export type BoardReportRoadmapStatus = (typeof BOARD_REPORT_ROADMAP_STATUSES)[nu
 export const BOARD_REPORT_WEEKLY_STATUSES = ['done', 'in_progress', 'at_risk', 'blocked', 'not_started', 'adjusted', 'closed'] as const;
 export type BoardReportWeeklyStatus = (typeof BOARD_REPORT_WEEKLY_STATUSES)[number];
 
+export const BOARD_REPORT_TASK_STATUSES = ['done', 'in_progress', 'at_risk', 'blocked', 'not_started', 'closed'] as const;
+export type BoardReportTaskStatus = (typeof BOARD_REPORT_TASK_STATUSES)[number];
+
+export const BOARD_REPORT_PR_FILTER_SCOPES = ['open', 'recent_merged', 'all'] as const;
+export type BoardReportPrFilterScope = (typeof BOARD_REPORT_PR_FILTER_SCOPES)[number];
+
+export const BOARD_REPORT_ISSUE_FILTER_SCOPES = ['open', 'closed_recent', 'all'] as const;
+export type BoardReportIssueFilterScope = (typeof BOARD_REPORT_ISSUE_FILTER_SCOPES)[number];
+
 export const BOARD_REPORT_CHANGE_ACTIONS = ['adjust', 'defer', 'close'] as const;
 export type BoardReportChangeAction = (typeof BOARD_REPORT_CHANGE_ACTIONS)[number];
 
@@ -34,6 +43,13 @@ export const BOARD_REPORT_LIMITS = {
   max_roadmap_items: 50,
   max_weekly_plan_items: 50,
   max_next_week_plan_items: 50,
+  max_legacy_issues: 50,
+  max_quality_tasks: 50,
+  max_filter_groups_per_kind: 12,
+  max_filter_rule_depth: 5,
+  max_filter_rule_nodes: 32,
+  max_filter_label_length: 100,
+  max_filter_group_items: 100,
   max_custom_sections: 20,
   max_custom_section_items: 50,
   max_custom_section_badges: 8,
@@ -61,6 +77,9 @@ export const BOARD_REPORT_PERIOD_KEY_RE = /^(?:[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[
 const HEALTH_SET = new Set<string>(BOARD_REPORT_HEALTH_STATUSES);
 const ROADMAP_STATUS_SET = new Set<string>(BOARD_REPORT_ROADMAP_STATUSES);
 const WEEKLY_STATUS_SET = new Set<string>(BOARD_REPORT_WEEKLY_STATUSES);
+const TASK_STATUS_SET = new Set<string>(BOARD_REPORT_TASK_STATUSES);
+const PR_FILTER_SCOPE_SET = new Set<string>(BOARD_REPORT_PR_FILTER_SCOPES);
+const ISSUE_FILTER_SCOPE_SET = new Set<string>(BOARD_REPORT_ISSUE_FILTER_SCOPES);
 const CHANGE_ACTION_SET = new Set<string>(BOARD_REPORT_CHANGE_ACTIONS);
 const TONE_SET = new Set<string>(BOARD_REPORT_BADGE_TONES);
 const LAYOUT_SET = new Set<string>(BOARD_REPORT_SECTION_LAYOUTS);
@@ -81,10 +100,40 @@ export interface BoardReportDefaults {
   default_window?: '7d' | '30d';
 }
 
+export type BoardReportLabelRule =
+  | { op: 'label'; label: string }
+  | { op: 'and'; rules: BoardReportLabelRule[] }
+  | { op: 'or'; rules: BoardReportLabelRule[] }
+  | { op: 'not'; rule: BoardReportLabelRule };
+
+export interface BoardReportLabelFilterGroup<S extends string = string> {
+  id: string;
+  title: string;
+  scope: S;
+  rule: BoardReportLabelRule;
+  max_items: number;
+}
+
+export interface BoardReportFilterGroups {
+  prs: BoardReportLabelFilterGroup<BoardReportPrFilterScope>[];
+  issues: BoardReportLabelFilterGroup<BoardReportIssueFilterScope>[];
+}
+
+export interface BoardReportTaskItem {
+  id: string;
+  title: string;
+  status: BoardReportTaskStatus;
+  progress: number;
+  owner: string;
+  note: string;
+  refs: string[];
+}
+
 export interface BoardReportSettingsView {
   repository_id: string;
   roadmap: BoardReportRoadmapItem[];
   defaults: BoardReportDefaults;
+  filter_groups: BoardReportFilterGroups;
   revision: number;
   updated_at: string | null;
   updated_by: string | null;
@@ -174,8 +223,10 @@ export interface BoardReportPeriodView {
   health_status: BoardReportHealthStatus;
   executive_summary: string;
   highlights: BoardReportHighlights;
+  legacy_issues: BoardReportTaskItem[];
   weekly_plan: BoardReportWeeklyItem[];
   next_week_plan: BoardReportNextWeekItem[];
+  quality_tasks: BoardReportTaskItem[];
   custom_sections: BoardReportCustomSection[];
   roadmap_snapshot: BoardReportRoadmapItem[] | null;
   next_week_plan_locked: boolean;
@@ -205,6 +256,7 @@ export interface PublicBoardReportPayload {
   roadmap: BoardReportRoadmapItem[];
   roadmap_updated_at: string | null;
   defaults: BoardReportDefaults;
+  filter_groups: BoardReportFilterGroups;
   periods: BoardReportPeriodSummary[];
   selected_period_key: string | null;
   requested_period_missing?: boolean;
@@ -736,6 +788,176 @@ export function parseNextWeekPlanInput(raw: unknown, field = 'next_week_plan'): 
   });
 }
 
+export function parseTaskItemsInput(
+  raw: unknown,
+  prefix: 'leg' | 'qt',
+  field: string,
+  maxItems: number,
+): BoardReportTaskItem[] {
+  if (!Array.isArray(raw) || raw.length > maxItems) {
+    return fail(400, 'invalid_board_report_field', field, { limit: maxItems });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'title', 'status', 'progress', 'owner', 'note', 'refs']);
+    let id = parseItemId(item.id, prefix, `${field}[${idx}].id`);
+    while (seen.has(id)) id = `${prefix}_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const title = parseTextField(item.title, `${field}[${idx}].title`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const statusRaw = item.status === undefined ? 'in_progress' : item.status;
+    if (typeof statusRaw !== 'string' || !TASK_STATUS_SET.has(statusRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].status`);
+    }
+    const status = statusRaw as BoardReportTaskStatus;
+    const defaultProgress = status === 'done' ? 100 : 0;
+    const progress = parseProgress(item.progress, `${field}[${idx}].progress`, defaultProgress);
+    const owner = parseTextField(item.owner, `${field}[${idx}].owner`, {
+      maxLength: BOARD_REPORT_LIMITS.max_owner_length,
+    });
+    const note = parseTextField(item.note, `${field}[${idx}].note`, {
+      maxLength: BOARD_REPORT_LIMITS.max_note_length,
+      allowNewlines: true,
+    });
+    const refs: string[] = [];
+    if (item.refs !== undefined && item.refs !== null) {
+      if (!Array.isArray(item.refs) || item.refs.length > BOARD_REPORT_LIMITS.max_refs_per_item) {
+        return fail(400, 'invalid_board_report_field', `${field}[${idx}].refs`);
+      }
+      const seenRef = new Set<string>();
+      for (const r of item.refs) {
+        if (typeof r !== 'string') return fail(400, 'invalid_board_report_field', `${field}[${idx}].refs`);
+        const clean = r.trim();
+        if (!clean) continue;
+        if (!REF_TOKEN_RE.test(clean)) return fail(400, 'invalid_board_report_field', `${field}[${idx}].refs`);
+        if (!seenRef.has(clean)) {
+          seenRef.add(clean);
+          refs.push(clean);
+        }
+      }
+    }
+    return { id, title, status, progress, owner, note, refs };
+  });
+}
+
+function parseLabelRuleNode(
+  raw: unknown,
+  field: string,
+  depth: number,
+  counter: { nodes: number },
+): BoardReportLabelRule {
+  if (depth > BOARD_REPORT_LIMITS.max_filter_rule_depth) {
+    return fail(400, 'invalid_board_report_field', field, { max_depth: BOARD_REPORT_LIMITS.max_filter_rule_depth });
+  }
+  counter.nodes += 1;
+  if (counter.nodes > BOARD_REPORT_LIMITS.max_filter_rule_nodes) {
+    return fail(400, 'invalid_board_report_field', field, { max_nodes: BOARD_REPORT_LIMITS.max_filter_rule_nodes });
+  }
+  const node = object(raw);
+  const op = node.op;
+  if (op === 'label') {
+    fields(node, ['op', 'label']);
+    const label = parseTextField(node.label, `${field}.label`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_filter_label_length,
+    });
+    return { op: 'label', label };
+  }
+  if (op === 'and' || op === 'or') {
+    fields(node, ['op', 'rules']);
+    if (!Array.isArray(node.rules) || node.rules.length === 0 || node.rules.length > 16) {
+      return fail(400, 'invalid_board_report_field', `${field}.rules`);
+    }
+    const rules = node.rules.map((child, idx) => parseLabelRuleNode(child, `${field}.rules[${idx}]`, depth + 1, counter));
+    return { op, rules };
+  }
+  if (op === 'not') {
+    fields(node, ['op', 'rule']);
+    const rule = parseLabelRuleNode(node.rule, `${field}.rule`, depth + 1, counter);
+    return { op: 'not', rule };
+  }
+  return fail(400, 'invalid_board_report_field', `${field}.op`);
+}
+
+function parseFilterGroupList<S extends string>(
+  raw: unknown,
+  prefix: 'prg' | 'isg',
+  allowedScopes: Set<string>,
+  field: string,
+): BoardReportLabelFilterGroup<S>[] {
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_filter_groups_per_kind) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_filter_groups_per_kind });
+  }
+  const seen = new Set<string>();
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'title', 'scope', 'rule', 'max_items']);
+    let id = parseItemId(item.id, prefix, `${field}[${idx}].id`);
+    while (seen.has(id)) id = `${prefix}_${randomId().slice(0, 12)}`;
+    seen.add(id);
+    const title = parseTextField(item.title, `${field}[${idx}].title`, {
+      required: true,
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const scopeRaw = item.scope === undefined ? 'open' : item.scope;
+    if (typeof scopeRaw !== 'string' || !allowedScopes.has(scopeRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].scope`);
+    }
+    const rule = parseLabelRuleNode(item.rule, `${field}[${idx}].rule`, 1, { nodes: 0 });
+    let max_items = 20;
+    if (item.max_items !== undefined && item.max_items !== null) {
+      if (
+        typeof item.max_items !== 'number'
+        || !Number.isSafeInteger(item.max_items)
+        || item.max_items < 1
+        || item.max_items > BOARD_REPORT_LIMITS.max_filter_group_items
+      ) {
+        return fail(400, 'invalid_board_report_field', `${field}[${idx}].max_items`);
+      }
+      max_items = item.max_items;
+    }
+    return { id, title, scope: scopeRaw as S, rule, max_items };
+  });
+}
+
+export function parseFilterGroupsInput(
+  raw: unknown,
+  current: BoardReportFilterGroups = { prs: [], issues: [] },
+  field = 'filter_groups',
+): BoardReportFilterGroups {
+  if (raw === undefined) return current;
+  const objVal = object(raw);
+  fields(objVal, ['prs', 'issues']);
+  return {
+    prs: objVal.prs !== undefined
+      ? parseFilterGroupList<BoardReportPrFilterScope>(objVal.prs, 'prg', PR_FILTER_SCOPE_SET, `${field}.prs`)
+      : current.prs,
+    issues: objVal.issues !== undefined
+      ? parseFilterGroupList<BoardReportIssueFilterScope>(objVal.issues, 'isg', ISSUE_FILTER_SCOPE_SET, `${field}.issues`)
+      : current.issues,
+  };
+}
+
+/** Evaluates a boolean label rule AST (AND / OR / NOT) against an item's label names (case-insensitive). */
+export function evaluateBoardReportLabelRule(rule: BoardReportLabelRule, labels: Iterable<string>): boolean {
+  const normalized = new Set<string>();
+  for (const label of labels) {
+    const clean = String(label ?? '').trim().toLowerCase();
+    if (clean) normalized.add(clean);
+  }
+  const visit = (node: BoardReportLabelRule): boolean => {
+    if (node.op === 'label') return normalized.has(node.label.trim().toLowerCase());
+    if (node.op === 'and') return node.rules.length > 0 && node.rules.every(visit);
+    if (node.op === 'or') return node.rules.some(visit);
+    if (node.op === 'not') return !visit(node.rule);
+    return false;
+  };
+  return visit(rule);
+}
+
 function parseBadgesInput(raw: unknown, field: string): BoardReportBadge[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_custom_section_badges) {
@@ -1058,12 +1280,110 @@ function normalizeCustomSectionsSafe(raw: unknown): BoardReportCustomSection[] {
   return out;
 }
 
+function normalizeTaskItemsSafe(raw: unknown, prefix: string, maxItems: number): BoardReportTaskItem[] {
+  const list = Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!Array.isArray(list)) return [];
+  const out: BoardReportTaskItem[] = [];
+  for (const entry of list) {
+    if (out.length >= maxItems) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const title = safeStr(o.title, BOARD_REPORT_LIMITS.max_title_length);
+    if (!title) continue;
+    const status: BoardReportTaskStatus = typeof o.status === 'string' && TASK_STATUS_SET.has(o.status)
+      ? (o.status as BoardReportTaskStatus)
+      : 'in_progress';
+    const refs = Array.isArray(o.refs)
+      ? o.refs.filter((r): r is string => typeof r === 'string' && REF_TOKEN_RE.test(r.trim())).map(r => r.trim()).slice(0, BOARD_REPORT_LIMITS.max_refs_per_item)
+      : [];
+    out.push({
+      id: safeStr(o.id, 64) || `${prefix}_${out.length + 1}`,
+      title,
+      status,
+      progress: safeProgress(o.progress),
+      owner: safeStr(o.owner, BOARD_REPORT_LIMITS.max_owner_length),
+      note: safeStr(o.note, BOARD_REPORT_LIMITS.max_note_length),
+      refs,
+    });
+  }
+  return out;
+}
+
+function normalizeLabelRuleSafe(
+  raw: unknown,
+  depth: number,
+  counter: { nodes: number },
+): BoardReportLabelRule | null {
+  if (depth > BOARD_REPORT_LIMITS.max_filter_rule_depth || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  counter.nodes += 1;
+  if (counter.nodes > BOARD_REPORT_LIMITS.max_filter_rule_nodes) return null;
+  const o = raw as Record<string, unknown>;
+  if (o.op === 'label') {
+    const label = safeStr(o.label, BOARD_REPORT_LIMITS.max_filter_label_length);
+    return label ? { op: 'label', label } : null;
+  }
+  if (o.op === 'and' || o.op === 'or') {
+    if (!Array.isArray(o.rules)) return null;
+    const rules = o.rules
+      .slice(0, 16)
+      .map(child => normalizeLabelRuleSafe(child, depth + 1, counter))
+      .filter((r): r is BoardReportLabelRule => r !== null);
+    return rules.length ? { op: o.op, rules } : null;
+  }
+  if (o.op === 'not') {
+    const rule = normalizeLabelRuleSafe(o.rule, depth + 1, counter);
+    return rule ? { op: 'not', rule } : null;
+  }
+  return null;
+}
+
+function normalizeFilterGroupListSafe<S extends string>(
+  raw: unknown,
+  prefix: string,
+  allowedScopes: Set<string>,
+): BoardReportLabelFilterGroup<S>[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BoardReportLabelFilterGroup<S>[] = [];
+  for (const entry of raw) {
+    if (out.length >= BOARD_REPORT_LIMITS.max_filter_groups_per_kind) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const title = safeStr(o.title, BOARD_REPORT_LIMITS.max_title_length);
+    const rule = normalizeLabelRuleSafe(o.rule, 1, { nodes: 0 });
+    if (!title || !rule) continue;
+    const scope = (typeof o.scope === 'string' && allowedScopes.has(o.scope) ? o.scope : 'open') as S;
+    const maxItemsNum = Number(o.max_items);
+    const max_items = Number.isSafeInteger(maxItemsNum) && maxItemsNum >= 1 && maxItemsNum <= BOARD_REPORT_LIMITS.max_filter_group_items
+      ? maxItemsNum
+      : 20;
+    out.push({
+      id: safeStr(o.id, 64) || `${prefix}_${out.length + 1}`,
+      title,
+      scope,
+      rule,
+      max_items,
+    });
+  }
+  return out;
+}
+
+function normalizeFilterGroupsSafe(raw: unknown): BoardReportFilterGroups {
+  const objVal = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!objVal || typeof objVal !== 'object' || Array.isArray(objVal)) return { prs: [], issues: [] };
+  const o = objVal as Record<string, unknown>;
+  return {
+    prs: normalizeFilterGroupListSafe<BoardReportPrFilterScope>(o.prs, 'prg', PR_FILTER_SCOPE_SET),
+    issues: normalizeFilterGroupListSafe<BoardReportIssueFilterScope>(o.issues, 'isg', ISSUE_FILTER_SCOPE_SET),
+  };
+}
+
 function projectSettingsRow(repositoryId: string, row: Row | undefined): BoardReportSettingsView {
   if (!row) {
     return {
       repository_id: repositoryId,
       roadmap: [],
       defaults: {},
+      filter_groups: { prs: [], issues: [] },
       revision: 1,
       updated_at: null,
       updated_by: null,
@@ -1073,6 +1393,7 @@ function projectSettingsRow(repositoryId: string, row: Row | undefined): BoardRe
     repository_id: repositoryId,
     roadmap: normalizeRoadmapSafe(row.roadmap_json),
     defaults: normalizeDefaultsSafe(row.defaults_json),
+    filter_groups: normalizeFilterGroupsSafe(row.filter_groups_json),
     revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
     updated_at: typeof row.updated_at === 'string' ? row.updated_at : null,
     updated_by: typeof row.updated_by === 'string' ? row.updated_by : null,
@@ -1101,8 +1422,10 @@ function projectReportRow(
     health_status,
     executive_summary: typeof row.executive_summary === 'string' ? row.executive_summary : '',
     highlights: normalizeHighlightsSafe(row.highlights_json),
+    legacy_issues: normalizeTaskItemsSafe(row.legacy_issues_json, 'leg', BOARD_REPORT_LIMITS.max_legacy_issues),
     weekly_plan: normalizeWeeklyPlanSafe(row.weekly_plan_json),
     next_week_plan: normalizeNextWeekPlanSafe(row.next_week_plan_json),
+    quality_tasks: normalizeTaskItemsSafe(row.quality_tasks_json, 'qt', BOARD_REPORT_LIMITS.max_quality_tasks),
     custom_sections: normalizeCustomSectionsSafe(row.custom_sections_json),
     roadmap_snapshot,
     next_week_plan_locked: lock.locked,
@@ -1129,7 +1452,7 @@ function projectPeriodSummaryRow(row: Row): BoardReportPeriodSummary {
 
 export async function readBoardReportSettings(store: Store, repositoryId: string): Promise<BoardReportSettingsView> {
   const [row] = await store.pg.sql`
-    SELECT repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by
+    SELECT repository_id, roadmap_json, defaults_json, filter_groups_json, revision, updated_at, updated_by
       FROM public_board_report_settings
      WHERE repository_id=${repositoryId}`;
   return projectSettingsRow(repositoryId, row ? (oldRow(row) as Row) : undefined);
@@ -1230,7 +1553,7 @@ export async function saveBoardReportRoadmap(
   options: { requireExpectedRevision?: boolean } = {},
 ): Promise<BoardReportSettingsView> {
   const input = object(rawInput);
-  fields(input, ['expected_revision', 'roadmap', 'defaults']);
+  fields(input, ['expected_revision', 'roadmap', 'defaults', 'filter_groups']);
   let expectedRevision: number | undefined;
   if (input.expected_revision !== undefined) {
     if (typeof input.expected_revision !== 'number' || !Number.isSafeInteger(input.expected_revision) || input.expected_revision < 1) {
@@ -1245,7 +1568,7 @@ export async function saveBoardReportRoadmap(
     const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
     if (!repo) return fail(404, 'repository_not_found');
     const [existingRow] = oldRows(await sql`
-      SELECT repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by
+      SELECT repository_id, roadmap_json, defaults_json, filter_groups_json, revision, updated_at, updated_by
         FROM public_board_report_settings
        WHERE repository_id=${repositoryId}
        FOR UPDATE`) as Row[];
@@ -1257,20 +1580,24 @@ export async function saveBoardReportRoadmap(
     }
     const roadmap = input.roadmap !== undefined ? parseRoadmapInput(input.roadmap, 'roadmap') : current.roadmap;
     const defaults = parseDefaultsInput(input.defaults, current.defaults, 'defaults');
-    assertCleanPayload(store, repositoryId, { roadmap, defaults });
+    const filter_groups = input.filter_groups !== undefined
+      ? parseFilterGroupsInput(input.filter_groups, current.filter_groups, 'filter_groups')
+      : current.filter_groups;
+    assertCleanPayload(store, repositoryId, { roadmap, defaults, filter_groups });
 
     const nextRevision = existingRow ? current.revision + 1 : 2;
     const now = new Date();
     const [written] = await sql`
-      INSERT INTO public_board_report_settings (repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by)
-      VALUES (${repositoryId}, ${JSON.stringify(roadmap)}, ${JSON.stringify(defaults)}, ${nextRevision}, ${now}, ${actorId})
+      INSERT INTO public_board_report_settings (repository_id, roadmap_json, defaults_json, filter_groups_json, revision, updated_at, updated_by)
+      VALUES (${repositoryId}, ${JSON.stringify(roadmap)}, ${JSON.stringify(defaults)}, ${JSON.stringify(filter_groups)}, ${nextRevision}, ${now}, ${actorId})
       ON CONFLICT (repository_id) DO UPDATE SET
         roadmap_json = excluded.roadmap_json,
         defaults_json = excluded.defaults_json,
+        filter_groups_json = excluded.filter_groups_json,
         revision = excluded.revision,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
-      RETURNING repository_id, roadmap_json, defaults_json, revision, updated_at, updated_by`;
+      RETURNING repository_id, roadmap_json, defaults_json, filter_groups_json, revision, updated_at, updated_by`;
     store.audit(actorId, 'repository.board.report_roadmap_updated', repositoryId, repositoryId);
     return projectSettingsRow(repositoryId, oldRow(written!) as Row);
   });
@@ -1295,8 +1622,10 @@ export async function saveBoardReportPeriod(
     'health_status',
     'executive_summary',
     'highlights',
+    'legacy_issues',
     'weekly_plan',
     'next_week_plan',
+    'quality_tasks',
     'custom_sections',
     'roadmap_snapshot',
   ]);
@@ -1366,6 +1695,9 @@ export async function saveBoardReportPeriod(
     const highlights = input.highlights !== undefined
       ? parseHighlightsInput(input.highlights, 'highlights')
       : (keepExisting ? current!.highlights : { prs: [], issues: [] });
+    const legacy_issues = input.legacy_issues !== undefined
+      ? parseTaskItemsInput(input.legacy_issues, 'leg', 'legacy_issues', BOARD_REPORT_LIMITS.max_legacy_issues)
+      : (keepExisting ? current!.legacy_issues : []);
     const weekly_plan = input.weekly_plan !== undefined
       ? parseWeeklyPlanInput(input.weekly_plan, 'weekly_plan', nowIso)
       : (keepExisting ? current!.weekly_plan : []);
@@ -1391,6 +1723,9 @@ export async function saveBoardReportPeriod(
         : (keepExisting ? current!.next_week_plan : []);
     }
 
+    const quality_tasks = input.quality_tasks !== undefined
+      ? parseTaskItemsInput(input.quality_tasks, 'qt', 'quality_tasks', BOARD_REPORT_LIMITS.max_quality_tasks)
+      : (keepExisting ? current!.quality_tasks : []);
     const custom_sections = input.custom_sections !== undefined
       ? parseCustomSectionsInput(input.custom_sections, 'custom_sections')
       : (keepExisting ? current!.custom_sections : []);
@@ -1406,8 +1741,10 @@ export async function saveBoardReportPeriod(
       health_status,
       executive_summary,
       highlights,
+      legacy_issues,
       weekly_plan,
       next_week_plan,
+      quality_tasks,
       custom_sections,
       roadmap_snapshot,
     });
@@ -1418,19 +1755,22 @@ export async function saveBoardReportPeriod(
     const [written] = await sql`
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, executive_summary,
-         highlights_json, weekly_plan_json, next_week_plan_json, custom_sections_json,
-         roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+         highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
+         custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${periodKey}, ${period_label}, ${health_status}, ${executive_summary},
-         ${JSON.stringify(highlights)}, ${JSON.stringify(weekly_plan)}, ${JSON.stringify(next_week_plan)},
+         ${JSON.stringify(highlights)}, ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)},
+         ${JSON.stringify(next_week_plan)}, ${JSON.stringify(quality_tasks)},
          ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
         executive_summary = excluded.executive_summary,
         highlights_json = excluded.highlights_json,
+        legacy_issues_json = excluded.legacy_issues_json,
         weekly_plan_json = excluded.weekly_plan_json,
         next_week_plan_json = excluded.next_week_plan_json,
+        quality_tasks_json = excluded.quality_tasks_json,
         custom_sections_json = excluded.custom_sections_json,
         roadmap_snapshot_json = excluded.roadmap_snapshot_json,
         revision = excluded.revision,
@@ -1549,6 +1889,18 @@ export async function rolloverBoardReportPeriod(
         })
       : [];
 
+    const legacy_issues: BoardReportTaskItem[] = source && !clearSectionContent
+      ? source.legacy_issues
+          .filter(it => it.status !== 'done' && it.status !== 'closed')
+          .map(it => ({ ...it, refs: [...it.refs] }))
+      : [];
+
+    const quality_tasks: BoardReportTaskItem[] = source && !clearSectionContent
+      ? source.quality_tasks
+          .filter(it => it.status !== 'done' && it.status !== 'closed')
+          .map(it => ({ ...it, refs: [...it.refs] }))
+      : [];
+
     const custom_sections: BoardReportCustomSection[] = source
       ? source.custom_sections.map(sec => ({
           id: sec.id,
@@ -1568,8 +1920,10 @@ export async function rolloverBoardReportPeriod(
       health_status: 'on_track',
       executive_summary: '',
       highlights: { prs: [], issues: [] },
+      legacy_issues,
       weekly_plan,
       next_week_plan: [],
+      quality_tasks,
       custom_sections,
     });
 
@@ -1578,19 +1932,21 @@ export async function rolloverBoardReportPeriod(
     const [written] = await sql`
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, executive_summary,
-         highlights_json, weekly_plan_json, next_week_plan_json, custom_sections_json,
-         roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+         highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
+         custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${targetPeriodKey}, ${periodLabel}, 'on_track', '',
-         '{"prs":[],"issues":[]}', ${JSON.stringify(weekly_plan)}, '[]',
-         ${JSON.stringify(custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
+         '{"prs":[],"issues":[]}', ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)}, '[]',
+         ${JSON.stringify(quality_tasks)}, ${JSON.stringify(custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
         executive_summary = excluded.executive_summary,
         highlights_json = excluded.highlights_json,
+        legacy_issues_json = excluded.legacy_issues_json,
         weekly_plan_json = excluded.weekly_plan_json,
         next_week_plan_json = excluded.next_week_plan_json,
+        quality_tasks_json = excluded.quality_tasks_json,
         custom_sections_json = excluded.custom_sections_json,
         roadmap_snapshot_json = excluded.roadmap_snapshot_json,
         revision = excluded.revision,
@@ -1743,8 +2099,10 @@ export async function buildPublicBoardReportPayload(
         health_status: bundle.report.health_status,
         executive_summary: bundle.report.executive_summary,
         highlights: bundle.report.highlights,
+        legacy_issues: bundle.report.legacy_issues,
         weekly_plan: bundle.report.weekly_plan,
         next_week_plan: bundle.report.next_week_plan,
+        quality_tasks: bundle.report.quality_tasks,
         custom_sections: bundle.report.custom_sections.filter(sec => sec.enabled !== false),
         roadmap_snapshot: bundle.report.roadmap_snapshot,
         next_week_plan_locked: bundle.report.next_week_plan_locked,
@@ -1761,6 +2119,7 @@ export async function buildPublicBoardReportPayload(
     roadmap: bundle.settings.roadmap,
     roadmap_updated_at: bundle.settings.updated_at,
     defaults: bundle.settings.defaults,
+    filter_groups: bundle.settings.filter_groups,
     periods: bundle.periods,
     selected_period_key: bundle.selected_period_key,
     ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),

@@ -448,8 +448,14 @@
   };
   const TREND_RANGES = [[7, '近 7 天'], [30, '近 30 天'], [90, '近 90 天'], ['all', '全部']];
   // Range and hidden series live in memory per tab: a reload starts again at the last 30 days.
-  STATE.trend = { issues: { range: 30, from: '', to: '', hidden: new Set() }, prs: { range: 30, from: '', to: '', hidden: new Set() } };
-  const trendData = (kind) => STATE.snap?.sections?.[kind]?.data?.trend || null;
+  STATE.trend = {
+    issues: { range: 30, from: '', to: '', hidden: new Set() },
+    prs: { range: 30, from: '', to: '', hidden: new Set() },
+    'mgmt-issues': { range: 30, from: '', to: '', hidden: new Set() },
+    'mgmt-prs': { range: 30, from: '', to: '', hidden: new Set() },
+  };
+  const trendKindBase = (kind) => (kind === 'mgmt-prs' ? 'prs' : kind === 'mgmt-issues' ? 'issues' : kind);
+  const trendData = (kind) => STATE.snap?.sections?.[trendKindBase(kind)]?.data?.trend || null;
   const trendSection = (kind) => `<section class="card trend-card" data-trend-card="${kind}"><div class="trend-head"><h3>${kind === 'prs' ? 'PR' : 'Issue'} 每日趋势</h3></div><div class="trend-body" data-trend-body="${kind}"></div></section>`;
   // Inclusive index window [lo, hi] into the trend's days for the current range.
   function trendWindow(trend, view) {
@@ -489,63 +495,72 @@
     return `<svg class="trend-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(title)}">${grid}${axis}${lines}<line class="trend-cross" y1="${top}" y2="${height - bottom}"></line>${marks}<rect class="trend-hit" x="${left}" y="0" width="${Math.max(1, width - left - right)}" height="${height}" tabindex="0" data-trend-hit aria-label="${esc(title)}：用左右方向键逐日查看"></rect></svg>`;
   }
   function drawTrend(kind) {
-    const body = document.querySelector(`[data-trend-body="${kind}"]`);
-    if (!body) return;
+    const bodies = [...document.querySelectorAll(`[data-trend-body="${kind}"]`)];
+    if (!bodies.length) return;
+    const baseKind = trendKindBase(kind);
     const trend = trendData(kind), view = STATE.trend[kind];
-    if (!trend || !trend.open?.length) { body.innerHTML = empty('还没有可用的历史数据：需要看板仓的增量采集先记录 Issue／PR。'); return; }
+    if (!view) return;
+    if (!trend || !trend.open?.length) {
+      bodies.forEach((body) => {
+        body.innerHTML = empty('还没有可用的历史数据：需要看板仓的增量采集先记录 Issue／PR。');
+      });
+      return;
+    }
     const [lo, hi] = trendWindow(trend, view), day = (index) => addDays(trend.start, index);
-    const all = TREND_SERIES[kind], shown = all.filter((item) => !view.hidden.has(item.key));
+    const all = TREND_SERIES[baseKind], shown = all.filter((item) => !view.hidden.has(item.key));
     const flow = shown.filter((item) => item.key !== 'open'), stock = shown.filter((item) => item.key === 'open');
     const controls = `<div class="trend-controls" data-trend-kind="${kind}"><div class="seg" role="group" aria-label="时间范围">${TREND_RANGES.map(([range, label]) => `<button type="button" class="${view.range === range ? 'on' : ''}" data-trend-range="${range}" aria-pressed="${view.range === range}">${label}</button>`).join('')}</div>
       <label class="trend-dates">从 <input type="date" data-trend-from value="${day(lo)}" min="${trend.start}" max="${trend.end}" aria-label="开始日期"></label><label class="trend-dates">到 <input type="date" data-trend-to value="${day(hi)}" min="${trend.start}" max="${trend.end}" aria-label="结束日期"></label></div>
       <div class="trend-legend" data-trend-kind="${kind}" role="group" aria-label="显示的数据">${all.map((item) => `<button type="button" class="trend-toggle" data-trend-series="${item.key}" aria-pressed="${!view.hidden.has(item.key)}"><span class="trend-key" style="--c: var(--${item.color})"></span>${item.label}</button>`).join('')}</div>`;
-    const width = Math.max(280, Math.floor(body.clientWidth || 760));
-    // Shared left margin for the longest tick label of either chart, so the days line up.
-    const labelWidth = (series) => series.length ? String(n(countScale(Math.max(0, ...series.flatMap((item) => trend[item.key].slice(lo, hi + 1)))).max)).length : 1;
-    const geom = { width, left: Math.max(labelWidth(flow), labelWidth(stock)) * 7 + 14, right: 14 };
-    const chart = (series, height, title) => `<figure class="trend-chart"><figcaption>${title}</figcaption>${trendSvg(trend, series, lo, hi, geom, height, title)}</figure>`;
-    const charts = (flow.length ? chart(flow, 180, '每日数量') : '') + (stock.length ? chart(stock, 140, '存量（当天结束时仍开放）') : '')
-      || `<div class="muted trend-none">所有数据都已关闭显示，点上方的按钮重新打开。</div>`;
     const rows = Array.from({ length: hi - lo + 1 }, (_, offset) => hi - offset).map((index) => `<tr><td>${day(index)}</td>${all.map((item) => `<td class="num">${n(trend[item.key][index])}</td>`).join('')}</tr>`).join('');
-    const note = `按 UTC 日期统计。存量按每个 ${kind === 'prs' ? 'PR' : 'Issue'} 当前的创建和关闭时间回推，关闭后又重开的从创建起都算开放${kind === 'prs' ? '；合入的 PR 不计入“关闭未合入”' : ''}。${trend.complete ? '' : ' 历史仍在回填，较早日期的数量可能偏少。'}`;
-    body.innerHTML = `${controls}${charts}<p class="muted trend-note">${note}</p><details class="trend-table"><summary>按日数据（${n(hi - lo + 1)} 天）</summary><div class="table-wrap"><table><thead><tr><th>日期（UTC）</th>${all.map((item) => `<th class="num">${item.label}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
-    // Hover or arrow keys pick a day; every chart shows the crosshair and the tooltip lists the shown series.
-    const pick = (index, hit) => {
-      index = Math.max(lo, Math.min(hi, index));
-      body.dataset.trendIndex = index;
-      const count = hi - lo + 1, x = count > 1 ? geom.left + (index - lo) * (width - geom.left - geom.right) / (count - 1) : (geom.left + width - geom.right) / 2;
-      body.querySelectorAll('.trend-svg').forEach((svg) => {
-        const cross = svg.querySelector('.trend-cross');
-        cross.setAttribute('x1', x); cross.setAttribute('x2', x); cross.classList.add('on');
-        svg.querySelectorAll('[data-trend-mark]').forEach((mark) => {
-          const line = [...svg.querySelectorAll('.trend-line')][[...svg.querySelectorAll('[data-trend-mark]')].indexOf(mark)];
-          const point = line.getAttribute('points').split(' ')[index - lo].split(',');
-          mark.setAttribute('cx', point[0]); mark.setAttribute('cy', point[1]); mark.classList.add('on');
+    const note = `按 UTC 日期统计。存量按每个 ${baseKind === 'prs' ? 'PR' : 'Issue'} 当前的创建和关闭时间回推，关闭后又重开的从创建起都算开放${baseKind === 'prs' ? '；合入的 PR 不计入“关闭未合入”' : ''}。${trend.complete ? '' : ' 历史仍在回填，较早日期的数量可能偏少。'}`;
+    const labelWidth = (series) => series.length ? String(n(countScale(Math.max(0, ...series.flatMap((item) => trend[item.key].slice(lo, hi + 1)))).max)).length : 1;
+    const stockFirst = kind === 'mgmt-issues';
+    bodies.forEach((body) => {
+      const width = Math.max(280, Math.floor(body.clientWidth || 880));
+      const geom = { width, left: Math.max(labelWidth(flow), labelWidth(stock)) * 7 + 14, right: 14 };
+      const chart = (series, height, title) => `<figure class="trend-chart"><figcaption>${title}</figcaption>${trendSvg(trend, series, lo, hi, geom, height, title)}</figure>`;
+      const flowHtml = flow.length ? chart(flow, 172, '每日数量') : '';
+      const stockHtml = stock.length ? chart(stock, 148, '历史存量（当天结束时仍开放）') : '';
+      const charts = (stockFirst ? (stockHtml + flowHtml) : (flowHtml + stockHtml))
+        || `<div class="muted trend-none">所有数据都已关闭显示，点上方的按钮重新打开。</div>`;
+      body.innerHTML = `${controls}${charts}<p class="muted trend-note">${note}</p><details class="trend-table"><summary>按日数据（${n(hi - lo + 1)} 天）</summary><div class="table-wrap"><table><thead><tr><th>日期（UTC）</th>${all.map((item) => `<th class="num">${item.label}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
+      const pick = (index, hit) => {
+        index = Math.max(lo, Math.min(hi, index));
+        body.dataset.trendIndex = index;
+        const count = hi - lo + 1, x = count > 1 ? geom.left + (index - lo) * (width - geom.left - geom.right) / (count - 1) : (geom.left + width - geom.right) / 2;
+        body.querySelectorAll('.trend-svg').forEach((svg) => {
+          const cross = svg.querySelector('.trend-cross');
+          cross.setAttribute('x1', x); cross.setAttribute('x2', x); cross.classList.add('on');
+          svg.querySelectorAll('[data-trend-mark]').forEach((mark) => {
+            const line = [...svg.querySelectorAll('.trend-line')][[...svg.querySelectorAll('[data-trend-mark]')].indexOf(mark)];
+            const point = line.getAttribute('points').split(' ')[index - lo].split(',');
+            mark.setAttribute('cx', point[0]); mark.setAttribute('cy', point[1]); mark.classList.add('on');
+          });
         });
-      });
-      hit.dataset.tip = [`${day(index)}（UTC）`, ...shown.map((item) => `${n(trend[item.key][index])}  ${item.label}`)].join('\n');
-    };
-    // SVG ignores the hidden attribute, so visibility is a class.
-    const clear = () => body.querySelectorAll('.trend-cross, [data-trend-mark]').forEach((el) => el.classList.remove('on'));
-    body.querySelectorAll('[data-trend-hit]').forEach((hit) => {
-      hit.addEventListener('mousemove', (ev) => {
-        const box = hit.getBoundingClientRect(), count = hi - lo + 1;
-        pick(lo + Math.round((ev.clientX - box.left) / Math.max(1, box.width) * Math.max(0, count - 1)), hit);
-      });
-      hit.addEventListener('mouseleave', clear);
-      hit.addEventListener('focus', () => { pick(Number(body.dataset.trendIndex ?? hi), hit); showTip(hit); });
-      hit.addEventListener('blur', clear);
-      hit.addEventListener('keydown', (ev) => {
-        const move = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[ev.key];
-        if (move == null) return;
-        ev.preventDefault();
-        const current = Number(body.dataset.trendIndex ?? hi);
-        pick(Number.isFinite(move) ? current + move : move < 0 ? lo : hi, hit);
-        showTip(hit);
+        hit.dataset.tip = [`${day(index)}（UTC）`, ...shown.map((item) => `${n(trend[item.key][index])}  ${item.label}`)].join('\n');
+      };
+      const clear = () => body.querySelectorAll('.trend-cross, [data-trend-mark]').forEach((el) => el.classList.remove('on'));
+      body.querySelectorAll('[data-trend-hit]').forEach((hit) => {
+        hit.addEventListener('mousemove', (ev) => {
+          const box = hit.getBoundingClientRect(), count = hi - lo + 1;
+          pick(lo + Math.round((ev.clientX - box.left) / Math.max(1, box.width) * Math.max(0, count - 1)), hit);
+        });
+        hit.addEventListener('mouseleave', clear);
+        hit.addEventListener('focus', () => { pick(Number(body.dataset.trendIndex ?? hi), hit); showTip(hit); });
+        hit.addEventListener('blur', clear);
+        hit.addEventListener('keydown', (ev) => {
+          const move = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[ev.key];
+          if (move == null) return;
+          ev.preventDefault();
+          const current = Number(body.dataset.trendIndex ?? hi);
+          pick(Number.isFinite(move) ? current + move : move < 0 ? lo : hi, hit);
+          showTip(hit);
+        });
       });
     });
   }
-  const drawTrends = () => ['issues', 'prs'].forEach(drawTrend);
+  const drawTrends = () => ['issues', 'prs', 'mgmt-issues', 'mgmt-prs'].forEach(drawTrend);
 
   function renderIssues(sec) {
     const d = sec?.data;
@@ -1242,6 +1257,8 @@
           reportLoading: STATE.reportLoading,
           reportError: STATE.reportError,
         });
+        drawTrend('mgmt-prs');
+        drawTrend('mgmt-issues');
         return;
       }
       if (window.GSBManagementView?.render) {
@@ -1251,6 +1268,8 @@
           reportLoading: STATE.reportLoading,
           reportError: STATE.reportError,
         });
+        drawTrend('mgmt-prs');
+        drawTrend('mgmt-issues');
       }
     } catch (err) {
       console.error(err);
@@ -1816,7 +1835,11 @@
     const control = ev.target.closest('[data-trend-kind] button');
     if (!control) return;
     const kind = control.closest('[data-trend-kind]').dataset.trendKind, view = STATE.trend[kind];
-    if (control.dataset.trendRange) { const range = control.dataset.trendRange; view.range = range === 'all' ? 'all' : Number(range); }
+    if (!view) return;
+    if (control.dataset.trendRange) {
+      const range = control.dataset.trendRange;
+      view.range = range === 'all' ? 'all' : Number(range);
+    }
     if (control.dataset.trendSeries) { const key = control.dataset.trendSeries; if (view.hidden.has(key)) view.hidden.delete(key); else view.hidden.add(key); }
     drawTrend(kind);
     document.querySelector(`[data-trend-kind="${kind}"] [data-trend-${control.dataset.trendRange ? 'range' : 'series'}="${control.dataset.trendRange || control.dataset.trendSeries}"]`)?.focus();
@@ -1838,7 +1861,12 @@
     const input = ev.target.closest('[data-trend-from], [data-trend-to]');
     if (!input || !input.value) return;
     const kind = input.closest('[data-trend-kind]').dataset.trendKind, box = input.closest('[data-trend-kind]');
-    Object.assign(STATE.trend[kind], { range: 'custom', from: box.querySelector('[data-trend-from]').value, to: box.querySelector('[data-trend-to]').value });
+    if (!STATE.trend[kind]) return;
+    Object.assign(STATE.trend[kind], {
+      range: 'custom',
+      from: box.querySelector('[data-trend-from]').value,
+      to: box.querySelector('[data-trend-to]').value,
+    });
     drawTrend(kind);
   });
   // SVG sectors are not native buttons: activate them with Enter / Space like the legend buttons.
@@ -1876,7 +1904,7 @@
     }
   }
   // Shared helpers for the board and CI modules (static/board.js, static/board-local.js, static/ci-view.js).
-  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, refreshIssuesView, renderManagementTab, setManagementWindow: (w) => { void loadDeliveryWindow(w); }, snapshot: () => STATE.snap, manifest: () => STATE.manifest, ageBucketOf, AGE_BUCKETS, ageFilter: () => STATE.ageFilter, setAgeFilter };
+  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, refreshIssuesView, renderManagementTab, drawTrend, setManagementWindow: (w) => { void loadDeliveryWindow(w); }, snapshot: () => STATE.snap, manifest: () => STATE.manifest, ageBucketOf, AGE_BUCKETS, ageFilter: () => STATE.ageFilter, setAgeFilter };
   window.GSBCiView?.bindEvents?.(() => renderCiTab);
   STATE.tab = activeTab();
   load({ force: false });

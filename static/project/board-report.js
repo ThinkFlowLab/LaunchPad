@@ -153,10 +153,17 @@ function projectBoardReportSection({
 
       const meta = element('div', '', 'board-report-summary-meta');
       const secCount = Array.isArray(report.custom_sections) ? report.custom_sections.length : 0;
+      const legacyCount = Array.isArray(report.legacy_issues) ? report.legacy_issues.length : 0;
+      const qualityCount = Array.isArray(report.quality_tasks) ? report.quality_tasks.length : 0;
+      const fgPrs = Array.isArray(st.data?.settings?.filter_groups?.prs) ? st.data.settings.filter_groups.prs.length : 0;
+      const fgIss = Array.isArray(st.data?.settings?.filter_groups?.issues) ? st.data.settings.filter_groups.issues.length : 0;
       const chips = [
+        ...(legacyCount ? [`遗留问题 ${legacyCount} 项`] : []),
         `Roadmap ${roadmap.length} 项`,
         `本周计划 ${(report.weekly_plan || []).length} 项`,
         `下周计划 ${(report.next_week_plan || []).length} 项`,
+        ...(qualityCount ? [`质量加固 ${qualityCount} 项`] : []),
+        ...(fgPrs + fgIss ? [`标签筛选组 ${fgPrs + fgIss} 组`] : []),
         `附加模块 ${secCount} 个`,
         `历史归档 ${periods.length} 期`,
       ];

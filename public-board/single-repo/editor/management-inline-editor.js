@@ -28,11 +28,25 @@
 
   function autoGrowTextarea(ta) {
     const resize = () => {
+      if (!ta.isConnected) return;
       ta.style.height = 'auto';
       ta.style.height = `${Math.max(28, ta.scrollHeight)}px`;
     };
     ta.addEventListener('input', resize);
+    if (typeof ResizeObserver === 'function') {
+      let lastW = 0;
+      const ro = new ResizeObserver(() => {
+        if (!ta.isConnected) { ro.disconnect(); return; }
+        const w = Math.round(ta.getBoundingClientRect().width);
+        if (w > 0 && w !== lastW) {
+          lastW = w;
+          resize();
+        }
+      });
+      ro.observe(ta);
+    }
     requestAnimationFrame(resize);
+    setTimeout(resize, 80);
     return ta;
   }
 
@@ -55,6 +69,26 @@
     { key: 'blocked', label: '已阻塞', tone: 'bad' },
     { key: 'not_started', label: '未开始', tone: 'neutral' },
   ];
+  const TASK_STATUS_OPTIONS = [
+    { key: 'in_progress', label: '进行中', tone: 'info' },
+    { key: 'done', label: '已完成', tone: 'good' },
+    { key: 'at_risk', label: '有风险', tone: 'warn' },
+    { key: 'blocked', label: '已阻塞', tone: 'bad' },
+    { key: 'not_started', label: '未开始', tone: 'neutral' },
+    { key: 'closed', label: '已关闭', tone: 'neutral' },
+  ];
+  const FILTER_SCOPE_OPTIONS = {
+    prs: [
+      { key: 'open', label: '开放中 PR' },
+      { key: 'recent_merged', label: '近 30 天已合入 PR' },
+      { key: 'all', label: '开放 + 近 30 天已闭' },
+    ],
+    issues: [
+      { key: 'open', label: '开放中 Issue' },
+      { key: 'closed_recent', label: '近 30 天已关闭 Issue' },
+      { key: 'all', label: '开放 + 近 30 天已关' },
+    ],
+  };
   const WEEKLY_ALL_META = {
     done: { label: '已完成', tone: 'good' },
     in_progress: { label: '进行中', tone: 'info' },
@@ -196,6 +230,51 @@
     }));
   }
 
+  function cloneTaskItems(list, prefix) {
+    return (Array.isArray(list) ? list : []).map((it) => ({
+      id: it.id || genId(prefix),
+      title: String(it.title || ''),
+      status: String(it.status || 'in_progress'),
+      progress: Math.max(0, Math.min(100, Math.round(Number(it.progress) || 0))),
+      owner: String(it.owner || ''),
+      note: String(it.note || ''),
+      refs: Array.isArray(it.refs) ? [...it.refs] : [],
+    }));
+  }
+
+  function cloneLabelRule(rule) {
+    if (!rule || typeof rule !== 'object') {
+      return { op: 'and', rules: [{ op: 'label', label: '' }] };
+    }
+    if (rule.op === 'label') {
+      return { op: 'label', label: String(rule.label || '') };
+    }
+    if (rule.op === 'not') {
+      return { op: 'not', rule: cloneLabelRule(rule.rule) };
+    }
+    if (rule.op === 'and' || rule.op === 'or') {
+      const children = Array.isArray(rule.rules) && rule.rules.length
+        ? rule.rules.map(cloneLabelRule)
+        : [{ op: 'label', label: '' }];
+      return { op: rule.op, rules: children };
+    }
+    return { op: 'and', rules: [{ op: 'label', label: '' }] };
+  }
+
+  function cloneFilterGroups(raw) {
+    const cloneList = (list, prefix, allowedScopes) => (Array.isArray(list) ? list : []).map((g) => ({
+      id: g.id || genId(prefix),
+      title: String(g.title || ''),
+      scope: allowedScopes.includes(g.scope) ? g.scope : 'open',
+      rule: cloneLabelRule(g.rule),
+      max_items: Math.max(1, Math.min(100, Math.round(Number(g.max_items) || 20))),
+    }));
+    return {
+      prs: cloneList(raw?.prs, 'prg', ['open', 'recent_merged', 'all']),
+      issues: cloneList(raw?.issues, 'isg', ['open', 'closed_recent', 'all']),
+    };
+  }
+
   function clonePeriod(rep, fallbackKey = '', fallbackLabel = '') {
     if (!rep) {
       return {
@@ -204,8 +283,10 @@
         health_status: 'on_track',
         executive_summary: '',
         highlights: { prs: [], issues: [] },
+        legacy_issues: [],
         weekly_plan: [],
         next_week_plan: [],
+        quality_tasks: [],
         custom_sections: [],
         next_week_plan_locked: false,
         next_week_plan_lock_reason: null,
@@ -221,6 +302,7 @@
         prs: Array.isArray(rep.highlights?.prs) ? [...rep.highlights.prs] : [],
         issues: Array.isArray(rep.highlights?.issues) ? [...rep.highlights.issues] : [],
       },
+      legacy_issues: cloneTaskItems(rep.legacy_issues, 'leg'),
       weekly_plan: (Array.isArray(rep.weekly_plan) ? rep.weekly_plan : []).map((it) => ({
         id: it.id || genId('wp'),
         title: String(it.title || ''),
@@ -243,6 +325,7 @@
         target: String(it.target || ''),
         owner: String(it.owner || ''),
       })),
+      quality_tasks: cloneTaskItems(rep.quality_tasks, 'qt'),
       custom_sections: (Array.isArray(rep.custom_sections) ? rep.custom_sections : []).map((sec) => ({
         id: sec.id || genId('sec'),
         title: String(sec.title || ''),
@@ -276,6 +359,7 @@
     roadmapRevision: 1,
     roadmap: [],
     showRoadmap: true,
+    filterGroups: { prs: [], issues: [] },
     period: null,
     baselineRoadmapJson: '',
     baselinePeriodJson: '',
@@ -291,8 +375,14 @@
     const raw = st.bundle?.limits || {};
     return {
       maxRoadmap: Number(raw.max_roadmap_items) || 50,
+      maxLegacy: Number(raw.max_legacy_issues) || 50,
       maxWeekly: Number(raw.max_weekly_plan_items) || 50,
       maxNextWeek: Number(raw.max_next_week_plan_items) || 50,
+      maxQuality: Number(raw.max_quality_tasks) || 50,
+      maxFilterGroups: Number(raw.max_filter_groups_per_kind) || 12,
+      maxRuleDepth: Number(raw.max_filter_rule_depth) || 5,
+      maxRuleNodes: Number(raw.max_filter_rule_nodes) || 32,
+      maxFilterGroupItems: Number(raw.max_filter_group_items) || 100,
       maxSections: Number(raw.max_custom_sections) || 20,
       maxSectionItems: Number(raw.max_custom_section_items) || 50,
       maxSectionBadges: Number(raw.max_custom_section_badges) || 8,
@@ -342,7 +432,46 @@
     window.__LP_MGMT_INLINE_EDITING__ = Boolean(st.initialized && isMgmtHash && st.canConfigure && st.editable);
   }
 
+  function serializeLabelRule(node) {
+    if (!node || typeof node !== 'object') return { op: 'label', label: '' };
+    if (node.op === 'label') return { op: 'label', label: String(node.label || '').trim() };
+    if (node.op === 'not') return { op: 'not', rule: serializeLabelRule(node.rule) };
+    if (node.op === 'and' || node.op === 'or') {
+      return { op: node.op, rules: (Array.isArray(node.rules) ? node.rules : []).map(serializeLabelRule) };
+    }
+    return { op: 'label', label: '' };
+  }
+
+  function validateLabelRule(node, prefix, depth = 1, counter = { nodes: 0 }) {
+    const lim = currentLimits();
+    if (depth > lim.maxRuleDepth) return `${prefix} 规则嵌套深度不能超过 ${lim.maxRuleDepth} 层。`;
+    counter.nodes += 1;
+    if (counter.nodes > lim.maxRuleNodes) return `${prefix} 规则条件节点数不能超过 ${lim.maxRuleNodes} 个。`;
+    if (!node || typeof node !== 'object') return `${prefix} 规则格式无效。`;
+    if (node.op === 'label') {
+      if (!String(node.label || '').trim()) return `${prefix} 中存在未填写的标签条件。`;
+      return null;
+    }
+    if (node.op === 'not') return validateLabelRule(node.rule, prefix, depth + 1, counter);
+    if (node.op === 'and' || node.op === 'or') {
+      if (!Array.isArray(node.rules) || !node.rules.length) return `${prefix} 条件组至少需包含 1 条子规则。`;
+      for (const child of node.rules) {
+        const err = validateLabelRule(child, prefix, depth + 1, counter);
+        if (err) return err;
+      }
+      return null;
+    }
+    return `${prefix} 规则操作符无效。`;
+  }
+
   function buildRoadmapPayload() {
+    const serializeGroups = (list) => (Array.isArray(list) ? list : []).map((g) => ({
+      ...(g.id ? { id: g.id } : {}),
+      title: String(g.title || '').trim(),
+      scope: g.scope || 'open',
+      rule: serializeLabelRule(g.rule),
+      max_items: Math.max(1, Math.min(currentLimits().maxFilterGroupItems, Math.round(Number(g.max_items) || 20))),
+    }));
     return {
       expected_revision: st.roadmapRevision || 1,
       defaults: { show_roadmap: Boolean(st.showRoadmap) },
@@ -354,7 +483,23 @@
         progress: Math.max(0, Math.min(100, Math.round(Number(m.progress) || 0))),
         summary: String(m.summary || '').trim(),
       })),
+      filter_groups: {
+        prs: serializeGroups(st.filterGroups.prs),
+        issues: serializeGroups(st.filterGroups.issues),
+      },
     };
+  }
+
+  function serializeTaskItems(list) {
+    return (Array.isArray(list) ? list : []).map((it) => ({
+      ...(it.id ? { id: it.id } : {}),
+      title: String(it.title || '').trim(),
+      status: it.status || 'in_progress',
+      progress: Math.max(0, Math.min(100, Math.round(Number(it.progress) || 0))),
+      owner: String(it.owner || '').trim(),
+      note: String(it.note || '').trim(),
+      refs: Array.isArray(it.refs) ? it.refs : [],
+    }));
   }
 
   function buildPeriodPayload() {
@@ -369,6 +514,7 @@
         prs: Array.isArray(p.highlights?.prs) ? p.highlights.prs : [],
         issues: Array.isArray(p.highlights?.issues) ? p.highlights.issues : [],
       },
+      legacy_issues: serializeTaskItems(p.legacy_issues),
       weekly_plan: (p.weekly_plan || []).map((it) => ({
         ...(it.id ? { id: it.id } : {}),
         title: String(it.title || '').trim(),
@@ -393,6 +539,7 @@
         target: String(it.target || '').trim(),
         owner: String(it.owner || '').trim(),
       })),
+      quality_tasks: serializeTaskItems(p.quality_tasks),
       custom_sections: (p.custom_sections || []).map((sec) => ({
         ...(sec.id ? { id: sec.id } : {}),
         title: String(sec.title || '').trim(),
@@ -421,13 +568,28 @@
     for (let i = 0; i < st.roadmap.length; i++) {
       if (!String(st.roadmap[i].title || '').trim()) return `Roadmap 第 ${i + 1} 项里程碑标题不能为空。`;
     }
+    for (const [kind, kindLbl] of [['prs', 'PR'], ['issues', 'Issue']]) {
+      const list = st.filterGroups[kind] || [];
+      for (let i = 0; i < list.length; i++) {
+        const g = list[i];
+        if (!String(g.title || '').trim()) return `${kindLbl} 筛选分组第 ${i + 1} 组标题不能为空。`;
+        const ruleErr = validateLabelRule(g.rule, `${kindLbl} 筛选分组「${g.title}」`);
+        if (ruleErr) return ruleErr;
+      }
+    }
     if (!st.period) return null;
     if (!String(st.period.period_key || '').trim()) return '请填写汇报周期标识（例如 2026-W53）。';
+    for (let i = 0; i < (st.period.legacy_issues || []).length; i++) {
+      if (!String(st.period.legacy_issues[i].title || '').trim()) return `遗留问题第 ${i + 1} 项标题不能为空。`;
+    }
     for (let i = 0; i < st.period.weekly_plan.length; i++) {
       if (!String(st.period.weekly_plan[i].title || '').trim()) return `本周计划第 ${i + 1} 项标题不能为空。`;
     }
     for (let i = 0; i < st.period.next_week_plan.length; i++) {
       if (!String(st.period.next_week_plan[i].title || '').trim()) return `下周计划第 ${i + 1} 项标题不能为空。`;
+    }
+    for (let i = 0; i < (st.period.quality_tasks || []).length; i++) {
+      if (!String(st.period.quality_tasks[i].title || '').trim()) return `质量加固任务第 ${i + 1} 项标题不能为空。`;
     }
     for (let i = 0; i < st.period.custom_sections.length; i++) {
       const sec = st.period.custom_sections[i];
@@ -442,7 +604,11 @@
   function computeDirtyState() {
     const rmPayload = buildRoadmapPayload();
     const prPayload = buildPeriodPayload();
-    const rmJson = JSON.stringify({ defaults: rmPayload.defaults, roadmap: rmPayload.roadmap });
+    const rmJson = JSON.stringify({
+      defaults: rmPayload.defaults,
+      roadmap: rmPayload.roadmap,
+      filter_groups: rmPayload.filter_groups,
+    });
     const prJson = prPayload ? JSON.stringify({ ...prPayload, period_key: st.period?.period_key || '' }) : '';
     const roadmapDirty = rmJson !== st.baselineRoadmapJson;
     const periodDirty = Boolean(st.period) && (st.isDraftNewPeriod || prJson !== st.baselinePeriodJson);
@@ -472,6 +638,7 @@
     st.roadmapRevision = Number(bundle.settings?.revision || 1);
     st.roadmap = cloneRoadmap(bundle.settings?.roadmap);
     st.showRoadmap = bundle.settings?.defaults?.show_roadmap !== false;
+    st.filterGroups = cloneFilterGroups(bundle.settings?.filter_groups);
     st.isDraftNewPeriod = Boolean(msg.isDraftNewPeriod || !bundle.report);
     st.period = clonePeriod(
       msg.isDraftNewPeriod ? null : bundle.report,
@@ -482,7 +649,11 @@
     st.sectionMdMode = {};
     const rmPayload = buildRoadmapPayload();
     const prPayload = buildPeriodPayload();
-    st.baselineRoadmapJson = JSON.stringify({ defaults: rmPayload.defaults, roadmap: rmPayload.roadmap });
+    st.baselineRoadmapJson = JSON.stringify({
+      defaults: rmPayload.defaults,
+      roadmap: rmPayload.roadmap,
+      filter_groups: rmPayload.filter_groups,
+    });
     st.baselinePeriodJson = prPayload ? JSON.stringify({ ...prPayload, period_key: st.period?.period_key || '' }) : '';
     syncInlineEditingFlag();
     closePopover();
@@ -508,6 +679,7 @@
       generated_at: new Date().toISOString(),
       roadmap: st.roadmap,
       defaults: { show_roadmap: st.showRoadmap },
+      filter_groups: st.filterGroups,
       periods,
       selected_period_key: st.period?.period_key || null,
       report: st.period ? {
@@ -813,19 +985,564 @@
     return sec;
   }
 
-  function buildPulseSection(ctx) {
+  // ---------------------------------------------------------------- Editable Task List (Legacy Issues & Quality Hardening Tasks)
+
+  function buildTaskListSection({ key, id, testPrefix, title, subtitle, addLabel, emptyText, prefix, maxItems }) {
+    if (!Array.isArray(st.period[key])) st.period[key] = [];
+    const items = st.period[key];
+
+    const sec = el('section', 'mgmt-section');
+    sec.id = id;
+    sec.dataset.testid = `ie-${testPrefix}-section`;
+
+    const head = el('div', 'mgmt-sec-head mgmt-sec-head-split');
+    const hLeft = el('div', 'mgmt-sec-head-left');
+    hLeft.append(el('h2', '', `${title}（${items.length}）`), el('span', 'sub', subtitle));
+    const tools = el('div', 'ie-sec-head-tools');
+    const addBtn = el('button', 'ie-btn', addLabel);
+    addBtn.type = 'button';
+    addBtn.disabled = items.length >= maxItems;
+    addBtn.dataset.testid = `ie-add-${testPrefix}`;
+    addBtn.addEventListener('click', () => {
+      items.push({
+        id: genId(prefix),
+        title: '',
+        status: 'in_progress',
+        progress: 0,
+        owner: '',
+        note: '',
+        refs: [],
+      });
+      emitDraft();
+      rerender();
+      setTimeout(() => {
+        const inputs = sec.parentElement?.querySelectorAll(`[data-testid^="ie-${testPrefix}-title-"]`);
+        inputs?.[inputs.length - 1]?.focus();
+      }, 0);
+    });
+    tools.append(addBtn);
+    head.append(hLeft, tools);
+    sec.append(head);
+
+    const card = el('article', 'card mgmt-plan-card ie-task-card');
+    if (!items.length) {
+      card.append(el('div', 'empty', emptyText));
+      sec.append(card);
+      return sec;
+    }
+
+    items.forEach((item, idx) => {
+      const row = el('div', `ie-weekly-row${item.status === 'closed' ? ' is-closed' : ''}`);
+      row.dataset.testid = `ie-${testPrefix}-item-${idx}`;
+
+      const top = el('div', 'ie-weekly-row-top');
+      const sOpt = TASK_STATUS_OPTIONS.find((o) => o.key === item.status) || TASK_STATUS_OPTIONS[0];
+      top.append(makePillButton(sOpt.label, sOpt.tone, (btn) => {
+        openOptionsPopover(btn, TASK_STATUS_OPTIONS, item.status, (nextKey) => {
+          item.status = nextKey;
+          if (nextKey === 'done' && Number(item.progress) < 100) item.progress = 100;
+          emitDraft();
+          rerender();
+        });
+      }, `ie-${testPrefix}-status-${idx}`));
+
+      const titleSlot = el('div', 'ie-weekly-title-slot');
+      const tInp = el('input', 'ie-inline-input');
+      tInp.type = 'text';
+      tInp.maxLength = 160;
+      tInp.placeholder = `输入${title}标题…`;
+      tInp.value = item.title || '';
+      tInp.style.fontWeight = '600';
+      tInp.dataset.testid = `ie-${testPrefix}-title-${idx}`;
+      tInp.addEventListener('input', () => { item.title = tInp.value; emitDraft(); });
+      titleSlot.append(tInp);
+      top.append(titleSlot);
+
+      const progWrap = el('div', 'ie-prog-editor');
+      const slider = el('input', 'ie-prog-slider');
+      slider.type = 'range';
+      slider.min = '0';
+      slider.max = '100';
+      slider.step = '5';
+      slider.value = String(item.progress ?? 0);
+      slider.dataset.testid = `ie-${testPrefix}-prog-${idx}`;
+      const pctSpan = el('span', 'ie-prog-num num', `${item.progress ?? 0}%`);
+      slider.addEventListener('input', () => {
+        item.progress = Number(slider.value) || 0;
+        pctSpan.textContent = `${item.progress}%`;
+        emitDraft();
+      });
+      progWrap.append(slider, pctSpan);
+      top.append(progWrap);
+      row.append(top);
+
+      const noteTa = autoGrowTextarea(el('textarea', 'ie-inline-textarea'));
+      noteTa.rows = 1;
+      noteTa.maxLength = 1000;
+      noteTa.placeholder = '说明当前现状、影响、根因或加固计划（支持 #PR / #Issue 编号）…';
+      noteTa.value = item.note || '';
+      noteTa.style.fontSize = '13px';
+      noteTa.dataset.testid = `ie-${testPrefix}-note-${idx}`;
+      noteTa.addEventListener('input', () => { item.note = noteTa.value; emitDraft(); });
+      row.append(noteTa);
+
+      const foot = el('div', 'ie-weekly-row-actions');
+      const leftActs = el('div', 'ie-action-group');
+      const owInp = el('input', 'ie-inline-input is-compact');
+      owInp.type = 'text';
+      owInp.maxLength = 64;
+      owInp.placeholder = '负责人';
+      owInp.value = item.owner || '';
+      owInp.style.width = '112px';
+      owInp.dataset.testid = `ie-${testPrefix}-owner-${idx}`;
+      owInp.addEventListener('input', () => { item.owner = owInp.value; emitDraft(); });
+
+      const refsInp = el('input', 'ie-inline-input is-compact ie-refs-input');
+      refsInp.type = 'text';
+      refsInp.placeholder = '关联 #123, v2.4';
+      refsInp.value = (item.refs || []).join(', ');
+      refsInp.setAttribute('aria-label', '关联 PR 或 Issue 编号');
+      refsInp.addEventListener('input', () => { item.refs = parseRefs(refsInp.value); emitDraft(); });
+      leftActs.append(owInp, refsInp);
+
+      const rightActs = el('div', 'ie-action-group');
+      rightActs.append(
+        makeIconBtn('↑', '上移', () => {
+          [items[idx - 1], items[idx]] = [items[idx], items[idx - 1]];
+          emitDraft();
+          rerender();
+        }, { disabled: idx === 0 }),
+        makeIconBtn('↓', '下移', () => {
+          [items[idx], items[idx + 1]] = [items[idx + 1], items[idx]];
+          emitDraft();
+          rerender();
+        }, { disabled: idx === items.length - 1 }),
+        makeIconBtn('', '删除', () => {
+          items.splice(idx, 1);
+          emitDraft();
+          rerender();
+        }, { danger: true, svg: 'trash', testId: `ie-${testPrefix}-del-${idx}` }),
+      );
+      foot.append(leftActs, rightActs);
+      row.append(foot);
+      card.append(row);
+    });
+
+    sec.append(card);
+    return sec;
+  }
+
+  // ---------------------------------------------------------------- Visual Boolean Label Filter Groups Builder (AND / OR / NOT)
+
+  function collectRepoLabelNames(snap) {
+    const seen = new Set();
+    const names = [];
+    const add = (name) => {
+      const clean = String(name || '').trim();
+      const low = clean.toLowerCase();
+      if (!clean || seen.has(low)) return;
+      seen.add(low);
+      names.push(clean);
+    };
+    const iss = snap?.sections?.issues?.data;
+    const prs = snap?.sections?.prs?.data;
+    if (iss?.label_colors && typeof iss.label_colors === 'object') {
+      for (const name of Object.keys(iss.label_colors)) add(name);
+    }
+    for (const l of (iss?.label_catalog || [])) add(typeof l === 'string' ? l : l?.name);
+    for (const l of (iss?.unused_labels || [])) add(typeof l === 'string' ? l : l?.name);
+    for (const l of (iss?.labels || [])) add(typeof l === 'string' ? l : l?.name);
+    for (const list of [iss?.items, iss?.closed_recent, prs?.items, prs?.recent_merged, prs?.recent_closed_unmerged]) {
+      for (const item of (list || [])) {
+        for (const l of (item?.labels || [])) add(typeof l === 'string' ? l : l?.name);
+      }
+    }
+    names.sort((a, b) => a.localeCompare(b));
+    return names;
+  }
+
+  function ensureLabelsDatalist(snap) {
+    let dl = document.getElementById('ie-repo-labels-datalist');
+    if (!dl) {
+      dl = document.createElement('datalist');
+      dl.id = 'ie-repo-labels-datalist';
+      document.body.append(dl);
+    }
+    const names = collectRepoLabelNames(snap);
+    dl.replaceChildren(...names.map((name) => {
+      const opt = document.createElement('option');
+      opt.value = name;
+      return opt;
+    }));
+  }
+
+  function countRuleNodes(node) {
+    if (!node || typeof node !== 'object') return 0;
+    if (node.op === 'label') return 1;
+    if (node.op === 'not') return 1 + countRuleNodes(node.rule);
+    if (node.op === 'and' || node.op === 'or') {
+      return 1 + (Array.isArray(node.rules) ? node.rules.reduce((a, r) => a + countRuleNodes(r), 0) : 0);
+    }
+    return 0;
+  }
+
+  function buildFilterGroupsEditor(kind, ctx) {
+    const M = window.GSBManagementView;
+    const kindLbl = kind === 'prs' ? 'PR' : 'Issue';
+    const repoName = ctx.snap?.repo || ctx.report?.repository || '';
+    const repoUrl = ctx.snap?.repo_url || (repoName ? `https://github.com/${repoName}` : '');
+    const groups = st.filterGroups[kind] || (st.filterGroups[kind] = []);
+    const lim = currentLimits();
+    ensureLabelsDatalist(ctx.snap);
+
+    const wrap = el('div', 'mgmt-filter-groups ie-filter-groups');
+    wrap.dataset.testid = `ie-filter-groups-${kind}`;
+
+    const head = el('div', 'mgmt-sub-head');
+    const titleWrap = el('div', 'ie-fg-head-left');
+    titleWrap.append(
+      el('span', 'mgmt-sub-title', `标签组合筛选清单（${groups.length} / ${lim.maxFilterGroups} 组）`),
+      el('span', 'mgmt-sub-note', `支持多组自定义标题与「与 / 或 / 非」标签组合规则，实时列出符合条件的${kindLbl}`),
+    );
+    const addGroupBtn = el('button', 'ie-btn', `+ 添加 ${kindLbl} 筛选组`);
+    addGroupBtn.type = 'button';
+    addGroupBtn.disabled = groups.length >= lim.maxFilterGroups;
+    addGroupBtn.dataset.testid = `ie-add-fg-${kind}`;
+    addGroupBtn.addEventListener('click', () => {
+      groups.push({
+        id: genId(kind === 'prs' ? 'prg' : 'isg'),
+        title: '',
+        scope: 'open',
+        rule: { op: 'and', rules: [{ op: 'label', label: '' }] },
+        max_items: 20,
+      });
+      emitDraft();
+      rerender();
+      setTimeout(() => {
+        const inputs = document.querySelectorAll(`[data-testid^="ie-fg-title-${kind}-"]`);
+        inputs[inputs.length - 1]?.focus();
+      }, 0);
+    });
+    head.append(titleWrap, addGroupBtn);
+    wrap.append(head);
+
+    if (!groups.length) {
+      wrap.append(el('div', 'mgmt-match-empty', `暂未配置 ${kindLbl} 标签筛选组；点击右上角「+ 添加 ${kindLbl} 筛选组」即可按与/或/非规则分组展示重点${kindLbl}。`));
+      return wrap;
+    }
+
+    const listEl = el('div', 'mgmt-filter-group-list');
+    const colorMap = M?.collectLabelColorMap ? M.collectLabelColorMap(ctx.snap) : new Map();
+
+    groups.forEach((group, gIdx) => {
+      const card = el('div', 'mgmt-filter-group ie-fg-card');
+      card.dataset.testid = `ie-fg-card-${kind}-${gIdx}`;
+
+      const liveCountPill = el('span', 'mgmt-pill is-info', '');
+      const livePreviewHost = el('div', 'ie-fg-live-preview');
+
+      const refreshLivePreview = () => {
+        const pool = M?.collectSnapshotItemsWithMeta
+          ? M.collectSnapshotItemsWithMeta(ctx.snap, kind, group.scope || 'open')
+          : { items: M?.collectSnapshotItems ? M.collectSnapshotItems(ctx.snap, kind, group.scope || 'open') : [], truncated: false };
+        const matched = M?.evaluateLabelRule ? pool.items.filter((it) => M.evaluateLabelRule(group.rule, it.labels)) : [];
+        liveCountPill.textContent = pool.truncated ? `命中 ≥ ${matched.length} 条（抽样）` : `命中 ${matched.length} 条`;
+        liveCountPill.className = `mgmt-pill ${pool.truncated ? 'is-warn' : (matched.length > 0 ? 'is-info' : 'is-neutral')}`;
+        if (M?.renderFilterGroupsBlock) {
+          const rendered = M.renderFilterGroupsBlock(
+            [{ ...group, title: group.title || '预览' }],
+            ctx.snap,
+            kind,
+            repoUrl,
+          );
+          const tmp = document.createElement('div');
+          tmp.innerHTML = rendered;
+          const ruleStrip = tmp.querySelector('.mgmt-filter-rule-strip');
+          const truncNote = tmp.querySelector('.mgmt-filter-trunc-note');
+          const matchList = tmp.querySelector('.mgmt-match-list');
+          const matchMore = tmp.querySelector('.mgmt-match-more');
+          const matchEmpty = tmp.querySelector('.mgmt-match-empty');
+          livePreviewHost.replaceChildren();
+          if (ruleStrip) livePreviewHost.append(ruleStrip);
+          if (truncNote) livePreviewHost.append(truncNote);
+          if (matchList) livePreviewHost.append(matchList);
+          if (matchMore) livePreviewHost.append(matchMore);
+          if (matchEmpty) livePreviewHost.append(matchEmpty);
+        }
+      };
+
+      // Top header row: title + scope + max_items + matched pill + move/delete
+      const gHead = el('div', 'ie-fg-card-head');
+      const titleInp = el('input', 'ie-inline-input ie-fg-title-input');
+      titleInp.type = 'text';
+      titleInp.maxLength = 160;
+      titleInp.placeholder = `输入分组标题，如：高优待修 ${kindLbl}`;
+      titleInp.value = group.title || '';
+      titleInp.dataset.testid = `ie-fg-title-${kind}-${gIdx}`;
+      titleInp.addEventListener('input', () => {
+        group.title = titleInp.value;
+        emitDraft();
+      });
+
+      const scopeSel = document.createElement('select');
+      scopeSel.className = 'ie-fg-select';
+      scopeSel.setAttribute('aria-label', '筛选范围');
+      scopeSel.dataset.testid = `ie-fg-scope-${kind}-${gIdx}`;
+      for (const optDef of FILTER_SCOPE_OPTIONS[kind]) {
+        const o = document.createElement('option');
+        o.value = optDef.key;
+        o.textContent = optDef.label;
+        if ((group.scope || 'open') === optDef.key) o.selected = true;
+        scopeSel.append(o);
+      }
+      scopeSel.addEventListener('change', () => {
+        group.scope = scopeSel.value;
+        emitDraft();
+        refreshLivePreview();
+      });
+
+      const headRight = el('div', 'ie-action-group');
+      headRight.append(
+        scopeSel,
+        liveCountPill,
+        makeIconBtn('↑', '上移分组', () => {
+          [groups[gIdx - 1], groups[gIdx]] = [groups[gIdx], groups[gIdx - 1]];
+          emitDraft();
+          rerender();
+        }, { disabled: gIdx === 0 }),
+        makeIconBtn('↓', '下移分组', () => {
+          [groups[gIdx], groups[gIdx + 1]] = [groups[gIdx + 1], groups[gIdx]];
+          emitDraft();
+          rerender();
+        }, { disabled: gIdx === groups.length - 1 }),
+        makeIconBtn('', '删除筛选组', () => {
+          groups.splice(gIdx, 1);
+          emitDraft();
+          rerender();
+        }, { danger: true, svg: 'trash', testId: `ie-fg-del-${kind}-${gIdx}` }),
+      );
+      gHead.append(titleInp, headRight);
+      card.append(gHead);
+
+      // Visual Recursive Boolean Rule Tree Builder
+      const renderRuleNode = (node, replaceSelf, removeSelf, depth, pathTag) => {
+        const totalNodes = countRuleNodes(group.rule);
+
+        // Leaf: `{ op: 'label' }` OR negated leaf `{ op: 'not', rule: { op: 'label' } }`
+        const isNegatedLeaf = node.op === 'not' && node.rule && node.rule.op === 'label';
+        if (node.op === 'label' || isNegatedLeaf) {
+          const leafRow = el('div', 'ie-rule-leaf-row');
+          const canWrapNot = isNegatedLeaf || (depth + 1 <= lim.maxRuleDepth && totalNodes + 1 <= lim.maxRuleNodes);
+          const negBtn = el('button', `ie-rule-op-toggle${isNegatedLeaf ? ' is-not' : ' is-pos'}`, isNegatedLeaf ? '非（不含）' : '含标签');
+          negBtn.type = 'button';
+          negBtn.disabled = !canWrapNot;
+          negBtn.dataset.testid = `ie-fg-neg-${kind}-${gIdx}-${pathTag}`;
+          negBtn.title = canWrapNot ? '点击切换「含标签」与「非（不含该标签）」' : `已达最大嵌套深度（${lim.maxRuleDepth} 层）`;
+          negBtn.addEventListener('click', () => {
+            const curLabel = isNegatedLeaf ? node.rule.label : node.label;
+            replaceSelf(isNegatedLeaf ? { op: 'label', label: curLabel } : { op: 'not', rule: { op: 'label', label: curLabel } });
+            emitDraft();
+            rerender();
+          });
+
+          const lblInp = el('input', 'ie-inline-input is-compact ie-rule-label-input');
+          lblInp.type = 'text';
+          lblInp.maxLength = 100;
+          lblInp.setAttribute('list', 'ie-repo-labels-datalist');
+          lblInp.placeholder = '输入或选择标签名（如 type/bug）';
+          lblInp.value = isNegatedLeaf ? (node.rule.label || '') : (node.label || '');
+          lblInp.dataset.testid = `ie-fg-label-${kind}-${gIdx}-${pathTag}`;
+          lblInp.addEventListener('input', () => {
+            if (isNegatedLeaf) node.rule.label = lblInp.value;
+            else node.label = lblInp.value;
+            emitDraft();
+            refreshLivePreview();
+          });
+
+          leafRow.append(negBtn, lblInp);
+          if (depth === 1) {
+            const expandBtn = el('button', 'ie-btn is-ghost', '+ 组合条件');
+            expandBtn.type = 'button';
+            expandBtn.addEventListener('click', () => {
+              replaceSelf({ op: 'and', rules: [node, { op: 'label', label: '' }] });
+              emitDraft();
+              rerender();
+            });
+            leafRow.append(expandBtn);
+          }
+          if (removeSelf) {
+            leafRow.append(makeIconBtn('×', '移除条件', () => {
+              removeSelf();
+              emitDraft();
+              rerender();
+            }, { danger: true }));
+          }
+          return leafRow;
+        }
+
+        // Negated compound group: `{ op: 'not', rule: { op: 'and'|'or'|... } }`
+        if (node.op === 'not') {
+          const notBox = el('div', 'ie-rule-group is-not-box');
+          const nHead = el('div', 'ie-rule-group-head');
+          nHead.append(el('span', 'mgmt-rule-op is-not', '非（取反整组）'));
+          const nActs = el('div', 'ie-action-group');
+          const unwrapBtn = el('button', 'ie-btn is-ghost', '取消取反');
+          unwrapBtn.type = 'button';
+          unwrapBtn.addEventListener('click', () => {
+            replaceSelf(node.rule);
+            emitDraft();
+            rerender();
+          });
+          nActs.append(unwrapBtn);
+          if (removeSelf) {
+            nActs.append(makeIconBtn('×', '移除取反组', () => {
+              removeSelf();
+              emitDraft();
+              rerender();
+            }, { danger: true }));
+          }
+          nHead.append(nActs);
+          notBox.append(nHead);
+          notBox.append(renderRuleNode(
+            node.rule,
+            (nextChild) => { node.rule = nextChild; },
+            null,
+            depth + 1,
+            `${pathTag}-n`,
+          ));
+          return notBox;
+        }
+
+        // Compound AND / OR group
+        const box = el('div', `ie-rule-group is-${node.op}`);
+        const gBar = el('div', 'ie-rule-group-head');
+        const opSeg = el('div', 'ie-rule-op-seg');
+        for (const [opKey, opLabel] of [['and', '与（全部满足）'], ['or', '或（任一满足）']]) {
+          const b = el('button', node.op === opKey ? 'on' : '', opLabel);
+          b.type = 'button';
+          b.dataset.testid = `ie-fg-op-${kind}-${gIdx}-${pathTag}-${opKey}`;
+          b.addEventListener('click', () => {
+            if (node.op === opKey) return;
+            node.op = opKey;
+            emitDraft();
+            rerender();
+          });
+          opSeg.append(b);
+        }
+        gBar.append(opSeg);
+        if (removeSelf) {
+          gBar.append(makeIconBtn('×', '移除子条件组', () => {
+            removeSelf();
+            emitDraft();
+            rerender();
+          }, { danger: true }));
+        }
+        box.append(gBar);
+
+        const childrenWrap = el('div', 'ie-rule-children');
+        const rules = Array.isArray(node.rules) ? node.rules : (node.rules = [{ op: 'label', label: '' }]);
+        rules.forEach((child, cIdx) => {
+          const canRemove = rules.length > 1 || Boolean(removeSelf);
+          childrenWrap.append(renderRuleNode(
+            child,
+            (nextChild) => { rules[cIdx] = nextChild; },
+            canRemove ? () => {
+              rules.splice(cIdx, 1);
+              if (!rules.length && removeSelf) removeSelf();
+            } : null,
+            depth + 1,
+            `${pathTag}-${cIdx}`,
+          ));
+        });
+        box.append(childrenWrap);
+
+        const underChildCap = rules.length < 16;
+        // Depth checks match server maxRuleDepth (root=1):
+        // - label child: depth + 1, +1 node
+        // - not(label) child: depth + 2, +2 nodes
+        // - subGroup(label) child: depth + 2, +2 nodes
+        // - not(subGroup(label)) child: depth + 3, +3 nodes
+        const canAddLeaf = underChildCap && totalNodes + 1 <= lim.maxRuleNodes && depth + 1 <= lim.maxRuleDepth;
+        const canAddNotLeaf = underChildCap && totalNodes + 2 <= lim.maxRuleNodes && depth + 2 <= lim.maxRuleDepth;
+        const canAddSub = underChildCap && totalNodes + 2 <= lim.maxRuleNodes && depth + 2 <= lim.maxRuleDepth;
+        const canAddNotSub = underChildCap && totalNodes + 3 <= lim.maxRuleNodes && depth + 3 <= lim.maxRuleDepth;
+        const gFoot = el('div', 'ie-rule-group-foot');
+        const addLblBtn = el('button', 'ie-btn is-ghost', '+ 标签条件');
+        addLblBtn.type = 'button';
+        addLblBtn.disabled = !canAddLeaf;
+        addLblBtn.dataset.testid = `ie-fg-add-cond-${kind}-${gIdx}-${pathTag}`;
+        addLblBtn.addEventListener('click', () => {
+          rules.push({ op: 'label', label: '' });
+          emitDraft();
+          rerender();
+        });
+        const addNotLblBtn = el('button', 'ie-btn is-ghost', '+ 非标签');
+        addNotLblBtn.type = 'button';
+        addNotLblBtn.disabled = !canAddNotLeaf;
+        addNotLblBtn.dataset.testid = `ie-fg-add-not-cond-${kind}-${gIdx}-${pathTag}`;
+        addNotLblBtn.addEventListener('click', () => {
+          rules.push({ op: 'not', rule: { op: 'label', label: '' } });
+          emitDraft();
+          rerender();
+        });
+        gFoot.append(addLblBtn, addNotLblBtn);
+        if (canAddSub) {
+          const subOp = node.op === 'and' ? 'or' : 'and';
+          const addSubBtn = el('button', 'ie-btn is-ghost', `+ 子组（${subOp === 'or' ? '或' : '与'}）`);
+          addSubBtn.type = 'button';
+          addSubBtn.dataset.testid = `ie-fg-add-sub-${kind}-${gIdx}-${pathTag}`;
+          addSubBtn.addEventListener('click', () => {
+            rules.push({ op: subOp, rules: [{ op: 'label', label: '' }] });
+            emitDraft();
+            rerender();
+          });
+          gFoot.append(addSubBtn);
+        }
+        if (canAddNotSub) {
+          const addNotGroupBtn = el('button', 'ie-btn is-ghost', '+ 非（子组）');
+          addNotGroupBtn.type = 'button';
+          addNotGroupBtn.dataset.testid = `ie-fg-add-not-sub-${kind}-${gIdx}-${pathTag}`;
+          addNotGroupBtn.addEventListener('click', () => {
+            rules.push({ op: 'not', rule: { op: 'or', rules: [{ op: 'label', label: '' }] } });
+            emitDraft();
+            rerender();
+          });
+          gFoot.append(addNotGroupBtn);
+        }
+        box.append(gFoot);
+        return box;
+      };
+
+      const ruleEditorWrap = el('div', 'ie-fg-rule-builder');
+      ruleEditorWrap.append(renderRuleNode(
+        group.rule,
+        (nextRoot) => { group.rule = nextRoot; },
+        null,
+        1,
+        'r',
+      ));
+      card.append(ruleEditorWrap, livePreviewHost);
+      refreshLivePreview();
+      listEl.append(card);
+    });
+
+    wrap.append(listEl);
+    return wrap;
+  }
+
+  function buildPulseModuleElements(ctx) {
+    const M = window.GSBManagementView;
     const previewReportData = buildPreviewReportData(ctx.report);
-    const html = window.GSBManagementView?.renderPulseCards
-      ? window.GSBManagementView.renderPulseCards(ctx.snap, ctx.delivery, previewReportData, {
-          window: ctx.window,
-          enabledTabs: ctx.enabledTabs,
-        })
-      : '';
-    const wrapper = document.createElement('div');
-    wrapper.innerHTML = html;
-    const pulseSec = wrapper.firstElementChild || el('section', 'mgmt-section');
-    const secHead = pulseSec.querySelector('.mgmt-sec-head');
-    if (secHead) {
+    const modOpts = { window: ctx.window, enabledTabs: ctx.enabledTabs, hideFilterGroups: true };
+    const parseSec = (html) => {
+      const box = document.createElement('div');
+      box.innerHTML = html || '';
+      return box.firstElementChild || el('section', 'mgmt-section');
+    };
+
+    const prSec = parseSec(M?.renderPrModule ? M.renderPrModule(ctx.snap, ctx.delivery, previewReportData, modOpts) : '');
+    const prHead = prSec.querySelector('.mgmt-sec-head');
+    if (prHead) {
       const hl = st.period?.highlights || { prs: [], issues: [] };
       const pinCount = (hl.prs?.length || 0) + (hl.issues?.length || 0);
       const pinBtn = el('button', `ie-btn${pinCount ? ' is-active' : ''}`);
@@ -836,10 +1553,23 @@
         ev.stopPropagation();
         openHighlightsPopover(pinBtn);
       });
-      secHead.style.justifyContent = 'space-between';
-      secHead.append(pinBtn);
+      const existingLink = prHead.querySelector('.mgmt-drill-link');
+      const rightGroup = el('div', 'ie-sec-head-tools');
+      rightGroup.append(pinBtn);
+      if (existingLink) rightGroup.append(existingLink);
+      prHead.append(rightGroup);
     }
-    return pulseSec;
+    const prCard = prSec.querySelector('#mgmt-mod-prs');
+    if (prCard) prCard.append(buildFilterGroupsEditor('prs', ctx));
+
+    const issSec = parseSec(M?.renderIssueModule ? M.renderIssueModule(ctx.snap, ctx.delivery, previewReportData, modOpts) : '');
+    const issCard = issSec.querySelector('#mgmt-mod-issues');
+    if (issCard) issCard.append(buildFilterGroupsEditor('issues', ctx));
+
+    const ciSec = parseSec(M?.renderCiModule ? M.renderCiModule(ctx.snap, ctx.delivery, previewReportData, modOpts) : '');
+    const testSec = parseSec(M?.renderScheduledTestsModule ? M.renderScheduledTestsModule(ctx.snap, ctx.delivery, previewReportData, modOpts) : '');
+
+    return [prSec, issSec, ciSec, testSec];
   }
 
   function buildRoadmapSection() {
@@ -1103,26 +1833,19 @@
     return box;
   }
 
-  function buildPlansSection() {
+  function buildWeeklyAndNextSections() {
     const p = st.period;
     const weekly = p.weekly_plan;
     const nextWeek = p.next_week_plan;
     const nextLocked = p.next_week_plan_locked === true;
 
-    const sec = el('section', 'mgmt-section');
-    sec.id = 'mgmt-sec-plans';
-    sec.dataset.testid = 'ie-plans-section';
-    const head = el('div', 'mgmt-sec-head');
-    head.append(el('h2', '', '本周计划进展 & 下周计划'));
-    sec.append(head);
-
-    const grid = el('div', 'mgmt-plans-grid');
-
-    // -------- Left Card: Weekly Plan (commitment-aware)
-    const leftCard = el('article', 'card mgmt-plan-card ie-weekly-card');
-    leftCard.dataset.testid = 'ie-weekly-card';
-    const leftHead = el('div', 'mgmt-card-head');
-    leftHead.append(el('h3', '', `本周计划与完成情况（${weekly.length}）`));
+    // -------- Section A: Weekly Plan (full-width standalone, commitment-aware)
+    const weeklySec = el('section', 'mgmt-section');
+    weeklySec.id = 'mgmt-sec-weekly';
+    weeklySec.dataset.testid = 'ie-weekly-section';
+    const wSecHead = el('div', 'mgmt-sec-head mgmt-sec-head-split');
+    const wSecLeft = el('div', 'mgmt-sec-head-left');
+    wSecLeft.append(el('h2', '', `本周计划与完成情况（${weekly.length}）`));
     const leftHeadTools = el('div', 'ie-sec-head-tools');
     const addWpBtn = el('button', 'ie-btn', '+ 添加本周事项');
     addWpBtn.type = 'button';
@@ -1148,8 +1871,12 @@
       }, 0);
     });
     leftHeadTools.append(addWpBtn);
-    leftHead.append(leftHeadTools);
-    leftCard.append(leftHead);
+    wSecHead.append(wSecLeft, leftHeadTools);
+    weeklySec.append(wSecHead);
+
+    const leftCard = el('article', 'card mgmt-plan-card ie-weekly-card');
+    leftCard.dataset.testid = 'ie-weekly-card';
+    weeklySec.append(leftCard);
 
     if (!weekly.length) {
       leftCard.append(el('div', 'empty', '尚未填写本周计划。点击上方「+ 添加本周事项」或使用顶栏「↻ 从上周结转」。'));
@@ -1334,11 +2061,13 @@
       });
     }
 
-    // -------- Right Card: Next Week Plan (frozen when elapsed or superseded)
-    const rightCard = el('article', 'card mgmt-plan-card ie-next-card');
-    rightCard.dataset.testid = 'ie-next-week-card';
-    const rightHead = el('div', 'mgmt-card-head');
-    rightHead.append(el('h3', '', `下周计划（${nextWeek.length}）`));
+    // -------- Section B: Next Week Plan (full-width standalone, frozen when elapsed or superseded)
+    const nextSec = el('section', 'mgmt-section');
+    nextSec.id = 'mgmt-sec-next-week';
+    nextSec.dataset.testid = 'ie-next-week-section';
+    const nSecHead = el('div', 'mgmt-sec-head mgmt-sec-head-split');
+    const nSecLeft = el('div', 'mgmt-sec-head-left');
+    nSecLeft.append(el('h2', '', `下周计划（${nextWeek.length}）`));
     const rightTools = el('div', 'ie-sec-head-tools');
 
     if (nextLocked) {
@@ -1362,8 +2091,12 @@
       });
       rightTools.append(addNwBtn);
     }
-    rightHead.append(rightTools);
-    rightCard.append(rightHead);
+    nSecHead.append(nSecLeft, rightTools);
+    nextSec.append(nSecHead);
+
+    const rightCard = el('article', 'card mgmt-plan-card ie-next-card');
+    rightCard.dataset.testid = 'ie-next-week-card';
+    nextSec.append(rightCard);
 
     if (nextLocked) {
       const lockMsg = p.next_week_plan_lock_reason === 'superseded_by_newer_period'
@@ -1455,9 +2188,7 @@
       });
     }
 
-    grid.append(leftCard, rightCard);
-    sec.append(grid);
-    return sec;
+    return [weeklySec, nextSec];
   }
 
   function buildMarkdownModuleBody(sec, sIdx, repoUrl) {
@@ -1962,13 +2693,24 @@
     syncInlineEditingFlag();
 
     // If the inline canvas is already mounted and this call came from background snapshot/poll refresh
-    // (not an explicit editor rerender or window change), refresh only the live Pulse stats in-place
+    // (not an explicit editor rerender or window change), refresh only safe live sections in-place
     // so the user's active typing focus is never disrupted.
     if (!st.forceFullRender && st.canConfigure && st.editable && st.period && prevWin === ctx.window) {
       const existingCanvas = panel.querySelector('[data-testid="mgmt-inline-editor-canvas"]');
-      const existingPulse = existingCanvas?.querySelector('#mgmt-sec-pulse');
-      if (existingCanvas && existingPulse) {
-        existingPulse.replaceWith(buildPulseSection(ctx));
+      if (existingCanvas) {
+        const active = document.activeElement;
+        const [prSec, issSec, ciSec, testSec] = buildPulseModuleElements(ctx);
+        for (const [sel, nextEl] of [
+          ['#mgmt-sec-prs', prSec],
+          ['#mgmt-sec-issues', issSec],
+          ['#mgmt-sec-ci', ciSec],
+          ['#mgmt-sec-tests', testSec],
+        ]) {
+          const curEl = existingCanvas.querySelector(sel);
+          if (curEl && !(active && curEl.contains(active))) {
+            curEl.replaceWith(nextEl);
+          }
+        }
         return;
       }
     }
@@ -1991,10 +2733,17 @@
 
     const repoName = ctx.snap?.repo || ctx.report?.repository || '';
     const repoUrl = ctx.snap?.repo_url || (repoName ? `https://github.com/${repoName}` : '');
+    const lim = currentLimits();
     const anchors = [
-      { id: 'mgmt-sec-pulse', label: '研发与测试态势' },
+      { id: 'mgmt-sec-legacy', label: '遗留问题' },
       { id: 'mgmt-sec-roadmap', label: 'Roadmap' },
-      { id: 'mgmt-sec-plans', label: '本周 / 下周计划' },
+      { id: 'mgmt-sec-weekly', label: '本周计划' },
+      { id: 'mgmt-sec-next-week', label: '下周计划' },
+      { id: 'mgmt-sec-quality', label: '质量加固任务' },
+      { id: 'mgmt-sec-prs', label: 'PR 状况' },
+      { id: 'mgmt-sec-issues', label: 'Issue 状况' },
+      { id: 'mgmt-sec-ci', label: 'CI 与版本' },
+      { id: 'mgmt-sec-tests', label: '定时测试' },
     ];
     (st.period.custom_sections || []).forEach((sec, idx) => {
       anchors.push({ id: `mgmt-sec-block-${idx}`, label: sec.title || `新模块 #${idx + 1}` });
@@ -2002,11 +2751,36 @@
 
     const page = el('div', 'mgmt-page ie-page');
     page.dataset.testid = 'mgmt-inline-editor-canvas';
+    const [weeklySec, nextSec] = buildWeeklyAndNextSections();
+    const pulseSections = buildPulseModuleElements(ctx);
     page.append(
       buildBriefingSection(ctx, anchors),
-      buildPulseSection(ctx),
+      buildTaskListSection({
+        key: 'legacy_issues',
+        id: 'mgmt-sec-legacy',
+        testPrefix: 'legacy',
+        title: '遗留问题',
+        subtitle: '跨周期持续跟进的历史遗留与待解决阻塞事项（未完成项结转时自动延续）',
+        addLabel: '+ 添加遗留问题',
+        emptyText: '当前暂无遗留问题。点击右上角「+ 添加遗留问题」记录需跨周期追踪的历史遗留或阻塞项。',
+        prefix: 'leg',
+        maxItems: lim.maxLegacy,
+      }),
       buildRoadmapSection(),
-      buildPlansSection(),
+      weeklySec,
+      nextSec,
+      buildTaskListSection({
+        key: 'quality_tasks',
+        id: 'mgmt-sec-quality',
+        testPrefix: 'quality',
+        title: '质量加固任务',
+        subtitle: '稳定性、测试覆盖、缺陷收敛、性能与安全加固等质量专项（每周期纳入考量）',
+        addLabel: '+ 添加质量加固任务',
+        emptyText: '尚未填写质量加固任务。建议每周期纳入至少一项稳定性、测试补齐、性能或安全加固事项。',
+        prefix: 'qt',
+        maxItems: lim.maxQuality,
+      }),
+      ...pulseSections,
     );
     (st.period.custom_sections || []).forEach((sec, idx) => {
       page.append(buildCustomSection(sec, idx, repoUrl));
@@ -2072,6 +2846,7 @@
     renderInto,
     parsePureGfmTable,
     serializeGfmTable,
+    collectRepoLabelNames,
   };
 
   post({ type: 'launchpad:mgmt-editor:ready' });

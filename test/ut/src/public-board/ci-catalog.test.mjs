@@ -833,6 +833,16 @@ with tempfile.TemporaryDirectory() as tmp:
         "mergeable": "MERGEABLE", "reviews": [], "ci": {"state": "success", "checks": []},
         "linked_issues": [7], "body": "### 完成时间\\n\\n2026-12-30",
     })
+    for idx in range(25):
+        history.put("prs", {
+            "number": 200 + idx, "title": f"Merged PR #{200 + idx}", "url": f"https://github.com/octo/hello/pull/{200 + idx}",
+            "state": "closed", "draft": False, "author": "carol", "labels": [{"name": "bug", "color": "d73a4a"}], "assignees": [],
+            "requested_reviewers": [], "base": "main", "head": f"fix-{200 + idx}", "head_repo": "octo/hello",
+            "head_sha": "b" * 40, "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-12T01:00:00Z",
+            "merged_at": "2026-12-12T01:00:00Z", "closed_at": "2026-12-12T01:00:00Z", "comments": 0, "review_decision": "APPROVED",
+            "mergeable": "UNKNOWN", "reviews": [], "ci": {"state": "success", "checks": []},
+            "linked_issues": [], "body": "",
+        })
     (root / ".sync").mkdir(parents=True, exist_ok=True)
     (root / ".sync/supplements.json").write_text(json.dumps({
         "day": "2026-12-18",
@@ -898,6 +908,10 @@ with tempfile.TemporaryDirectory() as tmp:
         "slim_state_reason": slim["state_reason"],
         "snap_issue": snap["sections"]["issues"]["data"]["items"][0],
         "label_catalog": snap["sections"]["issues"]["data"]["label_catalog"],
+        "label_colors": snap["sections"]["issues"]["data"]["label_colors"],
+        "recent_merged_len": len(snap["sections"]["prs"]["data"]["recent_merged"]),
+        "recent_merged_total": snap["sections"]["prs"]["data"]["recent_merged_total"],
+        "closed_recent_total": snap["sections"]["issues"]["data"]["closed_recent_total"],
         "board_items": sidecars["data/board.json"]["items"],
         "board_repo_labels": sidecars["data/board.json"]["facets"]["repo_labels"],
         "fallback_catalog": snap_fallback["sections"]["issues"]["data"]["label_catalog"],
@@ -932,6 +946,10 @@ with tempfile.TemporaryDirectory() as tmp:
   assert.equal('body' in out.snap_issue, false);
   assert.equal(out.snap_issue.target_completion_date, '2026-12-24');
   assert.deepEqual(out.label_catalog, ['bug', 'priority:P0', 'priority:P1', 'unused-repo-label']);
+  assert.equal(out.label_colors['unused-repo-label'], '0e8a16');
+  assert.equal(out.recent_merged_len, 25);
+  assert.equal(out.recent_merged_total, 25);
+  assert.equal(out.closed_recent_total, 0);
   assert.deepEqual(out.board_repo_labels, ['bug', 'priority:P0', 'priority:P1', 'unused-repo-label']);
   const issueCard = out.board_items.find(i => i.id === 'issue:7');
   const prCard = out.board_items.find(i => i.id === 'pr:12');

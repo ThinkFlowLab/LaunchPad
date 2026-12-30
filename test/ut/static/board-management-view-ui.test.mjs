@@ -160,15 +160,27 @@ test('GSBManagementView.render outputs full one-page briefing with zero admin/cu
   const html = M.render(snap, delivery, reportData, { window: '7d' });
   assert.match(html, /项目周报与进度汇报/);
   assert.match(html, /整体正常推进/);
-  assert.match(html, /研发与测试态势/);
+  assert.match(html, /代码交付 · PR 状况/);
   assert.match(html, /98\.2%/);
   assert.match(html, /href="#nightly"/);
   assert.match(html, /Roadmap 里程碑/);
-  assert.match(html, /本周计划进展 &amp; 下周计划/);
+  assert.match(html, /本周计划与完成情况/);
+  assert.match(html, /下周计划/);
   assert.match(html, /<h2>生态建设<\/h2>/);
   assert.match(html, /<h2>客户情况介绍<\/h2>/);
   assert.match(html, /data-mgmt-jump="mgmt-sec-block-0">生态建设/);
   assert.match(html, /data-mgmt-jump="mgmt-sec-block-1">客户情况介绍/);
+
+  // Verify sequential vertical order: Roadmap -> 本周计划 -> 下周计划 -> PR -> Issue -> CI -> 定时测试 -> 自定义模块
+  const idxRm = html.indexOf('id="mgmt-sec-roadmap"');
+  const idxWeekly = html.indexOf('id="mgmt-sec-weekly"');
+  const idxNext = html.indexOf('id="mgmt-sec-next-week"');
+  const idxPrs = html.indexOf('id="mgmt-sec-prs"');
+  const idxIss = html.indexOf('id="mgmt-sec-issues"');
+  const idxCi = html.indexOf('id="mgmt-sec-ci"');
+  const idxTests = html.indexOf('id="mgmt-sec-tests"');
+  const idxBlock0 = html.indexOf('id="mgmt-sec-block-0"');
+  assert.ok(idxRm > 0 && idxRm < idxWeekly && idxWeekly < idxNext && idxNext < idxPrs && idxPrs < idxIss && idxIss < idxCi && idxCi < idxTests && idxTests < idxBlock0);
 
   // Hard rule: ZERO internal admin / "自定义" / "可编辑" / "自动采集" labels exposed on public board!
   for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
@@ -350,7 +362,10 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
   assert.match(html7, /mgmt-ext-test-card/);
   assert.match(html7, /Nightly \/ Performance ↗/);
   assert.match(html7, /\+12%/);
-  assert.match(html7, /定时回归基线/);
+  assert.match(html7, /Nightly \/ 定时 CI 执行明细/);
+  assert.match(html7, /data-testid="mgmt-pr-stage-timing"/);
+  assert.match(html7, /data-trend-body="mgmt-prs"/);
+  assert.match(html7, /data-trend-body="mgmt-issues"/);
 
   const html30 = M.render(snap, delivery, reportData, { window: '30d' });
   assert.match(html30, /近 30 天合入/);
@@ -466,4 +481,323 @@ test('inline GFM table serializer/parser and management-view renderer round-trip
   assert.match(renderedHtml, /<td>C:\\bot\\data<\/td>/);
   assert.match(renderedHtml, /<td>a \| b \\\| c<\/td>/);
   assert.match(renderedHtml, /<td>tail\\<\/td>/);
+});
+
+test('GSBManagementView renders legacy issues, quality hardening tasks, PR 4-stage timing, and multi-group AND/OR/NOT PR & Issue label filters in exact vertical order', () => {
+  const M = loadManagementView();
+
+  // Boolean label rule evaluator truth table (case-insensitive, arbitrary AND / OR / NOT nesting)
+  const complexRule = {
+    op: 'and',
+    rules: [
+      {
+        op: 'or',
+        rules: [
+          { op: 'label', label: 'priority/p0' },
+          { op: 'label', label: 'priority/p1' },
+        ],
+      },
+      { op: 'label', label: 'type/bug' },
+      { op: 'not', rule: { op: 'label', label: 'wontfix' } },
+    ],
+  };
+  assert.equal(M.evaluateLabelRule(complexRule, [{ name: 'Priority/P0' }, { name: 'type/bug' }]), true);
+  assert.equal(M.evaluateLabelRule(complexRule, [{ name: 'priority/p1' }, { name: 'type/bug' }, { name: 'wontfix' }]), false);
+  assert.equal(M.evaluateLabelRule(complexRule, [{ name: 'priority/p0' }, { name: 'type/feature' }]), false);
+  assert.equal(M.formatLabelRuleText(complexRule), '(priority/p0 或 priority/p1) 与 type/bug 与 非 wontfix');
+
+  // Negated compound group: NOT (draft OR wip)
+  const notGroup = {
+    op: 'not',
+    rule: { op: 'or', rules: [{ op: 'label', label: 'draft' }, { op: 'label', label: 'wip' }] },
+  };
+  assert.equal(M.evaluateLabelRule(notGroup, ['ready']), true);
+  assert.equal(M.evaluateLabelRule(notGroup, ['WIP']), false);
+  assert.equal(M.formatLabelRuleText(notGroup), '非 (draft 或 wip)');
+
+  const snap = {
+    repo: 'acme/platform',
+    repo_url: 'https://github.com/acme/platform',
+    sections: {
+      prs: {
+        data: {
+          open_count: 2,
+          items: [
+            { number: 101, title: 'Fix scheduler race', url: 'https://github.com/acme/platform/pull/101', labels: [{ name: 'type/bug', color: 'd73a4a' }, { name: 'priority/p0', color: 'b60205' }], ci: { state: 'success' }, age_days: 2, updated_at: '2026-12-29T10:00:00Z' },
+            { number: 102, title: 'Draft experiment', url: 'https://github.com/acme/platform/pull/102', labels: [{ name: 'type/bug', color: 'd73a4a' }, { name: 'priority/p0', color: 'b60205' }, { name: 'wontfix', color: 'cccccc' }], ci: { state: 'pending' }, age_days: 5, updated_at: '2026-12-29T09:00:00Z' },
+          ],
+          recent_merged: [
+            { number: 99, title: 'Merge hotfix', url: 'https://github.com/acme/platform/pull/99', labels: [{ name: 'release/hotfix', color: '0075ca' }], merged_at: '2026-12-28T12:00:00Z', updated_at: '2026-12-28T12:00:00Z' },
+          ],
+        },
+      },
+      issues: {
+        data: {
+          open_count: 2,
+          items: [
+            { number: 501, title: 'Memory leak under burst', url: 'https://github.com/acme/platform/issues/501', labels: [{ name: 'type/bug', color: 'd73a4a' }, { name: 'priority/p0', color: 'b60205' }], assignees: ['alice'], age_days: 3, updated_at: '2026-12-29T08:00:00Z' },
+            { number: 502, title: 'Docs typo', url: 'https://github.com/acme/platform/issues/502', labels: [{ name: 'docs', color: '0e8a16' }], assignees: [], age_days: 1, updated_at: '2026-12-29T07:00:00Z' },
+          ],
+          closed_recent: [],
+        },
+      },
+      ci: { data: { main: { success_rate: 95, success: 19, failure: 1, total: 20 } } },
+    },
+  };
+  const delivery = {
+    default_branch: 'main',
+    observability: {
+      dwell: {
+        draft_to_ready: { samples: 6, p50_hours: 1.5, p90_hours: 4.0 },
+        ttfr: { samples: 8, p50_hours: 0.5, p90_hours: 2.0, within_30m_pct: 62.5, within_1h_pct: 87.5, working_hours: { samples: 6, p50_hours: 0.4, p90_hours: 1.2 }, non_working_hours: { samples: 2, p50_hours: 1.8, p90_hours: 2.4 } },
+        review_to_approval: { samples: 7, p50_hours: 3.0, p90_hours: 9.0 },
+        approval_to_merge: { samples: 7, p50_hours: 0.75, p90_hours: 2.5 },
+        ready_to_merge: { samples: 7, p50_hours: 4.25, p90_hours: 13.5 },
+        review_rounds: { samples: 7, p50: 1, p95: 2 },
+        changes_requested_rate_pct: 14.3,
+      },
+    },
+  };
+  const reportData = {
+    repository: 'acme/platform',
+    roadmap: [{ id: 'rm_1', title: 'M1 核心稳定', target_date: '2027-01', status: 'on_track', progress: 60, summary: '推进中' }],
+    filter_groups: {
+      prs: [
+        { id: 'prg_1', title: '高优缺陷 PR', scope: 'open', rule: complexRule, max_items: 20 },
+        { id: 'prg_2', title: '近期热修复 PR', scope: 'recent_merged', rule: { op: 'label', label: 'release/hotfix' }, max_items: 20 },
+      ],
+      issues: [
+        { id: 'isg_1', title: 'P0/P1 紧急缺陷', scope: 'open', rule: complexRule, max_items: 20 },
+        { id: 'isg_2', title: '非文档开放事项', scope: 'open', rule: { op: 'not', rule: { op: 'label', label: 'docs' } }, max_items: 20 },
+      ],
+    },
+    periods: [{ period_key: '2026-W53', period_label: '12/28 – 1/3', health_status: 'on_track', revision: 1, updated_at: '2026-12-29T10:00:00Z' }],
+    selected_period_key: '2026-W53',
+    report: {
+      period_key: '2026-W53',
+      period_label: '12/28 – 1/3',
+      health_status: 'on_track',
+      executive_summary: '全量纵向布局与标签组合筛选验证。',
+      legacy_issues: [{ id: 'leg_1', title: '历史跨区心跳抖动未完全根除', status: 'at_risk', progress: 40, owner: '内核组', note: '持续抓包中', refs: ['#501'] }],
+      weekly_plan: [{ id: 'wp_1', title: '完成核心稳定性修复', status: 'in_progress', progress: 70, note: '', refs: ['#101'] }],
+      next_week_plan: [{ id: 'nw_1', title: '全量回归发版', target: '0 阻塞', owner: '发版组' }],
+      quality_tasks: [{ id: 'qt_1', title: '补齐内存泄漏长压测门禁', status: 'in_progress', progress: 50, owner: '质量组', note: '覆盖 24h 稳定性压测', refs: ['#501'] }],
+      custom_sections: [{ id: 'sec_1', title: '客户试点进展', enabled: true, layout: 'markdown', badges: [], items: [], markdown: '- 客户 A 验收通过' }],
+    },
+    extension_summaries: [],
+  };
+
+  const html = M.render(snap, delivery, reportData, { window: '7d' });
+
+  // Verify exact top-to-bottom vertical section order
+  const order = [
+    'id="mgmt-sec-legacy"',
+    'id="mgmt-sec-roadmap"',
+    'id="mgmt-sec-weekly"',
+    'id="mgmt-sec-next-week"',
+    'id="mgmt-sec-quality"',
+    'id="mgmt-sec-prs"',
+    'id="mgmt-sec-issues"',
+    'id="mgmt-sec-ci"',
+    'id="mgmt-sec-tests"',
+    'id="mgmt-sec-block-0"',
+  ];
+  let prev = -1;
+  for (const marker of order) {
+    const pos = html.indexOf(marker);
+    assert.ok(pos > prev, `Expected ${marker} after previous section (pos=${pos}, prev=${prev})`);
+    prev = pos;
+  }
+
+  // PR 4-stage timing metrics
+  assert.match(html, /PR 各阶段处理时间统计/);
+  assert.match(html, /Draft → Ready/);
+  assert.match(html, /首次有效反馈 \(TTFR\)/);
+  assert.match(html, /检视 → 正式批准/);
+  assert.match(html, /获批 → 合入/);
+  assert.match(html, /1\.5h/);
+  assert.match(html, /3\.0h/);
+  assert.match(html, /45m/);
+
+  // Multi-group label filter results (PR #101 matches, #102 excluded by NOT wontfix; #99 matches recent_merged)
+  const prFilterHtml = M.renderFilterGroupsBlock(reportData.filter_groups.prs, snap, 'prs', 'https://github.com/acme/platform');
+  assert.match(prFilterHtml, /高优缺陷 PR/);
+  assert.match(prFilterHtml, /#101/);
+  assert.doesNotMatch(prFilterHtml, /Draft experiment/);
+  assert.match(prFilterHtml, /近期热修复 PR/);
+  assert.match(prFilterHtml, /#99/);
+
+  const issFilterHtml = M.renderFilterGroupsBlock(reportData.filter_groups.issues, snap, 'issues', 'https://github.com/acme/platform');
+  assert.match(issFilterHtml, /P0\/P1 紧急缺陷/);
+  assert.match(issFilterHtml, /#501/);
+  assert.match(issFilterHtml, /非文档开放事项/);
+  assert.doesNotMatch(issFilterHtml, /Docs typo/);
+
+  assert.match(html, /高优缺陷 PR/);
+  assert.match(html, /P0\/P1 紧急缺陷/);
+
+  // Zero forbidden admin words on public board
+  for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
+    assert.equal(html.includes(forbidden), false, `public board HTML must not expose "${forbidden}"`);
+  }
+});
+
+test('GSBManagementView filters catalog scheduled workflows by scheduled/dispatch events, ignores PR/push runs & cancelled conclusions, and renders alongside extension summary cards', () => {
+  const M = loadManagementView();
+  const prFailures = Array.from({ length: 9 }, (_, i) => ({
+    id: 2000 + i,
+    event: 'pull_request',
+    conclusion: 'failure',
+    status: 'completed',
+  }));
+  const snap = {
+    repo: 'acme/platform',
+    repo_url: 'https://github.com/acme/platform',
+    sections: {
+      prs: { data: {} },
+      issues: { data: {} },
+      ci: {
+        data: {
+          catalog: [
+            {
+              name: 'Nightly E2E',
+              state: 'active',
+              schedule_status: { is_scheduled: true, cst_summary: '每日 02:00' },
+              triggers: [{ event: 'schedule' }, { event: 'pull_request' }],
+              calendar_30d: [
+                [{ id: 1001, event: 'schedule', conclusion: 'success', status: 'completed' }, ...prFailures],
+                [{ id: 1002, event: 'schedule', conclusion: 'cancelled', status: 'completed' }],
+              ],
+              last_run: { id: 2008, event: 'pull_request', conclusion: 'failure', status: 'completed' },
+            },
+            {
+              name: 'Weekly Soak',
+              state: 'active',
+              schedule_status: { is_scheduled: true, cst_summary: '每周日 03:00' },
+              triggers: [{ event: 'schedule' }, { event: 'push' }],
+              calendar_30d: [[{ id: 3001, event: 'push', conclusion: 'failure', status: 'completed' }]],
+              last_run: { id: 3001, event: 'push', conclusion: 'failure', status: 'completed' },
+            },
+            {
+              name: 'PR Checks',
+              state: 'active',
+              schedule_status: { is_scheduled: false },
+              triggers: [{ event: 'pull_request' }],
+              calendar_30d: [[{ id: 4001, event: 'pull_request', conclusion: 'success', status: 'completed' }]],
+            },
+          ],
+        },
+      },
+    },
+  };
+  const reportData = {
+    repository: 'acme/platform',
+    roadmap: [],
+    periods: [],
+    selected_period_key: null,
+    report: null,
+    extension_summaries: [
+      {
+        slug: 'perf',
+        tab_title: '性能压测',
+        title: '72h 性能压测',
+        status: 'good',
+        headline: { value: '142 ms', label: 'P99 延迟' },
+        badges: [{ text: '零泄漏', tone: 'good' }],
+        notes: ['稳态 RSS 486 MB'],
+        updated_at: '2026-12-30T03:00:00Z',
+        href: '#perf',
+      },
+    ],
+  };
+
+  const html = M.render(snap, null, reportData, { window: '7d' });
+  assert.match(html, /定时测试与专项测试执行情况/);
+  assert.match(html, /2 条定时 CI 流程/);
+  assert.match(html, /Nightly E2E/);
+  assert.match(html, /100\.0%/);
+  assert.match(html, /近期 1\/1/);
+  assert.match(html, /取消\/跳过 1/);
+  assert.doesNotMatch(html, /10\.0%/);
+  assert.match(html, /失败次数<\/span>\s*<span class="mgmt-stat-val num is-good">0<\/span>/);
+  assert.match(html, /近期无定时运行/);
+  assert.match(html, /最近 10 次定时执行轨迹/);
+  assert.match(html, /专项测试报告摘要/);
+  assert.match(html, /142 ms/);
+  assert.doesNotMatch(html, /PR Checks/);
+});
+
+test('GSBManagementView discloses snapshot pool truncation and resolves string-array label_catalog + label_colors in view and inline editor', () => {
+  const M = loadManagementView();
+  const recentMerged = Array.from({ length: 15 }, (_, i) => ({
+    number: 300 + i,
+    title: `Merged feature #${300 + i}`,
+    url: `https://github.com/acme/platform/pull/${300 + i}`,
+    state: 'closed',
+    merged_at: '2026-12-28T10:00:00Z',
+    labels: [{ name: 'bug', color: 'd73a4a' }],
+  }));
+  const snap = {
+    repo: 'acme/platform',
+    repo_url: 'https://github.com/acme/platform',
+    sections: {
+      prs: {
+        data: {
+          items: [],
+          recent_merged: recentMerged,
+          recent_merged_total: 40,
+          merged_30d: 40,
+        },
+      },
+      issues: {
+        data: {
+          items: [
+            { number: 10, title: 'Open bug', state: 'open', labels: [{ name: 'bug', color: 'd73a4a' }] },
+          ],
+          closed_recent: [],
+          label_catalog: ['bug', 'release-blocker', 'unused-tag'],
+          label_colors: { bug: 'd73a4a', 'release-blocker': 'b60205', 'unused-tag': '0e8a16' },
+          unused_labels: ['release-blocker', 'unused-tag'],
+        },
+      },
+    },
+  };
+
+  // Truncation disclosure: 15 sampled out of 40 merged PRs must NOT present 15 as an unqualified total.
+  const meta = M.collectSnapshotItemsWithMeta(snap, 'prs', 'recent_merged');
+  assert.equal(meta.truncated, true);
+  assert.equal(meta.poolCount, 15);
+  assert.equal(meta.totalCount, 40);
+  const blockHtml = M.renderFilterGroupsBlock(
+    [{ id: 'prg_m', title: '近 30 天已合入缺陷 PR', scope: 'recent_merged', rule: { op: 'label', label: 'bug' }, max_items: 100 }],
+    snap,
+    'prs',
+    'https://github.com/acme/platform',
+  );
+  assert.match(blockHtml, /≥ 15 条（快照抽样）/);
+  assert.match(blockHtml, /快照当前保留最近 15 \/ 40 条近 30 天已合入PR/);
+
+  // Color map resolves string-array label_catalog + label_colors even for unused labels.
+  const colorMap = M.collectLabelColorMap(snap);
+  assert.equal(colorMap.get('release-blocker'), '#b60205');
+  assert.equal(colorMap.get('unused-tag'), '#0e8a16');
+
+  // Inline editor autocomplete includes ALL string-array label_catalog entries (including unused labels).
+  const editorCode = readFileSync(resolve('public-board/single-repo/editor/management-inline-editor.js'), 'utf8');
+  const noop = () => {};
+  const win = {
+    __LP_MGMT_INLINE_CFG__: { consoleOrigin: 'https://console.example', nonce: 'n1' },
+    parent: { postMessage: noop },
+    addEventListener: noop,
+    location: { hash: '#management', search: '' },
+  };
+  const doc = {
+    addEventListener: noop,
+    getElementById: () => null,
+    createElement: () => ({ append: noop, replaceChildren: noop }),
+    body: { append: noop },
+  };
+  vm.runInNewContext(editorCode, { window: win, document: doc, URL, Date, console, setTimeout }, { filename: 'management-inline-editor.js' });
+  const suggested = [...win.GSBManagementInlineEditor.collectRepoLabelNames(snap)];
+  assert.deepEqual(suggested, ['bug', 'release-blocker', 'unused-tag']);
 });

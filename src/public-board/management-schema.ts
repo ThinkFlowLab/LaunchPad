@@ -12,9 +12,12 @@ import {
 import {
   BOARD_REPORT_BADGE_TONES,
   BOARD_REPORT_HEALTH_STATUSES,
+  BOARD_REPORT_ISSUE_FILTER_SCOPES,
   BOARD_REPORT_LIMITS,
+  BOARD_REPORT_PR_FILTER_SCOPES,
   BOARD_REPORT_ROADMAP_STATUSES,
   BOARD_REPORT_SECTION_LAYOUTS,
+  BOARD_REPORT_TASK_STATUSES,
   BOARD_REPORT_WEEKLY_STATUSES,
 } from './reports.js';
 
@@ -120,6 +123,44 @@ const boardReportNextWeekItemSchema = obj({
   target: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
   owner: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_owner_length },
 }, ['title']);
+
+const boardReportTaskItemSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  status: { type: 'string', enum: [...BOARD_REPORT_TASK_STATUSES] },
+  progress: { type: 'integer', minimum: 0, maximum: 100 },
+  owner: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_owner_length },
+  note: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
+  refs: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_refs_per_item, items: { ...str, maxLength: 64 } },
+}, ['title']);
+
+const boardReportLabelRuleSchema: Json = obj({
+  op: { type: 'string', enum: ['label', 'and', 'or', 'not'] },
+  label: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_filter_label_length },
+  rules: { type: 'array', maxItems: 16, items: { type: 'object', additionalProperties: true } },
+  rule: { type: 'object', additionalProperties: true },
+}, ['op']);
+
+const boardReportPrFilterGroupSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  scope: { type: 'string', enum: [...BOARD_REPORT_PR_FILTER_SCOPES] },
+  rule: boardReportLabelRuleSchema,
+  max_items: { type: 'integer', minimum: 1, maximum: BOARD_REPORT_LIMITS.max_filter_group_items },
+}, ['title', 'rule']);
+
+const boardReportIssueFilterGroupSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  scope: { type: 'string', enum: [...BOARD_REPORT_ISSUE_FILTER_SCOPES] },
+  rule: boardReportLabelRuleSchema,
+  max_items: { type: 'integer', minimum: 1, maximum: BOARD_REPORT_LIMITS.max_filter_group_items },
+}, ['title', 'rule']);
+
+const boardReportFilterGroupsSchema = obj({
+  prs: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_filter_groups_per_kind, items: boardReportPrFilterGroupSchema },
+  issues: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_filter_groups_per_kind, items: boardReportIssueFilterGroupSchema },
+});
 
 const boardReportBadgeSchema = obj({
   text: { ...str, maxLength: 48 },
@@ -288,8 +329,9 @@ export const boardCommands = {
         show_roadmap: bool,
         default_window: { type: 'string', enum: ['7d', '30d'] },
       }),
+      filter_groups: boardReportFilterGroupsSchema,
     }),
-    description: 'Save project-level Roadmap milestones and default display preferences for the public board Management (#management) tab. Fails closed on secret/credential detection; takes effect immediately without container rebuilds.',
+    description: 'Save project-level Roadmap milestones, default display preferences, and PR/Issue boolean label filter groups (AND/OR/NOT label combinations) for the public board Management (#management) tab. Fails closed on secret/credential detection; takes effect immediately without container rebuilds.',
   },
   'board.report.period.save': {
     capability: 'config.write',
@@ -299,8 +341,10 @@ export const boardCommands = {
       health_status: { type: 'string', enum: [...BOARD_REPORT_HEALTH_STATUSES] },
       executive_summary: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_executive_summary_length },
       highlights: boardReportHighlightsSchema,
+      legacy_issues: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_legacy_issues, items: boardReportTaskItemSchema },
       weekly_plan: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_weekly_plan_items, items: boardReportWeeklyItemSchema },
       next_week_plan: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_next_week_plan_items, items: boardReportNextWeekItemSchema },
+      quality_tasks: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_quality_tasks, items: boardReportTaskItemSchema },
       custom_sections: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_sections, items: boardReportCustomSectionSchema },
       roadmap_snapshot: {
         anyOf: [
@@ -309,7 +353,7 @@ export const boardCommands = {
         ],
       },
     }, ['period_key']),
-    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, weekly plan progress, next week plan, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Elapsed or superseded periods freeze next_week_plan against edits. Omitted fields preserve existing values when updating an existing period; fails closed on secret detection and updates data/report.json immediately.',
+    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, legacy issues, weekly plan progress, next week plan, quality hardening tasks, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Elapsed or superseded periods freeze next_week_plan against edits. Omitted fields preserve existing values when updating an existing period; fails closed on secret detection and updates data/report.json immediately.',
   },
   'board.report.period.rollover': {
     capability: 'config.write',

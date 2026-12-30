@@ -162,6 +162,7 @@ def summarize_issues(issues, closed_recent, catalog, counts, cfg, notes=None, tr
         "labels": labels,
         "unused_labels": unused_labels,
         "label_catalog": sorted(name for name in color_of if name),
+        "label_colors": {name: color for name, color in color_of.items() if name and color},
         "aging": aging,
         "assignee_load": [{"login": k, "count": v} for k, v in assignee_load.most_common()],
         "milestones": [{"name": k, "count": v} for k, v in milestone_load.most_common()],
@@ -311,8 +312,10 @@ def summarize_prs(prs, closed, cfg, now, notes=None):
         "reviewer_load": [{"login": k, "count": v} for k, v in reviewer_load.most_common()],
         "authors": [{"login": k, "count": v} for k, v in authors.most_common(15)],
         "items": prs,
-        "recent_merged": sorted(merged, key=lambda p: p["merged_at"] or "", reverse=True)[:15],
-        "recent_closed_unmerged": sorted(closed_unmerged_30d, key=lambda p: p["closed_at"] or "", reverse=True)[:10],
+        "recent_merged": sorted(merged, key=lambda p: p["merged_at"] or "", reverse=True)[:100],
+        "recent_merged_total": len(merged),
+        "recent_closed_unmerged": sorted(closed_unmerged_30d, key=lambda p: p["closed_at"] or "", reverse=True)[:100],
+        "recent_closed_unmerged_total": len(closed_unmerged_30d),
     }
 
 

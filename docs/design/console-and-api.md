@@ -123,7 +123,7 @@ Issue 详情的关联 PR（`GET /api/board/issues/:repo/:number` 的 `linked_pul
 
 ## 公开看板「项目管理」汇报 API 与页面原位直编架构（`src/public-board/api.ts`、`static/project/board-report.js`、`static/project/board-editor.js`）
 
-- 控制台 API 挂载在 `/api/repositories/:id/board/reports`：`GET` 返回项目级 `settings`（Roadmap + 默认配置）、归档 `periods[]`、当前选中期 `report`（含 `next_week_plan_locked` / `next_week_plan_lock_reason` 与承诺项留痕字段）及权限/配额元信息；`PUT /roadmap`、`PUT /:periodKey`、`POST /:periodKey/rollover`、`DELETE /:periodKey` 均要求登录、项目 `config.write` 与人类操作者检查（`assertHumanBoardAdminActor`），写操作带乐观锁 `expected_revision`、计划承诺冻结与留痕校验及 fail-closed 凭据扫描，落库后立即失效该仓 `data/report.json` 内存缓存。
+- 控制台 API 挂载在 `/api/repositories/:id/board/reports`：`GET` 返回项目级 `settings`（Roadmap + 默认配置 + PR/Issue 布尔标签筛选分组 `filter_groups`）、归档 `periods[]`、当前选中期 `report`（含 `legacy_issues`、`quality_tasks`、`next_week_plan_locked` / `next_week_plan_lock_reason` 与承诺项留痕字段）及权限/配额元信息；`PUT /roadmap`、`PUT /:periodKey`、`POST /:periodKey/rollover`、`DELETE /:periodKey` 均要求登录、项目 `config.write` 与人类操作者检查（`assertHumanBoardAdminActor`），写操作带乐观锁 `expected_revision`、计划承诺冻结与留痕校验及 fail-closed 凭据扫描，落库后立即失效该仓 `data/report.json` 内存缓存。
 - 控制台界面彻底收口为「展示页 === 编辑页」单一入口：①「项目设置 → 接入与对外 → 公开看板」（`static/project/board.js` + `static/project/board-report.js`）仅渲染轻量概览入口卡（最新周期、健康灯、总评摘录与计数）并直达全宽原位画布编辑器；②「可视化看板编辑器」（`#/projects/:id/board-editor?tab=management`，`static/project/board-editor.js`）选中 `#management` 时切为全宽画布 + 精简控制顶栏（周期切换、结转、新建、`直接编辑 / 预览只读`、按需滑出 `✨ AI 助手` 抽屉与统一 `保存并发布`），通过 `consoleOrigin + nonce` 校验的 `postMessage` 与仅在认证内置预览下注入的 `public-board/single-repo/editor/management-inline-editor.{js,css}` 同步草稿，实现所见即所得直接编辑与零刷新保存。样式统一在 `static/board-settings.css` 与 `static/board-editor.css` 维护且严格复用 `static/shell.css` 令牌。
 
 ## 画像 API 与权限

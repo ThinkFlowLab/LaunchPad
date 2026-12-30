@@ -80,11 +80,27 @@
     closed: { label: '已关闭', tone: 'neutral' },
     not_started: { label: '未开始', tone: 'neutral' },
   };
+  const TASK_STATUS_META = {
+    done: { label: '已完成', tone: 'good' },
+    in_progress: { label: '进行中', tone: 'info' },
+    at_risk: { label: '有风险', tone: 'warn' },
+    blocked: { label: '已阻塞', tone: 'bad' },
+    closed: { label: '已关闭', tone: 'neutral' },
+    not_started: { label: '未开始', tone: 'neutral' },
+  };
   const CHANGE_ACTION_META = {
     adjust: { label: '调整计划', tone: 'warn' },
     defer: { label: '顺延处理', tone: 'warn' },
     close: { label: '关闭记录', tone: 'neutral' },
   };
+  const FILTER_SCOPE_LABELS = {
+    open: '开放中',
+    recent_merged: '近 30 天已合入',
+    closed_recent: '近 30 天已关闭',
+    all: '开放 + 近 30 天已闭',
+  };
+  const rounds = (v) => (finite(v) ? `${Number(v).toFixed(Number.isInteger(Number(v)) ? 0 : 1)} 轮` : '—');
+  const tipAttr = (text) => (text ? ` data-tip="${esc(text)}"` : '');
 
   const pill = (text, tone = 'neutral', withDot = false) => {
     const t = ['good', 'info', 'warn', 'bad', 'neutral'].includes(tone) ? tone : 'neutral';
@@ -400,27 +416,391 @@
     </div>`;
   }
 
-  function renderPulseCards(snap, delivery, reportData, opts) {
+  // ---------------------------------------------------------------- Boolean label rule engine (AND / OR / NOT)
+
+  function extractItemLabelSet(labels) {
+    const set = new Set();
+    if (!Array.isArray(labels)) return set;
+    for (const raw of labels) {
+      const name = typeof raw === 'string' ? raw : raw?.name;
+      const clean = String(name ?? '').trim().toLowerCase();
+      if (clean) set.add(clean);
+    }
+    return set;
+  }
+
+  function evaluateLabelRule(rule, labels) {
+    if (!rule || typeof rule !== 'object') return false;
+    const set = labels instanceof Set ? labels : extractItemLabelSet(labels);
+    const visit = (node, depth) => {
+      if (!node || typeof node !== 'object' || depth > 10) return false;
+      if (node.op === 'label') {
+        const target = String(node.label ?? '').trim().toLowerCase();
+        return target.length > 0 && set.has(target);
+      }
+      if (node.op === 'and') {
+        return Array.isArray(node.rules) && node.rules.length > 0 && node.rules.every((r) => visit(r, depth + 1));
+      }
+      if (node.op === 'or') {
+        return Array.isArray(node.rules) && node.rules.some((r) => visit(r, depth + 1));
+      }
+      if (node.op === 'not') {
+        return !visit(node.rule, depth + 1);
+      }
+      return false;
+    };
+    return visit(rule, 0);
+  }
+
+  function formatLabelRuleText(rule, parentOp = '') {
+    if (!rule || typeof rule !== 'object') return '';
+    if (rule.op === 'label') return String(rule.label || '').trim();
+    if (rule.op === 'not') {
+      const inner = formatLabelRuleText(rule.rule, '');
+      if (!inner) return '';
+      const needParen = rule.rule && (rule.rule.op === 'and' || rule.rule.op === 'or');
+      return needParen ? `非 (${inner})` : `非 ${inner}`;
+    }
+    if (rule.op === 'and' || rule.op === 'or') {
+      const sep = rule.op === 'and' ? ' 与 ' : ' 或 ';
+      const parts = (Array.isArray(rule.rules) ? rule.rules : [])
+        .map((child) => formatLabelRuleText(child, rule.op))
+        .filter(Boolean);
+      if (!parts.length) return '';
+      const joined = parts.join(sep);
+      const needParen = parts.length > 1 && parentOp && parentOp !== rule.op;
+      return needParen ? `(${joined})` : joined;
+    }
+    return '';
+  }
+
+  function collectLabelColorMap(snap) {
+    const map = new Map();
+    const put = (name, color) => {
+      const key = String(name || '').trim().toLowerCase();
+      if (!key || map.has(key)) return;
+      if (color && /^[0-9a-f]{3,6}$/i.test(String(color).trim())) {
+        map.set(key, `#${String(color).trim()}`);
+      }
+    };
+    const iss = snap?.sections?.issues?.data;
+    const prs = snap?.sections?.prs?.data;
+    if (iss?.label_colors && typeof iss.label_colors === 'object') {
+      for (const [name, color] of Object.entries(iss.label_colors)) put(name, color);
+    }
+    for (const l of (iss?.label_catalog || [])) {
+      if (l && typeof l === 'object') put(l.name, l.color);
+    }
+    for (const l of (iss?.labels || [])) put(l?.name, l?.color);
+    for (const list of [iss?.items, iss?.closed_recent, prs?.items, prs?.recent_merged, prs?.recent_closed_unmerged]) {
+      for (const item of (list || [])) {
+        for (const l of (item?.labels || [])) {
+          if (l && typeof l === 'object') put(l.name, l.color);
+        }
+      }
+    }
+    return map;
+  }
+
+  function formatLabelRuleHtml(rule, colorMap, parentOp = '') {
+    if (!rule || typeof rule !== 'object') return '';
+    if (rule.op === 'label') {
+      const name = String(rule.label || '').trim();
+      if (!name) return '';
+      const color = colorMap?.get(name.toLowerCase()) || 'var(--s1)';
+      return `<span class="mgmt-rule-label"><i style="background:${esc(color)}"></i>${esc(name)}</span>`;
+    }
+    if (rule.op === 'not') {
+      const inner = formatLabelRuleHtml(rule.rule, colorMap, '');
+      if (!inner) return '';
+      const needParen = rule.rule && (rule.rule.op === 'and' || rule.rule.op === 'or');
+      return `<span class="mgmt-rule-op is-not">非</span>${needParen ? `<span class="mgmt-rule-paren">(</span>${inner}<span class="mgmt-rule-paren">)</span>` : inner}`;
+    }
+    if (rule.op === 'and' || rule.op === 'or') {
+      const opBadge = rule.op === 'and'
+        ? '<span class="mgmt-rule-op is-and">与</span>'
+        : '<span class="mgmt-rule-op is-or">或</span>';
+      const parts = (Array.isArray(rule.rules) ? rule.rules : [])
+        .map((child) => formatLabelRuleHtml(child, colorMap, rule.op))
+        .filter(Boolean);
+      if (!parts.length) return '';
+      const joined = parts.join(opBadge);
+      const needParen = parts.length > 1 && parentOp && parentOp !== rule.op;
+      return needParen ? `<span class="mgmt-rule-paren">(</span>${joined}<span class="mgmt-rule-paren">)</span>` : joined;
+    }
+    return '';
+  }
+
+  function collectSnapshotItemsWithMeta(snap, kind, scope = 'open') {
+    const out = [];
+    const seen = new Set();
+    const pushList = (list, defaultState) => {
+      if (!Array.isArray(list)) return 0;
+      let added = 0;
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const num = Number(item.number);
+        if (!Number.isFinite(num) || seen.has(num)) continue;
+        seen.add(num);
+        added++;
+        out.push({ ...item, _filterState: item.merged_at ? 'merged' : (item.closed_at ? 'closed' : (item.state || defaultState)) });
+      }
+      return added;
+    };
+
+    let truncated = false;
+    let poolCount = 0;
+    let totalCount = 0;
+    let rangeHint = '';
+    const notePool = (listLen, knownTotal) => {
+      const capTotal = Math.max(listLen, Number.isFinite(Number(knownTotal)) ? Number(knownTotal) : 0);
+      poolCount += listLen;
+      totalCount += capTotal;
+      if (capTotal > listLen) truncated = true;
+    };
+
+    if (kind === 'prs') {
+      const prs = snap?.sections?.prs?.data;
+      if (scope === 'open' || scope === 'all') {
+        const openList = Array.isArray(prs?.items) ? prs.items : [];
+        pushList(openList, 'open');
+        notePool(openList.length, Math.max(Number(prs?.preview_total || 0), Number(prs?.open_count || 0)));
+      }
+      if (scope === 'recent_merged' || scope === 'all') {
+        const mergedList = Array.isArray(prs?.recent_merged) ? prs.recent_merged : [];
+        pushList(mergedList, 'merged');
+        notePool(mergedList.length, Math.max(Number(prs?.recent_merged_total || 0), Number(prs?.merged_30d || 0)));
+      }
+      if (scope === 'all') {
+        const closedList = Array.isArray(prs?.recent_closed_unmerged) ? prs.recent_closed_unmerged : [];
+        pushList(closedList, 'closed');
+        notePool(closedList.length, Math.max(Number(prs?.recent_closed_unmerged_total || 0), Number(prs?.closed_unmerged_30d || 0)));
+      }
+      rangeHint = scope === 'recent_merged' ? '近 30 天已合入' : scope === 'all' ? '开放及近 30 天已闭' : '开放';
+    } else {
+      const iss = snap?.sections?.issues?.data;
+      if (scope === 'open' || scope === 'all') {
+        const openList = Array.isArray(iss?.items) ? iss.items : [];
+        pushList(openList, 'open');
+        notePool(openList.length, Math.max(Number(iss?.preview_total || 0), Number(iss?.open_count || 0)));
+      }
+      if (scope === 'closed_recent' || scope === 'all') {
+        const closedList = Array.isArray(iss?.closed_recent) ? iss.closed_recent : [];
+        pushList(closedList, 'closed');
+        notePool(closedList.length, Math.max(Number(iss?.closed_recent_total || 0), Number(iss?.counts?.closed_30d || 0)));
+      }
+      rangeHint = scope === 'closed_recent' ? '近 30 天已关闭' : scope === 'all' ? '开放及近 30 天已关' : '开放';
+    }
+
+    out.sort((a, b) => {
+      const ta = String(a.updated_at || a.merged_at || a.closed_at || a.created_at || '');
+      const tb = String(b.updated_at || b.merged_at || b.closed_at || b.created_at || '');
+      return tb.localeCompare(ta);
+    });
+    return {
+      items: out,
+      truncated,
+      poolCount,
+      totalCount: Math.max(poolCount, totalCount),
+      rangeHint,
+    };
+  }
+
+  function collectSnapshotItems(snap, kind, scope = 'open') {
+    return collectSnapshotItemsWithMeta(snap, kind, scope).items;
+  }
+
+  function renderMatchedItemRow(item, kind, repoUrl) {
+    const base = repoUrl && safeHref(repoUrl) ? repoUrl.replace(/\/+$/, '') : '';
+    const href = item.url || (base ? `${base}/${kind === 'prs' ? 'pull' : 'issues'}/${item.number}` : '');
+    const titleHtml = extLink(href, `<span class="mgmt-item-num">#${esc(item.number)}</span> <span class="mgmt-item-text">${esc(item.title || '')}</span>`);
+    const labelsHtml = Array.isArray(item.labels) && item.labels.length
+      ? `<span class="mgmt-match-labels">${item.labels.slice(0, 6).map((l) => {
+          const name = typeof l === 'string' ? l : l?.name;
+          const color = typeof l === 'object' ? l?.color : '';
+          if (!name) return '';
+          return `<span class="mgmt-label-tag"><i style="background:${safeHex(color)}"></i>${esc(name)}</span>`;
+        }).join('')}</span>`
+      : '';
+    const metaParts = [];
+    if (kind === 'prs') {
+      if (item._filterState === 'merged' || item.merged_at) metaParts.push(pill('已合入', 'good'));
+      else if (item._filterState === 'closed' || item.closed_at) metaParts.push(pill('已关闭', 'neutral'));
+      else if (item.draft) metaParts.push(pill('草稿', 'neutral'));
+      else {
+        const ciState = item.ci?.state || item.ci_state || '';
+        if (ciState === 'failure') metaParts.push(pill('CI 失败', 'bad'));
+        else if (ciState === 'success') metaParts.push(pill('CI 通过', 'good'));
+        if (item.waiting_review) metaParts.push(pill('待评审', 'warn'));
+      }
+      if (finite(item.age_days)) metaParts.push(`<span class="mgmt-card-list-meta num">${Math.round(Number(item.age_days))} 天</span>`);
+    } else {
+      if (item._filterState === 'closed' || item.closed_at) metaParts.push(pill('已关闭', 'neutral'));
+      if (Array.isArray(item.assignees) && item.assignees.length) {
+        metaParts.push(`<span class="mgmt-card-list-meta">@${esc(item.assignees.slice(0, 2).join(', '))}</span>`);
+      }
+      if (finite(item.age_days)) metaParts.push(`<span class="mgmt-card-list-meta num">${Math.round(Number(item.age_days))} 天</span>`);
+    }
+    return `<li class="mgmt-match-row">
+      <div class="mgmt-match-main">
+        <div class="mgmt-match-title">${titleHtml}</div>
+        ${labelsHtml}
+      </div>
+      <div class="mgmt-match-meta">${metaParts.join('')}</div>
+    </li>`;
+  }
+
+  function renderFilterGroupsBlock(groups, snap, kind, repoUrl) {
+    const list = Array.isArray(groups) ? groups.filter((g) => g && g.title && g.rule) : [];
+    if (!list.length) return '';
+    const colorMap = collectLabelColorMap(snap);
+    const kindName = kind === 'prs' ? 'PR' : 'Issue';
+    const cardsHtml = list.map((g, idx) => {
+      const scope = g.scope || 'open';
+      const { items: candidates, truncated, poolCount, totalCount, rangeHint } = collectSnapshotItemsWithMeta(snap, kind, scope);
+      const matched = candidates.filter((item) => evaluateLabelRule(g.rule, item.labels));
+      const limit = Number.isFinite(Number(g.max_items)) && Number(g.max_items) > 0 ? Math.min(100, Number(g.max_items)) : 20;
+      const capped = matched.slice(0, limit);
+      const preview = capped.slice(0, 10);
+      const rest = capped.slice(10);
+      const ruleHtml = formatLabelRuleHtml(g.rule, colorMap);
+      const scopeLabel = FILTER_SCOPE_LABELS[scope] || FILTER_SCOPE_LABELS.open;
+      const countLabel = truncated ? `≥ ${n(matched.length)} 条（快照抽样）` : `${n(matched.length)} 条`;
+      const truncNoteHtml = truncated
+        ? `<div class="mgmt-filter-trunc-note">快照当前保留最近 ${n(poolCount)} / ${n(totalCount)} 条${esc(rangeHint)}${kindName}，实际命中总数可能高于当前抽样列表。</div>`
+        : '';
+      const listHtml = preview.length
+        ? `<ul class="mgmt-match-list">${preview.map((it) => renderMatchedItemRow(it, kind, repoUrl)).join('')}</ul>${
+            rest.length
+              ? `<details class="mgmt-match-more"><summary>展开其余 ${n(rest.length)} 条${matched.length > capped.length ? `（已按上限展示前 ${n(capped.length)} / 共 ${n(matched.length)} 条）` : ''}</summary><ul class="mgmt-match-list">${rest.map((it) => renderMatchedItemRow(it, kind, repoUrl)).join('')}</ul></details>`
+              : (matched.length > capped.length ? `<div class="mgmt-sub-note">已按上限展示前 ${n(capped.length)} / 共 ${n(matched.length)} 条</div>` : '')
+          }`
+        : `<div class="mgmt-match-empty">当前${truncated ? '快照抽样范围内' : ''}无符合该规则的${kindName}</div>`;
+      return `<div class="mgmt-filter-group" data-testid="mgmt-filter-group-${esc(kind)}-${idx}">
+        <div class="mgmt-filter-group-head">
+          <div class="mgmt-filter-group-title-wrap">
+            <h4 class="mgmt-filter-group-title">${esc(g.title)}</h4>
+            <span class="mgmt-origin-tag">${esc(scopeLabel)}</span>
+            ${pill(countLabel, truncated ? 'warn' : (matched.length > 0 ? 'info' : 'neutral'))}
+          </div>
+        </div>
+        ${ruleHtml ? `<div class="mgmt-filter-rule-strip"><span class="mgmt-filter-rule-lbl">筛选规则：</span><span class="mgmt-filter-rule-expr">${ruleHtml}</span></div>` : ''}
+        ${truncNoteHtml}
+        ${listHtml}
+      </div>`;
+    }).join('');
+    return `<div class="mgmt-filter-groups" data-testid="mgmt-filter-groups-${esc(kind)}">
+      <div class="mgmt-sub-head">
+        <span class="mgmt-sub-title">标签组合筛选清单（${n(list.length)} 组）</span>
+        <span class="mgmt-sub-note">按与 / 或 / 非标签规则实时筛选当前快照${kindName}</span>
+      </div>
+      <div class="mgmt-filter-group-list">${cardsHtml}</div>
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------- PR lifecycle stage timing breakdown
+
+  function renderPrStageTiming(delivery, prs) {
+    const dwell = delivery?.observability?.dwell || {};
+    const ttfr = dwell.ttfr || {};
+    const stages = [
+      {
+        key: 'draft_to_ready',
+        step: '①',
+        label: 'Draft → Ready',
+        color: 's7',
+        summary: dwell.draft_to_ready || {},
+        note: '草稿打磨停留',
+      },
+      {
+        key: 'ttfr',
+        step: '②',
+        label: '首次有效反馈 (TTFR)',
+        color: 's1',
+        summary: ttfr,
+        note: `≤30m ${pct(ttfr.within_30m_pct)} · ≤1h ${pct(ttfr.within_1h_pct)}`,
+      },
+      {
+        key: 'review_to_approval',
+        step: '③',
+        label: '检视 → 正式批准',
+        color: 's4',
+        summary: dwell.review_to_approval || {},
+        note: `往返 P50 ${rounds(dwell.review_rounds?.p50)} / P95 ${rounds(dwell.review_rounds?.p95)} · 退回 ${pct(dwell.changes_requested_rate_pct)}`,
+      },
+      {
+        key: 'approval_to_merge',
+        step: '④',
+        label: '获批 → 合入',
+        color: 's3',
+        summary: dwell.approval_to_merge || {},
+        note: '等待 CI、队列与解冲',
+      },
+    ];
+    const p50Vals = stages.map((s) => (finite(s.summary?.p50_hours) ? Math.max(0, Number(s.summary.p50_hours)) : 0));
+    const totalP50 = p50Vals.reduce((acc, v) => acc + v, 0);
+    const flowBar = totalP50 > 0
+      ? `<div class="dv-flow-bar" role="img" aria-label="PR 四段生命周期 P50 耗时比例分布" data-testid="mgmt-pr-stage-bar">${stages.map((s, idx) => {
+          const val = p50Vals[idx];
+          if (val <= 0) return '';
+          const share = (val / totalP50) * 100;
+          const labelTip = `${s.step} ${s.label}\nP50：${hours(s.summary?.p50_hours)}（占四段和 ${share.toFixed(1)}%）\nP90：${hours(s.summary?.p90_hours)} · 样本 ${n(s.summary?.samples)}`;
+          return `<span class="dv-flow-seg" style="flex-grow:${Math.max(val, totalP50 * 0.03).toFixed(3)};--c: var(--${s.color})"${tipAttr(labelTip)}><span class="dv-flow-seg-lbl">${share >= 12 ? `${esc(s.step)} ${share.toFixed(0)}%` : ''}</span></span>`;
+        }).join('')}</div>`
+      : '<div class="dv-flow-bar is-empty" data-testid="mgmt-pr-stage-bar" data-empty="true"><span>当前统计窗口暂无四段停留 P50 样本</span></div>';
+
+    const stageCards = stages.map((s) => {
+      const sum = s.summary || {};
+      const share = totalP50 > 0 && finite(sum.p50_hours)
+        ? `${((Math.max(0, Number(sum.p50_hours)) / totalP50) * 100).toFixed(0)}%`
+        : null;
+      return `<div class="dv-stage-card" data-testid="mgmt-pr-stage-${s.key}">
+        <div class="dv-stage-top">
+          <span class="dv-stage-name"><i class="dv-stage-dot" style="--c: var(--${s.color})"></i>${esc(s.step)} ${esc(s.label)}</span>
+          ${share ? `<span class="dv-stage-share num">${share}</span>` : ''}
+        </div>
+        <div class="dv-stage-val num">${hours(sum.p50_hours)}</div>
+        <div class="dv-stage-sub num">P90 ${hours(sum.p90_hours)} · 样本 ${n(sum.samples)}</div>
+        <div class="dv-stage-note">${esc(s.note)}</div>
+      </div>`;
+    }).join('');
+
+    const footerParts = [
+      `<span><b>Ready → 合入总耗时</b> P50 ${esc(hours(dwell.ready_to_merge?.p50_hours))} / P90 ${esc(hours(dwell.ready_to_merge?.p90_hours))}（样本 ${n(dwell.ready_to_merge?.samples)}）</span>`,
+      `<span><b>工作时段 TTFR</b> P50 ${esc(hours(ttfr.working_hours?.p50_hours))} / P90 ${esc(hours(ttfr.working_hours?.p90_hours))}（${n(ttfr.working_hours?.samples)}）</span>`,
+      `<span><b>非工作时段 TTFR</b> P50 ${esc(hours(ttfr.non_working_hours?.p50_hours))} / P90 ${esc(hours(ttfr.non_working_hours?.p90_hours))}（${n(ttfr.non_working_hours?.samples)}）</span>`,
+    ];
+    if (!finite(dwell.ready_to_merge?.p50_hours) && finite(prs?.median_time_to_merge_h)) {
+      footerParts.push(`<span><b>近 30 天快照合入参考</b> 中位 ${esc(hours(prs.median_time_to_merge_h))}${finite(prs?.p90_time_to_merge_h) ? ` / P90 ${esc(hours(prs.p90_time_to_merge_h))}` : ''}</span>`);
+    }
+
+    return `<div class="mgmt-sub-block mgmt-stage-block" data-testid="mgmt-pr-stage-timing">
+      <div class="mgmt-sub-head">
+        <span class="mgmt-sub-title">PR 各阶段处理时间统计</span>
+        <span class="mgmt-sub-note">按四段生命周期 P50 / P90 中位耗时拆解，悬停色段查看占比</span>
+      </div>
+      ${flowBar}
+      <div class="dv-stage-grid">${stageCards}</div>
+      <div class="dv-dwell-foot num">${footerParts.join('')}</div>
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------- 4 sequential full-width R&D & Test modules
+
+  function renderPrModule(snap, delivery, reportData, opts = {}) {
     const win = opts.window === '30d' ? '30d' : '7d';
     const winLabel = win === '30d' ? '近 30 天' : '近 7 天';
     const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
     const repoUrl = snap?.repo_url || (reportData?.repository ? `https://github.com/${reportData.repository}` : '');
-    const S = snap?.sections || {};
-    const prs = S.prs?.data || null;
-    const iss = S.issues?.data || null;
-    const ci = S.ci?.data || null;
-    const ops = S.ops?.data || null;
-    const releases = snap?.releases || [];
-    const qualityRuns = snap?.quality?.runs || [];
-    const runsById = new Map(qualityRuns.map((r) => [r.id, r]));
+    const prs = snap?.sections?.prs?.data || null;
     const highlights = reportData?.report?.highlights || { prs: [], issues: [] };
+    const filterGroups = Array.isArray(reportData?.filter_groups?.prs) ? reportData.filter_groups.prs : [];
     const dhVel = delivery?.velocity || null;
     const dhQual = delivery?.quality || null;
     const dhObs = delivery?.observability || null;
     const dhWip = dhObs?.wip || null;
     const dhDwell = dhObs?.dwell || null;
 
-    // ---------------------------------------------------------------- Module 1: Code Delivery / PRs
     const prMergedWin = win === '30d'
       ? pickFinite(dhVel?.merged_30d_count, dhVel?.merged_window_count, dhQual?.merged_30d_default, delivery?.summary?.merged_count, prs?.merged_30d)
       : pickFinite(dhVel?.merged_7d_count, dhVel?.merged_window_count, dhQual?.merged_7d_default, delivery?.summary?.merged_count, sumLastDays(prs?.trend?.merged, 7));
@@ -509,25 +889,50 @@
       });
     }
 
+    const prStageHtml = renderPrStageTiming(delivery, prs);
+    const prTrendHtml = `<div class="mgmt-sub-block mgmt-trend-block" data-testid="mgmt-pr-trend">
+      <div class="mgmt-sub-head">
+        <span class="mgmt-sub-title">历史 PR 每日趋势（新增 / 合入 / 关闭未合 / 存量）</span>
+        <span class="mgmt-sub-note">按 UTC 日期汇总，可切换时间区间与曲线显隐</span>
+      </div>
+      <div class="trend-body" data-trend-body="mgmt-prs"></div>
+    </div>`;
+
     const prItems = pickHighlightItems(highlights.prs, prs?.recent_merged, prs?.items, repoUrl, 'pull');
     const prListHtml = prItems.length
-      ? `<ul class="mgmt-card-list">${prItems.map((p) => `<li><span class="mgmt-card-list-main">${extLink(p.url, `<span class="mgmt-item-num">#${esc(p.number)}</span> <span class="mgmt-item-text">${esc(p.title)}</span>`)}</span>${p.meta ? `<span class="mgmt-card-list-meta">${esc(p.meta)}</span>` : ''}</li>`).join('')}</ul>`
-      : '<div class="mgmt-card-empty">暂无近期重点 PR</div>';
-    const prCard = `<article class="card mgmt-pulse-card" id="mgmt-mod-prs" data-board-block="mgmt-pulse-prs" data-testid="mgmt-pulse-prs">
-      <div class="mgmt-card-head">
-        <div class="mgmt-card-head-left">
-          <h3>代码交付 · PR 状况</h3>
+      ? `<div class="mgmt-highlight-wrap"><div class="mgmt-sub-head"><span class="mgmt-sub-title">${highlights.prs?.length ? '置顶重点 PR' : '近期重点 PR'}</span></div><ul class="mgmt-card-list">${prItems.map((p) => `<li><span class="mgmt-card-list-main">${extLink(p.url, `<span class="mgmt-item-num">#${esc(p.number)}</span> <span class="mgmt-item-text">${esc(p.title)}</span>`)}</span>${p.meta ? `<span class="mgmt-card-list-meta">${esc(p.meta)}</span>` : ''}</li>`).join('')}</ul></div>`
+      : '';
+    const prFiltersHtml = opts.hideFilterGroups ? '' : renderFilterGroupsBlock(filterGroups, snap, 'prs', repoUrl);
+
+    return `<section class="mgmt-section" id="mgmt-sec-prs" data-board-block="mgmt-pulse-prs">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>代码交付 · PR 状况</h2>
           <div class="mgmt-pill-row">${prBadges.join('')}</div>
         </div>
         ${enabledTabs.has('prs') ? '<a class="mgmt-drill-link" href="#prs">查看 PR 页 ↗</a>' : ''}
       </div>
-      ${renderStatGrid(prStatTiles)}
-      ${prBreakdownHtml}
-      ${prListHtml}
-    </article>`;
+      <article class="card mgmt-pulse-card" id="mgmt-mod-prs" data-testid="mgmt-pulse-prs">
+        ${renderStatGrid(prStatTiles)}
+        ${prStageHtml}
+        ${prTrendHtml}
+        ${prBreakdownHtml}
+        ${prListHtml}
+        ${prFiltersHtml}
+      </article>
+    </section>`;
+  }
 
-    // ---------------------------------------------------------------- Module 2: Issues
-    const dhIss = dhObs?.issues || null;
+  function renderIssueModule(snap, delivery, reportData, opts = {}) {
+    const win = opts.window === '30d' ? '30d' : '7d';
+    const winLabel = win === '30d' ? '近 30 天' : '近 7 天';
+    const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
+    const repoUrl = snap?.repo_url || (reportData?.repository ? `https://github.com/${reportData.repository}` : '');
+    const iss = snap?.sections?.issues?.data || null;
+    const highlights = reportData?.report?.highlights || { prs: [], issues: [] };
+    const filterGroups = Array.isArray(reportData?.filter_groups?.issues) ? reportData.filter_groups.issues : [];
+    const dhIss = delivery?.observability?.issues || null;
+
     const issOpened = win === '30d'
       ? pickFinite(iss?.counts?.opened_30d, dhIss?.opened)
       : pickFinite(iss?.counts?.opened_7d, dhIss?.opened);
@@ -587,11 +992,19 @@
           },
     ];
 
+    const issTrendHtml = `<div class="mgmt-sub-block mgmt-trend-block" data-testid="mgmt-issue-trend">
+      <div class="mgmt-sub-head">
+        <span class="mgmt-sub-title">历史 Issue 存量与每日趋势</span>
+        <span class="mgmt-sub-note">按 UTC 日期回推每日存量与新增/关闭节奏</span>
+      </div>
+      <div class="trend-body" data-trend-body="mgmt-issues"></div>
+    </div>`;
+
     const agingList = Array.isArray(iss?.aging) ? iss.aging : [];
     const agingPalette = { '<7d': 'var(--s3)', '7-30d': 'var(--s1)', '30-90d': 'var(--s4)', '>90d': 'var(--s8)' };
     const agingLabels = { '<7d': '<7 天', '7-30d': '7-30 天', '30-90d': '30-90 天', '>90d': '>90 天' };
     const topLabels = Array.isArray(iss?.labels)
-      ? iss.labels.filter((l) => l && l.name && Number(l.count) > 0).slice(0, 5)
+      ? iss.labels.filter((l) => l && l.name && Number(l.count) > 0).slice(0, 8)
       : [];
     const topLabelsHtml = topLabels.length
       ? `<div class="mgmt-label-row">${topLabels.map((l) => `<span class="mgmt-label-tag"><i style="background:${safeHex(l.color)}"></i>${esc(l.name)} <b class="num">${n(l.count)}</b></span>`).join('')}</div>`
@@ -613,22 +1026,37 @@
       : [];
     const issItems = pickHighlightItems(highlights.issues, sortedIssues, [], repoUrl, 'issues');
     const issListHtml = issItems.length
-      ? `<ul class="mgmt-card-list">${issItems.map((it) => `<li><span class="mgmt-card-list-main">${extLink(it.url, `<span class="mgmt-item-num">#${esc(it.number)}</span> <span class="mgmt-item-text">${esc(it.title)}</span>`)}</span>${it.meta ? `<span class="mgmt-card-list-meta">${esc(it.meta)}</span>` : ''}</li>`).join('')}</ul>`
-      : '<div class="mgmt-card-empty">暂无开放重点 Issue</div>';
-    const issCard = `<article class="card mgmt-pulse-card" id="mgmt-mod-issues" data-board-block="mgmt-pulse-issues" data-testid="mgmt-pulse-issues">
-      <div class="mgmt-card-head">
-        <div class="mgmt-card-head-left">
-          <h3>Issue 状况</h3>
+      ? `<div class="mgmt-highlight-wrap"><div class="mgmt-sub-head"><span class="mgmt-sub-title">${highlights.issues?.length ? '置顶重点 Issue' : '近期重点 Issue'}</span></div><ul class="mgmt-card-list">${issItems.map((it) => `<li><span class="mgmt-card-list-main">${extLink(it.url, `<span class="mgmt-item-num">#${esc(it.number)}</span> <span class="mgmt-item-text">${esc(it.title)}</span>`)}</span>${it.meta ? `<span class="mgmt-card-list-meta">${esc(it.meta)}</span>` : ''}</li>`).join('')}</ul></div>`
+      : '';
+    const issFiltersHtml = opts.hideFilterGroups ? '' : renderFilterGroupsBlock(filterGroups, snap, 'issues', repoUrl);
+
+    return `<section class="mgmt-section" id="mgmt-sec-issues" data-board-block="mgmt-pulse-issues">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>Issue 状况</h2>
           <div class="mgmt-pill-row">${issBadges.join('')}</div>
         </div>
         ${enabledTabs.has('issues') ? '<a class="mgmt-drill-link" href="#issues">查看 Issue 页 ↗</a>' : ''}
       </div>
-      ${renderStatGrid(issStatTiles)}
-      ${issBreakdownHtml}
-      ${issListHtml}
-    </article>`;
+      <article class="card mgmt-pulse-card" id="mgmt-mod-issues" data-testid="mgmt-pulse-issues">
+        ${renderStatGrid(issStatTiles)}
+        ${issTrendHtml}
+        ${issBreakdownHtml}
+        ${issListHtml}
+        ${issFiltersHtml}
+      </article>
+    </section>`;
+  }
 
-    // ---------------------------------------------------------------- Module 3: CI & Releases
+  function renderCiModule(snap, delivery, reportData, opts = {}) {
+    const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
+    const S = snap?.sections || {};
+    const ci = S.ci?.data || null;
+    const ops = S.ops?.data || null;
+    const releases = snap?.releases || [];
+    const qualityRuns = snap?.quality?.runs || [];
+    const runsById = new Map(qualityRuns.map((r) => [r.id, r]));
+    const dhObs = delivery?.observability || null;
     const dhCiGate = dhObs?.ci_gate || null;
     const ciFirstPass = pickFinite(dhCiGate?.first_pass_rate_pct, dhObs?.ci?.ci_first_pass_rate_pct);
     const ciMainRate = pickFinite(ci?.main?.success_rate);
@@ -658,12 +1086,8 @@
     } else if (latestRelTag) {
       ciBadges.push(pill(latestRelTag, 'info'));
     }
-    if (finite(unreleasedCommits)) {
-      ciBadges.push(pill(`${n(unreleasedCommits)} 提交待发布`, 'neutral'));
-    }
-    if (!ciBadges.length && ci) {
-      ciBadges.push(pill(mainBroken ? '主干存在失败' : '主干流水线正常', mainBroken ? 'bad' : 'good'));
-    }
+    if (finite(unreleasedCommits)) ciBadges.push(pill(`${n(unreleasedCommits)} 提交待发布`, 'neutral'));
+    if (!ciBadges.length && ci) ciBadges.push(pill(mainBroken ? '主干存在失败' : '主干流水线正常', mainBroken ? 'bad' : 'good'));
 
     const ciStatTiles = [
       {
@@ -709,7 +1133,7 @@
             if (bFail !== aFail) return bFail - aFail;
             return Number(b.all?.total || 0) - Number(a.all?.total || 0);
           })
-          .slice(0, 4)
+          .slice(0, 6)
           .map((w) => {
             const rate = pickFinite(w.all?.success_rate, w.main?.success_rate);
             const total = pickFinite(w.all?.total, w.main?.total, 0);
@@ -739,46 +1163,179 @@
       });
     }
     const problems = Array.isArray(ci?.problems) ? ci.problems.filter((p) => p.severity !== 'info') : [];
-    for (const p of problems.slice(0, 2)) {
+    for (const p of problems.slice(0, 3)) {
       ciNotes.push({ prefix: p.workflow_name || '告警', text: p.text || '需要关注', meta: p.severity === 'critical' ? '高危' : '告警' });
     }
     if (!problems.length && ciFailures7d > 0) {
       ciNotes.push({ prefix: 'CI', text: `近 7 天失败 ${n(ciFailures7d)} 次`, meta: '' });
     }
     const ciListHtml = ciNotes.length
-      ? `<ul class="mgmt-card-list">${ciNotes.slice(0, 3).map((item) => `<li><span class="mgmt-card-list-main"><span class="mgmt-item-tag">${esc(item.prefix)}</span> <span class="mgmt-item-text">${esc(item.text)}</span></span>${item.meta ? `<span class="mgmt-card-list-meta">${esc(item.meta)}</span>` : ''}</li>`).join('')}</ul>`
+      ? `<ul class="mgmt-card-list">${ciNotes.slice(0, 4).map((item) => `<li><span class="mgmt-card-list-main"><span class="mgmt-item-tag">${esc(item.prefix)}</span> <span class="mgmt-item-text">${esc(item.text)}</span></span>${item.meta ? `<span class="mgmt-card-list-meta">${esc(item.meta)}</span>` : ''}</li>`).join('')}</ul>`
       : '<div class="mgmt-card-empty">暂无 CI 告警或版本记录</div>';
-    const ciCard = `<article class="card mgmt-pulse-card" id="mgmt-mod-ci" data-board-block="mgmt-pulse-ci" data-testid="mgmt-pulse-ci">
-      <div class="mgmt-card-head">
-        <div class="mgmt-card-head-left">
-          <h3>CI 与版本状况</h3>
+
+    return `<section class="mgmt-section" id="mgmt-sec-ci" data-board-block="mgmt-pulse-ci">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>CI 与版本状况</h2>
           <div class="mgmt-pill-row">${ciBadges.join('')}</div>
         </div>
         ${enabledTabs.has('ci') ? '<a class="mgmt-drill-link" href="#ci">查看 CI 页 ↗</a>' : ''}
       </div>
-      ${renderStatGrid(ciStatTiles)}
-      ${ciBreakdownHtml}
-      ${ciListHtml}
-    </article>`;
+      <article class="card mgmt-pulse-card" id="mgmt-mod-ci" data-testid="mgmt-pulse-ci">
+        ${renderStatGrid(ciStatTiles)}
+        ${ciBreakdownHtml}
+        ${ciListHtml}
+      </article>
+    </section>`;
+  }
 
-    // ---------------------------------------------------------------- Module 4: Special Testing
+  function renderScheduledTestsModule(snap, delivery, reportData, opts = {}) {
+    const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
+    const S = snap?.sections || {};
     const extSummaries = Array.isArray(reportData?.extension_summaries) ? reportData.extension_summaries : [];
     const nightlyWfs = Array.isArray(delivery?.nightly?.workflows) ? delivery.nightly.workflows : [];
-    const schedWfs = Array.isArray(S.scheduled?.data?.workflows) ? S.scheduled.data.workflows : [];
-    let testCard;
+    const rawSchedWfs = Array.isArray(S.scheduled?.data?.workflows) ? S.scheduled.data.workflows : [];
+    const isScheduledEvent = (run) => {
+      if (!run || typeof run !== 'object') return false;
+      const ev = String(run.event || '').trim().toLowerCase();
+      return ev === 'schedule' || ev === 'workflow_dispatch';
+    };
+    const isFailureConclusion = (c) => {
+      const low = String(c || '').trim().toLowerCase();
+      return low === 'failure' || low === 'timed_out' || low === 'startup_failure' || low === 'action_required' || low === 'error';
+    };
+    const catalogSchedWfs = !rawSchedWfs.length && Array.isArray(S.ci?.data?.catalog)
+      ? S.ci.data.catalog
+          .filter((w) => w && w.state === 'active' && (w.schedule_status?.is_scheduled || (Array.isArray(w.triggers) && w.triggers.some((t) => t?.event === 'schedule'))))
+          .map((w) => {
+            const calRuns = Array.isArray(w.calendar_30d)
+              ? w.calendar_30d.flat().filter(isScheduledEvent)
+              : [];
+            const runs = calRuns.length
+              ? calRuns
+              : (isScheduledEvent(w.last_run) ? [w.last_run] : []);
+            return {
+              name: w.name || w.filename || '定时测试',
+              runs,
+              stats_7d: w.stats_7d || null,
+              stats_30d: w.stats_30d || null,
+              schedule_hint: w.schedule_status?.cst_summary || '',
+              failure_streak: Number(w.default_branch_streak?.failure_streak || 0),
+              last_run: isScheduledEvent(w.last_run) ? w.last_run : null,
+            };
+          })
+      : [];
+    const schedWfs = rawSchedWfs.length ? rawSchedWfs : catalogSchedWfs;
 
+    const headBadges = [];
+    const blocks = [];
+
+    // 1. Nightly / Scheduled CI execution summary (always displayed when present, even alongside extension summaries)
+    if (nightlyWfs.length) {
+      const totalPassed = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_passed) || 0), 0);
+      const totalRuns = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_total) || 0), 0);
+      const rate = totalRuns > 0 ? (totalPassed / totalRuns) * 100 : null;
+      const breached = nightlyWfs.filter((w) => w.breached).length;
+      const maxStreak = Math.max(0, ...nightlyWfs.map((w) => Number(w.consecutive_failures || 0)));
+      const regCandidates = nightlyWfs.reduce((a, w) => a + (Number(w.regression_candidates_count) || 0), 0);
+      const newestHours = nightlyWfs.map((w) => w.hours_since_last_run).filter(finite).sort((a, b) => Number(a) - Number(b))[0];
+      headBadges.push(pill(
+        breached > 0 ? `${n(breached)} 条定时回归异常` : `${n(nightlyWfs.length)} 条定时回归健康`,
+        breached > 0 ? 'warn' : 'good',
+      ));
+      blocks.push(renderStatGrid([
+        {
+          label: '近 7 天定时通过率',
+          value: pct(rate),
+          tone: breached > 0 ? 'warn' : (rate != null && rate >= 90 ? 'good' : ''),
+          sub: `通过 ${n(totalPassed)}/${n(totalRuns)}`,
+        },
+        {
+          label: '定时 / Nightly 流水线',
+          value: `${n(nightlyWfs.length)} 条`,
+          tone: breached > 0 ? 'warn' : 'good',
+          sub: breached > 0 ? `异常 ${n(breached)} 条` : '全部达标',
+        },
+        {
+          label: '连续失败 / 候选',
+          value: `${n(maxStreak)} 次`,
+          tone: maxStreak > 0 ? 'bad' : 'good',
+          sub: `回归候选 ${n(regCandidates)} 项`,
+        },
+        {
+          label: '最近运行间隔',
+          value: finite(newestHours) ? hours(newestHours) : '—',
+          sub: nightlyWfs[0]?.last_run_conclusion === 'success' ? '最近一次通过' : (nightlyWfs[0]?.last_run_conclusion || '监控中'),
+        },
+      ]));
+      blocks.push(renderWorkflowMeters('Nightly / 定时 CI 执行明细', nightlyWfs.slice(0, 6).map((w) => ({
+        name: w.workflow_name || w.workflow_path || 'Nightly',
+        pct: w.pass_rate_7d,
+        valText: `${pct(w.pass_rate_7d)} (${n(w.runs_7d_passed)}/${n(w.runs_7d_total)})${w.consecutive_failures > 0 ? ` · 连败 ${n(w.consecutive_failures)}` : ''}`,
+      })), `共 ${n(nightlyWfs.length)} 条`));
+    } else if (schedWfs.length) {
+      let passed = 0;
+      let failed = 0;
+      let neutralOrCancelled = 0;
+      const rows = [];
+      const recentStripRows = [];
+      for (const w of schedWfs) {
+        const runs = Array.isArray(w.runs) ? w.runs.slice(-10) : [];
+        let wp = 0;
+        let wf = 0;
+        for (const r of runs) {
+          if (r.conclusion === 'success') { passed++; wp++; }
+          else if (isFailureConclusion(r.conclusion)) { failed++; wf++; }
+          else if (r.conclusion) { neutralOrCancelled++; }
+        }
+        const wDecided = wp + wf;
+        const wRate = wDecided > 0 ? (wp / wDecided) * 100 : null;
+        rows.push({
+          name: w.name || '定时任务',
+          pct: wRate,
+          valText: wDecided > 0 ? `${pct(wRate)} (${n(wp)}/${n(wDecided)})` : (runs.length ? '无定论' : '暂无定时记录'),
+        });
+        const dots = runs.map((r) => {
+          const tone = r.conclusion === 'success' ? 'good' : isFailureConclusion(r.conclusion) ? 'bad' : (r.conclusion === 'cancelled' || r.conclusion === 'skipped') ? 'neutral' : 'warn';
+          return `<span class="mgmt-run-dot is-${tone}" title="${esc(`${w.name || '定时'}: ${r.conclusion || r.status || '运行中'}`)}"></span>`;
+        }).join('');
+        const last = runs.length ? runs[runs.length - 1] : null;
+        recentStripRows.push(`<div class="mgmt-sched-run-row">
+          <span class="mgmt-sched-run-name">${esc(w.name || '定时任务')}</span>
+          <span class="mgmt-run-dots">${dots || '<span class="muted small">近期无定时运行</span>'}</span>
+          <span class="mgmt-card-list-meta">${esc(last ? (last.conclusion || last.status || '未知') : '暂无记录')}</span>
+        </div>`);
+      }
+      const decided = passed + failed;
+      const rate = decided > 0 ? (passed / decided) * 100 : null;
+      headBadges.push(pill(`${n(schedWfs.length)} 条定时 CI 流程`, rate != null && rate < 75 ? 'warn' : 'info'));
+      blocks.push(renderStatGrid([
+        {
+          label: '定时任务通过率',
+          value: pct(rate),
+          tone: rate != null && rate >= 90 ? 'good' : (rate != null && rate < 75 ? 'warn' : ''),
+          sub: decided > 0 ? `近期 ${n(passed)}/${n(decided)}` : '近期无已结束定时运行',
+        },
+        { label: '已追踪流程', value: `${n(schedWfs.length)} 条`, sub: '定时执行' },
+        {
+          label: '失败次数',
+          value: n(failed),
+          tone: failed > 0 ? 'warn' : 'good',
+          sub: neutralOrCancelled > 0 ? `近 10 次采样内 · 取消/跳过 ${n(neutralOrCancelled)}` : '近 10 次采样内',
+        },
+        { label: '专项测试页', value: extSummaries.length ? `${n(extSummaries.length)} 项` : '未接入', sub: extSummaries.length ? '见下方明细' : '支持 summary.json 汇总' },
+      ]));
+      blocks.push(renderWorkflowMeters('定时测试流程通过率', rows.slice(0, 6)));
+      if (recentStripRows.length) {
+        blocks.push(`<div class="mgmt-sub-block"><div class="mgmt-sub-head"><span class="mgmt-sub-title">最近 10 次定时执行轨迹</span></div><div class="mgmt-sched-runs">${recentStripRows.slice(0, 6).join('')}</div></div>`);
+      }
+    }
+
+    // 2. Special test extension summary cards (board/apps/<slug>/summary.json)
     if (extSummaries.length) {
-      const primary = extSummaries.find((s) => s.headline) || extSummaries[0];
-      const topNavTitles = extSummaries.slice(0, 2).map((s) => s.tab_title || s.title).join(' / ');
-      const topNavHref = primary.href || `#${primary.slug}`;
       const badExt = extSummaries.filter((s) => s.status === 'bad').length;
       const warnExt = extSummaries.filter((s) => s.status === 'warn').length;
-      const headBadges = [
-        pill(`${n(extSummaries.length)} 项专项测试`, badExt > 0 ? 'bad' : warnExt > 0 ? 'warn' : 'good'),
-      ];
-      if (badExt > 0) headBadges.push(pill(`${n(badExt)} 项异常`, 'bad'));
-      else if (warnExt > 0) headBadges.push(pill(`${n(warnExt)} 项待查`, 'warn'));
-
+      headBadges.push(pill(`${n(extSummaries.length)} 项专项测试`, badExt > 0 ? 'bad' : warnExt > 0 ? 'warn' : 'good'));
       const extCardsHtml = extSummaries.map((s) => {
         const href = s.href || `#${s.slug}`;
         const toneCls = s.status === 'good' ? 'is-good' : s.status === 'bad' ? 'is-bad' : s.status === 'warn' ? 'is-warn' : '';
@@ -800,142 +1357,100 @@
           ${stamp ? `<div class="mgmt-ext-test-foot"><span>最近汇总</span><span class="num">${esc(stamp)}</span></div>` : ''}
         </div>`;
       }).join('');
-
-      let baselineStrip = '';
-      if (nightlyWfs.length) {
-        const totalPassed = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_passed) || 0), 0);
-        const totalRuns = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_total) || 0), 0);
-        const rate = totalRuns > 0 ? (totalPassed / totalRuns) * 100 : null;
-        const breached = nightlyWfs.filter((w) => w.breached).length;
-        const primaryWf = nightlyWfs[0];
-        baselineStrip = `<div class="mgmt-baseline-strip">
-          <span><strong>定时回归基线：</strong>${esc(primaryWf.workflow_name || 'Nightly')} 近 7 天通过率 <b class="num">${pct(rate)}</b>（${n(totalPassed)}/${n(totalRuns)}）${nightlyWfs.length > 1 ? ` · 共 ${n(nightlyWfs.length)} 条定时流程` : ''}</span>
-          ${breached > 0 ? pill(`${n(breached)} 条异常`, 'warn') : pill('定时基线健康', 'good')}
-        </div>`;
-      }
-
-      testCard = `<article class="card mgmt-pulse-card" id="mgmt-mod-tests" data-board-block="mgmt-pulse-tests" data-testid="mgmt-pulse-tests">
-        <div class="mgmt-card-head">
-          <div class="mgmt-card-head-left">
-            <h3>专项测试状况</h3>
-            <div class="mgmt-pill-row">${headBadges.join('')}</div>
-          </div>
-          <a class="mgmt-drill-link" href="${esc(topNavHref)}">${esc(topNavTitles)} ↗</a>
-        </div>
-        <div class="mgmt-ext-test-grid${extSummaries.length === 1 ? ' is-single' : ''}">${extCardsHtml}</div>
-        ${baselineStrip}
-      </article>`;
-    } else {
-      // Smooth fallback: scheduled workflows from delivery.nightly or snapshot.sections.scheduled
-      const testBadges = [];
-      let testStatTiles = [];
-      let testMeterHtml = '';
-      const testNotes = [];
-
-      if (nightlyWfs.length) {
-        const totalPassed = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_passed) || 0), 0);
-        const totalRuns = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_total) || 0), 0);
-        const rate = totalRuns > 0 ? (totalPassed / totalRuns) * 100 : null;
-        const breached = nightlyWfs.filter((w) => w.breached).length;
-        const maxStreak = Math.max(0, ...nightlyWfs.map((w) => Number(w.consecutive_failures || 0)));
-        const regCandidates = nightlyWfs.reduce((a, w) => a + (Number(w.regression_candidates_count) || 0), 0);
-        const newestHours = nightlyWfs.map((w) => w.hours_since_last_run).filter(finite).sort((a, b) => Number(a) - Number(b))[0];
-        if (breached > 0) testBadges.push(pill(`${n(breached)} 条异常待查`, 'warn'));
-        else testBadges.push(pill(`${n(nightlyWfs.length)} 条定时回归健康`, 'good'));
-
-        testStatTiles = [
-          {
-            label: '近 7 天通过率',
-            value: pct(rate),
-            tone: breached > 0 ? 'warn' : (rate != null && rate >= 90 ? 'good' : ''),
-            sub: `通过 ${n(totalPassed)}/${n(totalRuns)}`,
-          },
-          {
-            label: '定时回归流水线',
-            value: `${n(nightlyWfs.length)} 条`,
-            tone: breached > 0 ? 'warn' : 'good',
-            sub: breached > 0 ? `异常 ${n(breached)} 条` : '全部达标',
-          },
-          {
-            label: '连续失败 / 候选',
-            value: `${n(maxStreak)} 次`,
-            tone: maxStreak > 0 ? 'bad' : 'good',
-            sub: `回归候选 ${n(regCandidates)} 项`,
-          },
-          {
-            label: '最近运行间隔',
-            value: finite(newestHours) ? hours(newestHours) : '—',
-            sub: nightlyWfs[0]?.last_run_conclusion === 'success' ? '最近一次通过' : (nightlyWfs[0]?.last_run_conclusion || '监控中'),
-          },
-        ];
-        testMeterHtml = renderWorkflowMeters('定时回归明细', nightlyWfs.slice(0, 4).map((w) => ({
-          name: w.workflow_name || w.workflow_path || 'Nightly',
-          pct: w.pass_rate_7d,
-          valText: `${pct(w.pass_rate_7d)} (${n(w.runs_7d_passed)}/${n(w.runs_7d_total)})`,
-        })));
-      } else if (schedWfs.length) {
-        let passed = 0;
-        let total = 0;
-        const rows = [];
-        for (const w of schedWfs) {
-          const runs = Array.isArray(w.runs) ? w.runs.slice(-10) : [];
-          let wp = 0;
-          let wt = 0;
-          for (const r of runs) {
-            if (r.conclusion === 'success') { passed++; wp++; }
-            if (r.conclusion) { total++; wt++; }
-          }
-          const wRate = wt > 0 ? (wp / wt) * 100 : null;
-          rows.push({ name: w.name || '定时任务', pct: wRate, valText: `${pct(wRate)} (${n(wp)}/${n(wt)})` });
-          const last = runs.length ? runs[runs.length - 1] : null;
-          testNotes.push({ prefix: w.name || '定时任务', text: last ? `最近结果：${last.conclusion || last.status || '未知'}` : '尚无运行记录' });
-        }
-        const rate = total > 0 ? (passed / total) * 100 : null;
-        testBadges.push(pill(`${n(schedWfs.length)} 条定时任务`, 'info'));
-        testStatTiles = [
-          {
-            label: '定时任务通过率',
-            value: pct(rate),
-            tone: rate != null && rate >= 90 ? 'good' : (rate != null && rate < 75 ? 'warn' : ''),
-            sub: `近期 ${n(passed)}/${n(total)}`,
-          },
-          { label: '已追踪流程', value: `${n(schedWfs.length)} 条`, sub: '定时执行' },
-          { label: '失败次数', value: n(Math.max(0, total - passed)), tone: total - passed > 0 ? 'warn' : 'good', sub: '近 10 次采样内' },
-          { label: '专项测试页', value: '未接入', sub: '平滑展示定时结果' },
-        ];
-        testMeterHtml = renderWorkflowMeters('定时测试流程通过率', rows.slice(0, 4));
-      } else {
-        testBadges.push(pill('未接入专项测试页', 'neutral'));
-        testStatTiles = [
-          { label: '专项测试通过率', value: '—', sub: '待接入测试页' },
-          { label: '已接入测试页', value: '0 项', sub: '支持 summary.json 汇总' },
-          { label: '定时回归流水线', value: '0 条', sub: '暂无定时记录' },
-          { label: '异常告警', value: '0 项', sub: '—' },
-        ];
-      }
-
-      testCard = `<article class="card mgmt-pulse-card" id="mgmt-mod-tests" data-board-block="mgmt-pulse-tests" data-testid="mgmt-pulse-tests">
-        <div class="mgmt-card-head">
-          <div class="mgmt-card-head-left">
-            <h3>专项测试状况</h3>
-            <div class="mgmt-pill-row">${testBadges.join('')}</div>
-          </div>
-          ${enabledTabs.has('ci') ? '<a class="mgmt-drill-link" href="#ci">查看 CI 页 ↗</a>' : ''}
-        </div>
-        ${renderStatGrid(testStatTiles)}
-        ${testMeterHtml}
-        ${testNotes.length
-          ? `<ul class="mgmt-card-list">${testNotes.slice(0, 2).map((it) => `<li><span class="mgmt-card-list-main"><span class="mgmt-item-tag">${esc(it.prefix)}</span> <span class="mgmt-item-text">${esc(it.text)}</span></span></li>`).join('')}</ul>`
-          : (!testMeterHtml ? '<div class="mgmt-card-empty">暂无专项测试或定时回归摘要</div>' : '')}
-      </article>`;
+      const extSubHead = blocks.length
+        ? `<div class="mgmt-sub-head" style="margin-top:4px"><span class="mgmt-sub-title">专项测试报告摘要</span><span class="mgmt-sub-note">共 ${n(extSummaries.length)} 项，点击卡片查看完整测试报告</span></div>`
+        : '';
+      blocks.push(`${extSubHead}<div class="mgmt-ext-test-grid${extSummaries.length === 1 ? ' is-single' : ''}">${extCardsHtml}</div>`);
     }
 
-    return `<section class="mgmt-section" id="mgmt-sec-pulse" data-board-block="mgmt-pulse">
-      <div class="mgmt-sec-head">
-        <h2>研发与测试态势</h2>
-        <span class="sub">分模块汇总${winLabel}代码交付、Issue、CI 与专项测试核心统计数据</span>
+    if (!blocks.length) {
+      headBadges.push(pill('暂无定时 / 专项测试记录', 'neutral'));
+      blocks.push(renderStatGrid([
+        { label: '定时测试通过率', value: '—', sub: '待采集定时任务' },
+        { label: '定时回归流水线', value: '0 条', sub: '暂无定时记录' },
+        { label: '已接入专项测试页', value: '0 项', sub: '支持 summary.json 汇总' },
+        { label: '异常告警', value: '0 项', sub: '—' },
+      ]));
+      blocks.push('<div class="mgmt-card-empty">暂无定时测试（Nightly / 定时 CI）或专项测试摘要</div>');
+    }
+
+    const primaryExt = extSummaries.find((s) => s.headline) || extSummaries[0];
+    const drillLink = primaryExt
+      ? `<a class="mgmt-drill-link" href="${esc(primaryExt.href || `#${primaryExt.slug}`)}">${esc(extSummaries.slice(0, 2).map((s) => s.tab_title || s.title).join(' / '))} ↗</a>`
+      : (enabledTabs.has('ci') ? '<a class="mgmt-drill-link" href="#ci">查看 CI 页 ↗</a>' : '');
+
+    return `<section class="mgmt-section" id="mgmt-sec-tests" data-board-block="mgmt-pulse-tests">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>定时测试与专项测试执行情况</h2>
+          <div class="mgmt-pill-row">${headBadges.join('')}</div>
+        </div>
+        ${drillLink}
       </div>
-      <div class="mgmt-pulse-grid">${prCard}${issCard}${ciCard}${testCard}</div>
+      <article class="card mgmt-pulse-card" id="mgmt-mod-tests" data-testid="mgmt-pulse-tests">
+        ${blocks.join('')}
+      </article>
+    </section>`;
+  }
+
+  function renderPulseCards(snap, delivery, reportData, opts = {}) {
+    return [
+      renderPrModule(snap, delivery, reportData, opts),
+      renderIssueModule(snap, delivery, reportData, opts),
+      renderCiModule(snap, delivery, reportData, opts),
+      renderScheduledTestsModule(snap, delivery, reportData, opts),
+    ].join('');
+  }
+
+  // ---------------------------------------------------------------- Editable planning sections
+
+  function renderTaskListSection({ id, testid, title, subtitle, items, repoUrl }) {
+    if (!Array.isArray(items) || !items.length) return '';
+    const doneCount = items.filter((i) => i.status === 'done').length;
+    const inProgCount = items.filter((i) => i.status === 'in_progress').length;
+    const riskCount = items.filter((i) => i.status === 'at_risk').length;
+    const blockedCount = items.filter((i) => i.status === 'blocked').length;
+    const closedCount = items.filter((i) => i.status === 'closed').length;
+    const headPills = [pill(`已完成 ${doneCount}/${items.length}`, 'good')];
+    if (inProgCount > 0) headPills.push(pill(`进行中 ${inProgCount}`, 'info'));
+    if (riskCount > 0) headPills.push(pill(`有风险 ${riskCount}`, 'warn'));
+    if (blockedCount > 0) headPills.push(pill(`已阻塞 ${blockedCount}`, 'bad'));
+    if (closedCount > 0) headPills.push(pill(`已关闭 ${closedCount}`, 'neutral'));
+
+    const rows = items.map((item) => {
+      const meta = TASK_STATUS_META[item.status] || TASK_STATUS_META.in_progress;
+      const prog = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
+      const refsHtml = (item.refs || []).map((r) => renderRefChip(r, repoUrl)).join('');
+      const ownerHtml = item.owner ? `<span class="mgmt-origin-tag">负责：${esc(item.owner)}</span>` : '';
+      const itemCls = item.status === 'closed' ? 'mgmt-weekly-item is-closed' : 'mgmt-weekly-item';
+      return `<li class="${itemCls}">
+        <div class="mgmt-weekly-top">
+          <div class="mgmt-weekly-title-wrap">
+            ${pill(meta.label, meta.tone)}
+            <strong class="mgmt-weekly-title">${esc(item.title)}</strong>
+            ${ownerHtml}
+            ${refsHtml ? `<span class="mgmt-refs">${refsHtml}</span>` : ''}
+          </div>
+          <div class="mgmt-task-prog">
+            <div class="mgmt-prog-track"><span class="mgmt-prog-fill is-${meta.tone}" style="width:${prog}%"></span></div>
+            <span class="mgmt-weekly-pct num">${prog}%</span>
+          </div>
+        </div>
+        ${item.note ? `<p class="mgmt-weekly-note">${linkifyRepoRefs(esc(item.note), repoUrl)}</p>` : ''}
+      </li>`;
+    }).join('');
+
+    return `<section class="mgmt-section" id="${esc(id)}" data-board-block="${esc(id)}" data-testid="${esc(testid)}">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>${esc(title)}</h2>
+          ${subtitle ? `<span class="sub">${esc(subtitle)}</span>` : ''}
+        </div>
+        <div class="mgmt-head-pills">${headPills.join('')}</div>
+      </div>
+      <article class="card mgmt-plan-card">
+        <ul class="mgmt-weekly-list">${rows}</ul>
+      </article>
     </section>`;
   }
 
@@ -981,10 +1496,9 @@
     </section>`;
   }
 
-  function renderPlansSection(report, repoUrl) {
+  function renderWeeklyPlanSection(report, repoUrl) {
     const weekly = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
-    const nextWeek = Array.isArray(report?.next_week_plan) ? report.next_week_plan : [];
-    if (!weekly.length && !nextWeek.length) return '';
+    if (!weekly.length) return '';
 
     const doneCount = weekly.filter((i) => i.status === 'done').length;
     const inProgCount = weekly.filter((i) => i.status === 'in_progress').length;
@@ -992,95 +1506,92 @@
     const blockedCount = weekly.filter((i) => i.status === 'blocked').length;
     const adjustedCount = weekly.filter((i) => i.status === 'adjusted').length;
     const closedCount = weekly.filter((i) => i.status === 'closed').length;
-    const weeklyPills = [];
-    if (weekly.length) weeklyPills.push(pill(`已完成 ${doneCount}/${weekly.length}`, 'good'));
+    const weeklyPills = [pill(`已完成 ${doneCount}/${weekly.length}`, 'good')];
     if (inProgCount > 0) weeklyPills.push(pill(`进行中 ${inProgCount}`, 'info'));
     if (riskCount > 0) weeklyPills.push(pill(`有风险 ${riskCount}`, 'warn'));
     if (blockedCount > 0) weeklyPills.push(pill(`已阻塞 ${blockedCount}`, 'bad'));
     if (adjustedCount > 0) weeklyPills.push(pill(`已调整 ${adjustedCount}`, 'warn'));
     if (closedCount > 0) weeklyPills.push(pill(`已关闭 ${closedCount}`, 'neutral'));
 
-    const weeklyRows = weekly.length
-      ? `<ul class="mgmt-weekly-list">${weekly.map((item) => {
-          const meta = WEEKLY_STATUS_META[item.status] || WEEKLY_STATUS_META.in_progress;
-          const prog = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
-          const refsHtml = (item.refs || []).map((r) => renderRefChip(r, repoUrl)).join('');
-          const originHtml = item.origin_period_key
-            ? `<span class="mgmt-origin-tag">承接自 ${esc(item.origin_period_key)}</span>`
-            : '';
-          const updates = Array.isArray(item.progress_updates) ? item.progress_updates : [];
-          const updatesHtml = updates.length
-            ? `<ul class="mgmt-progress-log">${updates.map((u) => {
-                const ts = shortStamp(u.at);
-                return `<li>${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}<span class="mgmt-log-text">${linkifyRepoRefs(esc(u.text || ''), repoUrl)}</span></li>`;
-              }).join('')}</ul>`
-            : '';
-          const changes = Array.isArray(item.change_log) ? item.change_log : [];
-          const changesHtml = changes.length
-            ? `<ul class="mgmt-change-log">${changes.map((c) => {
-                const cm = CHANGE_ACTION_META[c.action] || CHANGE_ACTION_META.adjust;
-                const ts = shortStamp(c.at);
-                const adjTitle = c.adjusted_title ? `<span class="mgmt-change-adj">调整后：${esc(c.adjusted_title)}</span>` : '';
-                return `<li><div class="mgmt-change-head">${pill(cm.label, cm.tone)}${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}${adjTitle}</div><div class="mgmt-change-reason">${linkifyRepoRefs(esc(c.reason || ''), repoUrl)}</div></li>`;
-              }).join('')}</ul>`
-            : '';
-          const itemCls = item.status === 'closed' ? 'mgmt-weekly-item is-closed' : 'mgmt-weekly-item';
-          return `<li class="${itemCls}">
-            <div class="mgmt-weekly-top">
-              <div class="mgmt-weekly-title-wrap">
-                ${pill(meta.label, meta.tone)}
-                <strong class="mgmt-weekly-title">${esc(item.title)}</strong>
-                ${originHtml}
-                ${refsHtml ? `<span class="mgmt-refs">${refsHtml}</span>` : ''}
-              </div>
-              <span class="mgmt-weekly-pct num">${prog}%</span>
-            </div>
-            ${item.note ? `<p class="mgmt-weekly-note">${linkifyRepoRefs(esc(item.note), repoUrl)}</p>` : ''}
-            ${updatesHtml}
-            ${changesHtml}
-          </li>`;
-        }).join('')}</ul>`
-      : '<div class="empty">本期尚未填写本周计划条目</div>';
+    const weeklyRows = `<ul class="mgmt-weekly-list">${weekly.map((item) => {
+      const meta = WEEKLY_STATUS_META[item.status] || WEEKLY_STATUS_META.in_progress;
+      const prog = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
+      const refsHtml = (item.refs || []).map((r) => renderRefChip(r, repoUrl)).join('');
+      const originHtml = item.origin_period_key
+        ? `<span class="mgmt-origin-tag">承接自 ${esc(item.origin_period_key)}</span>`
+        : '';
+      const updates = Array.isArray(item.progress_updates) ? item.progress_updates : [];
+      const updatesHtml = updates.length
+        ? `<ul class="mgmt-progress-log">${updates.map((u) => {
+            const ts = shortStamp(u.at);
+            return `<li>${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}<span class="mgmt-log-text">${linkifyRepoRefs(esc(u.text || ''), repoUrl)}</span></li>`;
+          }).join('')}</ul>`
+        : '';
+      const changes = Array.isArray(item.change_log) ? item.change_log : [];
+      const changesHtml = changes.length
+        ? `<ul class="mgmt-change-log">${changes.map((c) => {
+            const cm = CHANGE_ACTION_META[c.action] || CHANGE_ACTION_META.adjust;
+            const ts = shortStamp(c.at);
+            const adjTitle = c.adjusted_title ? `<span class="mgmt-change-adj">调整后：${esc(c.adjusted_title)}</span>` : '';
+            return `<li><div class="mgmt-change-head">${pill(cm.label, cm.tone)}${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}${adjTitle}</div><div class="mgmt-change-reason">${linkifyRepoRefs(esc(c.reason || ''), repoUrl)}</div></li>`;
+          }).join('')}</ul>`
+        : '';
+      const itemCls = item.status === 'closed' ? 'mgmt-weekly-item is-closed' : 'mgmt-weekly-item';
+      return `<li class="${itemCls}">
+        <div class="mgmt-weekly-top">
+          <div class="mgmt-weekly-title-wrap">
+            ${pill(meta.label, meta.tone)}
+            <strong class="mgmt-weekly-title">${esc(item.title)}</strong>
+            ${originHtml}
+            ${refsHtml ? `<span class="mgmt-refs">${refsHtml}</span>` : ''}
+          </div>
+          <span class="mgmt-weekly-pct num">${prog}%</span>
+        </div>
+        ${item.note ? `<p class="mgmt-weekly-note">${linkifyRepoRefs(esc(item.note), repoUrl)}</p>` : ''}
+        ${updatesHtml}
+        ${changesHtml}
+      </li>`;
+    }).join('')}</ul>`;
 
-    const nextPills = [];
-    if (nextWeek.length) nextPills.push(pill(`${nextWeek.length} 项重点`, 'neutral'));
+    return `<section class="mgmt-section" id="mgmt-sec-weekly" data-board-block="mgmt-weekly" data-testid="mgmt-sec-weekly">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>本周计划与完成情况</h2>
+        </div>
+        <div class="mgmt-head-pills">${weeklyPills.join('')}</div>
+      </div>
+      <article class="card mgmt-plan-card">${weeklyRows}</article>
+    </section>`;
+  }
+
+  function renderNextWeekPlanSection(report, repoUrl) {
+    const nextWeek = Array.isArray(report?.next_week_plan) ? report.next_week_plan : [];
+    if (!nextWeek.length) return '';
+
+    const nextPills = [pill(`${nextWeek.length} 项重点`, 'neutral')];
     if (report?.next_week_plan_locked) nextPills.push(pill('计划已定稿', 'neutral'));
 
-    const nextRows = nextWeek.length
-      ? `<ol class="mgmt-next-list">${nextWeek.map((item, idx) => {
-          const metaParts = [];
-          if (item.target) metaParts.push(`目标：${linkifyRepoRefs(esc(item.target), repoUrl)}`);
-          if (item.owner) metaParts.push(`负责：${esc(item.owner)}`);
-          return `<li class="mgmt-next-item">
-            <span class="mgmt-next-idx num">${idx + 1}</span>
-            <div class="mgmt-next-body">
-              <strong class="mgmt-next-title">${esc(item.title)}</strong>
-              ${metaParts.length ? `<div class="mgmt-next-meta">${metaParts.join(' · ')}</div>` : ''}
-            </div>
-          </li>`;
-        }).join('')}</ol>`
-      : '<div class="empty">尚未填写下周计划</div>';
+    const nextRows = `<ol class="mgmt-next-list">${nextWeek.map((item, idx) => {
+      const metaParts = [];
+      if (item.target) metaParts.push(`目标：${linkifyRepoRefs(esc(item.target), repoUrl)}`);
+      if (item.owner) metaParts.push(`负责：${esc(item.owner)}`);
+      return `<li class="mgmt-next-item">
+        <span class="mgmt-next-idx num">${idx + 1}</span>
+        <div class="mgmt-next-body">
+          <strong class="mgmt-next-title">${esc(item.title)}</strong>
+          ${metaParts.length ? `<div class="mgmt-next-meta">${metaParts.join(' · ')}</div>` : ''}
+        </div>
+      </li>`;
+    }).join('')}</ol>`;
 
-    return `<section class="mgmt-section" id="mgmt-sec-plans" data-board-block="mgmt-plans">
-      <div class="mgmt-sec-head">
-        <h2>本周计划进展 &amp; 下周计划</h2>
+    return `<section class="mgmt-section" id="mgmt-sec-next-week" data-board-block="mgmt-next-week" data-testid="mgmt-sec-next-week">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>下周计划</h2>
+        </div>
+        <div class="mgmt-head-pills">${nextPills.join('')}</div>
       </div>
-      <div class="mgmt-plans-grid">
-        <article class="card mgmt-plan-card">
-          <div class="mgmt-card-head">
-            <h3>本周计划与完成情况</h3>
-            <div class="mgmt-head-pills">${weeklyPills.join('')}</div>
-          </div>
-          ${weeklyRows}
-        </article>
-        <article class="card mgmt-plan-card">
-          <div class="mgmt-card-head">
-            <h3>下周计划</h3>
-            <div class="mgmt-head-pills">${nextPills.join('')}</div>
-          </div>
-          ${nextRows}
-        </article>
-      </div>
+      <article class="card mgmt-plan-card">${nextRows}</article>
     </section>`;
   }
 
@@ -1175,20 +1686,32 @@
     const repoName = snap?.repo || reportData?.repository || '';
     const repoUrl = snap?.repo_url || (repoName ? `https://github.com/${repoName}` : '');
     const report = reportData?.report || null;
+    const legacyIssues = Array.isArray(report?.legacy_issues) ? report.legacy_issues : [];
     const showRoadmap = reportData?.defaults?.show_roadmap !== false;
     const roadmapItems = showRoadmap
       ? (Array.isArray(report?.roadmap_snapshot) && report.roadmap_snapshot.length
         ? report.roadmap_snapshot
         : (Array.isArray(reportData?.roadmap) ? reportData.roadmap : []))
       : [];
-    const hasPlans = Boolean(report && ((report.weekly_plan || []).length || (report.next_week_plan || []).length));
+    const weeklyItems = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
+    const nextWeekItems = Array.isArray(report?.next_week_plan) ? report.next_week_plan : [];
+    const qualityTasks = Array.isArray(report?.quality_tasks) ? report.quality_tasks : [];
     const visibleSections = Array.isArray(report?.custom_sections)
       ? report.custom_sections.filter((s) => s && s.enabled !== false && s.title)
       : [];
 
-    const anchors = [{ id: 'mgmt-sec-pulse', label: '研发与测试态势' }];
+    const anchors = [];
+    if (legacyIssues.length) anchors.push({ id: 'mgmt-sec-legacy', label: '遗留问题' });
     if (roadmapItems.length) anchors.push({ id: 'mgmt-sec-roadmap', label: 'Roadmap' });
-    if (hasPlans) anchors.push({ id: 'mgmt-sec-plans', label: '本周 / 下周计划' });
+    if (weeklyItems.length) anchors.push({ id: 'mgmt-sec-weekly', label: '本周计划' });
+    if (nextWeekItems.length) anchors.push({ id: 'mgmt-sec-next-week', label: '下周计划' });
+    if (qualityTasks.length) anchors.push({ id: 'mgmt-sec-quality', label: '质量加固任务' });
+    anchors.push(
+      { id: 'mgmt-sec-prs', label: 'PR 状况' },
+      { id: 'mgmt-sec-issues', label: 'Issue 状况' },
+      { id: 'mgmt-sec-ci', label: 'CI 与版本' },
+      { id: 'mgmt-sec-tests', label: '定时测试' },
+    );
     visibleSections.forEach((sec, idx) => {
       anchors.push({ id: `mgmt-sec-block-${idx}`, label: sec.title });
     });
@@ -1198,24 +1721,57 @@
       parts.push(`<div class="banner warn"><span class="icon">▲</span><div><div class="title">汇报数据读取失败</div><div class="hint">${esc(opts.reportError)}（研发与测试自动汇总仍可正常浏览）</div></div></div>`);
     }
     parts.push(renderBriefingStrip(reportData, { ...opts, window: win, repoUrl, anchors }));
-    parts.push(renderPulseCards(snap, delivery, reportData, { ...opts, window: win }));
 
+    // Ordered vertical sections:
+    // 1. 遗留问题 → 2. Roadmap → 3. 本周计划 → 4. 下周计划 → 5. 质量加固任务
+    if (legacyIssues.length) {
+      parts.push(renderTaskListSection({
+        id: 'mgmt-sec-legacy',
+        testid: 'mgmt-sec-legacy',
+        title: '遗留问题',
+        subtitle: '跨周期持续跟进的历史遗留与待解决阻塞事项',
+        items: legacyIssues,
+        repoUrl,
+      }));
+    }
     if (roadmapItems.length) {
       parts.push(renderRoadmapSection(roadmapItems, repoUrl));
     }
-    if (hasPlans) {
-      parts.push(renderPlansSection(report, repoUrl));
+    if (weeklyItems.length) {
+      parts.push(renderWeeklyPlanSection(report, repoUrl));
     }
+    if (nextWeekItems.length) {
+      parts.push(renderNextWeekPlanSection(report, repoUrl));
+    }
+    if (qualityTasks.length) {
+      parts.push(renderTaskListSection({
+        id: 'mgmt-sec-quality',
+        testid: 'mgmt-sec-quality',
+        title: '质量加固任务',
+        subtitle: '稳定性、测试覆盖、性能与安全等质量专项事项',
+        items: qualityTasks,
+        repoUrl,
+      }));
+    }
+
+    const hasAnyEditable = legacyIssues.length || roadmapItems.length || weeklyItems.length || nextWeekItems.length || qualityTasks.length || visibleSections.length;
+    if (!hasAnyEditable && !opts.reportLoading && !opts.reportError) {
+      parts.push(`<div class="card mgmt-empty-card" data-testid="mgmt-empty-state">
+        <p class="mgmt-empty-title">当前暂未发布项目里程碑与周期汇报</p>
+        <p class="muted small">下方已自动汇总本仓库最新的代码交付、Issue、CI 与定时测试状态；项目维护者补充遗留问题、里程碑、周计划与质量加固任务后将在此即时展示。</p>
+      </div>`);
+    }
+
+    // 6. PR → 7. Issue → 8. CI → 9. 定时测试（Nightly / 定时）与专项测试（全宽单列纵向排列）
+    parts.push(renderPrModule(snap, delivery, reportData, { ...opts, window: win }));
+    parts.push(renderIssueModule(snap, delivery, reportData, { ...opts, window: win }));
+    parts.push(renderCiModule(snap, delivery, reportData, { ...opts, window: win }));
+    parts.push(renderScheduledTestsModule(snap, delivery, reportData, { ...opts, window: win }));
+
+    // 10. 0..N full-width report modules (zero admin/custom labels exposed)
     visibleSections.forEach((sec, idx) => {
       parts.push(renderExtensionSection(sec, idx, repoUrl));
     });
-
-    if (!roadmapItems.length && !hasPlans && !visibleSections.length && !opts.reportLoading && !opts.reportError) {
-      parts.push(`<div class="card mgmt-empty-card" data-testid="mgmt-empty-state">
-        <p class="mgmt-empty-title">当前暂未发布项目里程碑与周期汇报</p>
-        <p class="muted small">上方已自动汇总本仓库最新的代码交付、Issue、CI 与专项测试状态；项目维护者补充里程碑与周期汇报后将在此即时展示。</p>
-      </div>`);
-    }
 
     const footParts = [];
     if (repoName) footParts.push(`数据来源：${repoUrl ? extLink(repoUrl, esc(repoName)) : esc(repoName)}`);
@@ -1231,11 +1787,25 @@
   window.GSBManagementView = {
     render,
     renderPulseCards,
+    renderPrModule,
+    renderIssueModule,
+    renderCiModule,
+    renderScheduledTestsModule,
+    renderPrStageTiming,
+    renderFilterGroupsBlock,
     renderSafeMarkdown,
     renderInlineMarkdown,
+    evaluateLabelRule,
+    formatLabelRuleText,
+    formatLabelRuleHtml,
+    collectSnapshotItems,
+    collectSnapshotItemsWithMeta,
+    collectLabelColorMap,
     HEALTH_META,
     ROADMAP_STATUS_META,
     WEEKLY_STATUS_META,
+    TASK_STATUS_META,
     CHANGE_ACTION_META,
+    FILTER_SCOPE_LABELS,
   };
 })();

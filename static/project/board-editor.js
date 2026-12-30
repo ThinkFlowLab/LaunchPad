@@ -400,7 +400,7 @@ function boardEditorSection() {
       setFlash(
         savedPeriod
           ? `已保存并发布 ${targetPeriodKey} 项目管理汇报，公开看板已即时生效！`
-          : '已保存并发布 Roadmap 里程碑，公开看板已即时生效！',
+          : '已保存并发布项目管理配置（Roadmap / 标签筛选分组），公开看板已即时生效！',
         'success',
       );
     } catch (err) {
@@ -440,7 +440,7 @@ function boardEditorSection() {
     const suggested = suggestNextUnusedPeriod();
     openDialog('从上周结转本周计划', (body, dlg) => {
       dlg.dataset.testid = 'board-mgmt-rollover-dialog';
-      body.append(note('将来源周期的「下周计划」结转为新周期的「本周计划」（自动锁定为原定承诺，后续仅可增加进展或留痕调整/关闭），同时沿用附加模块结构。'));
+      body.append(note('将来源周期的「下周计划」结转为新周期的「本周计划」（自动锁定为原定承诺，后续仅可增加进展或留痕调整/关闭），同时延续未完成的「遗留问题」「质量加固任务」与附加模块结构。'));
       const srcSel = document.createElement('select');
       srcSel.dataset.testid = 'board-mgmt-rollover-source';
       for (const p of periods) {

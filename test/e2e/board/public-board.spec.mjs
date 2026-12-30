@@ -1039,13 +1039,39 @@ test('public board Management (#management) tab renders one-page report, extensi
       updated_at: '2026-12-27T04:00:00Z',
     }));
 
-    // Persist Roadmap and two weekly reports via console REST API (instant, zero container rebuild).
+    // Persist Roadmap, PR/Issue label filter groups, and two weekly reports via console REST API (instant, zero container rebuild).
     const rmSave = await f.admin('/api/repositories/101/board/reports/roadmap', 'PUT', {
       expected_revision: 1,
       roadmap: [
         { id: 'm1', title: 'M1 · 统一调度引擎重构', target_date: '2026-12', status: 'done', progress: 100, summary: '完成 72h 压测' },
         { id: 'm2', title: 'M2 · v2.4 稳定版发布', target_date: '2027-01', status: 'on_track', progress: 75, summary: 'RC1 已发版' },
       ],
+      filter_groups: {
+        prs: [
+          {
+            id: 'prg_1',
+            title: '重点跟踪 PR 组',
+            scope: 'all',
+            rule: { op: 'not', rule: { op: 'label', label: 'nonexistent-exclude' } },
+            max_items: 20,
+          },
+        ],
+        issues: [
+          {
+            id: 'isg_1',
+            title: '非排除类开放 Issue',
+            scope: 'open',
+            rule: {
+              op: 'and',
+              rules: [
+                { op: 'not', rule: { op: 'label', label: 'wontfix' } },
+                { op: 'not', rule: { op: 'label', label: 'duplicate' } },
+              ],
+            },
+            max_items: 20,
+          },
+        ],
+      },
     });
     expect(rmSave.status).toBe(200);
 
@@ -1065,12 +1091,19 @@ test('public board Management (#management) tab renders one-page report, extensi
       period_label: '12/21 – 12/27',
       health_status: 'on_track',
       executive_summary: '本周完成多节点调度核心重构与 v2.4.0-rc1 回归，聚焦正式版发版。',
+      legacy_issues: [
+        { id: 'leg_1', title: '跨机房心跳偶发超时遗留追踪', status: 'at_risk', progress: 45, owner: '内核组', note: '等待网关窗口联调', refs: ['#29'] },
+      ],
       weekly_plan: [
         { title: '完成多节点调度核心重构并上线压测', status: 'done', progress: 100, note: 'P99 延迟下降 28%', refs: ['#412'] },
         { title: 'SDK Python 3.12 全平台兼容适配', status: 'in_progress', progress: 65, note: 'Windows 依赖收尾中', refs: ['#395'] },
       ],
       next_week_plan: [
         { title: '完成 v2.4.0 正式版发布与灰度观测', target: '0 阻塞回归', owner: '发版组' },
+      ],
+      quality_tasks: [
+        { id: 'qt_1', title: '补齐 72h 内存泄漏与混沌压测门禁', status: 'in_progress', progress: 60, owner: '质量组', note: '覆盖 32 节点压测场景', refs: [] },
+        { id: 'qt_2', title: 'PR 阶段耗时监控与超时告警看板接入', status: 'done', progress: 100, owner: '效能组', note: '已上线 4 阶段耗时分解统计', refs: [] },
       ],
       custom_sections: [
         {
@@ -1107,6 +1140,13 @@ test('public board Management (#management) tab renders one-page report, extensi
     await expect(mgmtPanel).toBeVisible();
     await expect(page.locator('#tabs a[data-tab="management"]')).toHaveAttribute('aria-current', 'page');
     await expect(mgmtPanel).toContainText('本周完成多节点调度核心重构与 v2.4.0-rc1 回归');
+    await expect(mgmtPanel.getByTestId('mgmt-sec-legacy')).toContainText('跨机房心跳偶发超时遗留追踪');
+    await expect(mgmtPanel.getByTestId('mgmt-sec-quality')).toContainText('补齐 72h 内存泄漏与混沌压测门禁');
+    await expect(mgmtPanel.getByTestId('mgmt-pr-stage-timing')).toContainText('PR 各阶段处理时间统计');
+    await expect(mgmtPanel.getByTestId('mgmt-pr-trend')).toBeVisible();
+    await expect(mgmtPanel.getByTestId('mgmt-issue-trend')).toBeVisible();
+    await expect(mgmtPanel.getByTestId('mgmt-filter-group-prs-0')).toContainText('重点跟踪 PR 组');
+    await expect(mgmtPanel.getByTestId('mgmt-filter-group-issues-0')).toContainText('非排除类开放 Issue');
     await expect(mgmtPanel.getByTestId('mgmt-pulse-tests')).toContainText('98.2%');
     await expect(mgmtPanel.getByTestId('mgmt-pulse-tests')).toContainText('3 用例失败待查');
     await expect(mgmtPanel).toContainText('M1 · 统一调度引擎重构');
@@ -1116,6 +1156,25 @@ test('public board Management (#management) tab renders one-page report, extensi
     await expect(mgmtPanel).toContainText('客户情况介绍');
     await expect(mgmtPanel).toContainText('试点客户 A');
     await expect(mgmtPanel).not.toContainText('隐藏板块草稿');
+
+    // Verify top-to-bottom sequential vertical ordering (no 2x2 pulse grid, no side-by-side weekly/next-week).
+    const sectionOrderOk = await page.evaluate(() => {
+      const ids = [
+        'mgmt-sec-legacy',
+        'mgmt-sec-roadmap',
+        'mgmt-sec-weekly',
+        'mgmt-sec-next-week',
+        'mgmt-sec-quality',
+        'mgmt-sec-prs',
+        'mgmt-sec-issues',
+        'mgmt-sec-ci',
+        'mgmt-sec-tests',
+        'mgmt-sec-block-0',
+      ];
+      const tops = ids.map(id => document.getElementById(id)?.getBoundingClientRect().top ?? -1);
+      return tops.every((t, i) => t > 0 && (i === 0 || t > tops[i - 1]));
+    });
+    expect(sectionOrderOk).toBe(true);
 
     // Public board must NEVER expose internal management/admin tags and must neutralize raw script tags.
     for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
@@ -1136,7 +1195,7 @@ test('public board Management (#management) tab renders one-page report, extensi
     await mgmtPanel.locator('[data-mgmt-period]').selectOption('2026-W52');
     await expect(mgmtPanel).toContainText('本周完成多节点调度核心重构与 v2.4.0-rc1 回归');
     await mgmtPanel.locator('[data-mgmt-window="30d"]').click();
-    await expect(mgmtPanel).toContainText('汇总近 30 天代码交付');
+    await expect(mgmtPanel.getByTestId('mgmt-pulse-prs')).toContainText('近 30 天合入');
 
     // Elapsed period's next_week_plan is locked against silent edits; updating executive_summary without changing it reflects immediately (<1s, zero rebuild).
     const w52Blocked = await f.admin('/api/repositories/101/board/reports/2026-W52', 'PUT', {
@@ -1156,18 +1215,40 @@ test('public board Management (#management) tab renders one-page report, extensi
       period_label: '12/21 – 12/27',
       health_status: 'on_track',
       executive_summary: '秒级热更新验证通过。',
+      legacy_issues: [
+        { id: 'leg_1', title: '跨机房心跳偶发超时遗留追踪', status: 'at_risk', progress: 45, owner: '内核组', note: '等待网关窗口联调', refs: ['#29'] },
+      ],
       weekly_plan: [],
+      quality_tasks: [
+        { id: 'qt_1', title: '补齐 72h 内存泄漏与混沌压测门禁', status: 'in_progress', progress: 60, owner: '质量组', note: '覆盖 32 节点压测场景', refs: [] },
+        { id: 'qt_2', title: 'PR 阶段耗时监控与超时告警看板接入', status: 'done', progress: 100, owner: '效能组', note: '已上线 4 阶段耗时分解统计', refs: [] },
+      ],
       custom_sections: [],
     });
     expect(w52Update.status).toBe(200);
     await page.locator('#refresh-btn').click();
     await expect(mgmtPanel).toContainText('秒级热更新验证通过。');
 
-    // Responsive zero horizontal overflow check at 1440px and 390px.
+    // Responsive zero horizontal overflow check at 1440px and 390px, and task progress labels stay inside cards.
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
       await nextFrames(page, 2);
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), { message: `management-tab-${width}` }).toBe(true);
+      const taskProgCheck = await page.evaluate(() => {
+        const progs = [...document.querySelectorAll('#tab-management .mgmt-task-prog')];
+        const overflowed = progs.filter((prog) => {
+          const card = prog.closest('.card');
+          if (!card) return false;
+          const cardRight = card.getBoundingClientRect().right;
+          const progRight = prog.getBoundingClientRect().right;
+          const pctEl = prog.querySelector('.mgmt-prog-pct');
+          const pctRight = pctEl ? pctEl.getBoundingClientRect().right : progRight;
+          return progRight > cardRight + 0.5 || pctRight > cardRight + 0.5;
+        }).length;
+        return { count: progs.length, overflowed };
+      });
+      expect(taskProgCheck.count, `task progress bars rendered at ${width}px`).toBeGreaterThan(0);
+      expect(taskProgCheck.overflowed, `task progress stays inside card at ${width}px`).toBe(0);
     }
 
     expect(errors).toEqual([]);
