@@ -92,6 +92,7 @@
   "channel-task-result-callback": 22.175,
   "channel-topic-summaries": 18.166,
   "channel-turn-messages": 51.884,
+  "channel-turn-stop-tasks": 22.0,
   "channel-web-read": 8.397,
   "channel-web-search": 7.144,
   "channels": 50.412,

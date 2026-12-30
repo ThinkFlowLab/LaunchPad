@@ -78,7 +78,7 @@ export class ChannelApi {
       }
       if (adminChat[3] && method === 'GET') return console.events(actor, chatId, adminChat[3], Number(url.searchParams.get('after') ?? 0), { admin: true });
       if (sub === 'name' && method === 'POST') { fields(input, []); return console.refreshName(actor, chatId, { admin: true }); }
-      if (adminChat[4] && method === 'POST') { fields(input, []); return this.service.stopServiceTurn(actor, chatId, adminChat[4]); }
+      if (adminChat[4] && method === 'POST') { fields(input, ['tasks']); return this.service.stopServiceTurn(actor, chatId, adminChat[4], { tasks: input.tasks as 'keep' | 'cancel' | undefined }); }
       if (sub === 'schedules' && method === 'GET') return this.service.schedules.listForAdmin(actor, chatId);
       if (sub === 'event-subscriptions' && method === 'GET') return this.service.eventSubscriptions.listForAdmin(actor, chatId);
       if (sub === 'messages' || sub === 'sync' || sub === 'retention') {
@@ -146,9 +146,10 @@ export class ChannelApi {
     if (eventSub && eventSub[2] && method === 'GET') return this.service.eventSubscriptions.history(actor, eventSub[1]!, url.searchParams.get('limit') ?? 30);
     const conversation=/^\/api\/channels\/chats\/([a-f0-9]{48})\/conversation$/.exec(path);
     if(conversation&&method==='GET')return console.conversation(actor,conversation[1]!,Number(url.searchParams.get('offset')??0));
-    // Stopping a running group answer (#435); its progress messages already sent stay.
+    // Stopping a running group answer (#435); its progress messages already sent stay. The receipt lists the project tasks that
+    // turn dispatched; `tasks: 'cancel'` cancels them through the group's own binding (#56), the default only reports them.
     const turnStop=/^\/api\/channels\/chats\/([a-f0-9]{48})\/service-turns\/([a-f0-9]{48})\/stop$/.exec(path);
-    if(turnStop&&method==='POST'){fields(input,[]);return this.service.stopServiceTurn(actor,turnStop[1]!,turnStop[2]!);}
+    if(turnStop&&method==='POST'){fields(input,['tasks']);return this.service.stopServiceTurn(actor,turnStop[1]!,turnStop[2]!,{tasks:input.tasks as 'keep'|'cancel'|undefined});}
     // Legacy employees can only be disabled; a group now binds a service role (#312).
     if (employee && method === 'PUT') {
       if (input.enabled !== false) return fail(410, 'channel_employee_retired');

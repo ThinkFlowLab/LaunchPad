@@ -533,6 +533,7 @@ async function renderChannelConversationWorkspace({ target, request, admin = fal
         else if (value.state === 'stopped') row.append(note('已在控制台停止，不再发送最终回答；已发出的进展消息保留。'));
         else if (value.silent) row.append(note('本轮保持安静，未发送回答' + (value.silent_reason ? '：' + value.silent_reason : '。')));
         else if (value.state === 'completed') row.append(note('本轮没有生成可展示的回答。'));
+        if (stopReceipts.has(value.id)) row.append(stopReceiptPanel(value, stopReceipts.get(value.id)));
         if (value.error || value.error_detail) {
           const replyNorm = normalizeChannelNotice(value.reply);
           const code = typeof value.error === 'string' ? value.error.trim() : '';
@@ -562,11 +563,57 @@ async function renderChannelConversationWorkspace({ target, request, admin = fal
     if (!rows.length) history.append(consoleState('暂无本地会话记录', '尚未同步到消息或助手执行回合，可刷新查看。'));
     if (nearBottom) history.scrollTop = history.scrollHeight; else history.scrollTop = previous + Math.max(0, history.scrollHeight - height);
   }
+  // The receipt of each turn stopped from this page (#56): the panel under the stopped turn reads it again on every render.
+  const stopReceipts = new Map();
   async function stopTurn(turn) {
     if (!alive()) return;
+    // The dialog discards what its action returns, so the receipt is kept here for the panel below the stopped turn.
+    let receipt = null;
     const stopped = await askConfirm({ title: '停止这次回答？', body: ['不再发送本轮最终回答，已经发出的进展消息保留。'], action: '停止回答', danger: true,
-      run: () => api(chatEndpoint(selected, `service-turns/${turn.id}/stop`), 'POST', {}) });
-    if (stopped && alive()) await update();
+      run: async () => { receipt = await api(chatEndpoint(selected, `service-turns/${turn.id}/stop`), 'POST', {}); } });
+    if (!stopped || !alive()) return;
+    if (receipt) stopReceipts.set(turn.id, receipt);
+    await update();
+  }
+  /** Cancels the tasks the stopped turn dispatched, through the same endpoint the stop used (#56); the panel shows the new receipt. */
+  async function cancelTurnTasks(turn) {
+    if (!alive()) return;
+    const receipt = await api(chatEndpoint(selected, `service-turns/${turn.id}/stop`), 'POST', { tasks: 'cancel' });
+    if (!alive()) return;
+    stopReceipts.set(turn.id, receipt);
+    await update();
+  }
+  const stopOutcomeText = item => {
+    if (item.outcome === 'kept') return '任务仍在进行；停止回答不会取消它们。';
+    if (item.outcome === 'cancelled') return '已取消。';
+    if (item.outcome === 'already_terminal') return '任务已结束，无需取消。';
+    if (item.reason === 'command_incomplete') return '这条派发指令没有完成，请在「派生任务」核对。';
+    if (item.reason === 'child_of_group_task') return '由本轮任务派生的子任务不在本群可直接取消的范围，请在任务页处理。';
+    if (item.outcome === 'skipped') return `这一条没有在本群取消（原因：${item.reason || 'unknown'}），请在任务页核对。`;
+    return `取消失败：${item.reason || 'unknown'}。可在任务页手动取消。`;
+  };
+  const stopTaskRow = (item, label) => {
+    const row = element('article', '', 'channel-related-task');
+    row.append(element('strong', item.summary || '（无标题任务）'), state(item.status || 'unknown'), note(label), note(stopOutcomeText(item)));
+    if (item.task_id) row.append(button('查看任务过程', () => openTask(item.task_id).catch(error), 'quiet'));
+    return row;
+  };
+  /** What the stop did to the project tasks this turn dispatched, as the console received it (#56). */
+  function stopReceiptPanel(turn, receipt) {
+    const panel = element('section', '', 'channel-stop-receipt');
+    panel.setAttribute('aria-label', '本轮派出的项目任务');
+    panel.append(element('strong', '本轮派出的项目任务'));
+    const tasks = receipt?.tasks ?? {}, items = Array.isArray(tasks.items) ? tasks.items : [];
+    if (!receipt?.stopped) panel.append(note(`这一轮没有停在可中止的状态（当前：${turn.state}），系统更新后可能继续。`));
+    if (tasks.settled === false) panel.append(note('本轮可能还在收尾，任务列表可能不完整，请稍后刷新「派生任务」核对。'));
+    if (!items.length) { panel.append(note('本轮没有派出项目任务。')); return panel; }
+    for (const item of items) {
+      panel.append(stopTaskRow(item, item.project || item.project_id));
+      for (const child of Array.isArray(item.children) ? item.children : []) panel.append(stopTaskRow(child, `${item.project || item.project_id} · 派生`));
+    }
+    const kept = items.filter(item => item.outcome === 'kept').length;
+    if (tasks.requested === 'keep' && kept) panel.append(button(`取消本轮派出的任务（${kept} 个）`, () => cancelTurnTasks(turn).catch(error)));
+    return panel;
   }
   async function readSteps(turn, box, after = 0) {
     let phase = 'fetch';

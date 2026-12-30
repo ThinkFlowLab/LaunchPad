@@ -151,6 +151,8 @@ export class ChannelServiceSessions {
   incomingMessages?: (turn: ServiceTurn, id: string) => Promise<TurnMessages>;
   members?: ChannelMembers;
   private readonly active = new Map<string, AbortController>();
+  /** Each claimed turn's teardown, from its claim until its `finally` ends: what a console stop waits for (settle). */
+  private readonly settling = new Map<string, Promise<void>>();
   /** The chat timers' service (#851), set by the channel service that owns both. */
   schedules?: Pick<ChannelSchedules, 'conversation'>;
   /** The chat event subscriptions service (#159), set by the channel service that owns both. */
@@ -174,6 +176,19 @@ export class ChannelServiceSessions {
     const stopped = (await channelRun(this.store, "UPDATE channel_service_turns SET state='stopped',error='conversation_stopped',updated_at=? WHERE id=? AND state='running'", Date.now(), id)).changes > 0;
     if (stopped) { this.active.get(id)?.abort(new HttpError(409, 'conversation_stopped')); sshAccess.reconcile(); }
     return stopped;
+  }
+  /**
+   * Waits for the turn's own teardown, at most `ms`: true once it ended (or never ran here), false when the wait ran out.
+   * Every turn kind waits the same way — a message answer, a timer run, an event subscription and a task-result callback —
+   * so a caller reads what the turn dispatched only after the turn could dispatch no more.
+   */
+  async settle(id: string, ms: number): Promise<boolean> {
+    const pending = this.settling.get(id);
+    if (!pending) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([pending.then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), ms); })]);
+    } finally { if (timer) clearTimeout(timer); }
   }
   /** A turn's progress messages, oldest first. */
   async messages(turn: string): Promise<Json[]> {
@@ -217,19 +232,27 @@ export class ChannelServiceSessions {
     const projects = scopeProjects(this.store, binding.principal_id), billed = binding.scope === 'repositories' && projects.length === 1 ? projects[0]! : null;
     const roleId = String(binding.service_role_id), model = groupBindingModel(this.store, binding, projects);
     const id = resumed ?? randomId(), controller = new AbortController(), redactor = new Redactor();
-    // The claim: one turn per chat and source message. Of two processes claiming the same message (or resuming the same
-    // paused turn) one wins; the other reads the winner's turn again, which replays it once completed or refuses.
-    const claimed = resumed
-      ? await channelRun(this.store, "UPDATE channel_service_turns SET state='running',error=NULL,error_detail=NULL,updated_at=? WHERE id=? AND state='paused'", Date.now(), id)
-      : await channelRun(this.store, `INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,'running',?,?) ON CONFLICT(chat_id,source_message) DO NOTHING`, id, chat.id, binding.id, binding.revision, roleId, turn.source_message, fence, Date.now(), Date.now());
+    // Registered before the claim: a stop that lands while the claim is in flight waits for this turn instead of reading
+    // what it dispatched too early. Whatever throws before the turn's own try/finally ends it here, so no stop waits for a
+    // teardown that will never come.
+    let endSettling!: () => void;
+    this.settling.set(id, new Promise<void>(resolve => { endSettling = resolve; }));
+    let claimed: { changes: number }, incoming: TurnMessages | undefined;
+    try {
+      // The claim: one turn per chat and source message. Of two processes claiming the same message (or resuming the same
+      // paused turn) one wins; the other reads the winner's turn again, which replays it once completed or refuses.
+      claimed = resumed
+        ? await channelRun(this.store, "UPDATE channel_service_turns SET state='running',error=NULL,error_detail=NULL,updated_at=? WHERE id=? AND state='paused'", Date.now(), id)
+        : await channelRun(this.store, `INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,'running',?,?) ON CONFLICT(chat_id,source_message) DO NOTHING`, id, chat.id, binding.id, binding.revision, roleId, turn.source_message, fence, Date.now(), Date.now());
+      if (claimed.changes) { this.active.set(id, controller); incoming = await this.incomingMessages?.(turn, id); }
+    } catch (error) { this.settling.delete(id); endSettling(); throw error; }
     if (!claimed.changes) {
+      this.settling.delete(id); endSettling();
       const winner = await channelGet(this.store, 'SELECT state FROM channel_service_turns WHERE chat_id=? AND source_message=?', chat.id, turn.source_message);
       if (winner?.state === 'completed') return this.run(turn);
       return fail(409, 'conversation_turn_not_replayable');
     }
-    this.active.set(id, controller);
-    const incoming = await this.incomingMessages?.(turn, id);
     // Persist step metadata, never tool arguments, results or private model reasoning. A tool call and its own result share
     // a call id and each keeps the clock reading taken when it was written (#1313), so the console pairs them by identity
     // and never infers a duration from neighbouring events.
@@ -1047,6 +1070,8 @@ export class ChannelServiceSessions {
       await computers?.close(changed);
       this.active.delete(id);
       for (const entry of explorers.values()) await entry.tokens.revoke();
+      // Last: everything this turn dispatched is final from here on, so a console stop may read it (settle).
+      this.settling.delete(id); endSettling();
     }
   }
 }

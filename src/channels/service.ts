@@ -2,6 +2,8 @@ import { configuredRedactor, publicContent, publicText, registeredRedactor } fro
 import { unexpectedErrorSummary } from '../harness/service-progress.js';
 import { TaskRecords } from '../tasks/service.js';
 import { readTask } from '../tasks/repo/tasks.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { formatTaskTitle } from '../tasks/summary.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Store, Row } from '../storage/database.js';
 import { assertCurrent, authorize, confineActor, confinedTenants, effectiveRepositories, multiTenantScope, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
@@ -96,6 +98,10 @@ const catchUpEvery = 60_000, catchUpStall = 5_000, threadActivity = 15 * 60_000,
 // A message found by a sync is a missed one only between these ages: younger, its live event may still be on the way; older,
 // it is history that was never meant to be answered.
 const recoveryGrace = 30_000, recoveryHorizon = 3600_000;
+// How long a console stop waits for the stopped turn's own teardown, so that what the turn dispatched is final (#56).
+const TURN_SETTLE_TIMEOUT_MS = 3_000;
+// The statuses an intervention is refused on (src/tasks/commands.ts): cancelling one of them answers `task_already_delivered`.
+const TERMINAL_TASK_STATUSES = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded'];
 // How long a sending outbox row stays its sender's before another tick may take it again (see claimOutbox).
 const outboxLease = 10 * 60_000;
 const recoveredNote = '这条消息当时没有及时收到，是稍后同步时补收的，所以回复晚了。';
@@ -435,10 +441,11 @@ export class ChannelService {
       const binding = (await channelGet(store, 'SELECT * FROM channel_service_bindings WHERE principal_id=?', command.principal_id));
       const source = (await channelGet(store, `SELECT * FROM channel_inbox WHERE conversation_id=? AND ${binding ? '' : 'message_id IS NOT NULL AND '}id=?`,
         command.source_conversation, String(command.source_message).replace(/^feishu:/, '')));
-      // A group's timer run (#330) or task-result callback (#1544) is its source the way a message is: the run must be live and belong to this group.
+      // A group's timer run (#330), task-result callback (#1544) or console stop of one of its turns (#56) is its source the way a message is: the run must be live and belong to this group.
       const run = String(command.source_message).replace(/^feishu:/, '');
       if (binding && !source && run.startsWith('schedule:')) { await this.schedules.sourceOfCommand(command, run.slice(9)); await this.serviceBindings.guardCommand(binding, command); return; }
       if (binding && !source && run.startsWith('task_result:')) { await this.sourceOfTaskResultCommand(command, run); await this.serviceBindings.guardCommand(binding, command); return; }
+      if (binding && !source && run.startsWith('turn_stop:')) { await this.sourceOfTurnStopCommand(command, run); await this.serviceBindings.guardCommand(binding, command); return; }
       if (!source) fail(403, 'channel_command_source_required');
       const e = store.secrets.open(source!.payload, 'channel-event:' + source!.id) as unknown as ChannelEvent;
       await this.sourceNow(e);
@@ -2775,6 +2782,19 @@ export class ChannelService {
     if(!binding||binding.id!==row!.binding_id)fail(403,'channel_service_binding_disabled');
     await this.serviceBindings.assertUsable(binding!);
   }
+  /** Authorizes a management command a console stop of one of this group's turns issued (#56): the turn must exist, belong to
+   * this group and still stand under the group's current binding, as a message or a callback does. */
+  private async sourceOfTurnStopCommand(command:Row,run:string):Promise<void> {
+    const turn=run.slice('turn_stop:'.length);
+    if(!/^[a-f0-9]{48}$/.test(turn))fail(403,'channel_command_source_required');
+    const row=(await channelGet(this.store,'SELECT id,chat_id,binding_id FROM channel_service_turns WHERE id=?',turn));
+    if(!row||row.chat_id!==command.source_conversation)fail(403,'channel_command_source_required');
+    const chat=(await channelGet(this.store,"SELECT * FROM channel_chats WHERE id=? AND state='active'",row!.chat_id));
+    if(!chat)fail(403,'channel_chat_inactive');
+    const binding=await this.serviceBindings.get(chat!.id);
+    if(!binding||binding.id!==row!.binding_id)fail(403,'channel_service_binding_disabled');
+    await this.serviceBindings.assertUsable(binding!);
+  }
   private async verifyServiceTaskAuthority(link:Row,options?:{allowResumed?:boolean}):Promise<{task:Row;chat:Row;binding:Row}> {
     const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
     if(!chat)return fail(403,'channel_chat_inactive');
@@ -3171,14 +3191,106 @@ export class ChannelService {
     const [row]=await this.store.pg.sql`SELECT state FROM management_messages WHERE id=${message}`;
     if(!['running','completed'].includes(String(row?.state)))fail(409,'conversation_turn_inactive');
   }
-  /** Stops a running group answer from the console (#435): for whoever may manage the group's binding (#424). */
-  async stopServiceTurn(actor:ActorContext,chat:string,turn:string):Promise<Json>{
+  /**
+   * Stops a running group answer from the console (#435): for whoever may manage the group's binding (#424). It sends nothing
+   * more to the group; the progress messages already sent stay. The receipt also lists the project tasks that turn dispatched
+   * (#56): `tasks` says what becomes of them — reported as they are (`keep`, the default) or cancelled through the group's own
+   * binding (`cancel`). A cancel that is refused or fails never fails the stop; it is that task's outcome.
+   */
+  async stopServiceTurn(actor:ActorContext,chat:string,turn:string,options:{tasks?:'keep'|'cancel'}={}):Promise<Json>{
     assertCurrent(actor);
+    const requested=options.tasks??'keep';
+    if(requested!=='keep'&&requested!=='cancel')return fail(400,'invalid_field','tasks');
     const row=(await channelGet(this.store, 'SELECT * FROM channel_service_turns WHERE id=? AND chat_id=?',turn,chat));
     if(!row)return fail(404,'conversation_turn_not_found');
     if(!(await this.serviceBindings.canManage(actor,chat)))fail(403,'channel_service_binding_forbidden');
     if(await this.serviceSessions.cancel(turn))this.store.audit(actor.principal_id,'channel.service_turn.stopped',turn,chat);
-    return {id:turn,state:(await channelGet(this.store, 'SELECT state FROM channel_service_turns WHERE id=?',turn))!.state};
+    // What the turn dispatched is final only once its own teardown ended; the wait is bounded, and the receipt says so.
+    const settled=await this.serviceSessions.settle(turn,TURN_SETTLE_TIMEOUT_MS);
+    const state=String((await channelGet(this.store, 'SELECT state FROM channel_service_turns WHERE id=?',turn))!.state);
+    const items=await this.turnTasks(actor,chat,row,requested==='cancel');
+    if(requested==='cancel')this.store.audit(actor.principal_id,'channel.service_turn.tasks.cancel_requested',turn,chat);
+    return {id:turn,state,stopped:state==='stopped',tasks:{requested,settled,count:items.length,items}};
+  }
+  /** Whether the operator may read the task's project: a task they may not see is left out of the receipt entirely, and never cancelled. */
+  private mayReadTask(actor:ActorContext,project:string):boolean{
+    try{authorize(actor,'tasks.read',{project_id:project});return true;}
+    catch(error){if(error instanceof HttpError&&[403,404].includes(error.status))return false;throw error;}
+  }
+  /**
+   * The project tasks one turn dispatched: every `task.create` command it submitted, oldest first, each with what this stop did
+   * to it. A command that never produced a task is listed as incomplete; a task the group does not own is reported, never
+   * cancelled; a task that already ended is reported as such instead of being cancelled a second time.
+   */
+  private async turnTasks(actor:ActorContext,chat:string,turn:Row,cancel:boolean):Promise<Json[]>{
+    const commands=await channelAll(this.store, `SELECT id,project_id,result,state FROM management_commands
+      WHERE source_conversation=? AND source_message=? AND operation='task.create' ORDER BY created_at,id`,chat,'feishu:'+String(turn.source_message));
+    if(!commands.length)return [];
+    const binding=await this.serviceBindings.get(chat),redactor=configuredRedactor(this.store);
+    const items:Json[]=[];
+    for(const command of commands){
+      const projectId=String(command.project_id),project=this.store.directory.project(projectId)?.full_name??projectId;
+      let created:unknown;try{created=JSON.parse(String(command.result??'null'))?.id;}catch{}
+      const item:Json={task_id:typeof created==='string'?created:null,project_id:projectId,project,summary:null,status:null,error_code:null,console_url:null,
+        outcome:'skipped',reason:'command_incomplete',command_id:String(command.id),children:[]};
+      if(command.state!=='succeeded'||typeof created!=='string'||!created){items.push(item);continue;}
+      const task=await readTask(this.store,created);
+      if(!task){item.reason='task_not_found';items.push(item);continue;}
+      const taskId=String(task.id),repositoryId=String(task.repository_id);
+      if(!this.mayReadTask(actor,repositoryId))continue;
+      item.summary=publicText(formatTaskTitle(task.summary,120),redactor);
+      item.status=String(task.status??'');
+      item.error_code=task.error_code?String(task.error_code):null;
+      item.console_url=this.options.origin?`${this.options.origin}/#/tasks/${encodeURIComponent(taskId)}`:null;
+      // Ownership is the link the group created the task through: this turn's own binding, whatever the binding is now.
+      if(!(await channelGet(this.store,'SELECT 1 AS owned FROM channel_service_tasks WHERE task_id=? AND binding_id=?',taskId,String(turn.binding_id)))){
+        item.reason='not_group_owned';items.push(item);continue;
+      }
+      item.children=await this.turnTaskChildren(actor,task,redactor);
+      if(!cancel){item.outcome='kept';item.reason=null;items.push(item);continue;}
+      if(TERMINAL_TASK_STATUSES.includes(String(item.status))){item.outcome='already_terminal';item.reason='task_already_delivered';items.push(item);continue;}
+      const result=await this.cancelTurnTask(binding,chat,String(turn.id),task);
+      item.outcome=result.outcome;item.reason=result.reason;
+      if(result.command_id)item.command_id=result.command_id;
+      items.push(item);
+    }
+    return items;
+  }
+  /** The tasks one group task spawned: reported, never cancelled — the group may act only on what its own binding dispatched. */
+  private async turnTaskChildren(actor:ActorContext,task:Row,redactor:ReturnType<typeof configuredRedactor>):Promise<Json[]>{
+    const rows=oldRows(await this.store.pg.sql`SELECT id,repository_id,summary,status FROM tasks
+      WHERE source_task_id=${String(task.id)} OR id IN (SELECT child_id FROM task_children WHERE parent_id=${String(task.id)})
+      ORDER BY created_at,id LIMIT 20`);
+    const children:Json[]=[];
+    for(const child of rows){
+      const projectId=String(child.repository_id),taskId=String(child.id);
+      if(!this.mayReadTask(actor,projectId))continue;
+      children.push({task_id:taskId,project_id:projectId,summary:publicText(formatTaskTitle(child.summary,120),redactor),status:String(child.status??''),
+        console_url:this.options.origin?`${this.options.origin}/#/tasks/${encodeURIComponent(taskId)}`:null,outcome:'skipped',reason:'child_of_group_task'});
+    }
+    return children;
+  }
+  /**
+   * Cancels one task of a stopped turn as the group's own binding — the command the group's assistant would run, so the task's
+   * result still comes back to the group. The group may cancel only what it owns, checked before anything is written. Never
+   * throws: a refusal is this task's outcome, and the stop goes on.
+   */
+  private async cancelTurnTask(binding:Row|undefined,chat:string,turn:string,task:Row):Promise<{outcome:'cancelled'|'failed';reason:string|null;command_id?:string}>{
+    const projectId=String(task.repository_id),taskId=String(task.id);
+    try{
+      if(!binding)return {outcome:'failed',reason:'channel_service_binding_disabled'};
+      // The same refusal the group's own command meets when it executes (guardCommand), answered before anything is written.
+      await this.serviceBindings.checkOperation(binding,'task.cancel',true,taskId,'channel_service_permission_revoked');
+      const actor=await this.serviceBindings.actor(binding,projectId,['tasks.read','tasks.write']);
+      const receipt=await this.management.service.submit(actor,{operation:'task.cancel',target:{project_id:projectId,task_id:taskId},arguments:{},
+        expected_revision:await this.management.service.taskRevision({project_id:projectId,task_id:taskId}),
+        idempotency_key:digest('turn_stop:'+turn+':'+taskId),source_conversation:chat,source_message:'turn_stop:'+turn});
+      const code=(receipt.result as Json|null)?.error;
+      if(receipt.state==='succeeded')return {outcome:'cancelled',reason:null,command_id:String(receipt.id)};
+      return {outcome:'failed',reason:typeof code==='string'?code:'management_tool_failed',command_id:String(receipt.id)};
+    }catch(error){
+      return {outcome:'failed',reason:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed'};
+    }
   }
   /**
    * Runs the result-authority checks of the task (its current row) for the synchronous code that follows: its managed

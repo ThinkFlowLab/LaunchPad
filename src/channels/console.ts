@@ -294,6 +294,14 @@ export class ChannelConsole {
       sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END)::int unpriced_requests FROM model_requests WHERE ${usageWhere}`)[0]!;
     const costs = [...await sql`SELECT currency,sum(cost) amount FROM model_requests WHERE ${usageWhere} AND cost IS NOT NULL GROUP BY currency ORDER BY currency COLLATE "C"`];
     const roles = new Map((await store.pg.sql`SELECT id,name FROM service_roles`).map(row => [row.id, row.name]));
+    // How many project tasks each turn of this page dispatched (#56): one grouped read over the turn's own commands.
+    const dispatched = new Map<string, number>();
+    if (binding && turns.length) {
+      const sources = turns.slice(0, 50).map(turn => 'feishu:' + String(turn.source_message));
+      for (const row of await store.pg.sql`SELECT source_message,count(*)::int AS n FROM management_commands
+        WHERE source_conversation=${String(chat.id)} AND operation='task.create' AND state='succeeded' AND source_message=ANY(${sources}::text[])
+        GROUP BY source_message`) dispatched.set(String(row.source_message), Number(row.n));
+    }
     const manageable = !!binding && await this.service.serviceBindings.canManage(actor, chat.id);
     const fullBinding = !!binding && (Boolean(options.admin) || manageable || (options.canHistory ?? await this.canAuthorizeHistory(actor, String(chat.id))));
     const name = await this.service.members.namer(chat), senderName = (event: ChannelEvent) => name({ id: event.actor_id, tenant: event.actor_tenant });
@@ -321,6 +329,7 @@ export class ChannelConsole {
       })()
         : binding ? { id: turn.id, source_message: turn.source_message, state: turn.state, error: turn.error, ...(turn.error_detail ? { error_detail: turn.error_detail } : {}), created_at: turn.created_at, updated_at: turn.updated_at,
           role_id: turn.service_role_id === groupAssistant ? '群聊助手' : roles.get(turn.service_role_id) ?? '群聊助手', can_stop: manageable && turn.state === 'running',
+          ...(dispatched.get('feishu:' + String(turn.source_message)) ? { tasks_dispatched: dispatched.get('feishu:' + String(turn.source_message))! } : {}),
           messages: (await this.service.serviceSessions.messages(turn.id)).map(m => ({ sequence: m.sequence, text: m.text, created_at: m.created_at })),
           incoming_messages: await this.service.turnMessages.list(turn.id, senderName),
           ...((incomingSchedules => incomingSchedules.length ? { incoming_schedules: incomingSchedules } : {})(await this.service.schedules.listMergedForTurn(turn.id))),
