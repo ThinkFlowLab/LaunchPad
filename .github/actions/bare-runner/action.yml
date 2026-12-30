@@ -21,7 +21,16 @@ runs:
       shell: bash
       run: |
         useradd --create-home ci
-        echo 'registry=https://registry.npmmirror.com' > ~ci/.npmrc
+        printf '%s\n' \
+          'registry=https://registry.npmmirror.com' \
+          'audit=false' \
+          'fund=false' \
+          'update-notifier=false' \
+          'prefer-offline=true' > ~ci/.npmrc
+        if [ -d /opt/ci-cache/npm ]; then
+          cp -a /opt/ci-cache/npm ~ci/.npm
+          chown -R ci ~ci/.npm
+        fi
         chown -R ci . ~ci/.npmrc
         install -d -o ci /opt/ms-playwright
         printf '%s\n' PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \

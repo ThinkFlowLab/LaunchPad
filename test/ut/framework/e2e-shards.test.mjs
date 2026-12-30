@@ -42,7 +42,8 @@ test('the e2e gate requires both Playwright shards when the run is split, and Ni
   const { jobs } = parse(readFileSync(new URL('../../../.github/workflows/checks.yml', import.meta.url), 'utf8'));
   const shards = jobs['e2e-shards'], gate = jobs.e2e;
   assert.equal(shards.strategy['fail-fast'], false);
-  assert.equal(shards.needs, 'plan');
+  assert.deepEqual(shards.needs, ['plan', 'build']);
+  assert.ok(shards.if.includes("needs.plan.outputs.run-e2e == 'true'"));
   assert.equal(shards.strategy.matrix.shard, '${{ fromJSON(needs.plan.outputs.e2e-shards) }}');
   const command = shards.steps.find(step => step.run?.endsWith('npm run test:e2e'));
   assert.equal(command.env.BOT_E2E_SHARD, '${{ matrix.shard }}/${{ strategy.job-total }}');
@@ -51,10 +52,10 @@ test('the e2e gate requires both Playwright shards when the run is split, and Ni
   assert.equal(upload.with['if-no-files-found'], 'error');
   assert.equal(upload.with['include-hidden-files'], true);
   assert.ok(shards.steps.some(step => step.with?.name === 'e2e-junit' && step.with.path === command.env.PLAYWRIGHT_JUNIT));
-  assert.deepEqual(gate.needs, ['plan', 'e2e-shards']);
-  assert.equal(gate.if, 'always()');
+  assert.deepEqual(gate.needs, ['plan', 'static', 'e2e-shards']);
+  assert.match(gate.if, /always\(\)/);
   assert.equal(gate.name, 'e2e');
   assert.ok(gate.steps.some(step => step.env?.SHARD_RESULT === '${{ needs.e2e-shards.result }}' && step.run.includes('= success')));
   assert.ok(gate.steps.some(step => step.run === 'node test/framework/e2e-shards.mjs .tmp/e2e-shards'
-    && step.if === "needs.plan.outputs.e2e-total == '2'"));
+    && step.if === "needs.plan.outputs.run-e2e == 'true' && needs.plan.outputs.e2e-total == '2'"));
 });

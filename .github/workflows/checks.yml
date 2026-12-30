@@ -16,12 +16,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Where the suites run, and in how many parts. A gate is split the same way everywhere; Nightly has more time and fewer
-  # parts. Pull requests from this repository and the merge queue use the arm64 scale set ubuntu-2604-arm64: pods with 16
-  # cores and 64 GB, but without Docker or an unprivileged user (.github/actions/bare-runner adds what the tests need).
-  # Only the parallelism inside a part follows the machine: more workers than cores are no faster, and tests with a time
-  # budget start to fail. These stay on GitHub's amd64 machines:
-  # - Nightly, so that the architecture of the published images is still tested every day.
+  # Where the suites run, in how many parts, and which suites can be skipped via strict fail-closed path whitelists
+  # (scripts/ci-plan.mjs). Pull requests from this repository and the merge queue use the arm64 scale set
+  # ubuntu-2604-arm64: pods with 16 cores and 64 GB, without Docker or an unprivileged user (.github/actions/bare-runner
+  # adds what the tests need). Because the scale set caps at 10 concurrent pods, full arm64 gates use 3 unit shards +
+  # 2 e2e shards (5 pods) so two full gates run concurrently without queueing. These stay on GitHub's amd64 machines:
+  # - Nightly (workflow_call), always running the full suite so published-image architecture and board metrics never drift.
   # - Pull requests from forks, whose code should not run on our own machines.
   # - Everything, while the repository variable CI_ARM64 is off. Turn it off when the scale set is down: jobs waiting for
   #   it are not moved elsewhere, they stay queued for up to 24 hours.
@@ -38,33 +38,31 @@ jobs:
       e2e-shards: ${{ steps.plan.outputs.e2e-shards }}
       e2e-total: ${{ steps.plan.outputs.e2e-total }}
       e2e-workers: ${{ steps.plan.outputs.e2e-workers }}
+      run-unit: ${{ steps.plan.outputs.run-unit }}
+      run-e2e: ${{ steps.plan.outputs.run-e2e }}
+      run-build: ${{ steps.plan.outputs.run-build }}
+      tier: ${{ steps.plan.outputs.tier }}
+      reason: ${{ steps.plan.outputs.reason }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - id: plan
         env:
-          GATE: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          EVENT_NAME: ${{ github.event_name }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           ARM64: ${{ vars.CI_ARM64 }}
-        run: |
-          runner=ubuntu-latest shell='bash -e {0}' unit=2 unit_jobs=4 e2e=1 e2e_workers=4
-          if [ "$GATE" = true ]; then
-            unit=4 e2e=2
-            if [ "$FORK" != true ] && [ "$ARM64" != off ]; then
-              runner=ubuntu-2604-arm64 shell='runuser -u ci -- env HOME=/home/ci bash -e {0}' unit_jobs=16 e2e_workers=12
-            fi
-          fi
-          shards() { seq -s, 1 "$1" | sed 's/.*/[&]/'; }
-          tee -a "$GITHUB_OUTPUT" <<EOF
-          runner=$runner
-          shell=$shell
-          unit-shards=$(shards $unit)
-          unit-total=$unit
-          unit-jobs=$unit_jobs
-          e2e-shards=$(shards $e2e)
-          e2e-total=$e2e
-          e2e-workers=$e2e_workers
-          EOF
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-plan.mjs
 
-  # The same on every machine and needed once, so it takes no test runner. The gate unit requires it.
+  # The same on every machine and needed once, so it takes no test runner. The gate unit (and skipped e2e fast paths)
+  # always require it.
   static:
     name: static checks
     runs-on: ubuntu-latest
@@ -85,9 +83,47 @@ jobs:
           docker compose -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
           BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
 
+  # Compiles dist/ and public-board/dashboard/dist/ once on a fast x64 runner for PR and merge_group gates, avoiding
+  # repeated single-threaded tsc (~90 s) + vite build (~18 s) on every arm64 test pod and failing fast before spawning pods.
+  # Nightly skips this job so its artifact set stays untouched for the public board's bounded result reader.
+  build:
+    name: build
+    needs: plan
+    if: needs.plan.outputs.run-build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Record build manifest
+        run: node scripts/build.mjs --write-manifest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zz-ci-build
+          path: |
+            dist
+            public-board/dashboard/dist
+            .tmp/ci-build-manifest.json
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
   unit-shards:
     name: unit shard ${{ matrix.shard }} / ${{ strategy.job-total }}
-    needs: plan
+    needs: [plan, build]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.run-unit == 'true' &&
+      (needs.build.result == 'success' || (needs.plan.outputs.run-build != 'true' && needs.build.result == 'skipped'))
     runs-on: ${{ needs.plan.outputs.runner }}
     defaults:
       run:
@@ -103,6 +139,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        if: needs.plan.outputs.run-build == 'true'
+        continue-on-error: true
+        with:
+          name: zz-ci-build
 
       - uses: ./.github/actions/bare-runner
         if: runner.environment == 'self-hosted'
@@ -152,6 +194,7 @@ jobs:
       # in recent merge-group runs every set had started by 470 s. A later one still ends at the outer SIGKILL.
       - run: timeout --signal=KILL 1500 npm test
         env:
+          BOT_USE_PREBUILT_DIST: ${{ needs.plan.outputs.run-build == 'true' && '1' || '' }}
           BOT_TEST_SET_TIMEOUT: '900'
           BOT_REQUIRE_PI: '1'
           BOT_REQUIRE_RELAY_BINARY: '1'
@@ -177,8 +220,8 @@ jobs:
           path: .tmp/go-relay-build
           key: ${{ steps.relay-cache.outputs.cache-primary-key }}
 
-  # Keep the required check named unit. Success requires the static checks, every shard and a disjoint,
-  # complete report for the current source/weight plan.
+  # Keep the required check named unit. Success requires plan + static checks, and either every planned shard with a
+  # disjoint complete report (run-unit=true) or an explicit docs-only skip (run-unit=false with unit-shards skipped).
   unit:
     name: unit
     needs: [plan, static, unit-shards]
@@ -187,27 +230,49 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        if: needs.plan.result == 'success' && needs.plan.outputs.run-unit == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
+        if: needs.plan.result == 'success' && needs.plan.outputs.run-unit == 'true'
         with:
           node-version: 22
       - uses: actions/download-artifact@v8
+        if: needs.plan.result == 'success' && needs.plan.outputs.run-unit == 'true'
         with:
           pattern: unit-test-shard-*
           path: .tmp/unit-shards
-      - run: node test/framework/unit-shards.mjs merge .tmp/unit-shards
-        if: always()
+      - id: merge
+        run: node test/framework/unit-shards.mjs merge .tmp/unit-shards
+        if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run-unit == 'true'
         env:
           BOT_UNIT_SHARDS: ${{ needs.plan.outputs.unit-total }}
           BOT_UNIT_JOBS: ${{ needs.plan.outputs.unit-jobs }}
-      - name: Static checks and all shard jobs succeeded
+      - name: Static checks and unit gate succeeded
+        if: always() && !cancelled()
         env:
+          PLAN_RESULT: ${{ needs.plan.result }}
           STATIC_RESULT: ${{ needs.static.result }}
           SHARD_RESULT: ${{ needs.unit-shards.result }}
-        run: test "$STATIC_RESULT" = success && test "$SHARD_RESULT" = success
+          RUN_UNIT: ${{ needs.plan.outputs.run-unit }}
+          MERGE_OUTCOME: ${{ steps.merge.outcome }}
+          TIER: ${{ needs.plan.outputs.tier }}
+          REASON: ${{ needs.plan.outputs.reason }}
+        run: |
+          test "$PLAN_RESULT" = success
+          test "$STATIC_RESULT" = success
+          if [ "$RUN_UNIT" = true ]; then
+            test "$SHARD_RESULT" = success
+            test "$MERGE_OUTCOME" = success
+          elif [ "$RUN_UNIT" = false ]; then
+            test "$SHARD_RESULT" = skipped
+            echo "Skipped unit shards (tier=$TIER): $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Invalid run-unit plan output: '$RUN_UNIT'" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run-unit == 'true'
         with:
           name: unit-test-balance-attempt-${{ github.run_attempt }}
           path: .tmp/unit-balance.json
@@ -227,7 +292,12 @@ jobs:
 
   e2e-shards:
     name: e2e shard ${{ matrix.shard }} / ${{ strategy.job-total }}
-    needs: plan
+    needs: [plan, build]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.run-e2e == 'true' &&
+      (needs.build.result == 'success' || (needs.plan.outputs.run-build != 'true' && needs.build.result == 'skipped'))
     runs-on: ${{ needs.plan.outputs.runner }}
     defaults:
       run:
@@ -246,6 +316,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/download-artifact@v8
+        if: needs.plan.outputs.run-build == 'true'
+        continue-on-error: true
+        with:
+          name: zz-ci-build
+
       - uses: ./.github/actions/bare-runner
         if: runner.environment == 'self-hosted'
 
@@ -257,50 +333,98 @@ jobs:
 
       - run: npm ci
 
-      # The browser is downloaded once per Playwright version (pinned in package-lock.json) and restored from the Actions
-      # cache afterwards, together with the Chinese font the console is drawn with (for readable failure screenshots).
-      # The runner image already has the browser's shared libraries; of Playwright's system packages only fonts are
-      # missing there, and installing them through apt takes 10-15 seconds, so a cache hit skips apt unless a library is missing.
-      # Only Nightly on main saves the entry: Actions caches are per ref, and PRs and the merge queue can read main's, so
-      # they share one copy instead of each storing its own (about 116 MiB) against the repository's cache quota.
-      - name: Playwright version
+      # Check whether the pinned Playwright headless shell, its shared libraries, and the Chinese font are already
+      # baked into the runner image (as on ubuntu-2604-arm64). When present, skip both cache transfer and apt-get.
+      # Otherwise restore from an OS+arch-isolated Actions cache (populated only by trusted main Nightly runs).
+      - name: Playwright version and preinstalled check
         id: playwright
         shell: bash
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+        run: |
+          node --input-type=module >> "$GITHUB_OUTPUT" <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { existsSync, readFileSync } from 'node:fs';
+          import { createRequire } from 'node:module';
+          import { homedir } from 'node:os';
+          import { dirname, join } from 'node:path';
+
+          const require = createRequire(import.meta.url);
+          const pkgPath = require.resolve('playwright-core/package.json');
+          const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+          const browsers = JSON.parse(readFileSync(join(dirname(pkgPath), 'browsers.json'), 'utf8')).browsers;
+          const rev = browsers.find(b => b.name === 'chromium-headless-shell')?.revision || '';
+          const browserDir = process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), '.cache', 'ms-playwright');
+          const archDir = process.arch === 'arm64' ? 'chrome-headless-shell-linux-arm64' : 'chrome-headless-shell-linux64';
+          const installDir = rev ? join(browserDir, `chromium_headless_shell-${rev}`) : '';
+          const executable = installDir ? join(installDir, archDir, 'chrome-headless-shell') : '';
+          let preinstalled = false;
+          if (installDir && existsSync(join(installDir, 'INSTALLATION_COMPLETE')) && existsSync(executable) &&
+              existsSync('/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc')) {
+            try {
+              const libs = execFileSync('ldd', [executable], { encoding: 'utf8' });
+              preinstalled = !libs.includes('not found');
+            } catch { preinstalled = false; }
+          }
+          console.log(`version=${pkg.version}`);
+          console.log(`browser-dir=${browserDir}`);
+          console.log(`executable=${executable}`);
+          console.log(`preinstalled=${preinstalled}`);
+          NODE
       - uses: actions/cache/restore@v6
         id: browsers
-        if: runner.arch == 'X64' # What Nightly saves is the amd64 browser.
+        if: steps.playwright.outputs.preinstalled != 'true'
         with:
           path: |
-            ~/.cache/ms-playwright
+            ${{ steps.playwright.outputs.browser-dir }}
             ~/.cache/e2e-fonts
-          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-headless-shell-fonts
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-chromium-headless-shell-fonts
       # The font only makes failure screenshots readable; a Playwright version that no longer installs it must not fail the job.
       # bash is root on a bare runner, which has no sudo for the system packages.
-      - if: steps.browsers.outputs.cache-hit != 'true'
+      - if: steps.playwright.outputs.preinstalled != 'true' && steps.browsers.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          PLAYWRIGHT_BROWSER_DIR: ${{ steps.playwright.outputs.browser-dir }}
         run: |
           # The mirror that bare-runner sets may lag behind a new Playwright release.
           npx playwright install --with-deps chromium --only-shell || PLAYWRIGHT_DOWNLOAD_HOST= npx playwright install chromium --only-shell
+          if [ "$RUNNER_ENV" = self-hosted ]; then
+            chmod -R a+rX "$PLAYWRIGHT_BROWSER_DIR"
+          fi
           mkdir -p ~/.cache/e2e-fonts && { cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc ~/.cache/e2e-fonts/ 2>/dev/null || echo 'wqy-zenhei font not installed'; }
-      - if: steps.browsers.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      - if: steps.playwright.outputs.preinstalled != 'true' && steps.browsers.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         uses: actions/cache/save@v6
         with:
           path: |
-            ~/.cache/ms-playwright
+            ${{ steps.playwright.outputs.browser-dir }}
             ~/.cache/e2e-fonts
           key: ${{ steps.browsers.outputs.cache-primary-key }}
-      - if: steps.browsers.outputs.cache-hit == 'true'
+      - if: steps.playwright.outputs.preinstalled != 'true' && steps.browsers.outputs.cache-hit == 'true'
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          PLAYWRIGHT_BROWSER_DIR: ${{ steps.playwright.outputs.browser-dir }}
+          PLAYWRIGHT_EXECUTABLE: ${{ steps.playwright.outputs.executable }}
         run: |
-          if ldd ~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell | grep 'not found'; then
+          if [ "$RUNNER_ENV" = self-hosted ]; then
+            chmod -R a+rX "$PLAYWRIGHT_BROWSER_DIR"
+          fi
+          if [ ! -x "$PLAYWRIGHT_EXECUTABLE" ] || ldd "$PLAYWRIGHT_EXECUTABLE" | grep 'not found' >/dev/null; then
             npx playwright install-deps chromium-headless-shell
           fi
-          mkdir -p ~/.local/share/fonts && { cp ~/.cache/e2e-fonts/* ~/.local/share/fonts/ 2>/dev/null || echo 'no cached fonts'; }
+          font_dir="$HOME/.local/share/fonts"
+          if [ "$RUNNER_ENV" = self-hosted ]; then
+            font_dir="/home/ci/.local/share/fonts"
+          fi
+          mkdir -p "$font_dir" && { cp ~/.cache/e2e-fonts/* "$font_dir/" 2>/dev/null || echo 'no cached fonts'; }
+          if [ "$RUNNER_ENV" = self-hosted ]; then
+            chown -R ci /home/ci/.local
+          fi
 
       # #734: bound at 20 minutes so a hung Playwright run fails this step (and the failure-only upload below still
       # runs) instead of holding the required e2e check for the job's whole 30 minutes or the platform default.
       - run: timeout --signal=KILL 1200 npm run test:e2e
         env:
+          BOT_USE_PREBUILT_DIST: ${{ needs.plan.outputs.run-build == 'true' && '1' || '' }}
           PLAYWRIGHT_JUNIT: .tmp/e2e-junit.xml
           BOT_E2E_WORKERS: ${{ needs.plan.outputs.e2e-workers }}
           BOT_E2E_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
@@ -332,31 +456,47 @@ jobs:
           path: .tmp/e2e-results
           retention-days: 7
 
-  # Keep the required check name. A failing/skipped matrix cannot silently
-  # turn into a successful skipped dependent job.
+  # Keep the required check name. A failing/skipped matrix cannot silently turn into a successful gate:
+  # run-e2e=true requires all shards + coverage, and run-e2e=false requires plan + static success and skipped shards.
   e2e:
     name: e2e
-    needs: [plan, e2e-shards]
-    if: always()
+    needs: [plan, static, e2e-shards]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: All browser jobs succeeded
+      - name: Browser gate succeeded
         env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          STATIC_RESULT: ${{ needs.static.result }}
           SHARD_RESULT: ${{ needs.e2e-shards.result }}
-        run: test "$SHARD_RESULT" = success
+          RUN_E2E: ${{ needs.plan.outputs.run-e2e }}
+          TIER: ${{ needs.plan.outputs.tier }}
+          REASON: ${{ needs.plan.outputs.reason }}
+        run: |
+          test "$PLAN_RESULT" = success
+          if [ "$RUN_E2E" = true ]; then
+            test "$SHARD_RESULT" = success
+          elif [ "$RUN_E2E" = false ]; then
+            test "$STATIC_RESULT" = success
+            test "$SHARD_RESULT" = skipped
+            echo "Skipped e2e shards (tier=$TIER): $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Invalid run-e2e plan output: '$RUN_E2E'" >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
-        if: needs.plan.outputs.e2e-total == '2'
+        if: needs.plan.outputs.run-e2e == 'true' && needs.plan.outputs.e2e-total == '2'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
-        if: needs.plan.outputs.e2e-total == '2'
+        if: needs.plan.outputs.run-e2e == 'true' && needs.plan.outputs.e2e-total == '2'
         with:
           node-version: 22
       - uses: actions/download-artifact@v8
-        if: needs.plan.outputs.e2e-total == '2'
+        if: needs.plan.outputs.run-e2e == 'true' && needs.plan.outputs.e2e-total == '2'
         with:
           pattern: e2e-coverage-*
           path: .tmp/e2e-shards
-      - if: needs.plan.outputs.e2e-total == '2'
+      - if: needs.plan.outputs.run-e2e == 'true' && needs.plan.outputs.e2e-total == '2'
         run: node test/framework/e2e-shards.mjs .tmp/e2e-shards

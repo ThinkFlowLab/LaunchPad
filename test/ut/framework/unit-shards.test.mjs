@@ -248,7 +248,8 @@ test('the workflow keeps the unit gate dependent on the static checks and all pl
   const workflow = parse(readFileSync(new URL('../../../.github/workflows/checks.yml', import.meta.url), 'utf8'));
   for (const event of ['pull_request', 'merge_group', 'workflow_call']) assert.ok(Object.hasOwn(workflow.on, event));
   const shard = workflow.jobs['unit-shards'], gate = workflow.jobs.unit;
-  assert.equal(shard.needs, 'plan');
+  assert.deepEqual(shard.needs, ['plan', 'build']);
+  assert.ok(shard.if.includes("needs.plan.outputs.run-unit == 'true'"));
   assert.equal(shard.strategy.matrix.shard, '${{ fromJSON(needs.plan.outputs.unit-shards) }}');
   assert.equal(shard.strategy['fail-fast'], false);
   assert.equal(shard.name, 'unit shard ${{ matrix.shard }} / ${{ strategy.job-total }}');
@@ -267,14 +268,17 @@ test('the workflow keeps the unit gate dependent on the static checks and all pl
   assert.equal(gate.name, 'unit'); assert.deepEqual(gate.needs, ['plan', 'static', 'unit-shards']); assert.match(gate.if, /always\(\)/);
   // The gate checks the reports against the plan job's numbers, so every part needs its upload.
   const merge = gate.steps.find(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards');
-  assert.equal(merge.if, 'always()');
+  assert.ok(merge.if.includes('always()') && merge.if.includes("needs.plan.outputs.run-unit == 'true'"));
   assert.deepEqual(merge.env, { BOT_UNIT_SHARDS: '${{ needs.plan.outputs.unit-total }}', BOT_UNIT_JOBS: '${{ needs.plan.outputs.unit-jobs }}' });
   assert.equal(step.env.BOT_TEST_REPORT, '.tmp/unit-shards/unit-shard-${{ matrix.shard }}.json');
   const upload = shard.steps.find(item => item.with?.path === step.env.BOT_TEST_REPORT);
   assert.equal(upload['continue-on-error'], undefined);
   const results = gate.steps.find(step => step.env?.SHARD_RESULT);
-  assert.deepEqual(results.env, { STATIC_RESULT: '${{ needs.static.result }}', SHARD_RESULT: '${{ needs.unit-shards.result }}' });
-  assert.equal(results.run, 'test "$STATIC_RESULT" = success && test "$SHARD_RESULT" = success');
+  assert.equal(results.env.PLAN_RESULT, '${{ needs.plan.result }}');
+  assert.equal(results.env.STATIC_RESULT, '${{ needs.static.result }}');
+  assert.equal(results.env.SHARD_RESULT, '${{ needs.unit-shards.result }}');
+  assert.equal(results.env.RUN_UNIT, '${{ needs.plan.outputs.run-unit }}');
+  assert.ok(results.run.includes('test "$STATIC_RESULT" = success') && results.run.includes('test "$SHARD_RESULT" = success'));
   assert.ok(shard.steps.some(step => step.if === 'always()' && step.with?.name?.includes('github.run_attempt')));
   assert.ok(gate.steps.some(step => step.with?.name === 'unit-summary'));
   const uploads = [...shard.steps, ...gate.steps].filter(step => step.uses?.startsWith('actions/upload-artifact@') && step.with?.path?.startsWith('.tmp/unit-'));
