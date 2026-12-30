@@ -10,6 +10,10 @@ import type { FeishuAdapter } from './feishu.js';
 import { marked } from 'marked';
 import type { ToolImageBlock } from '../agent/runtime.js';
 import { imageRequestLimit } from '../agent/tool-context.js';
+// #56 section 3.3, for channels: the console's own voice rules and its deployment-level transcription service, reused
+// as they are. Both modules are leaves (audio.ts imports nothing, transcription.ts only node:fs and a bounded reader).
+import { audioDuration, audioDurationLimit, audioIsWhole, audioMimes, audioResourceBytes, detectedAudioMime } from '../management/audio.js';
+import { beginTranscription, endTranscription, speechTranscriptionService, transcribeAudio } from '../management/transcription.js';
 // The turn's own assistant computer (#457): HOME paths (~/...) or temporary ones (/tmp/...).
 export interface MediaComputer { readonly defaultCwd?: string; importFile(path: string, data: Buffer): Promise<Json>; exportFile(path: string, maxBytes: number): Promise<{ data: Buffer; name: string }> }
 
@@ -20,6 +24,12 @@ export const safeFilename = (name: string) => name.replace(/[\x00-\x1f\x7f/\\<>:
 const hash = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 const resourceIdPattern = /^[a-zA-Z0-9_-]{2,120}$/;
 const resourceKeyPattern = /^(?=[\w-]*[A-Za-z0-9])[\w.-]{1,512}$/;
+/** A name that says an attachment may be a recording, before its bytes are known. The bytes decide what it is; this
+ * only decides which attachments of a message are worth downloading to find out. */
+const audioName = /\.(opus|ogg|oga|mp3|m4a|wav|amr)$/i;
+/** One recording may be sent to the transcription service this often — the first ask and one retry — so a service that
+ * keeps refusing cannot be paid for again on every later listing of the message. */
+const transcriptAttemptLimit = 2;
 
 function writeAll(fd: number, data: Buffer): void {
   for (let offset = 0; offset < data.length;) offset += writeSync(fd, data, offset, data.length - offset);
@@ -123,13 +133,13 @@ export async function sweepOrphanChannelResources(store: Store, now = Date.now()
 
 
 /** Extract only resource keys carried by the authenticated message, never model-provided keys or URLs. */
-export function incomingFiles(type: string, raw: string): { key: string; type: 'image' | 'file'; name: string }[] {
+export function incomingFiles(type: string, raw: string): { key: string; type: 'image' | 'file'; name: string; audio?: boolean }[] {
   let data: any; try { data = JSON.parse(raw); } catch { return []; }
   if (!data || typeof data !== 'object') return [];
-  const files: { key: string; type: 'image' | 'file'; name: string }[] = [];
-  const add = (key: unknown, kind: 'image' | 'file', name: string) => {
+  const files: { key: string; type: 'image' | 'file'; name: string; audio?: boolean }[] = [];
+  const add = (key: unknown, kind: 'image' | 'file', name: string, audio = false) => {
     if (files.length >= 100) return;
-    if (typeof key === 'string' && resourceKeyPattern.test(key) && !files.some(f => f.key === key && f.type === kind)) files.push({ key, type: kind, name: safeFilename(name) });
+    if (typeof key === 'string' && resourceKeyPattern.test(key) && !files.some(f => f.key === key && f.type === kind)) files.push({ key, type: kind, name: safeFilename(name), ...(audio ? { audio: true } : {}) });
   };
   const addMarkdownImages = (value: unknown, prefix = 'image-') => {
     if (typeof value !== 'string' || !value.includes('img_')) return;
@@ -140,7 +150,10 @@ export function incomingFiles(type: string, raw: string): { key: string; type: '
     } catch { /* Ignore malformed markdown when scanning for embedded image keys. */ }
   };
   if (type === 'image') add(data?.image_key, 'image', 'image');
-  if (['file', 'audio'].includes(type)) add(data?.file_key, 'file', String(data?.file_name ?? (type === 'audio' ? 'audio.opus' : 'attachment')));
+  if (type === 'file') add(data?.file_key, 'file', String(data?.file_name ?? 'attachment'));
+  // A voice message is a file the platform itself calls audio: that fact is kept, because before the bytes are
+  // downloaded nothing else tells a recording from any other file.
+  if (type === 'audio') add(data?.file_key, 'file', String(data?.file_name ?? 'audio.opus'), true);
   if (type === 'media') {
     add(data?.file_key, 'file', String(data?.file_name ?? 'video.mp4'));
     if (data?.image_key) add(data.image_key, 'image', 'video-cover');
@@ -247,10 +260,19 @@ export async function mergeResources(store: Store, chat: Row, message: StoredMes
   if (stale.length) await store.pg.afterCommit(() => { removeResourceFiles(store, stale); });
 }
 
+/** Whether a sealed payload may hold a recording: what the platform called the message, what the bytes were detected
+ * as, or what the name says. Only the bytes decide whether it is transcribed; this only decides what is worth asking. */
+const audioPayload = (p: Json): boolean => p.audio === true || audioMimes.has(String(p.mime ?? '')) || audioName.test(String(p.name ?? '')) || typeof p.transcript_state === 'string';
+
 export function resourceMetadata(store: Store, row: Row): Json {
   const p = store.secrets.open(row.payload, 'channel-resource:' + row.id);
+  const state = String(p.transcript_state ?? 'none');
   return { resource_id: row.id, message_id: row.message_id, name: p.name, mime: p.mime || null, size: p.size, state: p.state,
-    kind: row.kind, ...(p.error ? { error: p.error } : {}) };
+    kind: row.kind, ...(p.error ? { error: p.error } : {}),
+    // #56: a recording's words travel with the attachment, sealed inside its own payload, and only once they are ready.
+    ...(audioPayload(p) ? { audio: true, transcript_state: state,
+      ...(state === 'ready' && typeof p.transcript === 'string' ? { transcript: p.transcript } : {}),
+      ...(p.transcript_error ? { transcript_error: String(p.transcript_error).slice(0, 200) } : {}) } : {}) };
 }
 
 /** Bytes stay sealed in dedicated files under channel-resources/ (falling back to legacy SQLite rows). Every use must pass the live guard. */
@@ -305,6 +327,56 @@ export class ChannelMedia {
     const mime = !storedMime || storedMime === 'application/octet-stream' ? detectedMime(data, storedMime, name) : storedMime;
     return { data, mime, name, image: /^image\/(png|jpeg|gif|webp|bmp|tiff|x-icon)$/.test(mime) && data.length <= 10 * 1024 * 1024 };
   }
+
+  /**
+   * A voice attachment's words (#56 section 3.3, for channels). The transcript is sealed inside the resource's own
+   * payload — no column, no migration — and dies with the row: a recall, history cleanup and the orphan sweep take it
+   * with the attachment. Audio bytes never reach a model and never reach the assistant computer; only the text does,
+   * and only to a turn that may already read the message. Every refusal is a value, never a throw: an inbound message
+   * cannot be refused, so a recording that cannot be transcribed simply stays a recording the assistant must say it
+   * cannot hear.
+   */
+  async transcribe(row: Row, guard: () => void, recheck?: () => Promise<void>): Promise<Json> {
+    guard(); await recheck?.();
+    const payload = this.store.secrets.open(row.payload, 'channel-resource:' + row.id);
+    const state = String(payload.transcript_state ?? 'none');
+    if (state === 'ready') return { transcript_state: 'ready' };
+    if (Number(payload.transcript_attempts ?? 0) >= transcriptAttemptLimit) return { transcript_state: state, error: String(payload.transcript_error ?? 'channel_audio_transcript_attempts') };
+    const service = speechTranscriptionService();
+    if (!service) return { transcript_state: state, error: 'transcription_unavailable' };
+    const slot = 'channel:' + row.chat_id;
+    if (!beginTranscription(slot)) return { transcript_state: state, error: 'transcription_in_progress' };
+    try {
+      const file = await this.bytes(row, guard, recheck);
+      guard(); await recheck?.();
+      // The bytes decide: an attachment that only looked like a recording is left exactly as it was.
+      if (!audioMimes.has(file.mime)) return { transcript_state: state, error: 'channel_audio_format_unsupported' };
+      const duration = audioDuration(file.data, file.mime);
+      const refusal = file.data.length > audioResourceBytes ? 'channel_audio_too_large'
+        : !audioIsWhole(file.data, file.mime) ? 'channel_audio_incomplete'
+        : duration === null ? 'channel_audio_duration_unreadable'
+        : duration > audioDurationLimit ? 'channel_audio_too_long' : '';
+      if (refusal) return await this.settleTranscript(row.id, { transcript_state: 'failed', transcript: null, transcript_error: refusal });
+      const answer = await transcribeAudio(service, { data: file.data, mime: file.mime, filename: file.name });
+      return await this.settleTranscript(row.id, 'text' in answer
+        ? { transcript_state: 'ready', transcript: answer.text, transcript_error: null }
+        : { transcript_state: 'failed', transcript: null, transcript_error: answer.error + ': ' + answer.detail });
+    } catch (error) {
+      try { return await this.settleTranscript(row.id, { transcript_state: 'failed', transcript: null, transcript_error: error instanceof HttpError ? error.code : 'channel_audio_unavailable' }); }
+      catch { return { transcript_state: 'failed', error: 'channel_audio_unavailable' }; }
+    } finally { endTranscription(slot); }
+  }
+
+  /** Writes one attempt's outcome onto the row that still exists and counts the attempt; a row recalled meanwhile keeps nothing. */
+  private async settleTranscript(id: string, patch: Json): Promise<Json> {
+    const current = await channelGet(this.store, 'SELECT * FROM channel_resources WHERE id=?', id);
+    if (!current) return { transcript_state: 'none', error: 'channel_resource_unavailable' };
+    const base = this.store.secrets.open(current.payload, 'channel-resource:' + id);
+    const payload: Json = { ...base, ...patch, transcript_attempts: Number(base.transcript_attempts ?? 0) + 1 };
+    const updated = await channelRun(this.store, 'UPDATE channel_resources SET payload=? WHERE id=?', this.store.secrets.seal(payload, 'channel-resource:' + id), id);
+    if (!updated.changes) return { transcript_state: 'none', error: 'channel_resource_unavailable' };
+    return { transcript_state: String(payload.transcript_state), ...(payload.transcript_error ? { error: String(payload.transcript_error) } : {}) };
+  }
 }
 
 const mp4MajorBrands = new Set(['isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6', 'mp41', 'mp42', 'avc1', 'dash', 'm4v ', 'mmp4', 'msnv']);
@@ -312,6 +384,10 @@ const webmDocType = Buffer.from([0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d]);
 
 /** Prefer magic bytes over extension/server MIME, especially before handing an image to a model or Feishu. */
 export function detectedMime(data: Buffer, claimed = '', name = ''): string {
+  // A recording is decided by its own bytes before any container that could also carry a picture: an audio-only MP4 or
+  // WebM is a recording, and one with a picture track stays a video.
+  const audio = detectedAudioMime(data);
+  if (audio) return audio;
   if (data.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return 'image/png';
   if (data[0] === 255 && data[1] === 216 && data[2] === 255) return 'image/jpeg';
   if (/^GIF8[79]a/.test(data.subarray(0, 6).toString())) return 'image/gif';
@@ -329,9 +405,9 @@ export function detectedMime(data: Buffer, claimed = '', name = ''): string {
 const fn = (name: string, description: string, properties: Json, required: string[] = []) => ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
 const resource_id = { type: 'string', description: 'Opaque resource_id from list_message_resources; never a Feishu key, URL or host path.' };
 export const mediaTools = [
-  fn('list_message_resources', 'List image/file attachments of a visible local message (the current message by default). This does not download bytes.', { message_id: { type: 'string' } }),
+  fn('list_message_resources', 'List image/file attachments of a visible local message (the current message by default). This does not download bytes, except a voice recording of that message, which is transcribed once here: its words come back as transcript when transcript_state is ready, and audio bytes never reach you.', { message_id: { type: 'string' } }),
   fn('read_message_text', 'Read the full text of a visible local message in chunks (the current message by default). Use this for long or quoted messages.', { message_id: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } }),
-  fn('read_message_resource', 'Read an attachment as UTF-8 text in chunks. Binary formats need import_message_resource and your computer.', { resource_id, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } }, ['resource_id']),
+  fn('read_message_resource', 'Read an attachment as UTF-8 text in chunks. Binary formats need import_message_resource and your computer. A voice recording is never read this way: its words are in list_message_resources.', { resource_id, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } }, ['resource_id']),
   fn('view_message_image', 'Send a PNG/JPEG/GIF/WebP attachment image directly to this turn’s model. Requires a model that supports image input; never claim to see it if the model does not support images or the request is rejected. If an image is too large, too high-resolution, or in another format, import it with import_message_resource, process it on your computer (Python Pillow or ImageMagick), and inspect the result with view_workspace_image.', { resource_id }, ['resource_id']),
   fn('view_workspace_image', 'Send a PNG/JPEG/GIF/WebP image file from your assistant computer (~/..., /tmp/..., /workspace/..., or relative to your session working directory under /workspace) to this turn’s model, for example after resizing, compressing, cropping or converting an image with Python Pillow or ImageMagick. Never accepts host paths or URLs. Requires a model that supports image input and computer read permission.', { path: { type: 'string', description: 'Image path on your assistant computer (~/..., /tmp/..., /workspace/..., or relative to your session working directory under /workspace). Never a host path or URL.' } }, ['path']),
   fn('import_message_resource', 'Copy an authorized attachment into your computer for actual processing: /tmp/... for temporary work, ~/... only to keep it in HOME for later turns. Computer write permission is required.', { resource_id, path: { type: 'string' } }, ['resource_id', 'path']),
@@ -383,6 +459,17 @@ export class MediaTurn {
         ? 'The configured model is marked as not supporting image input (image_input=false). Do not claim to have inspected this image. Tell the user that the current model cannot view images directly (an administrator can switch to an image-capable model or update image_input in model capabilities), or use your assistant computer (import_message_resource + Python Pillow / ImageMagick) to inspect non-visual metadata.'
         : 'The configured model is marked as not supporting image input (image_input=false). Do not claim to have inspected this image. Tell the user that the current model cannot view images directly and an administrator can switch to an image-capable model or update image_input in model capabilities.',
       ...(hasComputer && ref.resource_id ? { next_step: 'import_message_resource' } : {}),
+    };
+  }
+  /** What every tool that would hand a recording to a model or to the shared assistant computer answers instead. */
+  private audioResult(ref: { resource_id: string; name: string; mime: string; size: number }): Json {
+    return {
+      resource_id: ref.resource_id,
+      name: ref.name,
+      mime: ref.mime,
+      size: ref.size,
+      error: 'model_audio_input_unsupported',
+      detail: 'Audio is never sent to a model and never copied into your assistant computer. list_message_resources carries the words of a voice recording as transcript when its transcript_state is ready: read them there. When it is not ready, say so in plain Chinese instead of guessing what was said.',
     };
   }
   private queueImage(input: { source: 'resource' | 'workspace'; resource?: string; path?: string; name: string; mime: string; data: Buffer }): Json {
@@ -497,7 +584,18 @@ export class MediaTurn {
     }
     if (name === 'list_message_resources') {
       const message = text(args.message_id ?? this.source), visible = (await this.media.ledger.query(this.chat, { message_id: message, limit: 1 }, this.scopes, this.fence || undefined)).messages as Json[];
-      return { message_id: message, resources: visible.some(m => !m.deleted && !m.sensitive) ? (await channelAll(this.media.store, 'SELECT * FROM channel_resources WHERE chat_id=? AND message_id=? ORDER BY id', this.chat, message)).filter(row => row.kind === 'incoming' || row.fence === this.fence).map(row => resourceMetadata(this.media.store, row)) : [] };
+      if (!visible.some(m => !m.deleted && !m.sensitive)) return { message_id: message, resources: [] };
+      const rows = async () => (await channelAll(this.media.store, 'SELECT * FROM channel_resources WHERE chat_id=? AND message_id=? ORDER BY id', this.chat, message)).filter(row => row.kind === 'incoming' || row.fence === this.fence);
+      let listed = await rows();
+      // #56: a voice attachment of this message is transcribed here, once, and nowhere else in a turn. A refusal never
+      // fails the listing: the attachment simply keeps its transcript_state and its reason.
+      const recordings = listed.filter(row => row.kind === 'incoming' && audioPayload(this.media.store.secrets.open(row.payload, 'channel-resource:' + row.id)));
+      for (const row of recordings) {
+        try { await this.media.transcribe(await this.row(String(row.id)), this.syncGuard, async () => { await this.row(String(row.id)); }); }
+        catch { /* A recording that cannot be transcribed stays a recording; its own metadata says so. */ }
+      }
+      if (recordings.length) listed = await rows();
+      return { message_id: message, resources: listed.map(row => resourceMetadata(this.media.store, row)) };
     }
     if (name === 'create_reply_file') return this.artifact(Buffer.from(text(args.content, 48000)), text(args.name, 180));
     if (name === 'attach_workspace_file') {
@@ -516,11 +614,16 @@ export class MediaTurn {
     }
     const id = text(args.resource_id, 100);
     if (name === 'attach_message_resource') return this.select(id);
-    if (name === 'view_message_image' && !this.supportsImageInput()) {
-      const meta = resourceMetadata(this.media.store, await this.row(id));
+    const current = await this.row(id);
+    const hint = audioPayload(this.media.store.secrets.open(current.payload, 'channel-resource:' + id));
+    if (name === 'view_message_image' && !hint && !this.supportsImageInput()) {
+      const meta = resourceMetadata(this.media.store, current);
       return this.unsupportedImageResult({ resource_id: id, name: String(meta.name ?? ''), mime: meta.mime ? String(meta.mime) : undefined, size: typeof meta.size === 'number' ? meta.size : null });
     }
     const file = await this.bytes(id);
+    // #56: a recording never reaches a model and never reaches the shared assistant computer; its words are in list_message_resources.
+    if (audioMimes.has(file.mime)) return this.audioResult({ resource_id: id, name: file.name, mime: file.mime, size: file.data.length });
+    if (name === 'view_message_image' && !this.supportsImageInput()) return this.unsupportedImageResult({ resource_id: id, name: file.name, mime: file.mime, size: file.data.length });
     if (name === 'import_message_resource') {
       if (!this.computers) return { error: 'computer_not_configured' };
       const result = await this.computers.importFile(text(args.path, 4096), file.data); await this.row(id); return result;

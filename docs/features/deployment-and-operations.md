@@ -70,7 +70,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_MENTION_NAMES` | `bot,agent-ci-infra-bot` | 评论中 `@` 触发检视的全局提及名（逗号分隔，自动与各项目当前绑定 GitHub App 的 slug / bot login 合并生效；`off` 彻底关闭） |
 | `BOT_SEARXNG_URL` | `http://searxng:8080` | 助手 `web_search` 工具查询的搜索服务；写成空值（`BOT_SEARXNG_URL=`）关闭整个部署的联网搜索 |
 | `BOT_CRAWL4AI_URL` | `http://crawl4ai:11235` | `web_read` 工具读取网页用的 crawl4ai 服务；写成空值（`BOT_CRAWL4AI_URL=`）关闭整个部署的网页读取 |
-| `BOT_SPEECH_TRANSCRIBE_URL` | 空 | 管理控制台语音消息转写服务的 HTTP 地址（如 `https://stt.example.com/v1/transcribe`）；留空（默认）时整个部署不提供语音转写，控制台录音只能与文字一起发送 |
+| `BOT_SPEECH_TRANSCRIBE_URL` | 空 | 语音消息转写服务的 HTTP 地址（如 `https://stt.example.com/v1/transcribe`），管理控制台录音与飞书语音消息共用；留空（默认）时整个部署不提供语音转写，控制台录音只能与文字一起发送，飞书语音消息只作为附件存在、助手会直说听不到 |
 | `BOT_SPEECH_TRANSCRIBE_TOKEN_FILE` | 空 | 转写服务 Bearer 令牌文件的路径（只读挂载，如 `/run/keys/stt-token`）；设置后控制面调用转写服务时带 `Authorization: Bearer <内容>` |
 | `BOT_CRAWL4AI_TOKEN_FILE` | `/web-read/api_token`（标准 Compose） | crawl4ai API 令牌文件。标准 Compose 由 `key-init` 首次启动时随机生成到 `web-read-keys` 卷，`bot` 只读挂载，`crawl4ai` 挂成 `/run/secrets/api_token`；预先写入该文件即可改用自己的令牌 |
 | `BOT_OBSOLETE_FAILURE_DAYS` | `7` | 临时/平台类失败自动移出「待处理」的天数 |
@@ -181,12 +181,13 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 
 ### 语音转写服务（speech-to-text）
 
-管理控制台的语音消息（见 [管理助手与飞书渠道](assistants-and-channels.md)）由一个部署级可选服务转写成文字；模型永远收不到音频字节，只读转写文本。这个服务不在 Compose 里自带——部署管理员自己选择并部署（本地 Whisper 兼容服务、局域网自建或第三方均可），再把地址配给控制面：
+管理控制台的语音消息与飞书语音消息（见 [管理助手与飞书渠道](assistants-and-channels.md)）由同一个部署级可选服务转写成文字；模型永远收不到音频字节，只读转写文本。这个服务不在 Compose 里自带——部署管理员自己选择并部署（本地 Whisper 兼容服务、局域网自建或第三方均可），再把地址配给控制面：
 
-- **启用**：`.env` 写 `BOT_SPEECH_TRANSCRIBE_URL=https://…`（标准 Compose 会把这两个变量透传给 `bot`），然后 `docker compose up -d` 重新拉起；需要鉴权时另配 `BOT_SPEECH_TRANSCRIBE_TOKEN_FILE` 指向令牌文件——令牌文件不由标准 Compose 生成或挂载，需用部署覆盖文件把宿主机上的只读文件挂进 `bot` 容器（如 `docker-compose.override.yaml` 里给 `bot` 增加 `- ./stt-token:/run/keys/stt-token:ro` 并设 `BOT_SPEECH_TRANSCRIBE_TOKEN_FILE=/run/keys/stt-token`）。留空或不配置即关闭：控制台录音旁会说明「该部署未配置语音转写」，语音只能与文字一起发送。
-- **HTTP 契约**：控制面收到属主的转写请求后，把录音的原始字节以 `multipart/form-data`（字段名 `file`，带文件名与 MIME）`POST` 到该地址，超时 60 秒；成功应答 `200` 且 JSON 形如 `{"text": "…"}`（截断在 32 KiB）。非 2xx、坏 JSON 或超时都记为一次失败，属主可在界面上重试。
-- **数据边界**：转写期间，录音字节会发给这个服务；转写文本回来后以密文存在控制面数据库，随录音一起被读取权限与删除策略约束。选第三方服务前先确认其数据处理条款。语音转写只由本人逐条主动发起，控制面同一时刻每人至多一条在途。
+- **启用**：`.env` 写 `BOT_SPEECH_TRANSCRIBE_URL=https://…`（标准 Compose 会把这两个变量透传给 `bot`），然后 `docker compose up -d` 重新拉起；需要鉴权时另配 `BOT_SPEECH_TRANSCRIBE_TOKEN_FILE` 指向令牌文件——令牌文件不由标准 Compose 生成或挂载，需用部署覆盖文件把宿主机上的只读文件挂进 `bot` 容器（如 `docker-compose.override.yaml` 里给 `bot` 增加 `- ./stt-token:/run/keys/stt-token:ro` 并设 `BOT_SPEECH_TRANSCRIBE_TOKEN_FILE=/run/keys/stt-token`）。留空或不配置即关闭：控制台录音旁会说明「该部署未配置语音转写」，语音只能与文字一起发送；飞书语音消息既不下载也不调用服务，助手在需要时用中文直说听不到这段录音。
+- **HTTP 契约**：控制面收到属主的转写请求后，把录音的原始字节以 `multipart/form-data`（字段名 `file`，带文件名与 MIME）`POST` 到该地址，超时 60 秒；成功应答 `200` 且 JSON 形如 `{"text": "…"}`（截断在 32 KiB）。非 2xx、坏 JSON 或超时都记为一次失败：控制台侧属主可在界面上重试，飞书侧每条录音最多送两次（首次加一次重试），之后不再调用。
+- **数据边界**：转写期间，录音字节会发给这个服务；转写文本回来后以密文存在控制面数据库（控制台录音存在管理服务的转写表，飞书录音存在该附件自己的密封载荷里），随录音一起被读取权限与删除策略约束，飞书录音被撤回或历史清理时转写文本一并删除。选第三方服务前先确认其数据处理条款。控制台语音转写只由本人逐条主动发起，控制面同一时刻每人至多一条在途；飞书语音消息由群聊助手或私聊助手在读取该条消息的附件时懒触发一次，同一群同一时刻至多一条在途，失败只是这条录音没有文字，不会拒收回入站消息。
 - **网络位置**：服务地址只要是控制面容器可达即可（Compose 网络内、宿主机或公网）；不需要开放入站端口给其他组件。
+- **飞书语音的格式前提**：飞书语音消息按真实字节识别（Ogg/Opus、WebM/Opus、MP4/AAC、MP3 等，只含音轨的容器才算录音），超过 25 MiB、10 分钟或读不出时长的录音不会送给服务；平台若给出控制面不认识的封装，助手同样只会说听不到。
 
 ## 3. 日常升级、版本发布与服务器自动部署
 

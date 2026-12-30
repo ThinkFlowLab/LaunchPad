@@ -662,7 +662,7 @@ test('import_message_resource -> computer processing -> view_workspace_image clo
   await assistants.close();
 });
 
-test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Feishu group & private assistants attach resource: and workspace: media via github_write', async t => {
+test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/3GP, and reading an M4A as a recording) and Feishu group & private assistants attach resource: and workspace: media via github_write', async t => {
   const mp4 = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex');
   const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f]), Buffer.from([0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d]), Buffer.alloc(16)]);
   const avif = Buffer.from('00000018667479706176696600000000', 'hex');
@@ -673,7 +673,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   assert.equal(detectedMime(webm, 'application/octet-stream', 'clip.webm'), 'video/webm');
   assert.equal(detectedMime(avif, 'application/octet-stream', 'photo.avif'), 'application/octet-stream');
   assert.equal(detectedMime(mov, 'application/octet-stream', 'clip.mov'), 'application/octet-stream');
-  assert.equal(detectedMime(m4a, 'application/octet-stream', 'voice.m4a'), 'application/octet-stream');
+  // An M4A says so with its own brand: the recording detector claims it before the video brands are read.
+  assert.equal(detectedMime(m4a, 'application/octet-stream', 'voice.m4a'), 'audio/mp4');
   assert.equal(detectedMime(threeGp, 'application/octet-stream', 'clip.3gp'), 'application/octet-stream');
 
   // Verify create_project_task schema never bundles Feishu attachments.
@@ -920,4 +921,159 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   const groupRelReceipt = await post(f.h, f.id, inGroup('把裁剪后的截图发到 Issue #88'));
   assert.equal((await finished(f.h, groupRelReceipt.value.operation_id)).state, 'completed');
   assert.equal(groupRelWriteResult?.result?.status, 201, JSON.stringify(groupRelWriteResult));
+});
+
+// ── Voice attachments (#56 section 3.3, for channels) ──────────────────────────────────────────────────────────
+/** An Ogg page: its capture pattern, the segment table and the payload. */
+const oggPage = (granule, payload, end = true) => {
+  const header = Buffer.alloc(27);
+  Buffer.from('OggS', 'latin1').copy(header, 0);
+  header.writeUInt8(end ? 0x04 : 0x00, 5);
+  header.writeBigUInt64LE(BigInt(granule), 6);
+  header.writeUInt32LE(0, 14);
+  header.writeUInt8(1, 26);
+  return Buffer.concat([header, Buffer.from([payload.length]), payload]);
+};
+/** An Ogg of Opus: the ID header, the comment, and one data page whose granule says how long it is. */
+const oggRecording = seconds => Buffer.concat([
+  oggPage(0, Buffer.concat([Buffer.from('OpusHead', 'latin1'), Buffer.from([1]), Buffer.from([1]), Buffer.from([0x38, 0x01]), Buffer.from([0, 0, 0]), Buffer.from([0, 0])]), false),
+  oggPage(0, Buffer.concat([Buffer.from('OpusTags', 'latin1'), Buffer.alloc(4)]), false),
+  oggPage(Math.round(seconds * 48000), Buffer.from([0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])),
+]);
+const audioEvent = (key, chat = 'oc_private') => envelope('', { message: { chat_id: chat, message_type: 'audio', content: JSON.stringify({ file_key: key, duration: 3000 }) } });
+/** A stub transcription service: it answers `text` for a whole file, or refuses with `status`. */
+const stubTranscription = async behaviour => {
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    seen.push({ bytes: Buffer.concat(chunks).length, authorized: String(req.headers.authorization ?? '') });
+    if (behaviour.status) { res.writeHead(behaviour.status, { 'Content-Type': 'application/json' }); res.end('{}'); return; }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ text: behaviour.text ?? '把登录页的验证码改成 6 位。' }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  return { server, url: `http://127.0.0.1:${server.address().port}`, seen };
+};
+const closeServer = (t, service) => t.after(() => new Promise(resolve => { service.server.close(resolve); service.server.closeAllConnections(); }));
+
+test('a voice message is transcribed once for its words, and its audio reaches neither the model nor the assistant computer', async t => {
+  const f = await channelFixture(t), chat = await privateChat(f);
+  const service = await stubTranscription({}); closeServer(t, service);
+  process.env.BOT_SPEECH_TRANSCRIBE_URL = service.url;
+  try {
+    const recording = oggRecording(3);
+    f.wire.state.resources.set('file_voice', { data: recording, mime: 'audio/ogg' });
+    let listed, refused;
+    f.modelState.respond = async (body, res) => {
+      const observations = results(body), step = observations.length;
+      if (!step) return call(res, 'list_message_resources', {});
+      if (step === 1) { listed = observations[0]; return call(res, 'read_message_resource', { resource_id: listed.resources[0].resource_id }); }
+      if (step === 2) { refused = observations[1]; return call(res, 'import_message_resource', { resource_id: listed.resources[0].resource_id, path: '/tmp/voice.ogg' }); }
+      return say(res, '这段录音说的是：' + listed.resources[0].transcript);
+    };
+    const event = audioEvent('file_voice'), receipt = await post(f.h, f.id, event), source = receipt.value.operation_id;
+    assert.equal((await finished(f.h, source)).state, 'completed'); await delivered(f, source);
+    // The listing names the recording and carries its words; the platform's own name and the bytes' own type are kept.
+    assert.equal(listed.resources.length, 1);
+    const [voice] = listed.resources;
+    assert.equal(voice.name, 'audio.opus');
+    assert.equal(voice.audio, true);
+    assert.equal(voice.mime, 'audio/ogg');
+    assert.equal(voice.transcript_state, 'ready');
+    assert.equal(voice.transcript, '把登录页的验证码改成 6 位。');
+    // One download, one transcription, and the answer is sealed with the attachment rather than stored in the clear.
+    assert.equal(f.wire.state.resourceRequests.length, 1);
+    assert.equal(service.seen.length, 1);
+    const row = await channelGet(f.h.store, 'SELECT * FROM channel_resources WHERE id=?', voice.resource_id);
+    assert.ok(!String(row.payload).includes('把登录页的验证码改成 6 位。'));
+    // Every tool that would hand a recording to a model or to the shared assistant computer refuses instead.
+    assert.equal(refused.error, 'model_audio_input_unsupported');
+    assert.equal(refused.transcript, undefined);
+    // No request to the model carried the audio in any form.
+    const encoded = recording.toString('base64');
+    assert.equal(f.requests.some(request => JSON.stringify(request).includes(encoded)), false);
+    assert.equal(f.requests.some(request => JSON.stringify(request).includes('data:audio')), false);
+    // The reply quotes the words, never a guess.
+    assert.match(f.wire.sent[0].content.zh_cn.content[0][0].text, /把登录页的验证码改成 6 位。/);
+  } finally { delete process.env.BOT_SPEECH_TRANSCRIBE_URL; }
+});
+
+test('a voice message that cannot be transcribed stays a recording with its reason, and its attempts are bounded', async t => {
+  const f = await channelFixture(t), chat = await privateChat(f);
+  const event = f.service.adapter(f.service.connector(f.id)).normalize(audioEvent('file_voice'));
+  await f.service.ledger.accept(event);
+  f.wire.state.resources.set('file_voice', { data: oggRecording(3), mime: 'audio/ogg' });
+  const turn = await localTurn(f, chat, event);
+  // No transcription service for the deployment: nothing is downloaded, and the listing says the words are not there.
+  const off = await turn.execute('list_message_resources', {});
+  assert.equal(off.resources[0].audio, true);
+  assert.equal(off.resources[0].transcript_state, 'none');
+  assert.equal(off.resources[0].transcript, undefined);
+  assert.equal(f.wire.state.resourceRequests.length, 0);
+  // A service that refuses: the reason is kept, and the recording is still a recording.
+  const failing = await stubTranscription({ status: 503 }); closeServer(t, failing);
+  process.env.BOT_SPEECH_TRANSCRIBE_URL = failing.url;
+  try {
+    for (const attempt of [1, 2]) {
+      const failed = await turn.execute('list_message_resources', {});
+      assert.equal(failed.resources[0].transcript_state, 'failed', 'attempt ' + attempt);
+      assert.match(failed.resources[0].transcript_error, /transcription_service_error/);
+      assert.equal(failed.resources[0].transcript, undefined);
+      assert.equal(failing.seen.length, attempt);
+    }
+    // The service recovers, but this recording has used its two attempts: the words stay refused, nothing is paid for.
+    const working = await stubTranscription({}); closeServer(t, working);
+    process.env.BOT_SPEECH_TRANSCRIBE_URL = working.url;
+    const exhausted = await turn.execute('list_message_resources', {});
+    assert.equal(exhausted.resources[0].transcript_state, 'failed');
+    assert.equal(working.seen.length, 0);
+    // A second recording of the same chat is unaffected, and its own first attempt lands ready.
+    const second = f.service.adapter(f.service.connector(f.id)).normalize(audioEvent('file_voice2'));
+    await f.service.ledger.accept(second);
+    f.wire.state.resources.set('file_voice2', { data: oggRecording(2), mime: 'audio/ogg' });
+    const secondTurn = await localTurn(f, chat, second);
+    const ready = await secondTurn.execute('list_message_resources', {});
+    assert.equal(ready.resources[0].transcript_state, 'ready');
+    assert.equal(ready.resources[0].transcript, '把登录页的验证码改成 6 位。');
+    assert.equal(working.seen.length, 1);
+    // A recording longer than the console's own limit is refused without asking the service at all.
+    const long = f.service.adapter(f.service.connector(f.id)).normalize(audioEvent('file_voice_long'));
+    await f.service.ledger.accept(long);
+    f.wire.state.resources.set('file_voice_long', { data: oggRecording(620), mime: 'audio/ogg' });
+    const longTurn = await localTurn(f, chat, long);
+    const tooLong = await longTurn.execute('list_message_resources', {});
+    assert.equal(tooLong.resources[0].transcript_state, 'failed');
+    assert.equal(tooLong.resources[0].transcript_error, 'channel_audio_too_long');
+    assert.equal(working.seen.length, 1);
+  } finally { delete process.env.BOT_SPEECH_TRANSCRIBE_URL; }
+  // A file that only looks like a recording is left exactly as it was: its bytes decide, and they say neither audio nor text.
+  const fake = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_fake', 'oc_private', 'voice.wav'));
+  await f.service.ledger.accept(fake);
+  f.wire.state.resources.set('file_fake', { data: Buffer.from('这不是录音'), mime: 'audio/wav' });
+  const fakeTurn = await localTurn(f, chat, fake);
+  const fakeListed = await fakeTurn.execute('list_message_resources', {});
+  assert.equal(fakeListed.resources[0].transcript_state, 'none');
+  assert.equal(fakeListed.resources[0].transcript, undefined);
+  const fakeRead = await fakeTurn.execute('read_message_resource', { resource_id: fakeListed.resources[0].resource_id });
+  assert.equal(fakeRead.error, 'channel_binary_requires_computer');
+  const fakePayload = (await channelGet(f.h.store, 'SELECT payload FROM channel_resources WHERE id=?', fakeListed.resources[0].resource_id)).payload;
+  assert.ok(!String(fakePayload).includes('transcript_state'), 'a file that is not a recording keeps no transcript state');
+});
+
+test('a recall takes a voice recording and its transcript together', async t => {
+  const f = await channelFixture(t), chat = await privateChat(f);
+  const service = await stubTranscription({}); closeServer(t, service);
+  process.env.BOT_SPEECH_TRANSCRIBE_URL = service.url;
+  try {
+    const event = f.service.adapter(f.service.connector(f.id)).normalize(audioEvent('file_voice'));
+    await f.service.ledger.accept(event);
+    f.wire.state.resources.set('file_voice', { data: oggRecording(3), mime: 'audio/ogg' });
+    const turn = await localTurn(f, chat, event);
+    const listed = await turn.execute('list_message_resources', {});
+    assert.equal(listed.resources[0].transcript_state, 'ready');
+    assert.ok(existsSync(channelResourcePath(f.h.store, listed.resources[0].resource_id)));
+    await f.service.ledger.accept({ ...event, kind: 'message_recalled', updated_at: Date.now() });
+    assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resources WHERE id=?', listed.resources[0].resource_id)).n, 0);
+    assert.ok(!existsSync(channelResourcePath(f.h.store, listed.resources[0].resource_id)));
+  } finally { delete process.env.BOT_SPEECH_TRANSCRIBE_URL; }
 });
