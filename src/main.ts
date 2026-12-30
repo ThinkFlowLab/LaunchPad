@@ -10,7 +10,6 @@ import { DEFAULT_PROJECT_TOOLS_ROOT, ProjectToolsService } from './projects/tool
 import { NotesReclaimer } from './projects/reclaim.js';
 import { TaskEngine } from './agent/engine.js';
 import { InstallationSync } from './installations/sync.js';
-import { ExternalService } from './external/service.js';
 import { Onboarding } from './onboarding/service.js';
 import { IntegrationChecker } from './projects/integrations.js';
 import { GitCache } from './agent/git-cache.js';
@@ -149,7 +148,6 @@ const trajectoryOrphanSweepMs = (() => {
 // Tasks in 待处理 that nobody needs to act on any more leave it in small batches (#713).
 engine.obsolete.start();
 engine.botPrWake.start(60_000, { intervalMs: patrolIntervalMs, cooldownMs: patrolCooldownMs });
-const external=new ExternalService(store,{githubUrl:process.env.BOT_GITHUB_API_URL,privateHosts:(process.env.BOT_FORWARD_PRIVATE_HOSTS||'').split(',').map(v=>v.trim().toLowerCase()).filter(Boolean)});external.forwarder.start();
 // Fail closed on saved project_environments before starting TaskEngine immediately, then reconcile in the background
 // so slow pending operations never delay engine startup and manager_not_ready never clears the startup gate.
 await startProjectRuntime(projects, engine, undefined, { background: true });
@@ -277,7 +275,7 @@ const agentToolsAuto = new AgentToolsAutoInstaller(agentTools, {
   },
 });
 const { server, deliveryWeeklyReport } = createControlPlane({ store, staticDirectory: resolve(import.meta.dirname, '../static'),
-  secureCookies: process.env.BOT_COOKIE_SECURE === 'true', publicOrigin, publicBoardOrigin, projects, engine, installations, external, onboarding, integrations, releases, boards, actionsScheduleGuard, prMetricsBackfill,
+  secureCookies: process.env.BOT_COOKIE_SECURE === 'true', publicOrigin, publicBoardOrigin, projects, engine, installations, onboarding, integrations, releases, boards, actionsScheduleGuard, prMetricsBackfill,
   imageTag: process.env.BOT_IMAGE_TAG, githubUrl: process.env.BOT_GITHUB_API_URL, githubLogin, stalls, storage, dispatchBacklog, runtimeHealth, agentTools, projectTools,
   cluster: manager, syncOptions: { tokens: syncTokens },
   // The thresholds are configuration, not magic numbers: who operates the deployment sets what it tolerates (#771).
@@ -300,7 +298,7 @@ if (modelGatewayServer) {
     : 'BOT_MODEL_GATEWAY_SOCKET is empty';
   console.warn(`[model-gateway] UDS listener disabled (${reason}); container model requests require the UDS gateway`);
 }
-// The only business listener: console, API, OAuth, App callbacks, webhooks, external executors and public boards.
+// The only business listener: console, API, OAuth, App callbacks, webhooks and public boards.
 server.on('error', () => { console.error('listener failed'); process.exit(1); });
 server.listen(8791, '0.0.0.0', () => {
   console.log('listening on 8791');
@@ -338,7 +336,7 @@ function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   forceConnections.unref?.();
   server.close(async () => {
     clearTimeout(forceConnections);
-    const settled = await Promise.allSettled([modelGatewayServer?.close(), closeEventFilterSandbox(), closeActionScriptSandbox(), closeBoardRedactionWorkers(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), ruleSuggestions.stop(), pauseSaved, retention.stop(), dispatchBacklog.stop(), runtimeHealth.stop(), resourceMetrics.stop(), store.trajectories.stopSweep()]);
+    const settled = await Promise.allSettled([modelGatewayServer?.close(), closeEventFilterSandbox(), closeActionScriptSandbox(), closeBoardRedactionWorkers(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), ruleSuggestions.stop(), pauseSaved, retention.stop(), dispatchBacklog.stop(), runtimeHealth.stop(), resourceMetrics.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
     try { await store.closeAsync(); } catch (error) { console.error('[bot] store close failed:', error); }
     try { await database.close(); } catch (error) { console.error("[bot] database close failed:", error); }

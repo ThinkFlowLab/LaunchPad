@@ -124,10 +124,9 @@ test.describe('console-addresses', () => {
       // Accounts, users, review and development no longer have top-level tabs.
       for (const gone of ['机器人账号', '用户', '检视', '开发', '接入向导', '消息渠道']) await expect(page.locator('#tabs').getByRole('button', { name: gone, exact: true })).toHaveCount(0);
       const tab = name => ({ click: () => consoleNavigate(page, name) }), current = () => page.locator('#console-sidebar [aria-current=page]');
-      for (const [name, address] of [['工作台', '#/workbench'], ['外部执行端', '#/settings/access?tab=external'], ['助手', '#/management'], ['项目', '#/projects']]) {
+      for (const [name, address] of [['工作台', '#/workbench'], ['助手', '#/management'], ['项目', '#/projects']]) {
         await tab(name).click(); await expect(page).toHaveURL(h.admin + '/' + address);
-        await page.reload(); await expect(current()).toHaveText(name === '外部执行端' ? '系统设置' : name);
-        if (name === '外部执行端') await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('公网与外部接入');
+        await page.reload(); await expect(current()).toHaveText(name);
       }
       // #408: retired #/efficiency bookmark redirects smoothly to #/workbench.
       await page.goto(h.admin + '/#/efficiency');
@@ -160,9 +159,9 @@ test.describe('console-addresses', () => {
       // System settings: 10 consolidated pages across 3 groups, each with its own address + in-page subtabs; a reload keeps it.
       await tab('系统设置').click(); await expect(page).toHaveURL(/#\/settings\/access$/);
       const nav = page.locator('#console-secondary-nav .project-nav'), cards = () => page.locator('#settings-panel .side-card > :is(h2,h3):visible').allInnerTexts();
-      await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '监控与存储', '角色意见箱']);
+      await expect(nav.getByRole('link')).toHaveText(['公网接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '监控与存储', '角色意见箱']);
       for (const [caption, key, tabTestId, expectedHash, shown] of [
-        ['公网与外部接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']],
+        ['公网接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']],
         ['GitHub 接入', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 登录', '平台排队限流状态', 'GitHub 请求额度']],
         ['飞书接入', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
         ['共享模型', 'models', null, '#/settings/models', ['默认共享模型', '平台共享模型']],
@@ -188,8 +187,10 @@ test.describe('console-addresses', () => {
       // The old addresses of the removed tabs & legacy settings categories redirect cleanly.
       await page.goto(h.admin + '/#/accounts'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('Test account');
       await page.goto(h.admin + '/#/settings/installations'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('机器人与组织仓库');
-      await page.goto(h.admin + '/#/settings/external'); await expect(page).toHaveURL(/#\/settings\/access\?tab=external$/); await expect(page.locator('#settings-panel')).toContainText('签名证明的兑换地址');
       await page.goto(h.admin + '/#/settings/work-computers'); await expect(page).toHaveURL(/#\/settings\/computers$/); await expect(page.locator('#settings-panel')).toContainText('同时运行的任务');
+      // Retired #/external shows the not-found page without calling removed APIs.
+      await page.goto(h.admin + '/#/external');
+      await expect(page.locator('#console-page [data-page-not-found="console"]')).toBeVisible();
       // #736: a malformed percent-encoding is an unknown address like any other, not a URIError shown to the reader.
       await page.goto(h.admin + '/#/settings/computers/%E0%A4%A');
       await expect(page.locator('#console-page [data-page-not-found="console"]')).toBeVisible();
@@ -206,7 +207,9 @@ test.describe('console-addresses', () => {
       await member.getByLabel('用户名', { exact: true }).fill('member'); await member.getByLabel('密码', { exact: true }).fill(memberPassword); await member.getByRole('button', { name: '登录', exact: true }).click();
       await expect(member.getByTestId('settings-forbidden')).toBeVisible();
       await expect(member.locator('.project-nav')).toHaveAccessibleName('系统设置类别');
-      await expect(member.locator('.project-nav').getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '监控与存储']);
+      await expect(member.locator('.project-nav').getByRole('link')).toHaveText(['飞书接入', '监控与存储']);
+      await member.goto(h.admin + '/#/settings/access');
+      await expect(member.getByTestId('settings-forbidden')).toBeVisible();
       await member.goto(h.admin + '/#/storage');
       await expect(member).toHaveURL(/#\/settings\/storage$/);
       await expect(member.locator('#settings-panel')).toBeVisible();

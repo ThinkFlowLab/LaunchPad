@@ -196,7 +196,7 @@ const shapes = new Map();
 // Ids PostgreSQL gives new rows (the column, `id` unless named); a seed's new row takes the next one, after the rows the
 // repository wrote in this seed.
 const generatedIds = new Map([...['task_history', 'task_child_events', 'review_updates', 'role_conversation_events', 'service_harness_events'].map(table => [table, 'id']),
-  ['management_events', 'sequence'], ['webhook_inbox', 'seq'], ['external_events', 'sequence'], ['channel_service_events', 'sequence'], ['worktree_bindings', 'id'],
+  ['management_events', 'sequence'], ['webhook_inbox', 'seq'], ['channel_service_events', 'sequence'], ['worktree_bindings', 'id'],
   ['schedule_events', 'sequence'], ['schedule_audit', 'id'], ['notification_attempts', 'id']]);
 export async function seed(store, sql, ...params) {
   const named = new Set([...sql.matchAll(writes)].map(match => match[1].toLowerCase()));

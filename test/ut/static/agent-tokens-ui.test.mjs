@@ -336,7 +336,7 @@ test('Agent API & Skill stays permanently pinned in the desktop sidebar footer a
         [
           { key: 'agent-tokens', caption: 'Agent API 与 Skill', href: '#/identity/agent-tokens' },
           { key: 'preferences', caption: '个人设置', href: '#/identity' },
-          { key: 'settings', caption: '系统设置', href: '#/settings/access' },
+          { key: 'settings', caption: '系统设置', href: role === 'super_admin' ? '#/settings/access' : '#/settings/storage' },
         ],
         `${role} / ${scopeLabel} keeps Agent API 与 Skill permanently pinned above 个人设置 and 系统设置`,
       );

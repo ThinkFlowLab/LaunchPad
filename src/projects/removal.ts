@@ -75,11 +75,7 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
     // Project configuration (W9a) cascades from the registration (`unregisterRepository`); what an installation checked of
     // the repository's integrations does not reference it.
     await sql`DELETE FROM repo_integrations WHERE repository_id=${id}`;
-    // Event intake (W5): the project's external clients take their grants, subscriptions, cursors and forwards with them,
-    // its deliveries their inbox rows and event feed (foreign keys cascade).
-    await sql`DELETE FROM external_clients WHERE repository_id=${id}`;
-    await sql`DELETE FROM external_deliveries WHERE repository_id=${id}`;
-    await sql`DELETE FROM external_events WHERE repository_id=${id}`;
+    // Event intake (W5): the project's deliveries take their inbox rows with them (foreign keys cascade).
     await sql`DELETE FROM event_subscriptions WHERE repository_id=${id}`;
     await sql`DELETE FROM webhook_inbox WHERE repository_id=${id}`;
     await sql`DELETE FROM deliveries WHERE repository_id=${id}`;

@@ -115,14 +115,14 @@ test('the daily cleanup removes the files of ended tasks past their window and k
   assert.equal(calls.length, 1); assert.ok(copyGet(store, "SELECT 1 FROM task_tools WHERE task_id='done'"), 'the row stays');
 });
 
-test('webhook bodies past their window are emptied with their hash kept; a body an executor still needs stays; a cursor saves rereading', async t => {
+test('webhook bodies past their window are emptied with their hash kept; a body still in webhook_inbox stays; a cursor saves rereading', async t => {
   const { store } = await fixture(t);
   const insert = (key, days, body) => seed(store, `INSERT INTO deliveries(id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
     VALUES(?,'a',NULL,'101',?,'issues','app','accepted',0,?,202,'{}',?,1,'{}')`, key, key, daysAgo(days), Buffer.from(body));
-  await insert('old', 10, '{"action":"opened","body":"' + 'x'.repeat(500) + '"}'); await insert('forwarding', 10, '{"action":"edited"}'); await insert('new', 1, '{"action":"closed"}');
-  await seed(store, "INSERT INTO external_clients(id,repository_id,name,auth_type,trust,created_at) VALUES('client','101','fixture','token','trusted',?)", new Date().toISOString());
-  await seed(store, "INSERT INTO external_subscriptions(id,client_id,repository_id,name,url,secret,filters,created_at) VALUES('sub','client','101','fixture','https://x.invalid','s','{}',?)", new Date().toISOString());
-  await seed(store, "INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,state,created_at) VALUES('x','sub','101','forwarding',1,'retry',?)", new Date().toISOString());
+  await insert('old', 10, '{"action":"opened","body":"' + 'x'.repeat(500) + '"}'); await insert('pending-inbox', 10, '{"action":"edited"}'); await insert('new', 1, '{"action":"closed"}');
+  const now = Date.now();
+  await store.pg.sql`INSERT INTO webhook_inbox(delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, created_at, updated_at)
+    VALUES('pending-inbox', 'repo:101:default', 'a', 'ep', '101', 'pending-inbox', 'issues', 'edited', 'processing', ${now}, ${now})`;
   await saveRetention(store, 'admin', { webhook_payload_days: 7 });
   const body = copyGet(store, "SELECT payload FROM deliveries WHERE id='old'").payload;
   const result = await new RetentionCleanup(store).run();
@@ -130,17 +130,17 @@ test('webhook bodies past their window are emptied with their hash kept; a body 
   const old = copyGet(store, "SELECT * FROM deliveries WHERE id='old'");
   assert.equal(old.payload.length, 0); assert.equal(old.payload_sha256, createHash('sha256').update(body).digest('hex')); assert.equal(old.payload_bytes, body.length);
   assert.ok(old.payload_removed_at); assert.deepEqual([old.status, old.http_status, old.request_headers], ['accepted', 202, '{}']);
-  assert.ok(copyGet(store, "SELECT payload FROM deliveries WHERE id='forwarding'").payload.length > 0); assert.ok(copyGet(store, "SELECT payload FROM deliveries WHERE id='new'").payload.length > 0);
+  assert.ok(copyGet(store, "SELECT payload FROM deliveries WHERE id='pending-inbox'").payload.length > 0); assert.ok(copyGet(store, "SELECT payload FROM deliveries WHERE id='new'").payload.length > 0);
   assert.deepEqual((await new RetentionCleanup(store).run()).deliveries, { count: 0, bytes: 0, failed: 0 }, 'rows behind the cursor are not read again');
-  // Once the executor has been sent the delivery, its body goes at the next pass even though the cursor moved on.
-  await seed(store, "UPDATE external_deliveries SET state='succeeded' WHERE id='x'");
+  // Once the inbox finishes processing the delivery, its body goes at the next pass even though the cursor moved on.
+  await store.pg.sql`UPDATE webhook_inbox SET state='completed' WHERE delivery_record_id='pending-inbox'`;
   assert.deepEqual((await new RetentionCleanup(store).run()).deliveries.count, 1);
-  assert.equal(copyGet(store, "SELECT length(payload) n FROM deliveries WHERE id='forwarding'").n, 0);
+  assert.equal(copyGet(store, "SELECT length(payload) n FROM deliveries WHERE id='pending-inbox'").n, 0);
   assert.deepEqual(new RetentionCleanup(store).state().deliveries_skipped, []);
 });
 
 // #1403: a body kept in its own file loses the file when its window passes; the row keeps the hash, size and list summary.
-test('webhook bodies kept in files are removed with their window, except one an executor still needs', async t => {
+test('webhook bodies kept in files are removed with their window, except one still in webhook_inbox', async t => {
   const { store } = await fixture(t);
   const insert = async (key, days, text) => {
     const body = Buffer.from(text), stored = await writeDeliveryBody(store, '101', key, body);
@@ -150,10 +150,10 @@ test('webhook bodies kept in files are removed with their window, except one an 
     return { ...stored, path: join(store.webhookBodiesDir, stored.ref) };
   };
   const text = action => JSON.stringify({ action, repository: { full_name: 'fixture/project' }, body: 'x'.repeat(3000) });
-  const old = await insert('old', 10, text('opened')), forwarding = await insert('forwarding', 10, text('edited')), recent = await insert('new', 1, text('closed'));
-  await seed(store, "INSERT INTO external_clients(id,repository_id,name,auth_type,trust,created_at) VALUES('client','101','fixture','token','trusted',?)", new Date().toISOString());
-  await seed(store, "INSERT INTO external_subscriptions(id,client_id,repository_id,name,url,secret,filters,created_at) VALUES('sub','client','101','fixture','https://x.invalid','s','{}',?)", new Date().toISOString());
-  await seed(store, "INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,state,created_at) VALUES('x','sub','101','forwarding',1,'retry',?)", new Date().toISOString());
+  const old = await insert('old', 10, text('opened')), pendingInbox = await insert('pending-inbox', 10, text('edited')), recent = await insert('new', 1, text('closed'));
+  const now = Date.now();
+  await store.pg.sql`INSERT INTO webhook_inbox(delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, created_at, updated_at)
+    VALUES('pending-inbox', 'repo:101:default', 'a', 'ep', '101', 'pending-inbox', 'issues', 'edited', 'pending', ${now}, ${now})`;
   await saveRetention(store, 'admin', { webhook_payload_days: 7 });
   assert.deepEqual((await new RetentionCleanup(store).run()).deliveries, { count: 1, bytes: old.bytes, failed: 0 });
   const row = copyGet(store, "SELECT * FROM deliveries WHERE id='old'");
@@ -161,10 +161,10 @@ test('webhook bodies kept in files are removed with their window, except one an 
   assert.deepEqual([row.payload.length, row.payload_ref, row.payload_sha256, row.payload_bytes], [0, null, old.sha256, old.bytes]); assert.ok(row.payload_removed_at);
   assert.equal(JSON.parse(row.payload_summary).repository.full_name, 'fixture/project', 'the list still names the repository');
   assert.equal(deliveryBody(store, row).length, 0, 'a removed body reads as empty, as before');
-  assert.equal(existsSync(forwarding.path), true); assert.equal(existsSync(recent.path), true);
-  await seed(store, "UPDATE external_deliveries SET state='succeeded' WHERE id='x'");
+  assert.equal(existsSync(pendingInbox.path), true); assert.equal(existsSync(recent.path), true);
+  await store.pg.sql`UPDATE webhook_inbox SET state='completed' WHERE delivery_record_id='pending-inbox'`;
   assert.equal((await new RetentionCleanup(store).run()).deliveries.count, 1);
-  assert.equal(existsSync(forwarding.path), false); assert.equal(copyGet(store, "SELECT payload_ref FROM deliveries WHERE id='forwarding'").payload_ref, null);
+  assert.equal(existsSync(pendingInbox.path), false); assert.equal(copyGet(store, "SELECT payload_ref FROM deliveries WHERE id='pending-inbox'").payload_ref, null);
 });
 
 test('deleting a project after its files expired leaves no totals behind', async t => {
@@ -263,8 +263,8 @@ test('the cleanup reads deliveries through their indexes', async t => {
   const { store } = await fixture(t); new RetentionCleanup(store);
   const deliveries = await pgPlan(store, 'SELECT id, received_at, payload FROM deliveries WHERE payload_removed_at IS NULL AND received_at < $1 AND (received_at, id) > ($2, $3) ORDER BY received_at, id LIMIT $4');
   assert.match(deliveries, /delivery_body_kept/, deliveries); assert.doesNotMatch(deliveries, /Sort/, deliveries);
-  const forwarding = await pgPlan(store, "SELECT source_id FROM external_deliveries WHERE source_id = ANY($1::text[]) AND state IN ('pending', 'retry', 'sending')");
-  assert.match(forwarding, /external_delivery_waiting/, forwarding);
+  const inboxPending = await pgPlan(store, "SELECT delivery_record_id FROM webhook_inbox WHERE delivery_record_id = ANY($1::text[]) AND state IN ('pending', 'processing')");
+  assert.match(inboxPending, /webhook_inbox_delivery_record_id_key|Index/, inboxPending);
 });
 
 test('browser evidence cleanup counts real file bytes and leaves unsanitized names alone', async t => {

@@ -1,17 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { externalFixture } from '../../../fixtures/external-helpers.mjs';
+import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { DeliveryBodyError, transientBodyError } from '../../../../dist/storage/webhook-bodies.js';
 import { openStore } from '../../../fixtures/store.mjs';
-import { seed } from '../../../fixtures/store.mjs';
-import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // #1403: an accepted webhook body over 2 KiB is kept in its own file beside the database; the row keeps an empty
 // payload, the file's path, its sha256 and size, and the few fields the delivery list shows. Every reader gets the bytes
@@ -23,20 +18,17 @@ const large = { repository: { id: 101, full_name: 'fixture/project-101' }, actio
 const raw = JSON.stringify(large, null, 1);
 
 async function fixture(t) {
-  const h = await externalFixture(t, {}, { maxBodyBytes: 64 * 1024 }), client = await h.client(), received = [];
-  const receiver = createServer(async (req, res) => { let body = ''; for await (const chunk of req) body += chunk; received.push(body); res.writeHead(204); res.end(); });
-  receiver.listen(0, '127.0.0.1'); await once(receiver, 'listening'); t.after(() => new Promise(resolve => receiver.close(resolve)));
-  const subscription = await h.admin('/api/external/subscriptions', 'POST', { client_id: client.client.id, name: 'PR review', url: 'http://127.0.0.1:' + receiver.address().port + '/review',
-    filters: { events: ['pull_request'], actions: ['opened'], exclude_drafts: true } });
-  assert.equal(subscription.status, 201);
-  return { h, client, received };
+  const h = await harness(t, undefined, { maxBodyBytes: 64 * 1024 });
+  const { admin } = await setup(h), a = await account(admin);
+  await repository(admin, a.id, '101');
+  return { h, admin, a };
 }
 
-test('a large accepted body lives in its own file and the list, detail, external events and forwarding read it unchanged', async t => {
-  const { h, client, received } = await fixture(t);
-  assert.equal((await h.hook(h.a.path, h.a.secret, 'large-pr', raw, { 'X-GitHub-Event': 'pull_request' })).status, 200);
+test('a large accepted body lives in its own file and the list and detail read it unchanged', async t => {
+  const { h, admin, a } = await fixture(t);
+  assert.equal((await h.hook(a.path, a.secret, 'large-pr', raw, { 'X-GitHub-Event': 'pull_request' })).status, 200);
   const small = { repository: { id: 101 }, action: 'opened', issue: { number: 7, title: 'small' } };
-  assert.equal((await h.hook(h.a.path, h.a.secret, 'small-issue', small)).status, 200);
+  assert.equal((await h.hook(a.path, a.secret, 'small-issue', small)).status, 200);
   const row = copyGet(h.store, "SELECT * FROM deliveries WHERE delivery_id='large-pr'"), inline = copyGet(h.store, "SELECT * FROM deliveries WHERE delivery_id='small-issue'");
   assert.equal(row.payload.length, 0); assert.equal(row.payload_bytes, Buffer.byteLength(raw)); assert.equal(row.payload_sha256, sha(raw)); assert.equal(row.payload_removed_at, null);
   const file = join(h.store.webhookBodiesDir, row.payload_ref);
@@ -44,36 +36,18 @@ test('a large accepted body lives in its own file and the list, detail, external
   assert.deepEqual(JSON.parse(row.payload_summary), { action: 'opened', number: 5, repository: { full_name: 'fixture/project-101' }, pull_request: { number: 5, title: 'large change', draft: false, head: { sha: 'b'.repeat(40) } } });
   assert.equal(Buffer.from(inline.payload).toString('utf8'), JSON.stringify(small), 'a body of at most 2 KiB stays in its row'); assert.equal(inline.payload_ref, null);
   // The list reads the summary: the same repository name and result as from the body itself.
-  const list = await h.admin('/api/events?limit=10');
+  const list = await admin('/api/events?limit=10');
   const listed = list.value.events.find(event => event.id === row.id);
   assert.equal(listed.full_name, 'fixture/project-101'); assert.ok(listed.processing_result); assert.ok(!JSON.stringify(list.value).includes('B'.repeat(100)));
-  const detail = await h.admin('/api/events/' + row.id);
+  const detail = await admin('/api/events/' + row.id);
   assert.deepEqual(JSON.parse(detail.value.event.payload), large); assert.equal(detail.value.event.payload_unreadable, undefined);
-  // An external executor polling the archive and a subscriber receive the accepted body.
-  const grant = await h.exchange(client.client.id, client.privateKey);
-  const events = await (await fetch(h.webhook + '/external/events', { headers: { Authorization: 'Bearer ' + grant.value.token } })).json();
-  assert.deepEqual(events.events.find(event => event.delivery_id === 'large-pr').payload, large);
-  const forward = copyGet(h.store, 'SELECT * FROM external_deliveries WHERE source_id=?', row.id);
-  await h.external.forwarder.deliver(forward);
-  assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?', forward.id).state, 'succeeded');
-  assert.deepEqual(JSON.parse(received[0]).payload, large);
-  // A body file that no longer matches its hash is refused: the detail says why, a forward finds no source.
+  // A body file that no longer matches its hash is refused: the detail says why.
   writeFileSync(file, raw.replace('large change', 'edited change'));
-  const corrupt = await h.admin('/api/events/' + row.id);
+  const corrupt = await admin('/api/events/' + row.id);
   assert.equal(corrupt.status, 200); assert.equal(corrupt.value.event.payload, ''); assert.equal(corrupt.value.event.payload_unreadable, 'delivery_body_corrupt');
-  await seed(h.store, "UPDATE external_deliveries SET state='retry' WHERE id=?", forward.id);
-  await h.external.forwarder.deliver(copyGet(h.store, 'SELECT * FROM external_deliveries WHERE id=?', forward.id));
-  assert.deepEqual({ ...copyGet(h.store, 'SELECT state,error FROM external_deliveries WHERE id=?', forward.id) }, { state: 'failed', error: 'source_unavailable' });
-  assert.equal(received.length, 1);
-  // Another executor polling now gets the other events whole and this one without its body, named from the summary.
-  const other = await h.client(), late = await h.exchange(other.client.id, other.privateKey);
-  const polled = await (await fetch(h.webhook + '/external/events', { headers: { Authorization: 'Bearer ' + late.value.token } })).json();
-  const damaged = polled.events.find(event => event.delivery_id === 'large-pr');
-  assert.deepEqual([damaged.payload, damaged.payload_unavailable, damaged.action, damaged.object_number], [null, 'delivery_body_corrupt', 'opened', 5]);
-  assert.deepEqual(polled.events.find(event => event.delivery_id === 'small-issue').payload, small);
   // A file that is gone reads as missing.
   rmSync(file);
-  assert.equal((await h.admin('/api/events/' + row.id)).value.event.payload_unreadable, 'delivery_body_missing');
+  assert.equal((await admin('/api/events/' + row.id)).value.event.payload_unreadable, 'delivery_body_missing');
 });
 
 test('only a read that failed for want of descriptors or memory is worth retrying', () => {
@@ -84,8 +58,8 @@ test('only a read that failed for want of descriptors or memory is worth retryin
 });
 
 test('large bodies still reach the board and the CI events, which read the summary kept in the row', async t => {
-  const { h } = await fixture(t);
-  const pad = 'L'.repeat(4000), hook = (id, event, body) => h.hook(h.a.path, h.a.secret, id, body, { 'X-GitHub-Event': event });
+  const { h, a } = await fixture(t);
+  const pad = 'L'.repeat(4000), hook = (id, event, body) => h.hook(a.path, a.secret, id, body, { 'X-GitHub-Event': event });
   const board = (type, number) => ({ ...copyGet(h.store, 'SELECT title,github_state,draft FROM board_objects WHERE repository_id=? AND object_type=? AND object_number=?', '101', type, number) });
   assert.equal((await hook('issue-opened', 'issues', { action: 'opened', repository: { id: 101 }, issue: { number: 31, title: 'Large issue', state: 'open', body: pad } })).status, 200);
   assert.ok(copyGet(h.store, "SELECT payload_ref FROM deliveries WHERE delivery_id='issue-opened'").payload_ref, 'the body went to its own file');
@@ -119,10 +93,10 @@ test('legacy schedule_ci_event and schedule_task_event triggers are replaced by 
 });
 
 test('deleting a project removes its webhook body files', async t => {
-  const { h } = await fixture(t);
-  assert.equal((await h.hook(h.a.path, h.a.secret, 'large-pr', raw, { 'X-GitHub-Event': 'pull_request' })).status, 200);
+  const { h, admin, a } = await fixture(t);
+  assert.equal((await h.hook(a.path, a.secret, 'large-pr', raw, { 'X-GitHub-Event': 'pull_request' })).status, 200);
   const file = join(h.store.webhookBodiesDir, copyGet(h.store, "SELECT payload_ref FROM deliveries WHERE delivery_id='large-pr'").payload_ref);
   assert.equal(existsSync(file), true);
-  assert.equal((await h.admin('/api/projects/101', 'DELETE', { confirm: true })).status, 200);
+  assert.equal((await admin('/api/projects/101', 'DELETE', { confirm: true })).status, 200);
   assert.equal(existsSync(file), false); assert.equal(existsSync(join(h.store.webhookBodiesDir, '101')), false);
 });

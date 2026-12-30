@@ -16,7 +16,7 @@ launchpad 是一个基于 **Node.js 22.13+ / TypeScript** 的多账号 GitHub �
 - `src/dispatch/`、`src/tasks/`、`src/review/`、`src/actions/`、`src/releases/`：单对象持久 Manager 线程、通用任务引擎（`task.request`）、检视与开发交付、Actions 失败排查、手动发版本。
 - `src/agent/`、`src/roles/`、`src/harness/`、`src/github/`：共享 Agent 运行时、`bot.role-run/1` 协议、多后端 Harness（`pi`、`claude_code`、`codex`）、受控 `github_write` 与只读探索。
 - `src/management/`、`src/service-roles/`、`src/channels/`、`src/schedules/`：统一管理服务、服务角色、飞书应用连接与本地消息账本、持久化定时与通知订阅。
-- `src/storage/`、`src/memory/`、`src/projects/`、`src/external/`、`src/public-board/`：PostgreSQL/轨迹/Blob 存储、项目知识、项目电脑网关、外部执行端与公开看板托管。
+- `src/storage/`、`src/memory/`、`src/projects/`、`src/public-board/`：PostgreSQL/轨迹/Blob 存储、项目知识、项目电脑网关与公开看板托管。
 - `manager/`、`runner/`、`docker/`：受管 Docker 生命周期、容器内命令/文件/MCP/模型中转协议、四镜像构建与 Compose 编排。
 - `static/`：原生 ESM 控制台前端（公共设计令牌统一声明在 `static/shell.css`）。
 
@@ -24,7 +24,7 @@ launchpad 是一个基于 **Node.js 22.13+ / TypeScript** 的多账号 GitHub �
 
 1. **运行时固定路径文档不可随意移动**：
    - `docs/prompts/` 下的内置提示词由 `src/` 直接读取并打包进 `docker/control-plane.Dockerfile`；修改前须核对对应单测（如 `test/ut/src/dispatch/manager-prompt.test.mjs`、`test/st/src/onboarding/onboarding.test.mjs`）。
-   - `docs/external-token-api.md` 由 `src/server.ts` 直接在 `/docs/external-token-api.md` 提供并随控制面镜像打包；`docs/agent-api.md` 与 `agent-skill/launchpad/` 由 `src/agent-api/http.ts` 在 `/docs/agent-api.md` 与 `/docs/agent-skill/*` 提供并随控制面镜像打包。
+   - `docs/agent-api.md` 与 `agent-skill/launchpad/` 由 `src/agent-api/http.ts` 在 `/docs/agent-api.md` 与 `/docs/agent-skill/*` 提供并随控制面镜像打包。
 2. **安全与权限边界由控制面强制执行**：
    - GitHub 写凭据、模型长期 API Key 与加密主密钥只驻留控制面（AES-256-GCM 密封），绝不进入项目电脑/助手电脑、日志、轨迹或浏览器响应。
    - 提示词、仓库内容和 `.agents/skills/` 不能扩大工具或权限；修改 `.github/workflows/` 通过具备开发交付权限的任务以 bot PR 交付（发布前按需申请 `workflows: write` 令牌），`github_write` 永不写工作流文件且永不自动合并/入队修改 `.github/workflows/` 的 PR（须由人类维护者在 GitHub 合入）。
@@ -93,7 +93,6 @@ npm run test:e2e
   - 管理助手与飞书渠道：[`docs/features/assistants-and-channels.md`](docs/features/assistants-and-channels.md)
   - 定时任务与通知：[`docs/features/schedules-and-notifications.md`](docs/features/schedules-and-notifications.md)
   - 模型与成本：[`docs/features/models-and-costs.md`](docs/features/models-and-costs.md)
-  - 外部执行端：[`docs/features/external-executors.md`](docs/features/external-executors.md)
   - 部署与运维：[`docs/features/deployment-and-operations.md`](docs/features/deployment-and-operations.md)
 - 架构与设计入口：[`docs/design/README.md`](docs/design/README.md)
   - 总体架构与隔离：[`docs/design/architecture.md`](docs/design/architecture.md)
@@ -105,6 +104,6 @@ npm run test:e2e
   - 存储、轨迹与知识引擎：[`docs/design/storage-and-knowledge.md`](docs/design/storage-and-knowledge.md)
   - 功能地图与项目活认知：[`docs/design/feature-map-and-cognition.md`](docs/design/feature-map-and-cognition.md)
   - 控制台架构与管理 API：[`docs/design/console-and-api.md`](docs/design/console-and-api.md)
-  - 外部执行端与公开看板：[`docs/design/external-and-public-board.md`](docs/design/external-and-public-board.md)
+  - 公开看板托管：[`docs/design/external-and-public-board.md`](docs/design/external-and-public-board.md)
   - 测试分层与防腐化设计：[`docs/design/testing-architecture.md`](docs/design/testing-architecture.md)
-- 运行时协议与内置提示词：[`docs/prompts/README.md`](docs/prompts/README.md)、[`docs/external-token-api.md`](docs/external-token-api.md)
+- 运行时协议与内置提示词：[`docs/prompts/README.md`](docs/prompts/README.md)、[`docs/agent-api.md`](docs/agent-api.md)

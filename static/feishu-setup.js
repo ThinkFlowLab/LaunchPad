@@ -223,7 +223,8 @@ function buildFeishuEventsInstructions(c, data, { onRefresh = null, enableAction
     const callback = feishuCallbackUrl(data.origin, c.callback_path);
     events.append(note('在飞书“事件与回调 → 事件配置”选择“将事件发送至开发者服务器”，填写下方 HTTP 回调地址，保存并通过地址验证。'));
     if (callback) events.append(channelCopy('HTTP 回调地址', callback));
-    else events.append(note('尚无可用的公网 HTTPS 地址。先在“公网接入”完成配置，再返回继续。'), channelLink('#/settings/access', '配置公网 HTTPS 地址'));
+    else if (data.platform) events.append(note('尚无可用的公网 HTTPS 地址。先在“公网接入”完成配置，再返回继续。'), channelLink('#/settings/access', '配置公网 HTTPS 地址'));
+    else events.append(note('尚无可用的公网 HTTPS 地址。请联系超级管理员先在“公网接入”完成配置，再返回继续。'));
     callbacks.append(note('切换到“事件与回调 → 回调配置”，选择“将回调发送至开发者服务器”，填写第 1 步的同一个 HTTP 回调地址，单独保存并通过地址验证。'));
   } else {
     events.append(note('等待上方活跃状态显示「已连接」，再在飞书“事件与回调 → 事件配置”选择“使用长连接接收事件”并保存，无需填写公网地址。'));

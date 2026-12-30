@@ -1248,7 +1248,7 @@ test('#479 CI intermediate filtering, Phase A fast-path, unregistered extension 
   }, { 'X-GitHub-Event': 'workflow_run' });
   assert.equal(wfDispatch.value.queued, true, 'workflow_dispatch workflow_run.in_progress must enqueue for actionsScheduleGuard');
 
-  // 3. Dynamic subscription precision: unrelated active event_subscriptions & external_subscriptions MUST NOT pull
+  // 3. Dynamic subscription precision: unrelated active event_subscriptions MUST NOT pull
   //    intermediate CI webhooks into webhook_inbox; only matching event+action subscriptions may enqueue them.
   await seed(
     h.store,
@@ -1269,11 +1269,6 @@ test('#479 CI intermediate filtering, Phase A fast-path, unregistered extension 
     'subscribe_event',
     { events: ['workflow_job'], timeout_seconds: 3600, release_slot: false, note: 'Default completed only' },
   );
-  // Also add an enabled external subscription watching ONLY `issues`.
-  await h.store.pg.sql`INSERT INTO external_clients(id, repository_id, name, auth_type, trust, enabled, version, created_at, permissions)
-    VALUES ('ec-479', '101', 'ext-479', 'secret', 'read', 1, 1, now(), '{}')`;
-  await h.store.pg.sql`INSERT INTO external_subscriptions(id, client_id, repository_id, name, url, secret, filters, enabled, version, created_at)
-    VALUES ('es-479', 'ec-479', '101', 'issues-only', 'https://example.invalid/hook', 'sealed', ${JSON.stringify({ events: ['issues'], actions: [] })}, 1, 1, now())`;
 
   for (const [deliveryId, event, body] of [
     ['479-wj-queued-ignored', 'workflow_job', { action: 'queued', repository: { id: 101 }, workflow_job: { id: 501, run_id: 9001, status: 'queued' } }],

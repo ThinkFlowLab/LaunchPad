@@ -27,16 +27,13 @@ function sampleTemplate(clean) {
   // Diagnostic conversions intentionally exercise bad rows. Cutover tests keep a coherent subset.
   if (clean) {
     const keep = new Set(['settings', 'identity_migrations', 'users', 'principals', 'accounts', 'repositories', 'tasks',
-      'task_records', 'task_history', 'task_logs', 'task_runs', 'notification_subscriptions', 'channel_result_cursor',
-      'external_clients', 'external_event_cursors']);
+      'task_records', 'task_history', 'task_logs', 'task_runs', 'notification_subscriptions', 'channel_result_cursor']);
     for (const { name } of sqlite.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())
       if (!keep.has(name)) sqlite.exec(`DELETE FROM "${name}"`);
     sqlite.exec(`DELETE FROM settings WHERE key IN ('feedback_box','project_tools.quota_gb');
       DELETE FROM principals WHERE kind <> 'human';
       DELETE FROM accounts WHERE id NOT IN ('app','bot');
-      DELETE FROM repositories WHERE id='102';
-      DELETE FROM external_clients WHERE id='client-orphan';
-      DELETE FROM external_event_cursors WHERE client_id='client-orphan';`);
+      DELETE FROM repositories WHERE id='102';`);
   }
   sqlite.exec('COMMIT');
   sqlite.close();
@@ -623,12 +620,6 @@ test('event intake imports deliveries with their bytes and order, releases the s
     ['processed_deliveries', 2, 2, []],
     ['webhook_inbox', 3, 2, [{ row: '9', reason: delivery }]],
     ['event_subscriptions', 3, 2, [{ row: 'sub-orphan', reason: 'task t-orphan was not imported' }]],
-    ['external_clients', 2, 1, [{ row: 'client-orphan', reason: project }]],
-    ['external_grants', 3, 2, [{ row: 'grant-orphan', reason: 'client client-orphan was not imported' }]],
-    ['external_subscriptions', 1, 1, []],
-    ['external_deliveries', 2, 1, [{ row: 'xd-orphan', reason: delivery }]],
-    ['external_event_cursors', 2, 1, [{ row: 'client-orphan', reason: 'client client-orphan was not imported' }]],
-    ['external_events', 2, 1, [{ row: '4', reason: delivery }]],
   ]);
   assert.deepEqual([...await db.sql`SELECT id, seq, received_at, payload, payload_ref, payload_removed_at FROM deliveries ORDER BY seq`], [
     { id: 'd-kept', seq: 11, received_at: new Date('2026-12-06T08:00:00.000Z'), payload: Buffer.from('{"n":1}'), payload_ref: null, payload_removed_at: null },
@@ -640,18 +631,13 @@ test('event intake imports deliveries with their bytes and order, releases the s
   assert.deepEqual([...await db.sql`SELECT id, seq, state, created_at, resolved_at FROM event_subscriptions ORDER BY seq`], [
     { id: 'sub-active', seq: 3, state: 'active', created_at: new Date('2026-12-06T08:00:00.000Z'), resolved_at: null },
     { id: 'sub-matched', seq: 4, state: 'matched', created_at: new Date('2026-12-06T08:00:00.000Z'), resolved_at: new Date('2026-12-06T08:01:00.000Z') }]);
-  assert.deepEqual([...await db.sql`SELECT id, created_at, expires_at FROM external_grants ORDER BY id`], [
-    { id: 'grant-1', created_at: 1764979200000, expires_at: new Date('2026-12-06T01:00:00.000Z') }, { id: 'grant-2', created_at: 1764979300000, expires_at: null }]);
-  assert.deepEqual([...await db.sql`SELECT id, state, attempts FROM external_deliveries`], [{ id: 'xd-1', state: 'retry', attempts: 1 }]);
-  assert.deepEqual([...await db.sql`SELECT permissions, version FROM external_clients`], [{ permissions: '{"issues":"write"}', version: 2 }]);
+  // Legacy external_* tables in the SQLite sample are skipped cleanly because 0114_drop_external_executors.sql dropped them.
   // The identities continue after the imported rows.
   const [next] = await db.sql`INSERT INTO deliveries (id, delivery_id, event, route, status, duplicate, received_at, http_status, request_headers,
     payload, body_complete, response) VALUES ('d-next', 'gh-9', 'issues', 'app', 'accepted', 0, now(), 202, '{}', '', 1, '{}') RETURNING seq`;
   assert.equal(next.seq, 14);
   assert.deepEqual([...await db.sql`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, delivery_id, event, state,
     created_at, updated_at) VALUES ('d-next', 'repo:101', 'app', 'hook-first', 'gh-9', 'issues', 'pending', 0, 0) RETURNING seq`], [{ seq: 10 }]);
-  assert.deepEqual([...await db.sql`INSERT INTO external_events (source_id, repository_id, delivery_id, received_at)
-    VALUES ('d-next', '101', 'gh-9', now()) RETURNING sequence`], [{ sequence: 5 }]);
 });
 
 test('models, the ledger, the retired Kanban and the public board import with their times; rows of what did not come over are skipped', async t => {
@@ -963,15 +949,13 @@ test('cutover restores pruned sequence watermarks, empty log times and only live
     UPDATE tasks SET review_update_cursor=600 WHERE id='t-review';
     CREATE TABLE task_child_waits(parent_id TEXT PRIMARY KEY, after_event_id INTEGER);
     INSERT INTO task_child_waits VALUES('t-review',700);
-    UPDATE external_event_cursors SET last_sequence=10000;
-    UPDATE sqlite_sequence SET seq=12000 WHERE name='external_events';
     UPDATE notification_subscriptions SET event_cursor=800`);
   sqlite.close();
   const report = await importControl(source, db);
   assert.equal(report.tables.find(t => t.table === 'role_config_heads').skipped[0].row, 'deleted');
   assert.deepEqual([...await db.sql`SELECT repository_id FROM role_config_heads`], [{ repository_id: '101' }]);
   assert.deepEqual([...await db.sql`SELECT l.created_at=t.created_at AS same FROM task_logs l JOIN tasks t ON t.id=l.task_id WHERE l.id='log-b'`], [{ same: true }]);
-  for (const [table, column, next] of [['external_events', 'sequence', 12001], ['schedule_events', 'sequence', 801],
+  for (const [table, column, next] of [['schedule_events', 'sequence', 801],
     ['channel_task_results', 'id', 43], ['task_child_events', 'id', 701], ['review_updates', 'id', 601], ['worktree_bindings', 'id', 1]]) {
     const [row] = await db.sql`SELECT nextval(pg_get_serial_sequence(${table}, ${column})) AS n`;
     assert.equal(row.n, next, table);

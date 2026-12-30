@@ -268,7 +268,7 @@ curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/exten
 - **职责与安全边界**：
   - 全部个人事件端点与 MCP 工具统一归入 **`read` 作用域**（自助管理写操作 `events_subscription_save`、`events_subscription_delete` 与游标推进 `events_ack` 在工具目录中显式标注 `read_only: false` / MCP `readOnlyHint: false`，属于 `read` 作用域的个人自助例外：仅影响本人个人订阅与个人消费游标，严格收敛于本人实时可读项目与 `token.project_ids`，绝不改动任何项目配置、任务或 GitHub 状态）。
   - **LaunchPad 不参与 GitHub 回写**：本地个人 Agent 收到事件后的检视、评论、决策等操作完全由本地 Agent 自行完成。
-  - **与外部执行端（`/external/*`）严格隔离**：独立数据表与路由，不与项目级外部执行端/Webhook 转发混用。
+  - **独立事件通道**：个人级独立数据表与路由，仅按持有人当前项目授权实时过滤并脱敏转发。
   - **实时权限重验**：写入 48 小时通知中心、WebSocket/SSE 推送前以及 `/events/inbox` 拉取时均实时校验用户账号活跃状态、仓库访问权限、令牌未撤销/未过期及 `token.project_ids`。
 
 #### 订阅管理与零 LLM 试跑

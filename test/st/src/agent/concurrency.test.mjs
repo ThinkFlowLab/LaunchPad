@@ -240,7 +240,6 @@ function emptyDeployment(path) {
   if (path === '/api/onboarding') return [200, { public_address: null, tunnel: { available: true, token_configured: false, origin: 'http://webhook:8791', state: 'waiting_token', routes: [] }, app: null, model_id: null }];
   if (path === '/api/accounts') return [200, { accounts: [] }];
   if (path === '/api/models') return [200, { models: [] }];
-  if (path === '/api/external/settings') return [200, { token_audience: '' }];
   throw new Error('Unexpected request: ' + path);
 }
 test('the global settings page shows the running tag or a source run and saves the default concurrency', async () => {
@@ -308,7 +307,6 @@ function deployment() {
     if (method === 'GET' && path.startsWith('/api/models/catalog?')) return [200, {catalog:{revision:0,fetched_at:null,last_attempt_at:null,last_error:null,rejected:0,skipped:0,source:'https://models.dev/api.json',entries:0},entries:[],total:0,next_offset:null}];
     const { onboarding } = state;
     if (path === '/api/settings') return [200, { settings: { task_concurrency: 2, task_concurrency_bounds: [1, 32] }, version: { image_tag: 'v9.9.9', source: 'image' } }];
-    if (path === '/api/external/settings' && method === 'GET') return [200, { settings: { token_audience: 'https://hooks.example.com/external/token' } }];
     if (path === '/api/onboarding') return [200, onboarding];
     if (path === '/api/accounts') return [200, { accounts: state.accounts }];
     if (path === '/api/models' && method === 'GET') return [200, { models: state.models }];
@@ -352,22 +350,22 @@ test('global settings change the wizard settings and shared models without a pro
   const confirm = async opening => { await settle(); await submit(view.querySelector('form')); await opening; };
   await page.run('renderSettings(renderVersion)');
   assert.deepEqual(panel.querySelectorAll('.project-nav a').map(node => [node.textContent, node.href]), [
-    ['公网与外部接入', '#/settings/access'], ['GitHub 接入', '#/settings/github'], ['飞书接入', '#/settings/feishu'],
+    ['公网接入', '#/settings/access'], ['GitHub 接入', '#/settings/github'], ['飞书接入', '#/settings/feishu'],
     ['共享模型', '#/settings/models'], ['平台助手与记忆', '#/settings/assistant'], ['工作电脑与工具', '#/settings/computers'], ['计算节点与 SSH', '#/settings/nodes'],
     ['组织与用户', '#/settings/organizations'], ['监控与存储', '#/settings/storage'], ['角色意见箱', '#/settings/feedback'],
   ]);
-  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网与外部接入');
-  assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']);
+  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网接入');
+  assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
   assert.equal(panel.querySelector('[data-testid=settings-rerun-onboarding]').href, '#/settings/onboarding');
   // The category's old address (#/settings/general, 常规) still opens the first settings category.
-  await open('general'); assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网与外部接入'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']);
+  await open('general'); assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网接入'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
   await open('work-computers');
   assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '工作电脑与工具');
   assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, '默认规格与并发');
   assert.deepEqual(cards(), ['同时运行的任务', '默认资源', '当前运行版本']);
   assert.match(text(section('当前运行版本')), /v9\.9\.9/);
   assert.equal(String(section('同时运行的任务').querySelector('input').value), '2');
-  await open('access'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']);
+  await open('access'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
   // 登录配置在这页只读，值来自同一次 /api/onboarding；没有输入框，只有一条去「GitHub 接入 → GitHub 登录」的链接。
   assert.match(text(section('GitHub 登录（只读）')), /Iv1\.console/);
   assert.match(text(section('GitHub 登录（只读）')), /控制台保存/);

@@ -8,7 +8,7 @@ const tunnelStates = { waiting_token: '读不到状态', not_running: 'tunnel �
 
 const settingsGroups = [
   ['connectivity', '连接与接入', [
-    ['access', '公网与外部接入'],
+    ['access', '公网接入'],
     ['github', 'GitHub 接入'],
     ['feishu', '飞书接入'],
   ]],
@@ -52,7 +52,7 @@ function storageInPersonalSettings() { return false; }
 function canAccessSettingsSection(key) {
   if (typeof me !== 'object' || !me) return false;
   if (me.role === 'super_admin') return key === 'onboarding' || settingsSections.some(([k]) => k === key);
-  if (key === 'access' || key === 'storage') return true;
+  if (key === 'storage') return true;
   if (key === 'github') return typeof canManageOrgGithubApps === 'function' ? canManageOrgGithubApps() : !!me.can_manage_org_github_apps;
   if (key === 'feishu') return typeof canManageFeishuApps === 'function' ? canManageFeishuApps() : !!me.can_manage_feishu_apps;
   return false;
@@ -73,21 +73,13 @@ const visibleSettingsGroups = () => {
 };
 const visibleSettingsSections = () => visibleSettingsGroups().flatMap(([, items]) => items);
 function hasAccessibleSystemSettings() { return visibleSettingsSections().length > 0; }
+function defaultSettingsAddress() {
+  const first = visibleSettingsSections()[0]?.[0];
+  return '#/settings/' + (first || 'access');
+}
 
 // In-page subtabs for composite System Settings pages. Single-tab views omit the tab strip automatically.
 const settingsSubTabDefs = {
-  access: {
-    ariaLabel: () => t('settings.subtabs.access_aria'),
-    defaultTab: () => (isSuperAdminUser() ? 'public' : 'external'),
-    items: () => isSuperAdminUser()
-      ? [
-        ['public', t('settings.subtabs.access_public'), '#/settings/access'],
-        ['external', t('settings.subtabs.access_external'), '#/settings/access?tab=external'],
-      ]
-      : [
-        ['external', t('settings.subtabs.access_external'), '#/settings/access?tab=external'],
-      ],
-  },
   github: {
     ariaLabel: () => t('settings.subtabs.github_aria'),
     defaultTab: () => (isSuperAdminUser() ? 'connections' : 'org-apps'),
@@ -186,7 +178,6 @@ function settingsSubTabs(section, activeKey) {
 
 // Legacy settings routes mapped cleanly to canonical System Settings addresses without 404 regressions.
 const legacySettingsListRoutes = {
-  external: '#/settings/access?tab=external',
   general: '#/settings/access',
   accounts: '#/settings/github',
   installations: '#/settings/github',
@@ -203,7 +194,7 @@ const legacySettingsListRoutes = {
 
 function normalizeSettingsHash(hash = location.hash) {
   const raw = String(hash || '');
-  if (raw === '#/settings' || raw === '#/settings/') return '#/settings/access';
+  if (raw === '#/settings' || raw === '#/settings/') return defaultSettingsAddress();
   if (!raw.startsWith('#/settings/')) return null;
   const [path, query = ''] = raw.split('?');
   const params = new URLSearchParams(query);
@@ -237,6 +228,11 @@ function normalizeSettingsHash(hash = location.hash) {
     params.delete('tab');
     const remaining = params.toString();
     return `#/settings/feishu/conversations${remaining ? '?' + remaining : ''}`;
+  }
+  if (key === 'access' && params.has('tab')) {
+    params.delete('tab');
+    const remaining = params.toString();
+    return `#/settings/access${remaining ? '?' + remaining : ''}`;
   }
   if (Object.hasOwn(legacySettingsListRoutes, key)) return legacySettingsListRoutes[key];
   if (Object.hasOwn(settingsSubTabDefs, key) && query) {
@@ -278,8 +274,7 @@ function settingsRoute(rawHash = location.hash) {
   const match = /^#\/settings\/([a-z-]+)(?:\/(.+))?$/.exec(path);
   const key = match?.[1] || '';
   const id = match?.[2] ? safeDecode(match[2]) : null;
-  if (key === 'external') return { section: 'access', subtab: 'external', id: null };
-  if (key === 'general' || key === 'access') return { section: 'access', subtab: resolveTab('access'), id: null };
+  if (key === 'general' || key === 'access') return { section: 'access', subtab: null, id: null };
   if (key === 'accounts') return { section: 'github', subtab: id ? 'accounts' : resolveTab('github', 'connections'), id };
   if (key === 'installations') return { section: 'github', subtab: id ? 'installations' : resolveTab('github', 'connections'), id };
   if (key === 'github') return { section: 'github', subtab: resolveTab('github'), id: null };

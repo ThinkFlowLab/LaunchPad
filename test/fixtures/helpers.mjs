@@ -69,7 +69,7 @@ export async function harness(t, manager, options = {}) {
   h.start = async () => {
     store = await fixtureStore(database, key);
     h.projects = manager ? new ProjectService(store, manager) : undefined;
-    const extra = typeof options === 'function' ? options(store) : options; h.external = extra.external;
+    const extra = typeof options === 'function' ? options(store) : options;
     const { trustedProxies, security, ...rest } = extra;
     ({ server, cluster, webhooks } = createControlPlane({ store, staticDirectory: resolve('static'), maxBodyBytes: 2048, projects: h.projects, ...rest },
       security ?? (trustedProxies ? { trustedProxies } : {})));
@@ -80,7 +80,7 @@ export async function harness(t, manager, options = {}) {
   };
   // A browser page may still hold open connections (including speculative ones without a request) when a test stops
   // its servers; close them instead of waiting for the browser to give them up.
-  h.stop = async () => { await h.external?.forwarder.close(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); await store.closeAsync(); };
+  h.stop = async () => { await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); await store.closeAsync(); };
   h.client = () => fixtureClient(h);
   h.hook = fixtureHook(h, { wait: true });
   h.hookAsync = fixtureHook(h, { wait: false });

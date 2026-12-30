@@ -150,7 +150,7 @@ test('the form follows the console language: an English console shows both modes
   chooseGithubApp(form);
   assert.equal(byTestId(form, 'github-login-app-add').textContent, 'Add GitHub App');
   byTestId(form, 'github-login-app-add').click();
-  assert.match(text(form.querySelector('.login-work-apps .login-app-editor')), /Verify the address under “Public & external access”/);
+  assert.match(text(form.querySelector('.login-work-apps .login-app-editor')), /Verify the address under “Public access”/);
   assert.deepEqual(cjk(form), []);
 });
 

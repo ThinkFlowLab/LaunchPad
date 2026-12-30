@@ -7,9 +7,9 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 test('unknownAddress separates unknown console addresses from known ones and in-page anchors', () => {
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js'], () => [200, {}]);
   const unknown = hash => page.run(`location.hash = ${JSON.stringify(hash)}; unknownAddress(location.hash)`);
-  for (const hash of ['#/nonexistent', '#/nonexistent/deeper', '#/events', '#/projects/abc', '#/projects/101/Members', '#/projects/101/a-b', '#/Projects', '#/123'])
+  for (const hash of ['#/nonexistent', '#/nonexistent/deeper', '#/events', '#/external', '#/projects/abc', '#/projects/101/Members', '#/projects/101/a-b', '#/Projects', '#/123'])
     assert.equal(unknown(hash), true, hash);
-  for (const hash of ['', '#', '#/', '#main-content', '#external', '#/projects', '#/projects/101', '#/projects/101/overview', '#/projects/101/bogus',
+  for (const hash of ['', '#', '#/', '#main-content', '#/projects', '#/projects/101', '#/projects/101/overview', '#/projects/101/bogus',
     '#/board', '#/costs', '#/inbox', '#/inbox/101', '#/more', '#/more/', '#/more?from=bookmark', '#/new-task', '#/new-task/2', '#/conversations', '#/identity',
     '#/identity/feishu?section=groups', '#/preferences', '#/management', '#/settings', '#/settings/users', '#/settings/onboarding/3', '#/design',
     '#/reviews', '#/developments', '#/accounts', '#/users'])

@@ -1,7 +1,7 @@
 import https from 'node:https';
+import { isIP } from 'node:net';
 import { onboardingObject } from './settings.js';
 import { lookup } from 'node:dns/promises';
-import { publicAddress } from '../external/target.js';
 import { fail, text } from '../core/security.js';
 import type { Store } from '../storage/database.js';
 
@@ -120,6 +120,15 @@ export function deploymentBoardOrigin(env: Record<string, string | undefined>, c
   return boardOrigin;
 }
 
+export function publicAddress(address: string): boolean {
+  if (isIP(address) === 4) {
+    const [a, b] = address.split('.').map(Number);
+    return !(a === 0 || a === 10 || a === 127 || a === 169 && b === 254 || a === 172 && b! >= 16 && b! <= 31
+      || a === 192 && (b === 168 || b === 0) || a === 100 && b! >= 64 && b! <= 127 || a! >= 224 || a === 198 && (b === 18 || b === 19));
+  }
+  // Permit globally routed IPv6 only; mapped/compatible IPv4, loopback and local/link-local ranges are excluded.
+  return isIP(address) === 6 && /^[23]/i.test(address) && !/^2001:(?:db8|0:|2:)/i.test(address) && !/^2002:/i.test(address);
+}
 export function publicOrigin(value: unknown): string {
   try {
     const url = new URL(text(value, 2048));

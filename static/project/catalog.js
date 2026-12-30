@@ -29,7 +29,7 @@ const projectSettingsSections = [
   ['machine', '运行环境', '虚拟电脑、资源与节点、预编译构建、工具卷、环境密钥与 SSH 主机'],
   ['schedules', '定时与通知', '项目定时任务与飞书通知订阅'],
   ['members', '成员与权限', '项目成员授权来源与本地项目管理员分配'],
-  ['integrations', '接入与对外', 'GitHub 处理账号、公开看板与外部执行端'],
+  ['integrations', '接入与对外', 'GitHub 处理账号与公开看板'],
   ['approval-policy', '审批策略', '审批策略变更提案、回放对比与确认应用'],
 ];
 function isSuperAdminUser() { return typeof me !== 'undefined' && me?.role === 'super_admin'; }
@@ -108,11 +108,6 @@ function normalizeProjectHash(hash = location.hash) {
   }
   if (section === 'secrets') return { hash: `#/projects/${id}/machine?tab=secrets` };
   if (section === 'board') return { hash: `#/projects/${id}/integrations?tab=board` };
-  if (section === 'external') {
-    const next = new URLSearchParams({ tab: 'external' });
-    if (item) next.set('client', item);
-    return { hash: `#/projects/${id}/integrations?` + next.toString() };
-  }
   if (section === 'admin') {
     const tab = params.get('tab') || '';
     if (tab === 'compute') return { hash: `#/projects/${id}/machine` };
@@ -125,12 +120,6 @@ function normalizeProjectHash(hash = location.hash) {
     const tab = params.get('tab') || '';
     if (tab === 'account') return { hash: `#/projects/${id}/integrations` };
     if (tab === 'board') return { hash: `#/projects/${id}/integrations?tab=board` };
-    if (tab === 'external') {
-      const next = new URLSearchParams({ tab: 'external' });
-      const client = params.get('client');
-      if (client) next.set('client', client);
-      return { hash: `#/projects/${id}/integrations?` + next.toString() };
-    }
   }
   if (section === 'workflows') {
     if (item === 'rules.files') return { hash: `#/projects/${id}/roles?tab=library`, focus: 'rule-sources' };

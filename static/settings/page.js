@@ -48,16 +48,6 @@ const settingsCards = {
     const homes = liveCard('HOME 占用', redraw => assistantHomesBody(view, redraw, request));
     return [liveCard('助手电脑设置', redraw => assistantSettingsBody(view, redraw)).section, liveCard('资源与临时目录', redraw => assistantResourcesBody(view, redraw)).section, homes.section];
   },
-  async external(request, preloaded = null) {
-    const { settings } = preloaded ?? await api('/api/external/settings'), section = settingsCard('外部执行兑换地址');
-    const address = input('token_audience', settings.token_audience || '', { type: 'url' }), status = note(''); status.setAttribute('role', 'status');
-    const form = element('form', '', 'project-form'), save = element('button', '保存兑换地址'), actions = element('div', '', 'actions form-actions'); save.type = 'submit'; actions.append(save);
-    form.append(field('兑换地址', address), note('执行端访问的 HTTPS /external/token 地址，影响全部项目的签名 audience。'), status, actions);
-    form.addEventListener('submit', async event => { event.preventDefault(); save.disabled = true;
-      try { await api('/api/external/settings', 'PUT', { token_audience: address.value.trim() }); if (request === renderVersion) announceSave(status, '兑换地址已保存。', false); }
-      catch (err) { if (request === renderVersion) announceSave(status, readErrorText(err), true); } finally { save.disabled = false; }
-    }); section.append(form); return [section];
-  },
   // Monitoring & storage (#436, #671, #518): organized into 4 focused tabs for super administrators
   // (resources / queues / health / storage) and a single scoped project-storage view for project administrators.
   async storage(request, _id, subtab = null, { personal = !isSuperAdminUser(), retained = null } = {}) {
@@ -369,7 +359,7 @@ const settingsCards = {
   },
   async onboarding(request) {
     const strip = element('div', '', 'settings-action-strip');
-    const back = element('a', '← 返回公网与外部接入', 'button-link quiet');
+    const back = element('a', '← 返回公网接入', 'button-link quiet');
     back.href = '#/settings/access';
     back.dataset.testid = 'onboarding-back-access';
     strip.append(element('p', '完成初始化后，日常可在左侧各系统设置页维护单项配置。', 'muted'), back);
@@ -555,31 +545,20 @@ const settingsCards = {
     const resources = { computer: settings.computer_defaults };
     return [concurrency, ...toolsQuotaCards, liveCard('默认资源', redraw => resourceDefaultsBody(resources, redraw)).section, about];
   },
-  // Public access (super_admin: public HTTPS, board origin, Tunnel, GitHub login, external exchange URL) and external executors (all roles).
-  async access(request, _id, subtab) {
-    if (subtab === 'external' || !isSuperAdminUser()) {
-      const overviewHost = element('div', '', 'settings-external-overview');
-      if (typeof renderExternalOverview === 'function') {
-        await renderExternalOverview(overviewHost, '', request, { embedded: true });
-      }
-      return [overviewHost];
-    }
-    const [onboarding, externalRes] = await Promise.all([
-      api('/api/onboarding'),
-      api('/api/external/settings').catch(err => err?.status === 404 ? { settings: { token_audience: '' } } : Promise.reject(err)),
-    ]);
+  // Public access (super_admin: public HTTPS, board origin, Tunnel, GitHub login).
+  async access(request) {
+    const onboarding = await api('/api/onboarding');
     const view = settingsView = { request, onboarding, accounts: [], models: [] };
     view.address = liveCard('公网 HTTPS 地址', redraw => addressBody(view, redraw));
     view.boardOrigin = liveCard('公开看板独立域名', redraw => boardOriginBody(view, redraw));
     view.tunnel = liveCard('Cloudflare Tunnel', redraw => tunnelBody(view, redraw));
-    const [externalCard] = await settingsCards.external(request, externalRes);
     const strip = element('div', '', 'settings-action-strip');
     strip.dataset.testid = 'settings-access-onboarding-strip';
     const rerun = element('a', '重新运行初始化向导', 'button-link quiet');
     rerun.href = '#/settings/onboarding';
     rerun.dataset.testid = 'settings-rerun-onboarding';
     strip.append(element('p', '需要重新走公网入口、GitHub App、GitHub 登录或首批仓库接入步骤时，可重新打开向导。', 'muted'), rerun);
-    return [strip, view.address.section, view.boardOrigin.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login), externalCard];
+    return [strip, view.address.section, view.boardOrigin.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login)];
   },
   // Unified GitHub connections page; single-account detail keeps its own address (#/settings/accounts/:id).
   async accounts(request, id) {

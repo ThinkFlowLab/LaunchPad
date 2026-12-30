@@ -112,7 +112,7 @@ npm run test:e2e  # 500+ Playwright 浏览器测试
 | `docs/` | 功能与设计双维度长期文档 |
 | `test/` | ut / st / e2e / docker 四层测试 |
 
-`main` 的每次合入经 merge queue 强制全绿：unit 分片、E2E 分片、CodeQL 与静态分析；另有覆盖部署恢复、Agent 交付、助手电脑与外部执行端的 Docker 级套件。贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)，为 AI 编码助手准备的仓库导航见 [AGENTS.md](AGENTS.md)。
+`main` 的每次合入经 merge queue 强制全绿：unit 分片、E2E 分片、CodeQL 与静态分析；另有覆盖部署恢复、Agent 交付与助手电脑的 Docker 级套件。贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)，为 AI 编码助手准备的仓库导航见 [AGENTS.md](AGENTS.md)。
 
 ## 文档
 

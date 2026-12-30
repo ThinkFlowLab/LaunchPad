@@ -5,7 +5,6 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 const scripts = [
   'static/app.js',
   'static/views.js',
-  'static/external.js',
   'static/costs.js',
   'static/project.js',
   'static/settings.js',
@@ -25,34 +24,36 @@ test('System Settings exposes 10 pages across 3 groups for super_admin and filte
   assert.deepEqual(
     clone(page.run('visibleSettingsGroups()')),
     [
-      ['连接与接入', [['access', '公网与外部接入'], ['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
+      ['连接与接入', [['access', '公网接入'], ['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
       ['模型、助手与算力', [['models', '共享模型'], ['assistant', '平台助手与记忆'], ['computers', '工作电脑与工具'], ['nodes', '计算节点与 SSH']]],
       ['治理与运维', [['organizations', '组织与用户'], ['storage', '监控与存储'], ['feedback', '角色意见箱']]],
     ],
   );
   assert.equal(page.run('visibleSettingsSections().length'), 10);
+  assert.equal(page.run('defaultSettingsAddress()'), '#/settings/access');
   assert.equal(page.run("visibleSettingsSections().some(([k]) => k === 'onboarding')"), false);
 
-  // Regular project_admin without org app capabilities sees only 公网与外部接入 + 监控与存储 (2 groups, 2 pages).
+  // Regular project_admin without org app capabilities sees only 监控与存储 (1 group, 1 page); 公网接入 is super-admin-only.
   page.run("resetPersonalApps(); me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf', can_manage_org_github_apps: false, can_manage_feishu_apps: false };");
   assert.deepEqual(
     clone(page.run('visibleSettingsGroups()')),
     [
-      ['连接与接入', [['access', '公网与外部接入']]],
       ['治理与运维', [['storage', '监控与存储']]],
     ],
   );
   assert.equal(page.run('hasAccessibleSystemSettings()'), true);
+  assert.equal(page.run('defaultSettingsAddress()'), '#/settings/storage');
 
-  // Project/org admin with org GitHub & Feishu capabilities sees GitHub 接入 and 飞书接入 in the same System Settings nav.
+  // Project/org admin with org GitHub & Feishu capabilities sees GitHub 接入, 飞书接入 and 监控与存储 in System Settings nav.
   page.run("resetPersonalApps(); me = { id: 'u3', role: 'project_admin', csrf_token: 'csrf', can_manage_org_github_apps: true, can_manage_feishu_apps: true };");
   assert.deepEqual(
     clone(page.run('visibleSettingsGroups()')),
     [
-      ['连接与接入', [['access', '公网与外部接入'], ['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
+      ['连接与接入', [['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
       ['治理与运维', [['storage', '监控与存储']]],
     ],
   );
+  assert.equal(page.run('defaultSettingsAddress()'), '#/settings/github');
 });
 
 test('a pending GitHub check adds the active settings category only after the current organization read grants access', async () => {
@@ -92,15 +93,21 @@ test('renderSettings renders forbidden state with zero restricted API reads when
   assert.equal(page.requests.length, 0);
   assert.ok(page.$('settings-panel').querySelector('[data-testid=settings-forbidden]'));
   assert.match(textOf(page.$('settings-panel')), /无权访问此系统设置/);
+
+  // #/settings/access is also super-admin-only once external executors are removed.
+  page.run("location.hash = '#/settings/access';");
+  await page.run('renderSettings(renderVersion)');
+  assert.equal(page.requests.length, 0);
+  assert.ok(page.$('settings-panel').querySelector('[data-testid=settings-forbidden]'));
 });
 
 test('normalizeSettingsHash and settingsRoute preserve full backward compatibility for every legacy settings address', () => {
   const page = loadConsole(scripts, () => [200, {}]);
   page.run("me = { id: 'u1', role: 'super_admin', csrf_token: 'csrf' };");
   const expected = [
-    ['#/settings', '#/settings/access', { section: 'access', subtab: 'public', id: null }],
-    ['#/settings/external', '#/settings/access?tab=external', { section: 'access', subtab: 'external', id: null }],
-    ['#/settings/general', '#/settings/access', { section: 'access', subtab: 'public', id: null }],
+    ['#/settings', '#/settings/access', { section: 'access', subtab: null, id: null }],
+    ['#/settings/access?tab=external', '#/settings/access', { section: 'access', subtab: null, id: null }],
+    ['#/settings/general', '#/settings/access', { section: 'access', subtab: null, id: null }],
     ['#/settings/accounts', '#/settings/github', { section: 'github', subtab: 'connections', id: null }],
     ['#/settings/installations', '#/settings/github', { section: 'github', subtab: 'connections', id: null }],
     ['#/settings/management-assistant', '#/settings/assistant', { section: 'assistant', subtab: 'role', id: null }],
@@ -146,16 +153,17 @@ test('normalizeSettingsHash and settingsRoute preserve full backward compatibili
     assert.equal(page.run(`normalizeSettingsHash(${JSON.stringify(detail)})`), null, detail);
     assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(detail)})`)), resolved, detail);
   }
-  for (const bad of ['#/settings/__proto__', '#/settings/constructor', '#/settings/does-not-exist']) {
-    assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(bad)})`)), { section: 'access', subtab: 'public', id: null }, bad);
+  for (const bad of ['#/settings/__proto__', '#/settings/constructor', '#/settings/does-not-exist', '#/settings/external']) {
+    assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(bad)})`)), { section: 'access', subtab: null, id: null }, bad);
   }
+  // For project_admin, bare #/settings normalizes to their first accessible category rather than super-admin-only access.
+  page.run("resetPersonalApps(); me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf', can_manage_org_github_apps: false, can_manage_feishu_apps: false };");
+  assert.equal(page.run("normalizeSettingsHash('#/settings')"), '#/settings/storage');
 });
 
-test('route() redirects legacy dual-track routes (#/storage, #/external, #/identity/github-apps, #/identity/feishu-apps) into unified System Settings', async () => {
+test('route() redirects legacy dual-track routes (#/storage, #/identity/github-apps, #/identity/feishu-apps) into unified System Settings and treats #/external as unknown', async () => {
   const page = loadConsole(scripts, (method, path) => {
     if (path === '/api/storage') return [200, { refreshed_at: '2026-12-04T00:00:00Z', alerts: [], projects: [] }];
-    if (path.startsWith('/api/external/clients')) return [200, { clients: [] }];
-    if (path === '/api/external/settings') return [200, { settings: { token_audience: '' } }];
     if (path === '/api/org-github-apps') return [200, { organizations: [], public_origin_configured: false }];
     if (path === '/api/channels/setup') return [200, { platform: false, organizations: [], connectors: [], scopes: [] }];
     if (path.startsWith('/api/repositories')) return [200, { repositories: [], syncs: [] }];
@@ -169,6 +177,7 @@ test('route() redirects legacy dual-track routes (#/storage, #/external, #/ident
     var syncConsoleShell = () => {};
     var restoreConsolePosition = () => {};
     var announcePage = () => {};
+    var renderConsolePage = () => { if (tab === 'not-found') renderNotFoundPage(); };
   `);
 
   page.run("me = { id: 'u2', role: 'project_admin', username: 'member', csrf_token: 'csrf', can_manage_org_github_apps: true, can_manage_feishu_apps: true };");
@@ -182,10 +191,8 @@ test('route() redirects legacy dual-track routes (#/storage, #/external, #/ident
 
   page.run("location.hash = '#/external';");
   await page.run('route()');
-  // For non-super-admins, external executors is the default (and only) view of #/settings/access.
-  assert.equal(page.run('location.hash'), '#/settings/access');
-  assert.equal(page.run('tab'), 'settings');
-  assert.match(textOf(page.$('settings-panel')), /外部客户端/);
+  assert.equal(page.run('tab'), 'not-found');
+  assert.ok(page.$('console-page').querySelector('[data-page-not-found=console]'));
 
   page.run("location.hash = '#/identity/github-apps';");
   await page.run('route()');

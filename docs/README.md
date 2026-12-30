@@ -29,7 +29,6 @@
 - [管理助手、飞书应用机器人与群聊助手](features/assistants-and-channels.md)
 - [定时任务与事件通知订阅](features/schedules-and-notifications.md)
 - [模型连接与用量成本](features/models-and-costs.md)
-- [外部执行端](features/external-executors.md)
 - [评测任务银行与 RSI](features/evaluation-and-rsi.md)
 - [部署、升级与运维](features/deployment-and-operations.md)
 
@@ -46,7 +45,7 @@
 - [存储架构、轨迹文件、工作区与项目知识引擎](design/storage-and-knowledge.md)
 - [功能地图与项目活认知架构设计](design/feature-map-and-cognition.md)
 - [控制台前端架构与管理 API 总览](design/console-and-api.md)
-- [外部执行端凭据代理与公开看板托管](design/external-and-public-board.md)
+- [公开看板托管](design/external-and-public-board.md)
 - [评测任务银行与 RSI](design/evaluation-and-rsi.md)
 - [测试分层、并行分片与防腐化设计](design/testing-architecture.md)
 
@@ -55,7 +54,7 @@
 以下目录/文件由控制面代码或 Docker 构建直接读取，**路径固定，不可随意移动或删除**：
 
 - [`docs/prompts/`](prompts/README.md)：内置默认提示词与六大场景分派规则（由 `src/` 启动时直接 `readFileSync` 读取，并随 `docker/control-plane.Dockerfile` 打包进控制面镜像）。
-- [`docs/external-token-api.md`](external-token-api.md)：个人电脑兑换外部 GitHub 令牌的 HTTP 协议与 curl 示例（由控制面在 `/docs/external-token-api.md` 原样托管）。
+- [`docs/agent-api.md`](agent-api.md)：个人 Agent API 规范（由控制面在 `/docs/agent-api.md` 原样托管）。
 - `docs/images/`：被 `docs/features/` 稳定文档引用的控制台界面预览图（界面改版时同步更新，不存放未被引用的图片或单次验收截图）。
 
 ## 相关根目录文档

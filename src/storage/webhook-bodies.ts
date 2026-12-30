@@ -13,7 +13,7 @@ import { segment } from './trajectories.js';
 // in payload. deliveryBody() returns the same bytes for every one of them.
 //
 // One file per delivery, not an append-only file per day: the retention cleanup removes bodies one delivery at a time
-// (a delivery an external executor still has to receive keeps its body), and a file can only be removed whole.
+// (a delivery the webhook inbox has not processed yet keeps its body), and a file can only be removed whole.
 
 export const inlineDeliveryBytes = 2048;
 

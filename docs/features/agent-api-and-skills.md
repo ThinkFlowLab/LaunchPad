@@ -35,7 +35,7 @@
 
 ### 个人图床上传（`media_upload`）
 
-- 归入现有 **`tasks` 作用域**：令牌需勾选 `tasks`、仓库范围包含目标项目，且持有人对该项目具备 `tasks.write` 权限；在仓库里只有 GitHub `read` / `triage` 权限的人不能上传。只有个人 Agent API 能上传，不提供控制台上传页、匿名上传或外部执行端接口，也不改变 bot 的 `github_write` 贴图流程。
+- 归入现有 **`tasks` 作用域**：令牌需勾选 `tasks`、仓库范围包含目标项目，且持有人对该项目具备 `tasks.write` 权限；在仓库里只有 GitHub `read` / `triage` 权限的人不能上传。只有个人 Agent API 能上传，不提供控制台上传页或匿名上传，也不改变 bot 的 `github_write` 贴图流程。
 - **接口形态**：REST `POST /api/agent/v1/projects/:project/media` 直接接收图片原始字节并返回 `201`（`url` / `markdown` / `format` / `bytes`）；MCP 与 `POST /api/agent/v1/tools/media_upload` 使用 `project` + `content_base64`（建议仅用于很小图片，正常上传优先 REST 或 `launchpad.py media-upload`）。
 - **格式与限额**：只接受 PNG、JPEG、GIF、WebP（按文件头识别、忽略 `Content-Type` 与扩展名，拒绝 SVG/HTML/视频），单张 ≤ 5 MiB（超限 `413`）。按人滚动窗口限流：最近 1 小时 180 张（`429 media_upload_hourly_limit`）、最近 24 小时 1 GiB（`429 media_upload_daily_limit`），跨本人所有令牌与项目合并计算，窗口过后自动恢复。
 - **复用现有托管链路**：复用 `trajectory_blobs`、`hosted_pr_media` 与 `/pr-media/<64 位随机十六进制>` 匿名读取，不新增存储或读取路径；迁移只新增个人上传人、令牌编号（普通文本无级联外键）与上传时间字段，bot 贴图不写这些字段也不占额度；审计只记录上传人和项目，不记录链接或随机令牌。
@@ -48,7 +48,7 @@
 - **统一并入 `read` 作用域**：个人订阅管理（`events_subscriptions_list`、`events_subscription_save`、`events_subscription_delete`、`events_subscription_dry_run`）、通知中心补拉与游标确认（`events_inbox`、`events_ack`）以及 WebSocket/SSE 推送全部归入 `read` 作用域；其中自助写操作显式标注 `read_only: false`，仅限本人个人订阅与个人游标，绝不写入项目配置或 GitHub。
 - **灵活项目范围与共享个人匹配**：支持 `all_accessible`（随本人实时项目权限自动收敛）或 `selected`（显式项目列表），可选 `target_token_id` 绑定单个令牌，覆盖 33 种 GitHub 与平台事件，支持 `mentions_me`、`review_requested_for_me`、`assigned_to_me`、`codeowner_me`、`authored_by_me`、`exclude_self`、结构化 `filters` 与 QuickJS 沙箱 `filter_script` 及零 LLM 试跑。
 - **48 小时留存与双模消费**：命中事件经脱敏落入 48 小时通知中心（单用户上限 5000 条），支持按 `token:<token_id>` 默认隔离或按 `consumer:<consumer_id>` 自定义隔离游标；支持 WebSocket（全双工 `hello`/`event`/`ack`/`ping`/`pong`/`closing`）与 SSE（`Last-Event-ID` + 25 秒 `: keepalive`）自动补发积压再无缝切入实时推送，游标落后于 48 小时留存或裁剪水位时精准返回 `expired_gap: true`。
-- **边界隔离**：LaunchPad 仅中转脱敏事件，不代本地 Agent 回写 GitHub；与项目级外部执行端（`src/external/`）完全解耦。
+- **边界隔离**：LaunchPad 仅中转脱敏事件，不代本地 Agent 回写 GitHub。
 
 ## 4. 安全与权限边界
 

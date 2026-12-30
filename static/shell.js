@@ -301,13 +301,14 @@ function syncConsoleNavigation(repo) {
     // its address stays the platform one even while the rail shows a project's work sections.
     { key: 'conversations', caption: t('nav.conversations'), href: '#/conversations' }];
   const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
+  const settingsHref = typeof defaultSettingsAddress === 'function' ? defaultSettingsAddress() : '#/settings/access';
   // Agent API & Skill is permanently pinned above Personal settings and System settings in every scope (all-projects
   // and single-project) for every signed-in role; Personal settings sits directly above System settings as a first-class
   // entry rather than a button in the account card.
   const pinned = [
     { key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' },
     { key: 'preferences', caption: t('nav.preferences'), href: '#/identity' },
-    ...(showSystemSettings ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
+    ...(showSystemSettings ? [{ key: 'settings', caption: t('nav.settings'), href: settingsHref }] : []),
   ];
   const reconcile = (container, items) => {
     const signature = JSON.stringify(items);
@@ -450,7 +451,9 @@ function syncConsoleShell() {
   $('console-account-login').textContent = userDisplayName(me);
   $('console-account-role').textContent = currentRoleText();
   // Mobile account menu shows Agent API, Personal Settings, and System Settings whenever the user has any accessible category.
-  $('console-account-settings').hidden = !(typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me);
+  const accountSettings = $('console-account-settings');
+  accountSettings.hidden = !(typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me);
+  accountSettings.href = typeof defaultSettingsAddress === 'function' ? defaultSettingsAddress() : '#/settings/access';
   const project = projectRoute();
   syncConsoleScope();
   const consoleProject = consoleScope(), repo = repositories.find(r => String(r.id) === consoleProject);
@@ -801,7 +804,6 @@ function consoleIconName(href) {
   if (/github-apps/.test(path)) return 'bot';
   if (/\/agent-tokens(?:\/|$)/.test(path)) return 'bot';
   if (/^\/identity/.test(path)) return 'badge';
-  if (/\/external(\/|$)/.test(path)) return 'plug';
   if (/storage/.test(path)) return 'drive';
   if (/^\/preferences/.test(path)) return 'user';
   if (/\/release(\/|$)/.test(path)) return 'package';

@@ -445,8 +445,8 @@ test('个人设置仅列出纯个人项，系统设置按能力过滤可见分�
     await expect(member.locator('#settings-panel')).toBeVisible();
     const settingsNav = member.getByRole('navigation', { name: '系统设置类别' });
     await expect(settingsNav.getByRole('link', { name: '监控与存储', exact: true })).toHaveAttribute('aria-current', 'page');
-    // Repository admins can also manage Feishu apps for their organization, so 飞书接入 is shown alongside 公网与外部接入 and 监控与存储.
-    await expect(settingsNav.getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '监控与存储']);
+    // Repository admins can manage Feishu apps for their organization and storage, while 公网接入 is super-admin-only.
+    await expect(settingsNav.getByRole('link')).toHaveText(['飞书接入', '监控与存储']);
     await expect(member.locator('#settings-panel')).not.toContainText('模型、助手与算力');
     await member.setViewportSize({ width: 390, height: 844 });
     const memberPicker = member.locator('#console-section');

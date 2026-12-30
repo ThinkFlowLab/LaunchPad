@@ -3,10 +3,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable, importOptionalTime, importTime, notTime } from './convert.js';
 
-// Event intake (design/postgresql W5): received deliveries, their receipts, the inbox, the tasks' event subscriptions and
-// the external executors' tables. The rows are read lazily, table by table in this order, so a row whose parent was
+// Event intake (design/postgresql W5): received deliveries, their receipts, the inbox and the tasks' event subscriptions.
+// The rows are read lazily, table by table in this order, so a row whose parent was
 // skipped (a delivery of a repository that did not come over, a subscription of a task that did not) is skipped too.
-// A claim held by the stopped SQLite process is released: its inbox row waits again, its forward is retried.
+// A claim held by the stopped SQLite process is released: its inbox row waits again.
+// Retired external_* tables from legacy SQLite files are intentionally ignored (dropped in 0114_drop_external_executors.sql).
 
 type SourceRow = Record<string, unknown>;
 type Convert = (row: SourceRow) => SourceRow | string;
@@ -25,7 +26,7 @@ export const eventIntakeImport: ImportStep = {
     // Ids of rows read but not written, per table, filled as the tables before are written.
     const dropped: Record<string, Set<string>> = {};
     const exists = (table: string, column: string) => hasSourceTable(source, table) ? source.prepare(`SELECT 1 FROM ${table} WHERE ${column}=?`) : undefined;
-    const deliveryExists = exists('deliveries', 'id'), clientExists = exists('external_clients', 'id'), subscriptionExists = exists('external_subscriptions', 'id');
+    const deliveryExists = exists('deliveries', 'id');
     const imported = (table: string, lookup: ReturnType<typeof exists>, id: unknown) => !dropped[table]?.has(String(id)) && Boolean(lookup?.get(String(id)));
     const repository = (id: unknown) => repositories.has(String(id)) ? undefined : `repository ${String(id)} was not imported`;
     const time = (row: SourceRow, column: string) => importTime(row[column]) ?? notTime(column, row[column]);
@@ -53,29 +54,6 @@ export const eventIntakeImport: ImportStep = {
         if (skippedTasks.has(String(row.task_id)) || !taskExists?.get(String(row.task_id))) return `task ${String(row.task_id)} was not imported`;
         return repository(row.repository_id) ?? times(row, ['created_at', 'updated_at'], ['resolved_at']) ?? row;
       }, false],
-      ['external_clients', ['id'], 'SELECT * FROM external_clients ORDER BY id', row => repository(row.repository_id) ?? times(row, ['created_at']) ?? row, false],
-      ['external_grants', ['id'], 'SELECT * FROM external_grants ORDER BY id', row => {
-        if (!imported('external_clients', clientExists, row.client_id)) return `client ${String(row.client_id)} was not imported`;
-        // created_at stays the milliseconds the quota counts in.
-        return times(row, [], ['expires_at']) ?? row;
-      }, false],
-      ['external_subscriptions', ['id'], 'SELECT * FROM external_subscriptions ORDER BY id', row => {
-        if (!imported('external_clients', clientExists, row.client_id)) return `client ${String(row.client_id)} was not imported`;
-        return repository(row.repository_id) ?? times(row, ['created_at']) ?? row;
-      }, false],
-      ['external_deliveries', ['id'], 'SELECT * FROM external_deliveries ORDER BY rowid', row => {
-        if (!imported('external_subscriptions', subscriptionExists, row.subscription_id)) return `subscription ${String(row.subscription_id)} was not imported`;
-        if (!imported('deliveries', deliveryExists, row.source_id)) return `delivery ${String(row.source_id)} was not imported`;
-        // A send the stopped process had started is tried again; the receiver deduplicates by delivery id.
-        if (row.state === 'sending') row.state = 'retry';
-        return repository(row.repository_id) ?? times(row, ['created_at']) ?? row;
-      }, false],
-      ['external_event_cursors', ['client_id'], 'SELECT * FROM external_event_cursors ORDER BY client_id', row =>
-        imported('external_clients', clientExists, row.client_id) ? row : `client ${String(row.client_id)} was not imported`, true],
-      ['external_events', ['sequence'], 'SELECT * FROM external_events ORDER BY sequence', row => {
-        if (!imported('deliveries', deliveryExists, row.source_id)) return `delivery ${String(row.source_id)} was not imported`;
-        return repository(row.repository_id) ?? times(row, ['received_at']) ?? row;
-      }, false],
     ];
 
     return tables.flatMap(([table, key, select, convert, copy]): ImportedTable[] => {
@@ -99,7 +77,7 @@ export const eventIntakeImport: ImportStep = {
     });
   },
   async finish(sql, source) {
-    for (const [table, column] of [['deliveries', 'seq'], ['webhook_inbox', 'seq'], ['event_subscriptions', 'seq'], ['external_events', 'sequence']] as const) {
+    for (const [table, column] of [['deliveries', 'seq'], ['webhook_inbox', 'seq'], ['event_subscriptions', 'seq']] as const) {
       await restoreSequence(sql, source, table, column);
     }
   },

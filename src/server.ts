@@ -43,7 +43,6 @@ import { acceptWebhook } from './app/webhook.js';
 import { WebhookProcessor, type WebhookProcessorOptions } from './app/webhook-processor.js';
 import { type ProjectService } from './projects/service.js';
 import { type TaskEngine } from './agent/engine.js';
-import { ExternalService } from './external/service.js';
 import { type InstallationSync, installationApi } from './app/installations.js';
 import { githubAppInstallUrl } from './identity/github-status.js';
 import { Onboarding } from './onboarding/service.js';
@@ -130,7 +129,7 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   publicOrigin?: string;
   // BOT_PUBLIC_BOARD_ORIGIN: optional dedicated public-board origin (distinct hostname from the console).
   publicBoardOrigin?: string; maxBodyBytes?: number; projects?: ProjectService; engine?: TaskEngine; gitCache?: GitCache;
-  installations?: InstallationSync; external?: ExternalService; onboarding?: Onboarding;
+  installations?: InstallationSync; onboarding?: Onboarding;
   integrations?: IntegrationChecker; githubUrl?: string; releases?: ReleaseService; actionsScheduleGuard?: ActionsScheduleGuard;
   prMetricsBackfill?: PrMetricsBackfillWorker;
   // BOT_IMAGE_TAG of the running deployment; unset when the control plane runs from a source checkout.
@@ -226,7 +225,6 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     ...(options.publicOrigin !== undefined ? { publicOrigin: options.publicOrigin } : {}),
     ...(options.publicBoardOrigin !== undefined ? { publicBoardOrigin: options.publicBoardOrigin } : {}),
   });
-  const external = options.external || new ExternalService(store);
   const githubLogin = options.githubLogin || new GitHubLogin(store, {
     identity: options.githubIdentity, environment: () => options.githubOAuth, defaultOrigin: options.publicOrigin,
     apiUrl: options.githubUrl || options.githubOAuth?.apiUrl, webUrl: options.githubOAuth?.webUrl,
@@ -428,8 +426,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   };
   // Public boards are served exclusively on a dedicated independent board origin, never on the console host.
   const BOARD_INDEPENDENT_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src 'self' https:; object-src 'none'; frame-src 'self'; frame-ancestors 'self'; base-uri 'self'";
-  // The single business listener. GitHub and Feishu deliveries, external executors and public boards come first: each
-  // authenticates itself (signature, token or published board) and never needs a browser session, Origin or CSRF token.
+  // The single business listener. GitHub and Feishu deliveries and public boards come first: each
+  // authenticates itself (signature or published board) and never needs a browser session, Origin or CSRF token.
   // Public boards require an independent origin: Host-based isolation runs before every other route so the board origin
   // never touches cookies, auth, /api/* or console assets, while the console host redirects board paths when configured
   // and returns 404 when no independent board origin is configured (never serving boards on the console origin).
@@ -483,22 +481,6 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const raw = await readBody(req, 2 * 1024 * 1024); if (!raw.complete) fail(413, 'payload_too_large');
       respond(res, 200, await channels.receiveHTTP(feishu[1]!, req.headers, raw.bytes)); return;
     }
-    if(req.method==='GET'&&path==='/external/events'){
-      if(url.search)fail(400,'unexpected_query');
-      await external.events.poll(String(req.headers.authorization||''),value=>new Promise<void>((resolve,reject)=>{
-        if(res.destroyed){reject(new Error('response_closed'));return;}
-        const cleanup=()=>{res.off('finish',finish);res.off('close',close);res.off('error',close);};
-        const finish=()=>{cleanup();resolve();},close=()=>{cleanup();reject(new Error('response_closed'));};
-        res.once('finish',finish);res.once('close',close);res.once('error',close);
-        respond(res,200,value);
-      }));return;
-    }
-    if(req.method==='POST'&&['/external/token','/external/revoke'].includes(path)){
-      if(!req.headers['content-type']?.startsWith('application/json'))fail(415,'json_required');
-      const input=await readBody(req,16384);if(!input.complete)fail(413,'payload_too_large');
-      let value:Json;try{value=object(JSON.parse(input.bytes.toString('utf8')));}catch{return fail(400,'invalid_json');}
-      respond(res,200,await external.publicApi(path,value,String(req.headers.authorization||'')));return;
-    }
     if (await sync.handleHttp(req, res, url)) return;
     if (await cluster.hub.handleHttp(req, res, url)) return;
     if (await relayBinaries.handlePublicHttp(req, res, url)) return;
@@ -507,7 +489,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const input = await readBody(req, options.maxBodyBytes ?? 2 * 1024 * 1024);
       const result = await acceptWebhook(store, match[1]!, match[2]!, req.headers, input.bytes, input.complete);
       respond(res, result.status, result.response);
-      // Downstream processing (external GitHub preflight, task/dispatch fan-out, forwards, board queue, branch cleanup)
+      // Downstream processing (external GitHub preflight, task/dispatch fan-out, board queue, branch cleanup)
       // runs asynchronously off the HTTP request path via webhook_inbox (#1402).
       if (result.status === 200) {
         if (result.queued && options.webhooks?.automatic !== false) webhooks.wake();
@@ -1049,7 +1031,6 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await skillPromotionApi(store, current, method, url, input)
       ?? await skillCandidatesApi(store, current, method, url, input)
       ?? await skillLibraryApi(store, current, method, url, input, { githubUrl: options.githubUrl })
-      ?? await external.api(user, method, url, input)
       ?? await sshTargetsApi(store, user, method, url, input)
       ?? await projectSecretsApi(store, user, method, url, input, ()=>secretAccess.reconcile())
       ?? await knowledgeFilesApi(store, options.projects?.manager, user, method, url, input)

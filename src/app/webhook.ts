@@ -17,7 +17,6 @@ import { markInstallationMemberCacheDirty, markRepositoryMemberCacheDirty } from
 import { classifyBoardWebhook, independentBoardOrigin } from '../public-board/state.js';
 import { extensionTriggersMatchWebhook } from '../public-board/extension-triggers.js';
 import { matchesTaskWaitEventAndAction, normalizeTaskWaitEventName } from '../events/matcher.js';
-import { matchesExternalSubscriptionFilter } from '../external/forward.js';
 import { recordWorkflowRunMetadata } from '../triggers/storage.js';
 import { recordCheckWebhook } from '../tasks/external-links.js';
 import { pruneRejectedArchive, rejectionHeaders, rejectionSummary } from './delivery-audit.js';
@@ -58,7 +57,7 @@ const ALWAYS_CONSUMED_REGISTERED_EVENTS = new Set([
  * - `'dynamic_only'`: no built-in Phase B fan-out acts (e.g. intermediate `workflow_job.queued`/`in_progress`,
  *   `check_suite.requested`/`rerequested`, non-`schedule`/`workflow_dispatch` `workflow_run.requested`/`in_progress`,
  *   non-`completed` `check_run` such as `created`/`rerequested`, `ping`, or unconsumed GitHub events); only enqueue
- *   if visibility changed or an active task wait subscription / enabled external forwarder / matching board extension
+ *   if visibility changed or an active task wait subscription / matching board extension
  *   / explicit automation trigger subscribes to this event+action. Lightweight `workflow_run_metadata` and
  *   `commit_checks` projections for unqueued registered `workflow_run`/`check_run` deliveries run inline in Phase A.
  */
@@ -205,17 +204,6 @@ async function shouldEnqueueWebhook(
       const subEvents = parseJsonArrayOrObject<string[]>(row.events, []);
       const subHints = parseJsonArrayOrObject<{ action?: string; scheduled?: boolean }>(row.hints, {});
       if (Array.isArray(subEvents) && matchesTaskWaitEventAndAction(subEvents, subHints, normalizedEvent, action, prMerged)) {
-        return { queue: true, policyDisabled: false };
-      }
-    }
-
-    // Only enqueue for external forwarders whose event/action filter matches this delivery.
-    const externalSubs = await sql`
-      SELECT s.filters FROM external_subscriptions s
-      JOIN external_clients c ON c.id=s.client_id
-      WHERE s.repository_id=${projectId} AND s.enabled=1 AND c.enabled=1`;
-    for (const row of externalSubs) {
-      if (matchesExternalSubscriptionFilter(row.filters, event, payload)) {
         return { queue: true, policyDisabled: false };
       }
     }

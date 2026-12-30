@@ -49,7 +49,7 @@ const BOARD_EDITOR_ERROR_HINTS = {
   board_extension_exists: '当前项目已存在同名 Slug 的自定义标签页，请更换标识符。',
   board_extension_revision_conflict: '自定义标签页配置已被更新（版本冲突），请刷新后重试。',
   board_scripts_revision_conflict: '项目看板脚本目录已被更新（版本冲突），请刷新后重试。',
-  board_origin_required: '需先由超级管理员在「系统设置 → 公网与外部接入」配置独立公开看板域名后才能发布到公开看板（仍可保存草稿与试跑预览）。',
+  board_origin_required: '需先由超级管理员在「系统设置 → 公网接入」配置独立公开看板域名后才能发布到公开看板（仍可保存草稿与试跑预览）。',
   board_not_enabled: '请先在「项目设置 → 接入与对外 → 公开看板」开启本项目公开看板后再发布。',
   board_builtin_not_collected: '内置公开看板尚无已采集的静态快照，请先开启公开看板并执行一次采集后再预览内置页签。',
   board_extension_disabled: '请先启用该自定义标签页后再发布到公开看板。',

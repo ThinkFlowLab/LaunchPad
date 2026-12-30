@@ -23,9 +23,9 @@ export const platformSettingKeys = ['tasks.concurrency', 'tasks.platform_concurr
   // model, the sealed tunnel token, the skipped installation step and completion.
   'onboarding.public', 'onboarding.app', 'onboarding.model', 'onboarding.tunnel', 'onboarding.installation_skipped', 'onboarding.complete',
   // The console's other platform settings (moved from the SQLite file, W11a): storage retention, the feedback box, the
-  // nightly memory consolidation, the external token audience, the public board's origin, the assistant homes and how
+  // nightly memory consolidation, the public board's origin, the assistant homes and how
   // many agent tool CLI versions stay installed.
-  'storage_retention', 'feedback_box', 'memory_consolidation', 'external_token_audience', 'public_board.origin', 'assistant_computers.homes',
+  'storage_retention', 'feedback_box', 'memory_consolidation', 'public_board.origin', 'assistant_computers.homes',
   'agent_tools.retain_count',
   // What the control plane records for itself: the start's database compaction, the last storage reclaim, retention
   // cleanup and workspace sweep (the storage page), the count of refused deliveries pruned, when usage collection began,

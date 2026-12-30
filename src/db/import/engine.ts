@@ -160,7 +160,6 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
 // Pruning or cascading a deletion never lowered an SQLite AUTOINCREMENT high-water mark.
 // Older schemas may lack sqlite_sequence, so also honor durable consumers of a pruned feed.
 const cursors: Record<string, [string, string]> = {
-  external_events: ['external_event_cursors', 'last_sequence'],
   channel_task_results: ['channel_result_cursor', 'sequence'],
   schedule_events: ['notification_subscriptions', 'event_cursor'],
   task_child_events: ['task_child_waits', 'after_event_id'],

@@ -149,7 +149,7 @@ async function loadCosts(version) {
   ];
   if(data.summary.unpriced_requests) notes.push(element('p',`有 ${data.summary.unpriced_requests} 次请求缺少单价或完整用量，`+(tokenMode?'当前按已记录的用量绘图。':'未计入柱状图金额。占比仅针对已计价费用。'),'cost-incomplete'));
   notes.push(element('p','统计开始于 '+timestamp(data.collection_started_at)+'；此前未记录的用量与费用无法补算。','cost-note'));
-  notes.push(element('p','范围：费用和用量只统计通过本系统发出的模型请求，任务只统计本系统自己的任务；不含外部执行端自行发起的模型调用及项目容器内其他服务。','cost-note'));
+  notes.push(element('p','范围：费用和用量只统计通过本系统发出的模型请求，任务只统计本系统自己的任务；不含项目容器内其他服务自行发起的模型调用。','cost-note'));
   body.append(summary,tokens);
   // #357 acceptance 1: costs are never converted or summed across currencies, but one currency's total was still
   // readable as the whole bill. The same answer already carries the other currency's request count for exactly this

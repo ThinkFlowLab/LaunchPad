@@ -34,8 +34,8 @@ function personalSettingsNav() {
   titles.preferences = t('nav.preferences'); titles.conversations = t('nav.conversations');
   const nav = element('nav', '', 'project-nav'), hash = location.hash;
   nav.setAttribute('aria-label', t('nav.personal_categories'));
-  // Pure personal settings categories, identical across every role. Organization/platform apps, storage, and external
-  // executors live in System Settings (#/settings/*); Feishu conversations live in the workspace (#/conversations).
+  // Pure personal settings categories, identical across every role. Organization/platform apps, storage, and platform
+  // configuration live in System Settings (#/settings/*); Feishu conversations live in the workspace (#/conversations).
   const activeKey = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(hash) ? 'agent-tokens'
     : /^#\/(?:me|identity)\/skills(?:$|\?|\/)/.test(hash) ? 'skills'
     : /^#\/(?:me|identity)\/delegates(?:$|\?|\/)/.test(hash) ? 'delegates'

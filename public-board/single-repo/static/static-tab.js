@@ -138,7 +138,7 @@
     const bannersHtml = renderExtensionBanners(extMeta);
 
     if (helpers.independentOrigin !== true) {
-      return `${bannersHtml}<div class="banner warn ext-banner"><span class="icon">🔒</span><div><div class="title">${esc(extMeta.title)} 需要独立公开看板域名</div><div>当前看板正运行在共享控制台域名下，基于同源隔离策略已禁止嵌入自定义静态站标签；请先在控制台「全局设置 → 公网与外部接入」配置并验证独立公开看板域名。</div></div></div>`;
+      return `${bannersHtml}<div class="banner warn ext-banner"><span class="icon">🔒</span><div><div class="title">${esc(extMeta.title)} 需要独立公开看板域名</div><div>当前看板正运行在共享控制台域名下，基于同源隔离策略已禁止嵌入自定义静态站标签；请先在控制台「全局设置 → 公网接入」配置并验证独立公开看板域名。</div></div></div>`;
     }
     if (!extMeta.published) {
       return `${bannersHtml}<div class="banner info ext-banner"><span class="icon">ℹ</span><div><div class="title">${esc(extMeta.title)} 尚未发布静态站</div><div>请在控制台触发构建发布（或等待定时 / Webhook 触发）。</div></div></div>`;

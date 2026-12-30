@@ -12,14 +12,14 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/` | TypeScript 控制面核心：`main.ts` / `server.ts` 入口，`app/`、`identity/`、`installations/`、`dispatch/`、`tasks/`、`agent/`、`roles/`、`harness/`、`github/`、`review/`、`actions/`、`releases/`、`management/`、`channels/`、`schedules/`、`memory/`、`projects/`、`storage/`、`external/`、`public-board/` 等模块。 |
+| `src/` | TypeScript 控制面核心：`main.ts` / `server.ts` 入口，`app/`、`identity/`、`installations/`、`dispatch/`、`tasks/`、`agent/`、`roles/`、`harness/`、`github/`、`review/`、`actions/`、`releases/`、`management/`、`channels/`、`schedules/`、`memory/`、`projects/`、`storage/`、`public-board/` 等模块。 |
 | `manager/` | 受管 Docker 资源管理器（纯 Node ESM），唯一挂载 Docker socket 的组件，负责项目电脑、助手电脑与笔记卷操作。 |
 | `runner/` | 容器内一次性固定执行入口与协议（命令执行、文件读写、Git/worktree、Pi/Codex/Claude Code 启动与工具邮箱）。 |
 | `static/` | 控制台单页前端（原生 ESM + CSS，无外部打包框架）。 |
 | `public-board/` | 公共 Dashboard（React/Vite workspace）与单仓公开看板采集器/静态页。 |
 | `webhook/`、`tunnel/` | 入口网关与可选 Cloudflare Tunnel 容器入口。 |
 | `docker/` | 四个镜像的 Dockerfile、容器包装脚本与 Compose 编排文件。 |
-| `docs/` | 长期文档库，分为 [`docs/features/`](docs/features/README.md)（功能地图）与 [`docs/design/`](docs/design/README.md)（架构设计）；另含运行时固定路径资产 `docs/prompts/` 与 `docs/external-token-api.md`。 |
+| `docs/` | 长期文档库，分为 [`docs/features/`](docs/features/README.md)（功能地图）与 [`docs/design/`](docs/design/README.md)（架构设计）；另含运行时固定路径资产 `docs/prompts/` 与 `docs/agent-api.md`。 |
 | `skills/` | 随平台发布的内置工作 Skill（如 `roadmap-decomposition`、`layered-ci-gates`）。 |
 | `test/` | 按测试分层组织的全部自动化测试与夹具。 |
 
@@ -77,7 +77,7 @@ npm run test:e2e
 - `test/ut/`：单元测试，目录结构与源码对应；纯前端文案、错误码格式化、分页与轮询状态机应优先放在 `test/ut/static/`（通过 `loadConsole` 在毫秒级完成覆盖）。
 - `test/st/`：进程内服务集成测试（启动真实 PostgreSQL 测试库、导入测试另建旧 SQLite 文件作导入源、本地 HTTP 服务与本地夹具）。
 - `test/e2e/`：Playwright 浏览器端到端测试（配置见 `test/e2e/playwright.config.mjs`），聚焦**用户视角的完整主流程与真实浏览器布局/交互**，避免重复覆盖已在 `test/ut/static/` 测过的纯文案或错误码矩阵。
-- `test/docker/`：真实 Docker 容器与 Compose 系统测试（`npm run test:docker`、`test:agent`、`test:external:docker`、`test:assistant:docker`、`test:deploy:docker`、`test:commands:docker`）。
+- `test/docker/`：真实 Docker 容器与 Compose 系统测试（`npm run test:docker`、`test:agent`、`test:assistant:docker`、`test:deploy:docker`、`test:commands:docker`）。
 - `test/live/`：需要真实外部服务或本机 CLI 的实况/探针测试（`*.live.test.mjs`），不包含在 `npm test` 中。
 - `test/framework/`：并行测试集发现、分片与回环网络守卫。
 

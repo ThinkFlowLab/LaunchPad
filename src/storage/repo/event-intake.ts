@@ -3,7 +3,7 @@ import { oldRow } from '../../tasks/repo/shape.js';
 import type { Row, Store } from '../database.js';
 
 // Event intake lives in PostgreSQL (design/postgresql W5): received deliveries and their receipts, the inbox that
-// processes them, the tasks' event subscriptions and the external executors' tables. `deliveries` kept a keyed SQLite
+// processes them and the tasks' event subscriptions. `deliveries` kept a keyed SQLite
 // copy until its last reader moved (W12c, retireUnreadCopies); every other table left SQLite at the cutover.
 
 const deliveryColumns = `id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at,

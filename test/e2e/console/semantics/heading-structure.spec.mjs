@@ -136,7 +136,7 @@ for (const [width, height] of viewports) {
           nodes.filter(n => n.getAttribute('aria-current') !== 'page').map(n => n.getAttribute('href')));
         for (const subRoute of subtabHrefs) {
           const subContent = await openSettings(page, h.admin, subRoute);
-          await expect(subContent.locator('.side-card, .console-state, .external-group').first()).toBeVisible();
+          await expect(subContent.locator('.side-card, .console-state').first()).toBeVisible();
           problems.push(...(await outlineProblems(page, subRoute)).problems);
           checked.push(subRoute);
           await collectDetails(subContent);

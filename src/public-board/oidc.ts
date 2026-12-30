@@ -122,7 +122,7 @@ function normalizeOriginBase(raw: unknown, allowHttp: boolean): string | undefin
 /**
  * Resolves the canonical GitHub Actions OIDC audience for board data ingest.
  * Always bound to a server-side trusted origin (never derived from an untrusted request `Host` header),
- * and strictly distinct from `/external/token` to prevent cross-endpoint JWT confusion.
+ * and scoped to `/api/board-ingest/v1` to prevent cross-endpoint JWT confusion.
  */
 export function boardIngestAudience(store: Store, fallbackOrigin?: string): string | undefined {
   const explicit = store.settings.get('board_ingest_audience');

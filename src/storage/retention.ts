@@ -51,7 +51,7 @@ import { expiringFiles, filesToRemove } from './repo/trajectories.js';
 // - manager_payload_days: the manager's copies of runner-call bodies (TrajectoryExpiry, default 2), pushed to the manager.
 // - workspace_finished_days / workspace_failed_days: the task workspace rules of #444 (1 and 7 days by default).
 // - webhook_payload_days: the bodies of received webhook deliveries; the row, status and headers stay, with the body's
-//   sha256. At least 7 days: external executors read recent deliveries.
+//   sha256. At least 7 days.
 // Unset (null) keeps everything, as decided in #436; the manager window and the workspace rules keep their defaults.
 export interface RetentionSettings {
   trajectory_days: number | null;
@@ -199,7 +199,7 @@ export function consolidationRunRetentionWindow(
 }
 
 interface Removed { count: number; bytes: number; failed: number }
-// Ids of deliveries whose body was kept because an external executor had not been sent them yet; revisited each pass.
+// Ids of deliveries whose body was kept because webhook_inbox had not processed them yet; revisited each pass.
 const skippedLimit = 10_000;
 /**
  * The daily cleanup: shortly after start, then once a day. It pushes the manager window when the manager reports
@@ -660,8 +660,8 @@ export class RetentionCleanup {
   // Bodies of webhook deliveries received before the window, in received_at order from where the last cleanup stopped
   // (settings.retention_cleanup.deliveries_after; rows behind it are never read again, a body sits before every column
   // after it): the body becomes empty, its sha256 and size are kept with the time it was removed. A body kept in its own
-  // file (#1403) loses the file once the row no longer points to it, after the transaction committed. A delivery an
-  // external executor has not been sent yet, or the inbox has not processed yet, keeps its body until then: its id is
+  // file (#1403) loses the file once the row no longer points to it, after the transaction committed. A delivery the
+  // inbox has not processed yet keeps its body until then: its id is
   // kept (deliveries_skipped) and looked at again at the start of each pass. The rows are PostgreSQL's (W5); where the
   // cleanup stands stays in settings, written after each batch committed.
   private async deliveries(days: number | null): Promise<Removed> {
@@ -669,9 +669,8 @@ export class RetentionCleanup {
     if (days === null) return removed;
     const sql = this.store.pg.sql, before = new Date(this.now() - days * day);
     const columns = sql`id, repository_id, received_at, payload, payload_ref, payload_sha256, payload_bytes`;
-    const pending = async (ids: string[], query = sql) => new Set((await query`SELECT source_id AS id FROM external_deliveries
-        WHERE source_id = ANY(${ids}::text[]) AND state IN ('pending', 'retry', 'sending')
-      UNION SELECT delivery_record_id FROM webhook_inbox WHERE delivery_record_id = ANY(${ids}::text[]) AND state IN ('pending', 'processing')`)
+    const pending = async (ids: string[], query = sql) => new Set((await query`SELECT delivery_record_id AS id
+      FROM webhook_inbox WHERE delivery_record_id = ANY(${ids}::text[]) AND state IN ('pending', 'processing')`)
       .map(row => String(row.id)));
     const files: string[] = [];
     const archive = async (rows: Row[], skipped: Set<string>) => {

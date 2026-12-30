@@ -6,7 +6,7 @@ import { expect } from '@playwright/test';
 
 const addresses = {
   '系统设置': '#/settings/access', '全局设置': '#/settings/access',
-  '外部执行端': '#/settings/access?tab=external', '存储': '#/settings/storage', '存储与清理': '#/settings/storage', '监控与存储': '#/settings/storage',
+  '存储': '#/settings/storage', '存储与清理': '#/settings/storage', '监控与存储': '#/settings/storage',
   '身份与权限': '#/identity', '我的 Skill': '#/me/skills', '个人代理与授权': '#/me/delegates', '个人画像': '#/identity/profile', 'Agent API 与 Skill': '#/identity/agent-tokens', 'Agent API 与令牌': '#/identity/agent-tokens',
   '个人助手记忆': '#/identity/memory', '我的飞书': '#/identity/feishu', '飞书绑定': '#/identity/feishu',
   '设置': '#/preferences', '个人设置': '#/identity',
@@ -14,7 +14,7 @@ const addresses = {
 };
 const personalAliases = { '飞书绑定': '我的飞书', 'Agent API 与 Skill': 'Agent API 与令牌' };
 const personal = ['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌'];
-const systemSubpages = { '存储': '#/settings/storage', '存储与清理': '#/settings/storage', '监控与存储': '#/settings/storage', '外部执行端': '#/settings/access?tab=external' };
+const systemSubpages = { '存储': '#/settings/storage', '存储与清理': '#/settings/storage', '监控与存储': '#/settings/storage' };
 const accountMenu = page => page.locator('#console-account-menu');
 const accountLinks = page => page.locator('#console-account-menu .console-link:visible');
 

@@ -10,7 +10,6 @@ import { Redactor } from '../agent/common.js';
 import { pullRequestNeeded, queueWebhook } from '../review/queue.js';
 import { botWakePreflightPlan, collectBotWakePreflight, type BotWakePreflight } from '../review/bot-pr-wake.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
-import { enqueueForwards } from '../external/forward.js';
 import { actionsWebhook } from '../actions/storage.js';
 import { scheduleGuardWebhook } from '../actions/schedule-guard-storage.js';
 import { recordCheckWebhook } from '../tasks/external-links.js';
@@ -239,15 +238,6 @@ export async function processWebhookDelivery(
             nowMs,
           });
       await recordCiFeedEventFromWebhook(sql, store, ciCtx);
-      if (['issues', 'pull_request'].includes(item.event)) {
-        await sql`DELETE FROM external_events WHERE received_at<=${new Date(nowMs - 86_400_000)}`;
-        // Cross-endpoint redeliveries must not restart the first delivery's 24-hour window.
-        await sql`INSERT INTO external_events (source_id, repository_id, delivery_id, received_at)
-          SELECT d.id, d.repository_id, d.delivery_id, d.received_at FROM deliveries d WHERE d.id=${item.delivery_record_id}
-            AND NOT EXISTS (SELECT 1 FROM deliveries first WHERE first.repository_id=d.repository_id AND first.delivery_id=d.delivery_id
-              AND first.status='accepted' AND first.seq<d.seq)
-          ON CONFLICT DO NOTHING`;
-      }
       const policy = await readPolicy(store, ownerId);
       const pr = payload.pull_request as Json | undefined;
       // A disabled project archives everything, whatever its review switch says; the deliveries page says which one held it back.
@@ -261,7 +251,6 @@ export async function processWebhookDelivery(
               : 'not_trigger',
       });
       Object.assign(response, tasks);
-      Object.assign(response, { forwards_created: policy?.enabled ? await enqueueForwards(store, ownerId, item.event, payload, item.delivery_record_id) : 0 });
       if (item.event === 'pull_request' && item.action === 'closed') {
         const closedPr = payload.pull_request as any;
         const prNumber = Number(closedPr?.number);

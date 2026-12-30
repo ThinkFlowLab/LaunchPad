@@ -1,5 +1,5 @@
 // Project Settings → 接入与对外 (#/projects/:id/integrations).
-// Unifies GitHub processing account switching, public board visibility/configuration, and external executors.
+// Unifies GitHub processing account switching and public board visibility/configuration.
 
 function projectAccountCard() {
   const target = current, { repository, account, installed } = target, id = String(target.id);
@@ -137,13 +137,11 @@ function projectAccountCard() {
 function integrationsSection() {
   const target = current, id = String(target.id);
   const rawTab = projectQueryParams().get('tab') || '';
-  const activeTab = ['board', 'external'].includes(rawTab) ? rawTab : 'account';
+  const activeTab = rawTab === 'board' ? 'board' : 'account';
   const tabs = projectSubTabs('接入与对外页签', [
     { key: 'account', label: 'GitHub 处理账号', href: `#/projects/${id}/integrations`, testId: 'integrations-tab-account' },
     { key: 'board', label: '公开看板', href: `#/projects/${id}/integrations?tab=board`, testId: 'integrations-tab-board' },
-    { key: 'external', label: '外部执行端', href: `#/projects/${id}/integrations?tab=external`, testId: 'integrations-tab-external' },
   ], activeTab);
   if (activeTab === 'board') return [tabs, ...projectBoardSection({ showVisibilityToggle: true })];
-  if (activeTab === 'external') return [tabs, ...externalSection()];
   return [tabs, projectAccountCard()];
 }

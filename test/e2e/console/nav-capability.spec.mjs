@@ -180,7 +180,7 @@ test.describe('admin-area', () => {
       await page.locator('.console-settings-nav').getByRole('link', { name: '系统设置', exact: true }).click();
       await expect(page).toHaveURL(/#\/settings\/access$/);
       const platformNav = page.getByRole('navigation', { name: '系统设置类别' });
-      await expect(platformNav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '监控与存储', '角色意见箱']);
+      await expect(platformNav.getByRole('link')).toHaveText(['公网接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '监控与存储', '角色意见箱']);
       await page.getByTestId('settings-rerun-onboarding').click();
       await expect(page).toHaveURL(/#\/settings\/onboarding/);
       await expect(page.locator('#onboarding-panel')).toBeVisible();
@@ -208,7 +208,7 @@ test.describe('admin-area', () => {
       await expect(page.locator('#onboarding-panel')).toBeVisible();
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
 
-      // Project administrator: sees 系统设置 with capability-filtered categories (公网与外部接入, 监控与存储); forbidden routes show settings-forbidden without restricted API calls.
+      // Project administrator: sees 系统设置 with capability-filtered categories (飞书接入, 监控与存储); forbidden routes (including 公网接入) show settings-forbidden without restricted API calls.
       const context = await browser.newContext(), member = await context.newPage();
       try {
         await member.setViewportSize({ width: 1440, height: 900 });
@@ -216,9 +216,11 @@ test.describe('admin-area', () => {
         await expect(member.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill', '个人设置', '系统设置']);
         await expect(member.locator('#console-sidebar').getByRole('button', { name: '仓库事件', exact: true })).toHaveCount(0);
         await member.locator('.console-settings-nav').getByRole('link', { name: '系统设置', exact: true }).click();
-        await expect(member).toHaveURL(/#\/settings\/access$/);
-        await expect(member.getByRole('navigation', { name: '系统设置类别' }).getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '监控与存储']);
+        await expect(member).toHaveURL(/#\/settings\/feishu$/);
+        await expect(member.getByRole('navigation', { name: '系统设置类别' }).getByRole('link')).toHaveText(['飞书接入', '监控与存储']);
         // A typed super-admin-only settings address stays safely on the settings-forbidden card without calling restricted APIs.
+        await member.goto(h.admin + '/#/settings/access');
+        await expect(member.getByTestId('settings-forbidden')).toBeVisible();
         await member.goto(h.admin + '/#/settings/onboarding');
         await expect(member.getByTestId('settings-forbidden')).toBeVisible();
         await expect(member.locator('#onboarding-panel')).toBeHidden();
@@ -295,9 +297,9 @@ test.describe('primary-nav', () => {
       await expect(page).toHaveURL(/#\/identity$/);
       const personalNav = page.getByRole('navigation', { name: '个人设置类别' });
       await expect(personalNav.getByRole('link')).toHaveText(personal);
-      // 系统设置 opens #/settings/access and lets project admins reach 监控与存储 cleanly.
+      // 系统设置 opens the first accessible category (#/settings/feishu) and lets project admins reach 监控与存储 cleanly.
       await sidebar.getByRole('link', { name: '系统设置', exact: true }).click();
-      await expect(page).toHaveURL(/#\/settings\/access$/);
+      await expect(page).toHaveURL(/#\/settings\/feishu$/);
       const settingsNav = page.getByRole('navigation', { name: '系统设置类别' });
       await expect(settingsNav.getByRole('link', { name: '监控与存储', exact: true })).toBeVisible();
       await settingsNav.getByRole('link', { name: '监控与存储', exact: true }).click();
@@ -332,7 +334,7 @@ test.describe('primary-nav', () => {
       const picker = page.getByLabel('当前页面', { exact: true });
       await expect(picker.locator('option')).toHaveText(personal);
       await clickAccountMenuEntry(page, '系统设置', ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
-      await expect(page).toHaveURL(/#\/settings\/access$/);
+      await expect(page).toHaveURL(/#\/settings\/feishu$/);
       await expect(picker.locator('option[value="#/settings/storage"]')).toHaveText('监控与存储');
       await picker.selectOption('#/settings/storage');
       await expect(page.locator('#settings-panel')).toContainText('这里统计');

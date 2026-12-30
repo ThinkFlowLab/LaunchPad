@@ -34,7 +34,7 @@ const moved: Record<string, (text: string) => SettingValue> = {
     'compaction', 'manual_reclaim', 'retention_cleanup', 'workspace_cleanup'].map(key => [key, json(object)])),
   'agent_tools.retain_count': count,
   'deliveries.rejected_pruned_total': count,
-  ...Object.fromEntries(['external_token_audience', 'task_metrics_v1', 'workspace_records_recovered', 'rules.bot_imported',
+  ...Object.fromEntries(['task_metrics_v1', 'workspace_records_recovered', 'rules.bot_imported',
     'channel_service_binding_actions_write_migrated', 'channel_service_binding_models_migrated', 'board_ingest_audience'].map(key => [key, plain])),
   'storage_scan_schedule': json(object),
   'storage_footprint': json(object),

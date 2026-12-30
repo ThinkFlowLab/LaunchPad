@@ -3,7 +3,6 @@ import { openRoleAdvanced } from '../helpers/open-role-advanced.mjs';
 import { resolve } from 'node:path';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
-import { externalFixture } from '../../fixtures/external-helpers.mjs';
 import { seed } from '../../fixtures/store.mjs';
 
 // #561: long titles and notes ellipsize; 390 keeps 设置 visible and 退出登录 reachable in the #481 account menu; 1440 does not over-truncate medium names.
@@ -249,34 +248,5 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
     await expect(page.getByRole('heading', { name: '角色概览' })).toBeVisible();
   } finally {
     await h.stop();
-  }
-});
-
-test('#561 外部执行页被裁成两行的副标题都在 title 里保留完整文字', async ({ page }) => {
-  test.setTimeout(90000);
-  const h = await externalFixture();
-  try {
-    const client = await h.client();
-    const longUrl = 'https://receiver.invalid/hooks/' + 'a-very-long-forward-path-segment/'.repeat(6) + 'events';
-    await h.admin('/api/repositories/101/external/subscriptions', 'POST', { client_id: client.client.id, name: 'Long forward', url: longUrl, filters: { events: ['issues', 'pull_request', 'issue_comment'], actions: ['opened', 'edited', 'synchronize', 'ready_for_review'], exclude_drafts: true } });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(h.adminBase + '/');
-    await page.getByLabel('用户名', { exact: true }).fill('administrator');
-    await page.getByLabel('密码', { exact: true }).fill(h.password);
-    await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(page.locator('#console-account')).toBeVisible();
-    await page.goto(h.adminBase + '/#/projects/101/external');
-    await expect(page.getByRole('heading', { name: '当前项目的外部执行', exact: true })).toBeVisible();
-    await expect(page.locator('.row-content > p').filter({ hasText: 'receiver.invalid' })).toBeVisible();
-    const lines = await page.evaluate(() => [...document.querySelectorAll('.console-ready .row-content > p')]
-      .map(p => ({ clamp: getComputedStyle(p).webkitLineClamp, title: p.title, text: p.textContent, cut: p.scrollHeight > p.clientHeight + 1 })));
-    expect(lines.length).toBeGreaterThan(1);
-    // The long subscription line is actually cut at 390, and like every clamped line it keeps its full text in title.
-    expect(lines.some(line => line.cut)).toBe(true);
-    for (const line of lines) { expect(line.clamp).toBe('2'); expect(line.title).toBe(line.text); }
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
-  } finally {
-    await h.stop();
-    await new Promise(resolve => h.github.server.close(resolve));
   }
 });

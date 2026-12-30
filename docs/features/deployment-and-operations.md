@@ -60,7 +60,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_PORT` | `8791` | 业务端口的宿主机映射端口 |
 | `BOT_BIND_ADDRESS` | `127.0.0.1` | 宿主机绑定地址；反向代理在另一台机器时才改为 `0.0.0.0` 并配防火墙 |
 | `BOT_PUBLIC_ORIGIN` | 空 | 统一公网 HTTPS 入口（如 `https://bot.example.com`，不含路径）；同时作为合法写 Origin |
-| `BOT_PUBLIC_BOARD_ORIGIN` | 空 | 独立公开看板 HTTPS 入口（如 `https://boards.example.com`，主机名须与 `BOT_PUBLIC_ORIGIN` 严格不同；本地测试允许 `http://localhost` / `http://127.0.0.1`），实现公开看板与控制台跨 Origin 隔离；公开看板**必须**配置独立域名才能启用（不再回退控制台域名）；控制台「系统设置 → 公网与外部接入」保存的已验证地址优先于该环境变量 |
+| `BOT_PUBLIC_BOARD_ORIGIN` | 空 | 独立公开看板 HTTPS 入口（如 `https://boards.example.com`，主机名须与 `BOT_PUBLIC_ORIGIN` 严格不同；本地测试允许 `http://localhost` / `http://127.0.0.1`），实现公开看板与控制台跨 Origin 隔离；公开看板**必须**配置独立域名才能启用（不再回退控制台域名）；控制台「系统设置 → 公网接入」保存的已验证地址优先于该环境变量 |
 | `BOT_COOKIE_SECURE` | `false` | 设为 `true` 强制 Secure Cookie（经 HTTPS 访问也会自动启用） |
 | `BOT_PROJECT_EGRESS` | `true` | 设为 `false` 关闭项目电脑默认外网出口 |
 | `BOT_COMMAND_TIMEOUT_MAX_SECONDS` | `600` | 模型命令显式超时的统一上限（秒，1–2147363） |
@@ -78,7 +78,6 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_PUBLIC_BOARD_RECONCILE_MS` | `86400000` | 公开看板社区数据定期兜底全量对账周期（毫秒，`0` 或整数 `>= 60000`；设为 `0` 关闭定时全量对账，仍保留首次采集、配置变更与手动触发的全量采集） |
 | `BOT_TRAJECTORY_ORPHAN_SWEEP_MS` | `3600000` | 轨迹孤儿文件记录异步清扫周期（毫秒，默认 60 分钟，`0` 或整数 `>= 60000`；设为 `0` 关闭启动与定时孤儿清扫） |
 | `BOT_TRUSTED_PROXIES` | 空 | 密码登录限流信任的代理 IP/CIDR（逗号分隔；仅填受控代理，切勿填 `0.0.0.0/0`） |
-| `BOT_FORWARD_PRIVATE_HOSTS` | 空 | 外部执行端允许 Webhook 转发的内网主机名白名单（逗号分隔，不支持通配符） |
 | `BOT_AGENT_TOOLS_DIR` | `/opt/agent-tools` | 非 Compose 启动时可指定的控制面工具卷目录。标准 Compose 固定在 `/opt/agent-tools` 挂载该卷，项目电脑只读挂载 |
 | `BOT_PROJECT_TOOLS_DIR` | `/project-tools` | 按项目隔离的只读二进制工具卷目录（标准 Compose 由控制面可写挂载、`manager` 只读校验并按子路径挂入项目/群助手容器） |
 | `BOT_SKILL_STORE_DIR` | `/skill-store` | 控制面内容寻址只读 Skill 卷目录（标准 Compose 由控制面可写挂载、`manager` 只读按项目/服务子路径挂入容器 `/opt/bot-skills`） |
@@ -384,7 +383,7 @@ node scripts/install-acp-product.mjs select --product workswarm --version 0.2.9
   - 每次运行的上下文与配置快照超过 2 KiB 时写入运行轨迹文件，数据库只留表头和定位串；
   - 任务候选里超过 2 KiB 的值（代码/文件产物的文件清单、报告文本、证据结果、`claims`）和任务输入里超过 2 KiB 的值（`context_files`、需求原文、Webhook 正文里的 Issue/PR/评论副本、上一轮结果等）存为共享 `blobs/` 下的内容寻址文件，数据库只留引用和查询要读的小字段；存量由最后一个 SQLite 版本的后台迁移（`task_records_files`、`tasks_context_files`、`task_history_candidates`、`task_records_bodies`、`task_history_candidate_bodies`、`tasks_input_values` 等阶段）分批搬出，切换到 PostgreSQL 前须等这些阶段走完，否则导入会拒绝并列出未完成的阶段；
   - 任务时间线里每次工具调用状态变化的 `operation` 记录只保存调用 id、当时的状态和是否已有结果，请求与结果从 `task_tools` 读取，不再在 `task_history` 里再存一份；
-  - 被接受的 Webhook 正文超过 2 KiB 时每条存为 `bot-data` 下 `webhook-bodies/<项目>/` 中的一个文件，数据库只留哈希、大小、文件位置和事件列表要显示的几个字段；控制台事件详情、外部执行端拉取与转发读到的仍是收到的原文。Webhook 正文保留天数到期时删除对应文件，删除项目时一并删除该项目的正文目录；
+  - 被接受的 Webhook 正文超过 2 KiB 时每条存为 `bot-data` 下 `webhook-bodies/<项目>/` 中的一个文件，数据库只留哈希、大小、文件位置和事件列表要显示的几个字段；控制台事件详情读到的仍是收到的原文。Webhook 正文保留天数到期时删除对应文件，删除项目时一并删除该项目的正文目录；
   - 分派选项和续接记录通过投递 id 或内容哈希取回载荷。Webhook 正文按已配置的天数从投递归档到期，分派仍使用的字段由内容寻址存储保留，供在途任务及历史记录读取。
   - 相同的任务执行配置共用冻结的规则文件和角色配置文件。进行中的任务继续使用已冻结的配置。
   - 大型任务历史与检视更新的正文随 `bot-data` 内的 `blobs/` 持久化。

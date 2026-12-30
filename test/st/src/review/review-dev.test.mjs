@@ -60,8 +60,6 @@ test('Issue comment mentions join pending reviews, continue it after success and
   for(const event of ['pull_request_review','pull_request_review_comment'])assert.equal((await send(event,payload,event)).value.tasks_created,0);
   await admin('/api/repositories/101/policy','PATCH',{review_issues:false});assert.equal((await send('issue-disabled')).value.tasks_created,0);
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE kind='development.issue'").n,0);
-  // Comment deliveries do not start an external event's 24-hour authorization window.
-  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_events').n,2);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,1);
 });
 

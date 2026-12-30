@@ -448,7 +448,6 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .github-gap-links{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-4);min-width:0}.github-gap-links strong{flex-basis:100%}.github-gap-links a,.github-gap-path{min-width:0;overflow-wrap:anywhere;word-break:break-word}.github-gap-path{color:var(--color-text-muted)}.gh-gap-details{min-width:0}
 @media(max-width:760px){.github-gap-guidance{padding:var(--space-3)}.github-gap-steps{padding-left:20px}.github-gap-links{align-items:flex-start;flex-direction:column}.github-gap-links strong{flex-basis:auto}}
 button.quiet.destructive{color:#a02b31}
-@media(min-width:761px){.external-group .row.has-actions{grid-template-columns:minmax(0,1fr) auto max-content}}
 /* In-page confirmation (confirmDialog in views.js) */
 dialog.confirm-dialog{width:min(500px,calc(100vw - 24px));max-height:calc(100dvh - 24px);padding:0;border:0;border-radius:10px;background:var(--color-surface);color:var(--color-text);box-shadow:0 20px 56px #0f2f3b47;overflow-y:auto}
 dialog.confirm-dialog::backdrop{background:#16374485}
@@ -1532,7 +1531,7 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .standing-rules-advanced{margin:0 0 var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);padding:var(--space-3) var(--space-4);background:var(--color-surface-alt);min-width:0}
 .standing-rules-advanced>summary{cursor:pointer;font-size:var(--font-size-label);font-weight:600;color:var(--color-text);list-style-position:inside}
 .standing-rules-advanced[open]>summary{margin-bottom:var(--space-2)}
-/* #1555 Slice 4: compact action strip on Global Settings 公网与外部接入 / 系统初始化. */
+/* #1555 Slice 4: compact action strip on Global Settings 公网接入 / 系统初始化. */
 .settings-action-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2) var(--space-3);margin:0 0 var(--space-4);padding:var(--space-3) var(--space-4);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-card);min-width:0}
 .settings-action-strip>p{margin:0;flex:1 1 240px;min-width:0}
 .settings-action-strip>a{flex:0 0 auto}
@@ -1718,7 +1717,6 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .model-catalog-inline,.roles-experimental-flags,.settings-hidden-repos{margin-top:var(--space-4)}
 .roles-experimental-flags>.side-card{margin-top:var(--space-3)}
 .settings-hidden-repos-body{display:grid;gap:var(--space-3);margin-top:var(--space-3)}
-.settings-external-overview{display:grid;gap:var(--space-5);min-width:0}
 .machine-build-status{display:grid;gap:var(--space-4);margin-bottom:var(--space-4);min-width:0}
 .machine-build-status:empty{display:none}
 /* Cross-repo Delivery Health Snapshot inside #/projects */

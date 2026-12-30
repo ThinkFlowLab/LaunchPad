@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 
-// #879: the three save forms on the settings page used one live region for both outcomes — 存储清理 and 外部执行兑换地址
+// #879: the save forms on the settings page used one live region for both outcomes — 存储清理
 // kept role=status (polite) even when the save failed, and 同时运行的任务 kept role=alert even for a success. A reader that
 // depends on the role either missed the failure or heard a success announced assertively. The rule this pins: a failure is
 // role=alert, a success is role=status, and the region carries the new role when the new sentence arrives.
@@ -12,17 +12,15 @@ import { harness, setup, account, repository } from '../../fixtures/helpers.mjs'
 const regionOf = form => form.locator(':scope > p').last();
 const reading = async form => ({ role: await regionOf(form).getAttribute('role'), text: (await regionOf(form).textContent()).trim() });
 
-test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 status', async ({ page }) => {
+test('#879 设置页保存表单：失败用 alert 播报，成功回到 status', async ({ page }) => {
   test.setTimeout(180000);
   const h = await harness(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   // Each write is routed to a switch instead of a mock: the same page then saves for real once the switch is off, so the
   // success reading comes from the real handler rather than from a second stub.
-  const faults = { retention: true, external: true, concurrency: true };
+  const faults = { retention: true, concurrency: true };
   await page.route(url => url.pathname === '/api/storage/retention', route => route.request().method() === 'PUT'
     ? (faults.retention ? route.abort('failed') : route.continue()) : route.continue());
-  await page.route(url => url.pathname === '/api/external/settings', route => route.request().method() === 'PUT'
-    ? (faults.external ? route.fulfill({ status: 500, json: { error: 'external_audience_rejected' } }) : route.continue()) : route.continue());
   await page.route(url => url.pathname === '/api/settings', route => route.request().method() === 'PATCH'
     ? (faults.concurrency ? route.fulfill({ status: 500, json: { error: 'settings_write_failed' } }) : route.continue()) : route.continue());
   try {
@@ -47,19 +45,7 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
     // A click first empties the region as a status; the sentence follows once the save answers, so both are awaited.
     await expect.poll(() => reading(retention)).toEqual({ role: 'status', text: '已保存，下一次每日清理按新设置执行。' });
 
-    // 2. 外部执行兑换地址 — a service failure keeps the service's own code, again through readErrorText.
-    await page.goto(h.admin + '/#/settings/access');
-    const external = page.locator('form').filter({ has: page.getByRole('button', { name: '保存兑换地址', exact: true }) });
-    await expect(external).toBeVisible();
-    await external.getByLabel('兑换地址').fill('https://receiver.invalid/external/token');
-    await external.getByRole('button', { name: '保存兑换地址', exact: true }).click();
-    await expect.poll(async () => (await reading(external)).role).toBe('alert');
-    expect((await reading(external)).text).toBe('500 · external_audience_rejected');
-    faults.external = false;
-    await external.getByRole('button', { name: '保存兑换地址', exact: true }).click();
-    await expect.poll(() => reading(external)).toEqual({ role: 'status', text: '兑换地址已保存。' });
-
-    // 3. 同时运行的任务 — this form was the reverse: alert for everything, including a success.
+    // 2. 同时运行的任务 — this form was the reverse: alert for everything, including a success.
     await page.goto(h.admin + '/#/settings/work-computers');
     const concurrency = page.locator('form').filter({ has: page.getByLabel('单项目默认并发数', { exact: true }) });
     const field = concurrency.getByLabel('单项目默认并发数', { exact: true });
@@ -79,9 +65,8 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
 
     // Narrow screen: the roles are viewport-independent, but a region whose role changed must not start overflowing.
     await page.setViewportSize({ width: 390, height: 900 });
-    await page.goto(h.admin + '/#/settings/access');
-    await expect(external).toBeVisible();
-    expect((await reading(external)).role).toBe('status');
+    await expect(concurrency).toBeVisible();
+    expect((await reading(concurrency)).role).toBe('status');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(errors).toEqual([]);
   } finally { await h.stop(); }

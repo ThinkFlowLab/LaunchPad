@@ -16,7 +16,7 @@
   - 仅本人 Web 会话可创建或取消。Agent 通过 `tasks` 作用域读取和更新指定给当前令牌的派单。两侧均复核当前项目读写权限。写入时锁定有效令牌，校验所属主体、项目范围和到期时间。删除令牌后外键置空，原记录仅供本人查看或取消。
   - 状态按 `queued → running → completed / failed` 流转，两种活动状态均可由本人取消。写入按行加锁，`expected_revision` 必须与当前版本相等，避免并发领取和过期回写。每人每项目最多 20 个活动派单。PR 编号只表示客户端自报的引用，不登记 Bot 分支归属，不授予任何发布权限。
 - `src/agent-api/events-service.ts`、`src/agent-api/events-consumer.ts`、`src/agent-api/events-broker.ts`（`db/migrations/control/0090_personal_agent_events.sql`）：
-  - **独立数据模型（与 `src/external/` 与 `src/personal-delegates/` 完全隔离）**：
+  - **独立数据模型（与 `src/personal-delegates/` 完全隔离）**：
     - `agent_event_subscriptions`：归属 `principal_id`，支持 `project_scope`（`all_accessible` / `selected`）、可选 `target_token_id`（外键 `ON DELETE CASCADE`，令牌删除时自动停配且永不向其他令牌扩权）、33 种个人事件、`personal_filters`、结构化 `filters`、QuickJS `filter_script`、`created_feed_id` 防历史回放基线与乐观锁 `revision`；每用户上限 30 条（事务内锁主体行防并发突破）。
     - `agent_event_inbox`：48 小时通知中心（`seq BIGSERIAL`、唯一约束 `(principal_id, subscription_id, event_key)`、`payload_json` 经 `configuredRedactor` 脱敏、`expires_at = created_at + 48h`），单用户保留上限 5000 条。
     - `agent_event_inbox_watermarks`：按 `(principal_id, subscription_id, target_token_key, repository_id)` 原子记录过期清理与超限裁剪的最大 `max_pruned_seq` 与 `max_pruned_created_at`，与未清理超期行共同计算精准的 `expired_gap` 与单调 `ack` 上界，彻底杜绝跨主体、跨令牌或跨项目误报与游标越界。

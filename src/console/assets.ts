@@ -30,7 +30,6 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/costs.css': ['costs.css', 'text/css'],
   '/design.js': ['design.js', 'text/javascript'],
   '/design.css': ['design.css', 'text/css'],
-  '/external.js': ['external.js', 'text/javascript'],
   '/release.js': ['release.js', 'text/javascript'],
   '/release.css': ['release.css', 'text/css'],
   '/project.js': ['project.js', 'text/javascript'],
@@ -71,7 +70,6 @@ export const consoleAssets: Record<string, [string, string]> = {
   // Fetched by management/diagrams.js on the first Mermaid block only (#1123).
   '/vendor/mermaid.js': ['../node_modules/@mermaid-js/tiny/dist/mermaid.tiny.js', 'text/javascript'],
   '/diagrams.css': ['diagrams.css', 'text/css'],
-  '/docs/external-token-api.md': ['../docs/external-token-api.md', 'text/plain'],
   '/favicon.ico': ['favicon.ico', 'image/x-icon'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
 };

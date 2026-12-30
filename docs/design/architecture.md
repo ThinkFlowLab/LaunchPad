@@ -27,7 +27,7 @@ flowchart LR
 
 | 服务 | 源码目录 | 核心职责 |
 | --- | --- | --- |
-| `bot`（控制面） | `src/`、`static/`、`public-board/`、`relay/` | 单一业务端口 `8791` 统一承接管理 API、控制台静态页、OAuth/App 回调、GitHub/飞书 Webhook、外部执行端、公开看板、文件同步网关（`/sync/*`）、静态 `bot-ssh-relay` 二进制下载（`/relay/download/*`、`/relay/checksums.txt`）与节点接入总线（`/cluster/nodes/*`）；承担全部认证授权、事件分派、任务调度、集群路由与助手租约、模型网关、GitHub 发布与存储持久化。 |
+| `bot`（控制面） | `src/`、`static/`、`public-board/`、`relay/` | 单一业务端口 `8791` 统一承接管理 API、控制台静态页、OAuth/App 回调、GitHub/飞书 Webhook、公开看板、文件同步网关（`/sync/*`）、静态 `bot-ssh-relay` 二进制下载（`/relay/download/*`、`/relay/checksums.txt`）与节点接入总线（`/cluster/nodes/*`）；承担全部认证授权、事件分派、任务调度、集群路由与助手租约、模型网关、GitHub 发布与存储持久化。 |
 | `postgres` | `docker/compose*.yaml` | 中心实例分别存放控制面和 Manager 数据库，远端节点使用各自独立的 Manager 数据库。 |
 | `db-init` | `src/db/` | 中心一次性初始化服务，准备应用角色、数据库、扩展及挂载子目录。业务表迁移由导入命令或各应用启动时执行。 |
 | `manager` / `node-agent` | `manager/` | **唯一挂载本地 Docker socket 的计算面服务**（永不暴露 Docker TCP）。单机部署运行 `manager/main.mjs` 作为内置 `local` 节点；分布式扩展节点复用同一镜像运行 `manager/node-agent.mjs`（`ComputeDriver` Linux Docker 实现，预留 `host` 返回 501），通过主动反向 WS / 长轮询接入控制面，保留本机 manager 数据库（PostgreSQL `bot_manager`，节点部署自带一个 PostgreSQL 容器）、容器与预编译镜像缓存。 |
@@ -106,5 +106,5 @@ src/
 ├── management/ & service-roles/ & channels/  # ManagementService、管理/群聊助手、飞书适配与本地消息账本
 ├── schedules/                   # 持久化 Schedule/Occurrence 租约与事件通知 Outbox
 ├── storage/ & memory/ & projects/ & sync/ & cluster/  # PostgreSQL/轨迹/Blob、项目知识、项目电脑、统一 FileSyncEngine、分布式节点集群
-└── external/ & public-board/    # 外部执行端凭据 Broker、公开看板增量采集与托管
+└── public-board/                # 公开看板增量采集、自定义静态站标签、OIDC 数据上传与托管
 ```

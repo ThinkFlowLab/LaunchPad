@@ -651,7 +651,7 @@ async function renderOrgGithubApps(container, request) {
         note('无需手动填写权限、事件订阅或复制私钥。提交后在 GitHub 确认创建，回调将严格核验归属组织 ID 并自动封存凭据（不会影响平台默认 App）。'),
       );
       if (!data.public_origin_configured) {
-        manifestBox.append(element('p', '当前平台尚未配置并验证公网 HTTPS 入口，请联系超级管理员在「系统设置 → 公网与外部接入」完成后再使用一键创建。', 'view-warning'));
+        manifestBox.append(element('p', '当前平台尚未配置并验证公网 HTTPS 入口，请联系超级管理员在「系统设置 → 公网接入」完成后再使用一键创建。', 'view-warning'));
       } else {
         const mForm = element('form', '', 'project-form');
         mForm.dataset.testid = 'org-manifest-form';

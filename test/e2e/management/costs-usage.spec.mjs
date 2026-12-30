@@ -405,7 +405,7 @@ test.describe('statistics', () => {
       await page.getByText('每日任务明细',{exact:true}).click();
       await expect(page.locator('.statistics-tasks details tbody')).toContainText('2026-11-04');
       await expect(page.locator('.statistics-tasks details tbody')).toContainText('25 小时 1 分');
-      await expect(page.locator('#costs-panel')).toContainText('不含外部执行端自行发起');await expect(page.locator('#costs-panel')).not.toContainText('UTC');
+      await expect(page.locator('#costs-panel')).toContainText('不含项目容器内其他服务自行发起的模型调用');await expect(page.locator('#costs-panel')).not.toContainText('UTC');
       await page.setViewportSize({width:1440,height:1000});
       await switchConsoleProject(page, '101');await page.getByRole('button',{name:'查看统计',exact:true}).click();
       await expect(page.locator('.cost-summary')).toContainText('USD 2.00');await expect(taskRow(page,'review.pr').locator('td').nth(1)).toHaveText('1');

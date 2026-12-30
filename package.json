@@ -17,7 +17,6 @@
     "test:commands:docker": "node test/docker/runner/command-lifecycle-docker.mjs",
     "test:review-session": "npm run build && node --test test/live/review/review-session-runner.mjs",
     "test:agent": "npm run build && node test/docker/agent/review-dev-docker.mjs",
-    "test:external:docker": "node test/docker/external/external-docker.mjs",
     "test:pi:docker": "npm run build && node test/docker/agent/pi-controller-docker.mjs",
     "test:assistant:docker": "node test/docker/manager/assistant-computers-docker.mjs",
     "test:deploy:docker": "node test/docker/deploy/deploy-recovery-docker.mjs"

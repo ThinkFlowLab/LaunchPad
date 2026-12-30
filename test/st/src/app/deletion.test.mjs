@@ -13,7 +13,6 @@ import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Projects } from '../../../../manager/projects.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
-import { externalFixture } from '../../../fixtures/external-helpers.mjs';
 import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { executeSubmitFeedback } from '../../../../dist/feedback/tool.js';
 import { builtinRules } from '../../../../dist/dispatch/rules.js';
@@ -116,11 +115,6 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   for (const repoId of ['101', '202']) {
     await seed(h.store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,html_url,updated_at) VALUES(?,6,'open',0,'main',?,?,1,'clean','Bot PR',NULL,?)", repoId, 'a'.repeat(40), 'b'.repeat(40), now);
   }
-  await seed(h.store, "INSERT INTO external_clients(id,repository_id,name,auth_type,trust,created_at) VALUES('client-101','101','Fixture','private_key_jwt','{}',?)", now);
-  await seed(h.store, "INSERT INTO external_grants(id,client_id,request_id,created_at,state) VALUES('grant-101','client-101','request-101',0,'issued')");
-  await seed(h.store, "INSERT INTO external_subscriptions(id,client_id,repository_id,name,url,secret,filters,created_at) VALUES('sub-101','client-101','101','s','https://receiver.invalid','x','{}',?)", now);
-  await seed(h.store, "INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,created_at) VALUES('forward-101','sub-101','101',?,1,?)", delivery, now);
-  await seed(h.store, "INSERT INTO external_event_cursors VALUES('client-101',1)");
   await seed(h.store, "INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('101',0,1,'{\"title_label\":\"fixture\"}',2)");
   for (const repoId of ['101', '202']) {
     await h.store.pg.sql`INSERT INTO public_board_report_settings(repository_id,roadmap_json,defaults_json,revision,updated_at,updated_by)
@@ -158,7 +152,6 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   await pg`INSERT INTO board_fields(id,user_id,name) VALUES(${field.id},${adminUser},'Priority')`;
   await pg`INSERT INTO board_options(id,field_id,name,position) VALUES('opt-del-high',${field.id},'High',0)`;
   await pg`INSERT INTO board_values(user_id,repository_id,object_type,object_number,field_id,option_id) VALUES(${adminUser},'101','issue',5,${field.id},'opt-del-high')`;
-  assert.ok(copyGet(h.store, "SELECT 1 FROM external_events WHERE repository_id='101'"));
   const feedback101 = (await executeSubmitFeedback({
     store: h.store,
     idempotencyScope: 'del:101',
@@ -213,7 +206,6 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   assert.equal((await pg`SELECT count(*)::int AS n FROM public_board_reports WHERE repository_id='202'`)[0].n, 1);
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM project_secret_variables WHERE repository_id='202'").n, 2);
   for (const table of ['task_logs', 'task_tools', 'github_effects', 'development_candidates', 'task_metrics']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE task_id LIKE '%-101'`).n, 0, table);
-  for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE client_id='client-101'`).n, 0, table);
   for (const table of ['models', 'model_pricing', 'model_projects']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE ${table === 'models' ? 'id' : 'model_id'}=?`, own.id).n, 0, table);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM repositories WHERE id=?', '101').n, 0);
   assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.deleted'")));
@@ -524,30 +516,6 @@ test('an account is removed from this system only, and only once no project uses
   // Nothing was uninstalled or deleted on GitHub.
   assert.ok(!github.requests.some(request => request.startsWith('DELETE')));
   assert.equal((await admin(`/api/accounts/${a.id}`, 'DELETE', { confirm: true })).status, 404);
-});
-
-test('deleting an external client takes its grants, subscriptions, cursor and pending forwards, not the project', async t => {
-  const h = await externalFixture(t), first = await h.client('101'), second = await h.client('101'), outside = await h.client('202');
-  const sub = (await h.admin('/api/repositories/101/external/subscriptions', 'POST', { client_id: first.client.id, name: 'Issues', url: 'https://receiver.invalid/hook',
-    filters: { events: ['issues'], actions: [], exclude_drafts: false } })).value.subscription;
-  assert.equal((await h.exchange(first.client.id, first.privateKey)).status, 200);
-  await seed(h.store, 'INSERT INTO external_event_cursors VALUES(?,1)', first.client.id);
-  await h.hook(h.a.path, h.a.secret, 'forwarded', { repository: { id: 101 }, action: 'opened', issue: { number: 1, title: 'x' } });
-  assert.equal(copyGet(h.store, "SELECT state FROM external_deliveries WHERE subscription_id=?", sub.id).state, 'pending');
-  // A project administrator deletes clients of assigned projects only.
-  const password = testPassword(), member = h.managementClient();
-  await h.admin('/api/users', 'POST', { username: 'member', password, repository_ids: ['101'] }); await member('/api/auth/login', 'POST', { username: 'member', password });
-  assert.equal((await member(`/api/repositories/202/external/clients/${outside.client.id}`, 'DELETE', { confirm: true })).status, 403);
-  assert.equal((await member(`/api/external/clients/${outside.client.id}`, 'DELETE', { confirm: true })).status, 404);
-  assert.equal((await member(`/api/repositories/101/external/clients/${first.client.id}`, 'DELETE', {})).status, 400);
-  assert.equal((await member(`/api/repositories/101/external/clients/${first.client.id}`, 'DELETE', { confirm: true })).status, 200);
-  for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE client_id=?`, first.client.id).n, 0, table);
-  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_deliveries WHERE subscription_id=?', sub.id).n, 0);
-  assert.deepEqual((await h.admin('/api/repositories/101/external/clients')).value.clients.map(c => c.id), [second.client.id]);
-  // A super administrator deletes any project's client, here through the global page's path; the projects stay.
-  assert.equal((await h.admin(`/api/external/clients/${outside.client.id}`, 'DELETE', { confirm: true })).status, 200);
-  assert.ok(copyGet(h.store, "SELECT 1 FROM policies WHERE repository_id='101' AND enabled=1")); assert.ok(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='202'"));
-  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='external.client.deleted' AND resource_id=?", first.client.id)));
 });
 
 test('the project list marks reduced permissions, refreshes stale ones once, and links to global project administration', async () => {

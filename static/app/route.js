@@ -1,5 +1,5 @@
 // The generic list renderer still understands task rows; their old top-level addresses now select a board category.
-const taskKinds = { reviews: 'review', developments: 'development' }, listTabs = ['projects','external'];
+const taskKinds = { reviews: 'review', developments: 'development' }, listTabs = ['projects'];
 // Console pages are drawn by static/shell.js (renderConsolePage). They are not tabs of the generic list, and no list
 // read may ever build /api/<tab> from them: #/inbox would become GET /api/inbox, an endpoint that does not exist (#365).
 const consoleTabs = ['workbench', 'inbox', 'new-task', 'conversations', 'task', 'not-found'];
@@ -42,7 +42,7 @@ const legacyOnboardingAddress = /^#onboarding(?:\/(\d+))?$/;
 // remains a legacy redirect to #/projects/<id>/machine.
 const legacyComputerIdAddress = /^#\/settings\/computers\/([^/?#]+)$/;
 // A project page (#/projects/<id>/<section>) replaces the list; any other address shows the current tab's list.
-// The tab an address names: #/<tab>, a project page, a wizard step, or an older address (#external, #/accounts, #/users).
+// The tab an address names: #/<tab>, a project page, a wizard step, or an older address (#/accounts, #/users).
 function addressTab(hash) {
   if (taskRoute(hash)) return 'task';
   if (/^#\/new-task(?:\/[1-9]\d*)?$/.test(hash)) return 'new-task';
@@ -56,7 +56,6 @@ function addressTab(hash) {
   // #408: route() sends the retired global 效率 page to the workbench home.
   if (retiredEfficiencyAddress.test(hash)) return 'workbench';
   if (onboardingAddress.test(hash)) return 'settings';
-  if (hash === '#external') return 'external';
   // #224-A: the component/state sample page. It has an address of its own so a deep link works, and no #tabs entry:
   // it is the reviewed evidence surface for the design tokens, not a feature users navigate to.
   if (hash === '#/design') return 'design';
@@ -107,9 +106,6 @@ async function route() {
   // Legacy top-level personal/system dual-track addresses redirect cleanly to unified System Settings.
   if (/^#\/storage(?:\/.*|\?.*)?$/.test(location.hash)) {
     history.replaceState(null, '', '#/settings/storage');
-  }
-  if (location.hash === '#external' || /^#\/external(?:\/.*|\?.*)?$/.test(location.hash)) {
-    history.replaceState(null, '', '#/settings/access?tab=external');
   }
   const legacyOrgGithub = /^#\/identity\/github-apps(?:\/([^/?#]+))?(?:\?(.*))?$/.exec(location.hash);
   if (legacyOrgGithub) {

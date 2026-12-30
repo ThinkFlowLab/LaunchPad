@@ -60,7 +60,7 @@ async function renderProject(route) {
   if (!repositories.some(repo => String(repo.id) === String(current.id))) repositories.push(current.repository);
   // #642: an unknown section is not quietly replaced by another page: the address and the content have to agree.
   const missing = section !== route.section; setNotFoundTitle(missing);
-  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || projectQueryParams().get('client') || null; page.replaceChildren(...(current.section === 'board-editor' ? [] : [projectHeader()]), projectBody(current.section));
+  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || null; page.replaceChildren(...(current.section === 'board-editor' ? [] : [projectHeader()]), projectBody(current.section));
   const inboxReturn = typeof inboxReturnLink === 'function' ? inboxReturnLink(current.id) : null;
   if (inboxReturn) page.prepend(inboxReturn);
   if (typeof syncConsoleShell === 'function') syncConsoleShell();
@@ -133,13 +133,11 @@ async function loadProject(id,section=current.section) {
   const knownSection = projectSections.some(([key, , superOnly]) => key === section && (!superOnly || superUser));
   const overview = section === 'overview' || section === 'ai' || section === 'board-editor' || projectConsolePages.includes(section) || !knownSection, target = current;
   const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), overview ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, overview ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), overview ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
-  const activeTab = projectQueryParams().get('tab') || '';
-  const external = section === 'integrations' && activeTab === 'external' ? await loadExternalProject(id) : null;
   const installedRow = installed?.repositories.find(r => r.id === id) || null;
   const availableAccounts = Array.isArray(repo.available_accounts)
     ? repo.available_accounts
     : (Array.isArray(installedRow?.available_accounts) ? installedRow.available_accounts : []);
-  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canManageSchedules: repo.can_manage_schedules, actorWriteTier: repo.actor_write_tier || null, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, platformConcurrency: repo.platform_task_concurrency ?? null, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
+  Object.assign(target, { repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canManageSchedules: repo.can_manage_schedules, actorWriteTier: repo.actor_write_tier || null, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, platformConcurrency: repo.platform_task_concurrency ?? null, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
 async function reloadProject() {

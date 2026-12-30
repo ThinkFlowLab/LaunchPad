@@ -43,8 +43,9 @@ test('normalizeProjectHash redirects all retired project settings routes (includ
   assert.deepEqual(norm('#/projects/101/schedules?tab=guard'), { hash: '#/projects/101/automation', focus: 'actions-schedule-guard' });
   assert.deepEqual(norm('#/projects/101/secrets'), { hash: '#/projects/101/machine?tab=secrets' });
   assert.deepEqual(norm('#/projects/101/board'), { hash: '#/projects/101/integrations?tab=board' });
-  assert.deepEqual(norm('#/projects/101/external'), { hash: '#/projects/101/integrations?tab=external' });
-  assert.deepEqual(norm('#/projects/101/external/client-9'), { hash: '#/projects/101/integrations?tab=external&client=client-9' });
+  assert.equal(norm('#/projects/101/external'), null);
+  assert.equal(norm('#/projects/101/external/client-9'), null);
+  assert.equal(page.run("projectSectionCaption('external')"), null);
   assert.deepEqual(norm('#/projects/101/admin'), { hash: '#/projects/101/basic' });
   assert.deepEqual(norm('#/projects/101/admin?tab=controls'), { hash: '#/projects/101/basic' });
   assert.deepEqual(norm('#/projects/101/admin?tab=compute'), { hash: '#/projects/101/machine' });
@@ -53,7 +54,7 @@ test('normalizeProjectHash redirects all retired project settings routes (includ
   assert.deepEqual(norm('#/projects/101/admin?tab=skill-candidates'), { hash: '#/projects/101/roles?tab=skill-candidates' });
   assert.deepEqual(norm('#/projects/101/members?tab=account'), { hash: '#/projects/101/integrations' });
   assert.deepEqual(norm('#/projects/101/members?tab=board'), { hash: '#/projects/101/integrations?tab=board' });
-  assert.deepEqual(norm('#/projects/101/members?tab=external&client=c-1'), { hash: '#/projects/101/integrations?tab=external&client=c-1' });
+  assert.equal(norm('#/projects/101/members?tab=external&client=c-1'), null);
   assert.deepEqual(norm('#/projects/101/workflows/review.pr'), { hash: '#/projects/101/automation', focus: 'automation-dispatch-prompt' });
   assert.deepEqual(norm('#/projects/101/workflows/rules.files'), { hash: '#/projects/101/roles?tab=library', focus: 'rule-sources' });
   assert.deepEqual(norm('#/projects/101/rules'), { hash: '#/projects/101/roles?tab=library', focus: 'rule-sources' });

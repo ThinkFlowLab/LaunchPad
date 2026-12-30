@@ -33,8 +33,8 @@ async function render(quiet = false) {
     const summary = filtersFold.querySelector('summary');
     if (summary) summary.textContent = active ? t('projects.list.filters_active') : t('projects.list.filters');
     if (active) filtersFold.open = true;
-  } $('account-filter-label').hidden = me.role !== 'super_admin' || tab==='external'; $('owner-filter').parentElement.hidden=tab==='external'; $('paging').hidden = tab==='external' || !listTabs.includes(tab);
-  $('rows').hidden=['external','costs','settings','storage','identity','preferences'].includes(tab);$('external-panel').hidden=tab!=='external';$('costs-panel').hidden=tab!=='costs';$('settings-panel').hidden=tab!=='settings';if($('storage-panel'))$('storage-panel').hidden=tab!=='storage';$('identity-panel').hidden=!isIdentity;$('sync').hidden=true;$('hidden-filter-label').hidden=true;
+  } $('account-filter-label').hidden = me.role !== 'super_admin'; $('owner-filter').parentElement.hidden = false; $('paging').hidden = !listTabs.includes(tab);
+  $('rows').hidden=['costs','settings','storage','identity','preferences'].includes(tab);$('costs-panel').hidden=tab!=='costs';$('settings-panel').hidden=tab!=='settings';if($('storage-panel'))$('storage-panel').hidden=tab!=='storage';$('identity-panel').hidden=!isIdentity;$('sync').hidden=true;$('hidden-filter-label').hidden=true;
   $('filters').classList.toggle('project-filters',me.role !== 'super_admin');
   if (typeof ensureProjectsViewSwitch === 'function') ensureProjectsViewSwitch(tab === 'projects');
   if (tab === 'projects' && typeof projectListViewMode !== 'undefined' && projectListViewMode === 'delivery' && typeof renderCrossRepoDeliverySnapshot === 'function') {
@@ -51,7 +51,6 @@ async function render(quiet = false) {
   if(isIdentity){try{await renderIdentity();}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if(tab==='storage'){try{await renderPersonalStorage(request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if(tab==='settings'){try{await renderSettings(request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
-  if(tab==='external'){params.delete('account_id');params.delete('owner_id');try{await renderExternal(params,request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if (taskTab) params.set('kind', taskKinds[tab]);
   // Super administrators see every installed repository; project administrators see their registered ones.
   const installedView = tab === 'projects' && me.role === 'super_admin'; $('sync').hidden = !installedView;
