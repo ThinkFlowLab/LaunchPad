@@ -256,8 +256,113 @@ test('issue_development_progress health reuses dueProgress predicate (including 
   const spin = await monitor.checkIssueProgress(clock);
   assert.equal(spin.action, 'alerted');
   assert.deepEqual(spin.status.reasons, ['spin_loop']);
+  assert.equal(spin.status.thresholds.loop_attempts_per_min, 60);
+  assert.equal(spin.status.thresholds.loop_recover_attempts_per_min, 24);
   assert.equal(spin.status.snapshot.no_progress_attempts_last_minute, 60);
   assert.match(notices[2].text, /空转 60 次/);
+});
+
+test('issue_development_progress spin_loop alerting applies hysteresis to prevent 1 Hz boundary flapping', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 19));
+  t.after(() => { clearProgressSettleMetricsForTest(store); store.close(); });
+  await seedRepoAndEndpoint(store);
+
+  const baseMs = Date.parse('2026-12-29T12:00:00.000Z');
+  let clock = baseMs;
+  const notices = [];
+  const monitor = new RuntimeHealthMonitor({
+    store,
+    now: () => clock,
+    config: {
+      cooldownMs: 30 * 60_000,
+      progressStaleThreshold: 20,
+      progressStaleDurationMs: 10 * 60_000,
+    },
+    log: () => {},
+    notifier: payload => { notices.push(payload); },
+  });
+  t.after(() => monitor.stop());
+
+  const recordBatch = (atEnd, noProgressCount, progressedCount = 0) => {
+    const total = noProgressCount + progressedCount;
+    for (let i = 0; i < total; i++) {
+      recordProgressSettleAttempt(store, {
+        at: atEnd - (total - 1 - i) * 500,
+        taskId: 'spin-task-1',
+        repositoryId: '101',
+        progressed: i >= noProgressCount,
+      });
+    }
+  };
+
+  // 1) Below default trigger threshold (49 < 50) -> stays ok.
+  recordBatch(clock, 49, 0);
+  const below = await monitor.checkIssueProgress(clock);
+  assert.equal(below.action, 'ok');
+  assert.deepEqual(below.status.reasons, []);
+  assert.equal(below.status.thresholds.loop_attempts_per_min, 50);
+  assert.equal(below.status.thresholds.loop_recover_attempts_per_min, 20);
+
+  // 2) Reaches trigger threshold (>= 50 with < 5% progressed) -> alerts spin_loop.
+  clock += 65_000;
+  recordBatch(clock, 50, 0);
+  const alerted = await monitor.checkIssueProgress(clock);
+  assert.equal(alerted.action, 'alerted');
+  assert.deepEqual(alerted.status.reasons, ['spin_loop']);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /触发 >= 50 次\/分，恢复 < 20 次\/分/);
+
+  // 3) Jitter below 50 (49/min, then 20/min with 4 progressed -> 16.7% < 20%) stays active without flapping to recovered.
+  clock += 65_000;
+  recordBatch(clock, 49, 0);
+  const jitter = await monitor.checkIssueProgress(clock);
+  assert.equal(jitter.action, 'suppressed');
+  assert.deepEqual(jitter.status.reasons, ['spin_loop']);
+  assert.equal(notices.length, 1);
+
+  clock += 65_000;
+  recordBatch(clock, 20, 4);
+  const floorEdge = await monitor.checkIssueProgress(clock);
+  assert.equal(floorEdge.action, 'suppressed');
+  assert.deepEqual(floorEdge.status.reasons, ['spin_loop']);
+  assert.equal(notices.length, 1);
+
+  // 4) Dropping below recovery threshold (19 < 20) recovers cleanly.
+  clock += 65_000;
+  recordBatch(clock, 19, 0);
+  const recLow = await monitor.checkIssueProgress(clock);
+  assert.equal(recLow.action, 'recovered');
+  assert.deepEqual(recLow.status.reasons, []);
+  assert.equal(notices.length, 2);
+
+  // 5) Re-trigger at 50, then recover when progressed ratio reaches >= 20% (7 / 32 = 21.9%).
+  clock += 65_000;
+  recordBatch(clock, 50, 0);
+  assert.equal((await monitor.checkIssueProgress(clock)).action, 'alerted');
+  assert.equal(notices.length, 3);
+
+  clock += 65_000;
+  recordBatch(clock, 25, 7);
+  const recProgressed = await monitor.checkIssueProgress(clock);
+  assert.equal(recProgressed.action, 'recovered');
+  assert.deepEqual(recProgressed.status.reasons, []);
+  assert.equal(notices.length, 4);
+
+  // 6) Active stale_due_rows alone must NOT lower the spin_loop entry threshold from 50 to 20.
+  for (let i = 1; i <= 21; i++) {
+    const taskId = `stale-only-${i}`;
+    await store.pg.sql`INSERT INTO tasks(id, repository_id, kind, status, summary, object_number, input, result, created_at, updated_at)
+      VALUES (${taskId}, '101', 'task.request', 'completed', 'stale test', ${i}, '{"round":1}'::jsonb, '{}'::jsonb, '2026-12-29T09:00:00.000Z', '2026-12-29T09:00:00.000Z')`;
+    await store.pg.sql`INSERT INTO issue_development_progress(task_id, repository_id, number, language, settled_status, pending, final, next_at, created_at, updated_at)
+      VALUES (${taskId}, '101', ${i}, 'zh', 'running', 1, 0, 0, '2026-12-29T09:00:00.000Z', '2026-12-29T09:00:00.000Z')`;
+  }
+  clock += 65_000;
+  await monitor.checkIssueProgress(clock);
+  clock += 10 * 60_000;
+  recordBatch(clock, 30, 0);
+  const staleOnly = await monitor.checkIssueProgress(clock);
+  assert.equal(staleOnly.action, 'alerted');
+  assert.deepEqual(staleOnly.status.reasons, ['stale_due_rows']);
 });
 
 test('GET /api/storage exposes full runtime health to platform super_admin only with zero extra DB queries, and delivers Feishu alert/reminder/recovery', async t => {

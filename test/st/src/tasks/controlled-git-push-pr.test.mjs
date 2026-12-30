@@ -219,13 +219,14 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   const progressComment = fx.state.comments.find(c => c.issue === 7);
   assert.ok(progressComment && progressComment.body.includes('#10'), 'Issue progress comment must reference PR #10');
   assert.ok(fx.state.labels.some(l => l.number === 7 && l.labels.includes('bot-developed')));
-  // Progress settlement clients must mint pull_requests:read so GET /pulls/{n} can validate the closing keyword.
-  const progressTokens = fx.state.mintedTokens.filter(tok => tok.requested?.issues === 'write' && tok.requested?.pull_requests === 'read');
-  assert.ok(progressTokens.length >= 1, `progress settlement must request pull_requests:read: ${JSON.stringify(fx.state.mintedTokens)}`);
-  assert.ok(progressTokens.every(tok => tok.granted?.pull_requests === 'read'), 'minted progress tokens must receive pull_requests:read');
+  // Progress settlement clients must mint pull_requests:write so GET /pulls/{n} closing-keyword checks, PR progress card
+  // handoff comments, and missing-closing-keyword reminders all succeed under GitHub App fine-grained permissions.
+  const progressTokens = fx.state.mintedTokens.filter(tok => tok.requested?.issues === 'write' && tok.requested?.pull_requests === 'write');
+  assert.ok(progressTokens.length >= 1, `progress settlement must request pull_requests:write: ${JSON.stringify(fx.state.mintedTokens)}`);
+  assert.ok(progressTokens.every(tok => tok.granted?.pull_requests === 'write'), 'minted progress tokens must receive pull_requests:write');
 
   // Reset the row to due so TaskEngine's own sweep settlement client (not request.ts) runs and must pass the fixture's
-  // pull_requests:read enforcement on GET /pulls/10.
+  // pull_requests:write enforcement on PR progress card / closing-keyword settlement.
   await fx.store.pg.sql`UPDATE issue_development_progress SET pending=1,final=0,settled_status='running',developed_on=0,closing_keyword_pr=NULL,closing_keyword_ok=0,next_at=0,error=NULL WHERE task_id=${id}`;
   const mintBeforeSweep = fx.state.mintedTokens.length;
   await engine.tick();
@@ -234,7 +235,7 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   assert.deepEqual([sweptRow.final, sweptRow.pending, sweptRow.developed_on, sweptRow.closing_keyword_ok, sweptRow.error], [1, 0, 1, 1, null]);
   const sweepTokens = fx.state.mintedTokens.slice(mintBeforeSweep);
   assert.ok(sweepTokens.length >= 1, 'engine sweep must mint a settlement token');
-  assert.ok(sweepTokens.every(tok => ['read', 'write'].includes(String(tok.granted?.pull_requests))), 'engine sweep token must have pull_requests:read');
+  assert.ok(sweepTokens.every(tok => String(tok.granted?.pull_requests) === 'write'), 'engine sweep token must have pull_requests:write');
   assert.ok(fx.state.labels.some(l => l.number === 7 && l.labels.includes('bot-developed')), 'engine sweep must reapply bot-developed after validating the closing keyword');
 
   // Closing bot PR via github_write PATCH /pulls/10 automatically updates bot_pr_states to closed

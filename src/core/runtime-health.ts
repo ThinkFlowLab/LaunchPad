@@ -51,7 +51,16 @@ export const DEFAULT_WEBHOOK_INBOX_EXPIRED_LEASE_AGE_MS = 60_000;
 
 export const DEFAULT_PROGRESS_STALE_THRESHOLD = 20;
 export const DEFAULT_PROGRESS_STALE_DURATION_MS = 10 * 60_000;
-export const DEFAULT_PROGRESS_LOOP_ATTEMPTS_PER_MIN = 60;
+export const DEFAULT_PROGRESS_LOOP_ATTEMPTS_PER_MIN = 50;
+export const DEFAULT_PROGRESS_LOOP_RECOVER_RATIO = 0.4;
+export const DEFAULT_PROGRESS_LOOP_TRIGGER_PROGRESSED_RATIO = 0.05;
+export const DEFAULT_PROGRESS_LOOP_RECOVER_PROGRESSED_RATIO = 0.2;
+
+/** Hysteresis recovery threshold for `issue_development_progress` spin-loop alerting (40% of trigger, >= 1). */
+export function progressLoopRecoverThreshold(triggerAttemptsPerMin: number): number {
+  const trigger = Math.max(1, Math.floor(triggerAttemptsPerMin));
+  return Math.min(trigger, Math.max(1, Math.floor(trigger * DEFAULT_PROGRESS_LOOP_RECOVER_RATIO)));
+}
 
 export const DEFAULT_STALL_ALERT_SINGLE_MS = 10_000;
 export const DEFAULT_STALL_ALERT_WINDOW_MS = 5 * 60_000;
@@ -438,6 +447,7 @@ export interface IssueProgressStatus extends PlatformAlertState {
     stale_due_count: number;
     stale_duration_ms: number;
     loop_attempts_per_min: number;
+    loop_recover_attempts_per_min: number;
     cooldown_ms: number;
   };
   snapshot: IssueProgressSnapshot | null;
@@ -1386,8 +1396,13 @@ export class RuntimeHealthMonitor {
     if (backlog.due_count > this.config.progressStaleThreshold && staleDurationMs >= this.config.progressStaleDurationMs) {
       reasons.push('stale_due_rows');
     }
-    const noProgressRatio = settleStats.attempts > 0 ? settleStats.progressed / settleStats.attempts : 1;
-    if (settleStats.no_progress_attempts >= this.config.progressLoopAttemptsPerMin && noProgressRatio < 0.05) {
+    const progressedRatio = settleStats.attempts > 0 ? settleStats.progressed / settleStats.attempts : 1;
+    const recoverThreshold = progressLoopRecoverThreshold(this.config.progressLoopAttemptsPerMin);
+    const spinLoopActive = this.issueProgressTracker.isAlerting && this.issueProgressTracker.state().reasons.includes('spin_loop');
+    const spinLoopBreached = spinLoopActive
+      ? (settleStats.no_progress_attempts >= recoverThreshold && progressedRatio < DEFAULT_PROGRESS_LOOP_RECOVER_PROGRESSED_RATIO)
+      : (settleStats.no_progress_attempts >= this.config.progressLoopAttemptsPerMin && progressedRatio < DEFAULT_PROGRESS_LOOP_TRIGGER_PROGRESSED_RATIO);
+    if (spinLoopBreached) {
       reasons.push('spin_loop');
     }
     const breached = reasons.length > 0;
@@ -1417,7 +1432,7 @@ export class RuntimeHealthMonitor {
         parts.push(`到期未结算行超过 ${this.config.progressStaleThreshold} 条且已持续 ${formatAlertMinutes(staleDurationMs)} 分钟`);
       }
       if (reasons.includes('spin_loop')) {
-        parts.push(`近 1 分钟结算空转 ${settleStats.no_progress_attempts} 次（无进展，阈值 >= ${this.config.progressLoopAttemptsPerMin} 次/分）`);
+        parts.push(`近 1 分钟结算空转 ${settleStats.no_progress_attempts} 次（无进展，触发 >= ${this.config.progressLoopAttemptsPerMin} 次/分，恢复 < ${recoverThreshold} 次/分）`);
       }
       return parts.join('、') || '进度结算异常';
     };
@@ -1640,6 +1655,7 @@ export class RuntimeHealthMonitor {
         stale_due_count: this.config.progressStaleThreshold,
         stale_duration_ms: this.config.progressStaleDurationMs,
         loop_attempts_per_min: this.config.progressLoopAttemptsPerMin,
+        loop_recover_attempts_per_min: progressLoopRecoverThreshold(this.config.progressLoopAttemptsPerMin),
         cooldown_ms: this.config.cooldownMs,
       },
       snapshot: this.latestProgressSnapshot ? {

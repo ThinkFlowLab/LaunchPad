@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_PROGRESS_LOOP_ATTEMPTS_PER_MIN,
   formatHeapSpacesSummary,
   formatMemoryDiagnosticLine,
   formatTopGaugesSummary,
   parseCgroupMemoryLimit,
   parseProcSelfStatus,
+  progressLoopRecoverThreshold,
   readLinuxProcMetrics,
   registerDefaultRuntimeGauges,
   RuntimeHealthMonitor,
@@ -138,6 +140,12 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
   assert.equal(defaults.memoryWatchHeapRatio, 0.5);
   assert.equal(defaults.memoryWatchRssBytes, 2048 * MIB);
   assert.equal(defaults.memoryDiagLogIntervalMs, 15 * 60_000);
+  assert.equal(DEFAULT_PROGRESS_LOOP_ATTEMPTS_PER_MIN, 50);
+  assert.equal(defaults.progressLoopAttemptsPerMin, 50);
+  assert.equal(progressLoopRecoverThreshold(50), 20);
+  assert.equal(progressLoopRecoverThreshold(60), 24);
+  assert.equal(progressLoopRecoverThreshold(10), 4);
+  assert.equal(progressLoopRecoverThreshold(1), 1);
   // One variable limits the pushes (#506). Reminders in the log and the audit keep their own pace, unless pushes are
   // asked for more often than that.
   const paces = env => { const { pushIntervalMs, cooldownMs } = runtimeHealthConfigFromEnv(env); return [pushIntervalMs / 60_000, cooldownMs / 60_000]; };
@@ -152,6 +160,7 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
     BOT_RUNTIME_HEALTH_HEAP_CONSECUTIVE: '5',
     BOT_RUNTIME_HEALTH_RSS_ANON_MIB: '3072',
     BOT_WEBHOOK_INBOX_PENDING_THRESHOLD: '250',
+    BOT_PROGRESS_LOOP_ATTEMPTS_PER_MIN: '80',
     BOT_STALL_ALERT_SINGLE_MS: '8000',
     BOT_SLOW_SQL_ALERT_WINDOW_COUNT: '15',
     BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT: '60',
@@ -164,6 +173,7 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
   assert.equal(custom.heapConsecutiveSamples, 5);
   assert.equal(custom.rssAnonThresholdBytes, 3072 * MIB);
   assert.equal(custom.webhookInboxPendingThreshold, 250);
+  assert.equal(custom.progressLoopAttemptsPerMin, 80);
   assert.equal(custom.stallSingleMs, 8000);
   assert.equal(custom.slowSqlWindowCount, 15);
   assert.equal(custom.memoryWatchHeapRatio, 0.6);
@@ -182,6 +192,7 @@ test('runtimeHealthConfigFromEnv parses overrides and rejects invalid values', (
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_INTERVAL_MS: '500' }));
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_MEMORY_WATCH_HEAP_PCT: '0' }));
   assert.throws(() => runtimeHealthConfigFromEnv({ BOT_RUNTIME_HEALTH_MEMORY_DIAG_INTERVAL_MS: '500' }));
+  assert.throws(() => runtimeHealthConfigFromEnv({ BOT_PROGRESS_LOOP_ATTEMPTS_PER_MIN: '0' }));
 });
 
 test('memory high-water requires 3 consecutive samples, deduplicates in cooldown, reminds with incremented sequence, and recovers', async () => {

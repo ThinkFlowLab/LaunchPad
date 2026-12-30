@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { credentialExamples, maskedExamples, pgpBlock } from '../../../fixtures/public-credentials.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { GitHub } from '../../../../dist/github/client.js';
 import { Redactor, sha, TaskError } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { dueProgress, renderProgress, reportMilestone, settleProgress, settleStuckMultiRoundProgress, startProgress } from '../../../../dist/review/progress.js';
+import { clearProgressSettleMetricsForTest, dueProgress, progressGithubPermissions, progressSettleMetrics, renderProgress, reportMilestone, settleProgress, settleStuckMultiRoundProgress, startProgress } from '../../../../dist/review/progress.js';
 import { publishReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { recordBasis } from '../../../../dist/dispatch/basis.js';
 import { insertTaskLog } from '../../../../dist/storage/payloads.js';
@@ -1169,4 +1170,272 @@ test('settleStuckMultiRoundProgress and TaskEngine startup idempotently settle p
   const rEngine = await f.row(tEngineStuck.id);
   assert.deepEqual([rEngine.settled_status, rEngine.pending, rEngine.final, rEngine.failures, Number(rEngine.next_at), rEngine.error], ['pr_opened', 0, 1, 0, 0, null]);
   assert.equal((await dueProgress(store)).length, 0);
+});
+
+test('progressGithubPermissions grants pull_requests:write so PR card handoff and closing-keyword reminders succeed under fine-grained GitHub App enforcement', async t => {
+  assert.deepEqual(progressGithubPermissions, { issues: 'write', pull_requests: 'write', metadata: 'read' });
+
+  const minted = [];
+  const tokenPerms = new Map();
+  const comments = [];
+  const labels = [];
+  const pullBodies = { 12: 'Closes #5', 13: 'Refs #5' };
+  let nextCommentId = 500;
+  const repoPath = '/repos/fixture/project-101';
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    const path = decodeURIComponent(new URL(req.url, 'http://fixture').pathname);
+    const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    const authToken = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    const perms = tokenPerms.get(authToken) ?? null;
+
+    if (path === '/app') return send({ id: 123, slug: 'fixture-app' });
+    if (path === repoPath + '/installation') {
+      return send({ id: 55, account: { id: 10 }, permissions: { contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' } });
+    }
+    if (path === '/app/installations/55/access_tokens' && req.method === 'POST') {
+      minted.push(body.permissions);
+      const token = `ghs_progress_perm_token_${minted.length}_12345678901234567890`;
+      tokenPerms.set(token, { ...body.permissions });
+      return send({ token, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: body.permissions }, 201);
+    }
+    if (path === '/users/fixture-app[bot]') return send({ id: 999, login: 'fixture-app[bot]' });
+    if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
+
+    const pullMatch = /^\/repos\/fixture\/project-101\/pulls\/(\d+)$/.exec(path);
+    if (pullMatch && req.method === 'GET') {
+      if (!perms || !['read', 'write'].includes(perms.pull_requests)) return send({ message: 'Resource not accessible by integration' }, 403);
+      return send({ number: Number(pullMatch[1]), body: pullBodies[pullMatch[1]] ?? '', state: 'open', merged: false });
+    }
+    const namedLabel = /^\/repos\/fixture\/project-101\/labels\/(.+)$/.exec(path);
+    if (namedLabel && req.method === 'GET') return send({ name: namedLabel[1] });
+    if (path === repoPath + '/issues/5/labels' && req.method === 'POST') {
+      if (perms?.issues !== 'write') return send({ message: 'Resource not accessible by integration' }, 403);
+      for (const name of body.labels) if (!labels.includes(name)) labels.push(name);
+      return send(labels.map(name => ({ name })));
+    }
+    const delLabel = /^\/repos\/fixture\/project-101\/issues\/5\/labels\/(.+)$/.exec(path);
+    if (delLabel && req.method === 'DELETE') {
+      if (perms?.issues !== 'write') return send({ message: 'Resource not accessible by integration' }, 403);
+      const idx = labels.indexOf(delLabel[1]);
+      if (idx >= 0) labels.splice(idx, 1);
+      return send(labels.map(name => ({ name })));
+    }
+    const commentsMatch = /^\/repos\/fixture\/project-101\/issues\/(\d+)\/comments$/.exec(path);
+    if (commentsMatch) {
+      const targetNum = Number(commentsMatch[1]);
+      const isPr = targetNum === 12 || targetNum === 13;
+      if (req.method === 'GET') {
+        const readable = isPr ? ['read', 'write'].includes(perms?.pull_requests) : ['read', 'write'].includes(perms?.issues);
+        if (!readable) return send({ message: 'Resource not accessible by integration' }, 403);
+        return send(comments.filter(c => c.issue === targetNum));
+      }
+      if (req.method === 'POST') {
+        // Mirror GitHub fine-grained App enforcement: PR conversation comments require pull_requests:write.
+        const writable = isPr ? perms?.pull_requests === 'write' : perms?.issues === 'write';
+        if (!writable) return send({ message: 'Resource not accessible by integration' }, 403);
+        const id = nextCommentId++;
+        const created = { id, issue: targetNum, body: body.body, user: { id: 999 }, html_url: `https://github.invalid/fixture/project-101/pull/${targetNum}#issuecomment-${id}` };
+        comments.push(created);
+        return send(created, 201);
+      }
+    }
+    const commentById = /^\/repos\/fixture\/project-101\/issues\/comments\/(\d+)$/.exec(path);
+    if (commentById) {
+      const found = comments.find(c => String(c.id) === commentById[1]);
+      if (!found) return send({ message: 'Not Found' }, 404);
+      const isPr = found.issue === 12 || found.issue === 13;
+      if (req.method === 'GET') return send(found);
+      if (req.method === 'PATCH') {
+        const writable = isPr ? perms?.pull_requests === 'write' : perms?.issues === 'write';
+        if (!writable) return send({ message: 'Resource not accessible by integration' }, 403);
+        found.body = body.body;
+        return send(found);
+      }
+    }
+    send({ message: 'Not Found' }, 404);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const apiUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const h = await harness(t), { admin } = await setup(h);
+  const appAcc = await account(admin, { name: 'Progress App', type: 'github_app', app_id: '123', private_key: pem, token: undefined });
+  await repository(admin, appAcc.id, '101');
+  const store = h.store, now = new Date().toISOString();
+
+  // 1) TaskEngine sweep mints progressGithubPermissions and hands off PR #12 progress card without 403.
+  const taskHandoffId = 'a'.repeat(48);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,'101','task.request','pr_opened','handoff',?,?,5,?,?)",
+    taskHandoffId,
+    JSON.stringify({ round: 1, target: { type: 'issue', number: 5 } }),
+    JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/fixture/project-101/pull/12', summary: 'Implemented fix.' }),
+    now, now);
+  await startProgress(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskHandoffId), { number: 5, title: 'Fix bug', body: 'details' });
+  await reportMilestone(store, taskHandoffId, { milestone: 'completed', delivery_status: 'complete', changes: ['Fix parser'], tests: ['npm test'] });
+
+  const engine = new TaskEngine(store, { call: async () => ({ state: 'ready', generation: 1 }) }, apiUrl);
+  t.after(() => engine.close());
+  await engine.tick();
+  const deadline = Date.now() + 5000;
+  let handoffRow;
+  while (Date.now() < deadline) {
+    [handoffRow] = await store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${taskHandoffId}`;
+    if (Number(handoffRow?.final) === 1) break;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  await engine.close();
+
+  assert.ok(minted.length >= 1);
+  assert.deepEqual(minted[0], { issues: 'write', pull_requests: 'write', metadata: 'read' });
+  assert.deepEqual([Number(handoffRow.final), Number(handoffRow.handoff_pr), Number(handoffRow.developed_on), handoffRow.error], [1, 12, 1, null]);
+  assert.ok(comments.some(c => c.issue === 12 && c.body.includes(`dept-bot:progress-card:${taskHandoffId}`)), 'PR #12 progress card must be posted');
+  assert.ok(comments.some(c => c.issue === 5 && c.body.includes('This card is frozen and handed off')), 'Issue #5 card must be frozen after handoff');
+  assert.deepEqual(labels, ['bot-developed']);
+
+  // 2) Missing closing keyword reminder comment on PR #13 also succeeds with pull_requests:write.
+  const taskReminderId = 'b'.repeat(48);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,'101','task.request','pr_opened','reminder',?,?,5,?,?)",
+    taskReminderId,
+    JSON.stringify({ round: 1, target: { type: 'issue', number: 5 } }),
+    JSON.stringify({ pr_number: 13, pr_url: 'https://github.invalid/fixture/project-101/pull/13', summary: 'Missing keyword.' }),
+    now, now);
+  await startProgress(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskReminderId), { number: 5, title: 'Fix bug', body: 'details' });
+  await reportMilestone(store, taskReminderId, { milestone: 'completed', delivery_status: 'complete', changes: ['Fix parser'], tests: ['npm test'] });
+
+  const repoRow = copyGet(store, "SELECT * FROM repositories WHERE id='101'");
+  const connected = await settleProgress(store, taskReminderId, async () => {
+    const gh = new GitHub(store, repoRow, new Redactor(), async () => {}, apiUrl);
+    gh.purpose = 'task';
+    await gh.connect(false, undefined, progressGithubPermissions);
+    return gh;
+  });
+  assert.equal(connected, true);
+  const [reminderRow] = await store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${taskReminderId}`;
+  assert.deepEqual([reminderRow.error, Number(reminderRow.closing_keyword_reminder_pr), Number(reminderRow.final)], ['pr_body_missing_closing_keyword', 13, 0]);
+  assert.ok(comments.some(c => c.issue === 13 && c.body.includes(`dept-bot:closing-keyword:${taskReminderId}:13`)), 'PR #13 closing-keyword reminder must be posted');
+});
+
+test('deferProgress logs a concise sanitized diagnostic warning without exposing secrets or raw tokens', async t => {
+  const f = await fixture(t), store = f.h.store, task = await f.task();
+  await startProgress(store, task, f.issue);
+
+  const mintedToken = 'ghs_MintedSecretToken123456789012345678901234';
+  const customSecret = 'opaque-runtime-secret-value-987654';
+  f.github.token = mintedToken;
+  f.github.redactor.add(customSecret);
+  f.github.request = async () => {
+    throw new TaskError(
+      'github_permission_403',
+      'waiting_permission',
+      `GitHub 请求 POST /repos/fixture/project-101/issues/12/comments 返回 HTTP 403：Authorization: Bearer ghs_InlineHeaderToken987654321098765432109876 ${mintedToken} ${customSecret}\nResource not accessible by integration`,
+    );
+  };
+
+  const logs = [];
+  assert.equal(await settleProgress(store, task.id, f.github, { log: line => logs.push(line) }), false);
+  const row = await f.row(task.id);
+  assert.equal(logs.length, 1);
+  const line = logs[0];
+  assert.match(line, /^\[issue-progress\] deferred /);
+  assert.ok(line.includes(`task_id=${task.id}`));
+  assert.ok(line.includes('repository_id=101'));
+  assert.ok(line.includes('error=github_permission_403'));
+  assert.ok(line.includes('failures=1'));
+  assert.ok(line.includes(`next_at=${row.next_at}`));
+  assert.ok(line.includes('detail='));
+  assert.ok(!line.includes('\n'), 'diagnostic log must stay single-line');
+  assert.ok(!line.includes(mintedToken), 'must never expose minted GitHub token');
+  assert.ok(!line.includes('ghs_InlineHeaderToken987654321098765432109876'), 'must never expose inline Bearer token');
+  assert.ok(!line.includes(customSecret), 'must never expose registered redactor secrets');
+  assert.ok(line.includes('[REDACTED]'));
+});
+
+test('round > 1 with final=0, settled_status=pr_opened, developed_on=1 and complete delivery never spins in non-PR states and settles once PR reopens', async t => {
+  const f = await fixture(t), store = f.h.store;
+  t.after(() => clearProgressSettleMetricsForTest(store));
+  clearProgressSettleMetricsForTest(store);
+
+  const task = await f.task('waiting_event', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }),
+  });
+  const ts = '2026-12-29T00:00:00Z';
+  const completeMilestones = JSON.stringify({
+    start: { goal: 'Fix issue #5' },
+    completed: { delivery_status: 'complete', changes: ['Applied fix'], tests: ['npm test: pass'] },
+  });
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,settled_status,developed_on,pending,final,failures,next_at,error,created_at,updated_at)
+    VALUES(${task.id},'101',5,'en',${completeMilestones},'pr_opened',1,1,0,3,0,'github_permission_403',${ts},${ts})`;
+
+  // 1) Startup cleanup clears dirty pending/error fields WITHOUT prematurely finalizing final=1,
+  // and also clears stuck round>1 non-PR rows whose settled_status is NULL (guarding against SQL NULL three-valued logic).
+  const nullSettledTask = await f.task('queued', {
+    kind: 'task.request',
+    input: JSON.stringify({ round: 2, target: { type: 'issue', number: 5 } }),
+  });
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,settled_status,developed_on,pending,final,failures,next_at,error,created_at,updated_at)
+    VALUES(${nullSettledTask.id},'101',5,'en','{}',NULL,0,1,0,1,0,'err',${ts},${ts})`;
+  assert.equal(await settleStuckMultiRoundProgress(store), 2);
+  assert.equal(await settleStuckMultiRoundProgress(store), 0, 'startup cleanup must remain idempotent');
+  const nullRow = await f.row(nullSettledTask.id);
+  assert.deepEqual([nullRow.settled_status, Number(nullRow.pending), Number(nullRow.final), Number(nullRow.failures), nullRow.error], [null, 0, 0, 0, null]);
+  await store.pg.sql`DELETE FROM issue_development_progress WHERE task_id=${nullSettledTask.id}`;
+  let row = await f.row(task.id);
+  assert.deepEqual([row.settled_status, Number(row.developed_on), Number(row.pending), Number(row.final), Number(row.failures), Number(row.next_at), row.error],
+    ['pr_opened', 1, 0, 0, 0, 0, null]);
+  assert.equal((await dueProgress(store)).length, 0, 'cleared round>1 row with !now.pr must not re-enter dueProgress');
+
+  // 2) Even if pending=1 is set while round>1 is in non-PR states, one settle clears pending=0 and subsequent ticks never spin.
+  await store.pg.sql`UPDATE issue_development_progress SET pending=1,failures=1,error='github_permission_403',next_at=0 WHERE task_id=${task.id}`;
+  assert.deepEqual((await dueProgress(store)).map(r => r.task_id), [task.id]);
+  const t0 = Date.now();
+  assert.equal(await settleProgress(store, task.id, () => assert.fail('must not connect GitHub while !now.pr'), { now: t0 }), true);
+  row = await f.row(task.id);
+  assert.deepEqual([row.settled_status, Number(row.developed_on), Number(row.pending), Number(row.final), row.error], ['pr_opened', 1, 0, 0, null]);
+  assert.deepEqual(progressSettleMetrics(store, t0 + 1000), { attempts: 1, no_progress_attempts: 0, progressed: 1 });
+
+  for (const nonPrStatus of ['waiting_event', 'running', 'paused', 'failed', 'cancelled']) {
+    await f.set(task.id, { status: nonPrStatus, result: null });
+    assert.equal((await dueProgress(store)).length, 0, `round>1 non-PR status ${nonPrStatus} must stay out of dueProgress`);
+  }
+
+  // Verify TaskEngine.tick() (which reuses dueProgressWhereSql) performs zero settle attempts when row is idle
+  // (keep an active future event_subscription so waiting_event stays parked, and also verify paused).
+  await f.set(task.id, { status: 'waiting_event', result: null });
+  await store.pg.sql`INSERT INTO event_subscriptions(id,task_id,repository_id,events,hints,state,timeout_at,created_at,updated_at)
+    VALUES('sub-issue-555',${task.id},'101','["check_suite"]','{}','active',${Date.now() + 3600_000},${ts},${ts})`;
+  const engine = new TaskEngine(store, { call: async () => ({ state: 'ready', generation: 1 }) }, f.url);
+  t.after(() => engine.close());
+  for (let i = 0; i < 3; i++) await engine.tick();
+  await f.set(task.id, { status: 'paused', result: null });
+  for (let i = 0; i < 2; i++) await engine.tick();
+  await engine.close();
+  assert.deepEqual(progressSettleMetrics(store, t0 + 2000), { attempts: 1, no_progress_attempts: 0, progressed: 1 }, 'TaskEngine ticks must not spin on idle round>1 row');
+
+  // 3) Once round 2 reaches pr_opened (even with settled_status already 'pr_opened' and pending=0), dueProgress picks it up and settles PR card handoff + label + final=1.
+  f.state.labels.push('bot-developed');
+  f.setPrBody(12, 'Closes #5');
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/fixture/project-101/pull/12', summary: 'Round 2 PR ready.' }) });
+  assert.deepEqual((await dueProgress(store)).map(r => r.task_id), [task.id]);
+  assert.equal(await settleProgress(store, task.id, f.github, { now: t0 + 3000 }), true);
+  row = await f.row(task.id);
+  assert.deepEqual([row.settled_status, Number(row.final), Number(row.pending), Number(row.developed_on), Number(row.handoff_pr), row.error],
+    ['pr_opened', 1, 0, 1, 12, null]);
+  assert.ok(f.state.comments.some(c => c.issue === 12 && c.body.includes(`dept-bot:progress-card:${task.id}`)));
+  assert.equal((await dueProgress(store)).length, 0);
+
+  // 4) Round 1 settledNoop invariant: status change with identical rendered body advances settled_status without calling GitHub or spinning.
+  const r1Task = await f.task('queued');
+  await startProgress(store, r1Task, f.issue);
+  assert.equal(await settleProgress(store, r1Task.id, f.github, { now: t0 + 4000 }), true);
+  assert.equal((await f.row(r1Task.id)).settled_status, 'queued');
+  await f.set(r1Task.id, { status: 'retry_wait' });
+  assert.deepEqual((await dueProgress(store)).map(r => r.task_id), [r1Task.id]);
+  assert.equal(await settleProgress(store, r1Task.id, () => assert.fail('unchanged body must not connect GitHub'), { now: t0 + 5000 }), true);
+  assert.equal((await f.row(r1Task.id)).settled_status, 'retry_wait');
+  assert.equal((await dueProgress(store)).length, 0, 'round 1 noop transition must advance settled_status and exit dueProgress');
 });

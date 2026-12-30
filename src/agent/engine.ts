@@ -41,7 +41,7 @@ import { GitHub } from '../github/client.js';
 import { repositoryExecutionDenied } from '../installations/archive.js';
 import { assigneesOf } from '../review/queue.js';
 import { issueClaims } from '../review/claims.js';
-import { dueProgress, progressGithubPermissions, settleProgress, settleStuckMultiRoundProgress } from '../review/progress.js';
+import { dueProgress, dueProgressWhereSql, progressGithubPermissions, settleProgress, settleStuckMultiRoundProgress } from '../review/progress.js';
 import { developmentApproved, developmentStopped, ownedPullRequest, developmentLabelForTask, queueDevelopment, type DevelopmentOffer, type GoAhead } from '../review/development.js';
 import { BotPrWakeScanner, carryUnconsumedTaskUpdates } from '../review/bot-pr-wake.js';
 import { emitReviewOverlapEvents } from '../review/pr-overlap.js';
@@ -295,24 +295,7 @@ export class TaskEngine {
       EXISTS(SELECT 1 FROM tasks WHERE kind=ANY(${engineKindList}) AND status='needs_replan'
         AND error_code NOT IN ('development_not_approved','actions_development_not_approved')) AS replans,
       EXISTS(SELECT 1 FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
-        WHERE p.final=0 AND p.next_at<=${tickNowMs}
-          AND (
-            p.pending=1
-            OR (CASE WHEN coalesce(t.input->>'round','') ~ '^[0-9]+(\\.[0-9]+)?$' AND (t.input->>'round')::numeric > 1
-              THEN (p.settled_status='pr_opened' OR ((p.settled_status IS NULL OR p.settled_status<>t.status) AND (
-                (t.status IN ('pr_opened','completed') AND coalesce(t.result->>'pr_url','')<>'')
-                OR (t.status IN ('pr_opened','completed','succeeded')
-                  AND NOT (t.status='completed' AND coalesce(t.result->>'status','')='no_changes')
-                  AND EXISTS (SELECT 1 FROM bot_pull_requests b
-                    LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-                    WHERE b.repository_id=t.repository_id AND b.source_task_id=t.id
-                      AND coalesce(lower(s.state),'open')='open'
-                      AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id
-                        AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL)))
-              )))
-              ELSE (p.settled_status IS NULL OR p.settled_status<>t.status)
-            END)
-          )) AS progress,
+        WHERE ${dueProgressWhereSql(this.store.pg.sql, tickNowMs)}) AS progress,
       EXISTS(SELECT 1 FROM tasks WHERE kind=ANY(${engineKindList})
         AND status IN ('queued','retry_wait','waiting_configuration','waiting_environment','waiting_pr_head')
         AND next_run_at<=${tickNowDate}) AS due_tasks`;
