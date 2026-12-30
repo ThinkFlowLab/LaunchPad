@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { channelFixture, envelope, post as postFeishu } from '../../../fixtures/channel-fixture.mjs';
 import { openStore, pgPlan, pgStatements, seed, storeDatabaseUrl } from '../../../fixtures/store.mjs';
@@ -1848,4 +1850,171 @@ test('#549 parallel CI shards preserve action_mode=script cooldown and daily bud
   assert.equal(issueCreates.length, 1, 'retry after first-attempt failure must never duplicate the already-settled script write');
   const [settleRun] = await h.store.pg.sql`SELECT status FROM project_event_trigger_runs WHERE trigger_id=${settleRule.trigger.id}`;
   assert.equal(String(settleRun?.status), 'script_done');
+
+  // 4. Cross-process exclusion: two separate OS processes sharing the same PostgreSQL database claiming
+  //    distinct CI shards simultaneously must still serialize script admission via PostgreSQL session
+  //    advisory lock and send strictly 1 real POST /issues for both cooldown and daily budget guardrails.
+  const workerFile = join(h.directory, 'xproc-worker.mjs');
+  const distUrl = rel => pathToFileURL(resolve(rel)).href;
+  writeFileSync(workerFile, `
+    import { Database } from ${JSON.stringify(distUrl('dist/db/database.js'))};
+    import { Store } from ${JSON.stringify(distUrl('dist/storage/database.js'))};
+    import { claimWebhookHead } from ${JSON.stringify(distUrl('dist/app/webhook-processor.js'))};
+    import { processWebhookDelivery } from ${JSON.stringify(distUrl('dist/app/webhook-delivery.js'))};
+    const db = new Database({ url: process.env.DB_URL, applicationName: 'proc-549-' + process.env.WORKER_ID, max: 4, log: () => {} });
+    const store = await Store.open(process.env.STORE_PATH, Buffer.from(process.env.KEY_HEX, 'hex'), { database: db, readWorkers: 0 });
+    try {
+      const claimed = await claimWebhookHead(store, process.env.QUEUE_KEY, Date.now());
+      if (!claimed) throw new Error('expected pending head for ' + process.env.QUEUE_KEY);
+      process.stdout.write('READY\\n');
+      await new Promise(resolve => {
+        let buf = '';
+        process.stdin.setEncoding('utf8');
+        process.stdin.on('data', chunk => {
+          buf += chunk;
+          if (buf.includes('GO')) resolve();
+        });
+      });
+      const res = await processWebhookDelivery(store, claimed, {
+        githubUrl: process.env.GITHUB_URL,
+        lease: claimed.lease,
+      });
+      if (!res.processed) throw new Error('delivery not processed');
+    } finally {
+      await store.closeAsync();
+      await db.close();
+    }
+  `, 'utf8');
+
+  const runTwoProcesses = async (queueKey1, queueKey2) => {
+    assert.notEqual(queueKey1, queueKey2, 'cross-process deliveries must land on distinct CI shards');
+    const dbUrl = storeDatabaseUrl(h.database);
+    assert.ok(dbUrl, 'fixture database URL must exist');
+    const keyHex = h.key.toString('hex');
+    const spawnWorker = (workerId, queueKey) => {
+      const child = spawn(process.execPath, [workerFile], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          DB_URL: dbUrl,
+          STORE_PATH: h.database,
+          KEY_HEX: keyHex,
+          GITHUB_URL: githubUrl,
+          QUEUE_KEY: queueKey,
+          WORKER_ID: workerId,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      const ready = deferred();
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        out += chunk;
+        if (out.includes('READY')) ready.resolve();
+      });
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { err += chunk; });
+      const exited = new Promise((resolve, reject) => {
+        child.on('error', errObj => { ready.reject(errObj); reject(errObj); });
+        child.on('exit', code => {
+          if (code === 0) resolve();
+          else {
+            const e = new Error(`worker ${workerId} exited with code ${code}: ${err}`);
+            ready.reject(e);
+            reject(e);
+          }
+        });
+      });
+      return { child, ready: ready.promise, exited };
+    };
+    const w1 = spawnWorker('1', queueKey1);
+    const w2 = spawnWorker('2', queueKey2);
+    try {
+      await Promise.all([w1.ready, w2.ready]);
+      w1.child.stdin.end('GO\n');
+      w2.child.stdin.end('GO\n');
+      await Promise.all([w1.exited, w2.exited]);
+    } catch (error) {
+      w1.child.kill('SIGKILL');
+      w2.child.kill('SIGKILL');
+      await Promise.allSettled([w1.exited, w2.exited]);
+      throw error;
+    }
+  };
+
+  issuePostDelayMs = 300;
+  // 4a. Two OS processes, 60 s cooldown.
+  issueCreates.length = 0;
+  const xprocCooldownRule = await saveEventTrigger(h.store, adminActor, '101', {
+    name: 'CI Cross-Process Cooldown Script',
+    event: 'workflow_run',
+    action_mode: 'script',
+    actor_id: 'auto',
+    filters: { workflow: 'xproc-cooldown-ci', conclusions: ['failure'] },
+    permissions: { github_write_tier: 'issue', capabilities: [] },
+    guardrails: { cooldown_ms: 60_000, max_runs_per_day: 50 },
+    script: { code: scriptCode, self_heal_mode: 'disabled', fallback_role: 'dev' },
+  });
+  const xpCd1 = await h.hookAsync(a.path, a.secret, '549-xp-cd-1', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7101, run_attempt: 1, name: 'xproc-cooldown-ci', head_branch: 'feat-xp-a', head_sha: shardShas[0], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  const xpCd2 = await h.hookAsync(a.path, a.secret, '549-xp-cd-2', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7102, run_attempt: 1, name: 'xproc-cooldown-ci', head_branch: 'feat-xp-b', head_sha: shardShas[1], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  await runTwoProcesses(
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', xpCd1.value.record_id).queue_key,
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', xpCd2.value.record_id).queue_key,
+  );
+  const xpCdRuns = await h.store.pg.sql`SELECT status, reason, script_error_code, script_reason FROM project_event_trigger_runs WHERE trigger_id=${xprocCooldownRule.trigger.id} ORDER BY status`;
+  assert.equal(
+    issueCreates.length,
+    1,
+    `cross-process cooldown must send strictly 1 POST /issues, saw ${issueCreates.length}; runs=${JSON.stringify(xpCdRuns)} ghUrls=${JSON.stringify(ghUrls.slice(-10))}`,
+  );
+  assert.deepEqual(
+    xpCdRuns.map(r => String(r.status)),
+    ['script_done', 'skipped_cooldown'],
+  );
+
+  // 4b. Two OS processes, max_runs_per_day = 1 (cooldown = 0).
+  issueCreates.length = 0;
+  const xprocBudgetRule = await saveEventTrigger(h.store, adminActor, '101', {
+    name: 'CI Cross-Process Budget Script',
+    event: 'workflow_run',
+    action_mode: 'script',
+    actor_id: 'auto',
+    filters: { workflow: 'xproc-budget-ci', conclusions: ['failure'] },
+    permissions: { github_write_tier: 'issue', capabilities: [] },
+    guardrails: { cooldown_ms: 0, max_runs_per_day: 1 },
+    script: { code: scriptCode, self_heal_mode: 'disabled', fallback_role: 'dev' },
+  });
+  const xpBg1 = await h.hookAsync(a.path, a.secret, '549-xp-bg-1', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7111, run_attempt: 1, name: 'xproc-budget-ci', head_branch: 'feat-xp-c', head_sha: shardShas[2], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  const xpBg2 = await h.hookAsync(a.path, a.secret, '549-xp-bg-2', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    workflow_run: { id: 7112, run_attempt: 1, name: 'xproc-budget-ci', head_branch: 'feat-xp-d', head_sha: shardShas[3], status: 'completed', conclusion: 'failure' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  await runTwoProcesses(
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', xpBg1.value.record_id).queue_key,
+    copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', xpBg2.value.record_id).queue_key,
+  );
+  const xpBgRuns = await h.store.pg.sql`SELECT status, reason, script_error_code, script_reason FROM project_event_trigger_runs WHERE trigger_id=${xprocBudgetRule.trigger.id} ORDER BY status`;
+  assert.equal(
+    issueCreates.length,
+    1,
+    `cross-process daily budget must send strictly 1 POST /issues, saw ${issueCreates.length}; runs=${JSON.stringify(xpBgRuns)} ghUrls=${JSON.stringify(ghUrls.slice(-10))}`,
+  );
+  assert.deepEqual(
+    xpBgRuns.map(r => String(r.status)),
+    ['script_done', 'skipped_budget'],
+  );
 });

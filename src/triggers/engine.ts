@@ -1439,9 +1439,12 @@ const triggerScriptLocks = new Map<string, Promise<void>>();
 
 /**
  * Serializes `action_mode="script"` admission, QuickJS execution, and locked settlement per trigger
- * without holding a database transaction open while the script runs. Parallel CI webhook shards for
- * the same repository therefore cannot pass the unlocked pre-check simultaneously and exceed cooldown
- * or `max_runs_per_day` with duplicate external writes.
+ * both within a process and across multiple control-plane processes without holding a database
+ * transaction open while the script runs:
+ * - An in-process per-trigger queue runs in front so concurrent CI shards in one process reserve at
+ *   most one pool connection per trigger.
+ * - A PostgreSQL session-level advisory lock (`pg_advisory_lock`) on that reserved connection enforces
+ *   cross-process mutual exclusion until `fireSingleTrigger` commits `last_triggered_at` and the run row.
  */
 async function withTriggerScriptLock<T>(store: Store, triggerId: string, fn: () => Promise<T>): Promise<T> {
   const dbName = String((store.pg.pool as any)?.options?.database ?? '');
@@ -1453,7 +1456,19 @@ async function withTriggerScriptLock<T>(store: Store, triggerId: string, fn: () 
   triggerScriptLocks.set(key, tail);
   await prev.catch(() => {});
   try {
-    return await fn();
+    const advisoryKey = `trigger_script:${triggerId}`;
+    const reserved = await store.pg.pool.reserve();
+    let locked = false;
+    try {
+      await reserved`SELECT pg_advisory_lock(hashtextextended(${advisoryKey}, 0))`;
+      locked = true;
+      return await fn();
+    } finally {
+      if (locked) {
+        await reserved`SELECT pg_advisory_unlock(hashtextextended(${advisoryKey}, 0))`.catch(() => {});
+      }
+      reserved.release();
+    }
   } finally {
     release();
     if (triggerScriptLocks.get(key) === tail) {
