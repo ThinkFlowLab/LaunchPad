@@ -289,3 +289,8 @@ body.management-page-mode { overflow: hidden; }
   .start-request-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .start-request-facts dd { margin-bottom: var(--space-2); }
 }
+/* #56: whose engine answers this conversation — the owner's own machine or the platform assistant. */
+.management-executor-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin: 0; }
+/* #56: the same statement above the feed on a phone, where the sidebar that carries it is a closed drawer. */
+.management-executor-inline { display: none; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin: 0; padding: var(--space-2) var(--space-4) 0; }
+@media (max-width: 767px) { .management-executor-inline { display: flex; } }

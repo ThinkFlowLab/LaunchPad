@@ -22,6 +22,7 @@ function pageTitleFor(missing, target) {
   }
   if (tab === 'identity' || tab === 'preferences') {
     if (/^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) return t('nav.agent_tokens');
+    if (/^#\/identity\/assistant(?:$|\?|\/)/.test(location.hash)) return t('nav.assistant_executor');
     if (/^#\/(?:me|identity)\/skills(?:$|\?|\/)/.test(location.hash)) return t('nav.personal_skills');
     if (/^#\/(?:me|identity)\/delegates(?:$|\?|\/)/.test(location.hash)) return t('nav.personal_delegates');
     if (/^#\/identity\/profile(?:$|\?|\/)/.test(location.hash)) return t('profile.title');

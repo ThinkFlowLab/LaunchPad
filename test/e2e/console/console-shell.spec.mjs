@@ -42,7 +42,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       }
     }
     await page.setViewportSize({width:1440,height:1000});await page.goto(h.admin+'/#/projects/101/roles');
-    for(const name of ['项目总览','管理助手','待我决定','用量与成本','Agent API 与 Skill','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
+    for(const name of ['项目总览','管理助手','待我决定','用量与成本','Agent API 与 Skill','个人本机执行器','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     // Role configuration belongs to AI 团队 → 角色池 rather than 项目设置类别.
     await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');

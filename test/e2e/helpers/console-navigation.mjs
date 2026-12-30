@@ -9,11 +9,12 @@ const addresses = {
   '外部执行端': '#/settings/access?tab=external', '存储': '#/settings/storage', '存储与清理': '#/settings/storage', '监控与存储': '#/settings/storage',
   '身份与权限': '#/identity', '我的 Skill': '#/me/skills', '个人代理与授权': '#/me/delegates', '个人画像': '#/identity/profile', 'Agent API 与 Skill': '#/identity/agent-tokens', 'Agent API 与令牌': '#/identity/agent-tokens',
   '个人助手记忆': '#/identity/memory', '我的飞书': '#/identity/feishu', '飞书绑定': '#/identity/feishu',
+  '个人本机执行器': '#/identity/assistant',
   '设置': '#/preferences', '个人设置': '#/identity',
   '飞书会话': '#/conversations', '用量与成本': '#/costs', '管理助手': '#/management', '助手': '#/management', '项目': '#/projects', '工作台': '#/workbench'
 };
 const personalAliases = { '飞书绑定': '我的飞书', 'Agent API 与 Skill': 'Agent API 与令牌' };
-const personal = ['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌'];
+const personal = ['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌', '个人本机执行器'];
 const systemSubpages = { '存储': '#/settings/storage', '存储与清理': '#/settings/storage', '监控与存储': '#/settings/storage', '外部执行端': '#/settings/access?tab=external' };
 const accountMenu = page => page.locator('#console-account-menu');
 const accountLinks = page => page.locator('#console-account-menu .console-link:visible');

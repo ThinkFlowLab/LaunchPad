@@ -106,7 +106,7 @@ export function loadConsole(files, respond) {
   };
   // `new Option(text, value)` as a select's entry.
   const Option = function (text, value) { return Object.assign(new PageElement('option'), { textContent: text, value, disabled: false }); };
-  const context = vm.createContext({ document, Node: PageElement, Option, fetch, location: { hash: '', pathname: '/' }, history: { pushState() {} }, addEventListener() {},
+  const context = vm.createContext({ document, Node: PageElement, Option, fetch, location: { hash: '', pathname: '/' }, history: { pushState() {} }, addEventListener() {}, removeEventListener() {},
     matchMedia: media => ({ media, matches: false, addEventListener() {} }),
     setInterval: () => 0, clearInterval() {}, setTimeout, clearTimeout, queueMicrotask, URL, URLSearchParams, AbortController, Blob, console });
   context.window = context;
