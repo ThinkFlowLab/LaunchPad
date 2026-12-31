@@ -36,6 +36,11 @@ export interface CodexTransport {
   writeLine(line: string): void;
 }
 
+export interface CodexUpstreamHttpError {
+  status: number;
+  detail: string;
+}
+
 export interface CodexDialectContext {
   transport: CodexTransport;
   expectedVersion: string;
@@ -62,6 +67,7 @@ export interface CodexDialectContext {
   denied: (name: string, reason: string) => void;
   stop: (error: TaskError) => void;
   save: (patch: Record<string, unknown>) => void;
+  getUpstreamHttpError?: () => CodexUpstreamHttpError | null;
 }
 
 export interface CodexDialect {
@@ -277,14 +283,26 @@ const httpStatus = (info: any) => {
 };
 const errorKind = (info: unknown) => (typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] ?? null : null);
 
-function turnFailure(turn: { error?: { message: string; codexErrorInfo?: unknown } | null }, clean: (s: string) => string) {
+export function turnFailure(
+  turn: { error?: { message: string; codexErrorInfo?: unknown } | null },
+  clean: (s: string) => string,
+  fallbackUpstream?: CodexUpstreamHttpError | null,
+) {
   const info = turn.error?.codexErrorInfo;
-  const status = httpStatus(info);
-  const message = clean(String(turn.error?.message ?? '')).slice(0, 500);
+  const kind = errorKind(info);
+  const wireStatus = httpStatus(info);
+  // Codex 0.166.0 collapses generic HTTP 400 responses into `CodexErrorInfo::Other` without `httpStatusCode`.
+  // Adopt the model gateway's last upstream HTTP status only for kinds that carry no wire status of their own.
+  const canUseFallbackStatus = wireStatus === null && fallbackUpstream != null
+    && (kind === null || kind === 'other' || kind === 'badRequest' || kind === 'invalidPrompt');
+  const status = wireStatus ?? (canUseFallbackStatus ? fallbackUpstream.status : null);
+  const rawMessage = clean(String(turn.error?.message ?? '')).slice(0, 500);
+  const fallbackDetail = canUseFallbackStatus && fallbackUpstream.detail ? clean(String(fallbackUpstream.detail)).slice(0, 500) : '';
+  const message = rawMessage || fallbackDetail;
   if (info === 'unauthorized' || status === 401 || status === 403) return new TaskError('codex_authentication_failed', 'waiting_configuration', message);
   if (info === 'modelNotFound') return new TaskError('codex_model_unavailable', 'waiting_configuration', message);
   const statusTag = status !== null ? ` (HTTP ${status})` : '';
-  return new TaskError('codex_turn_failed', 'retry_wait', `${errorKind(info) ?? 'unknown'}${statusTag}: ${message}`);
+  return new TaskError('codex_turn_failed', 'retry_wait', `${kind ?? 'unknown'}${statusTag}: ${message}`);
 }
 
 function declinePayload(method: string): unknown {
@@ -1000,7 +1018,7 @@ export function appServerDialect(ctx: CodexDialectContext): CodexDialect {
       if (turn.status === 'completed') return { text };
       if (turn.status === 'interrupted') throw new TaskError('codex_turn_interrupted', 'retry_wait');
       if (turn.status === 'inProgress') invalid('turn/completed.turn.status');
-      throw turnFailure(turn, s => redactor.text(s));
+      throw turnFailure(turn, s => redactor.text(s), ctx.getUpstreamHttpError?.());
     },
     async cancel() {
       const waiter = current;

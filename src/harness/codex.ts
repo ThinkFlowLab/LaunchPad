@@ -519,6 +519,7 @@ export async function runCodex<T>(
             void triggerCancel(error);
           },
           save,
+          getUpstreamHttpError: () => session.lastUpstreamHttpError(),
         });
 
         const previous = spec.harnessState?.value;

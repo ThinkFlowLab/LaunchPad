@@ -106,10 +106,95 @@ const CONTENT_MODERATION_PATTERN = /inappropriate\s+content|data\s*inspection\s*
 
 const CONTEXT_LIMIT_DETAIL_PATTERN = /context[_\s-]?window[_\s-]?exceeded|context[_\s-]?length[_\s-]?exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens/i;
 
-/** Deterministic HTTP 4xx in harness error text, excluding 401/402/403 (auth/billing) and 408/429 (transient). */
-const HARNESS_DETERMINISTIC_4XX_PATTERN = /\b(?:HTTP\s*|status(?:\s*code)?\s*[:=]?\s*)(4(?:0[04-79]|1\d|2[0-8]|3\d|51))\b/i;
+const CODEX_DETAIL_PATTERN = /^([A-Za-z][A-Za-z0-9_]*)(?:\s*\(HTTP\s+(\d{3})\))?\s*:\s*([\s\S]*)$/;
+const EXPLICIT_HTTP_STATUS_PATTERN = /\b(?:HTTP\s*|status(?:\s*code)?\s*[:=]?\s*|API\s+Error\s*:\s*)([45]\d\d)\b/i;
+const NON_POISON_HTTP_STATUSES = new Set([401, 402, 403, 408, 429]);
+const CODEX_PROTECTED_KINDS = new Set([
+  'usageLimitExceeded',
+  'serverError',
+  'httpConnectionFailed',
+  'responseStreamDisconnected',
+  'sandboxError',
+  'threadRollbackFailed',
+  'unauthorized',
+  'modelNotFound',
+]);
+const HARNESS_ACCOUNT_OR_AUTH_BODY_PATTERN = /billing|insufficient[_\s-]?(?:quota|balance|credit)|payment\s+required|unauthorized|invalid[_\s-]?api[_\s-]?key/i;
+const HARNESS_BODY_TRANSIENT_OR_ACCOUNT_PATTERN = /\b(?:40[1238]|429|5\d\d)\b|rate[_\s-]?limit|usageLimitExceeded|overloaded|billing|insufficient[_\s-]?(?:quota|balance|credit)|payment\s+required|unauthorized|invalid[_\s-]?api[_\s-]?key|server[_\s-]?error|timed?\s*out|timeout|connection\s+(?:reset|refused|closed|lost|timed)|network\s+error|econn|socket\s+hang|service\s+unavailable|temporarily\s+unavailable/i;
+const DETERMINISTIC_PROVIDER_400_BODY_PATTERN = /\b(?:invalid_request_error|invalid_parameter|bad[_\s]+request|unprocessable\s+entity|malformed\s+(?:request|json|payload))\b/i;
 
-const HARNESS_TRANSIENT_OR_ACCOUNT_PATTERN = /\b(?:HTTP\s*|status(?:\s*code)?\s*[:=]?\s*)(40[1238]|429|5\d\d)\b|rate[_\s-]?limit|usageLimitExceeded|overloaded|billing|insufficient[_\s-]?(?:quota|balance|credit)|server[_\s-]?error|timed?\s*out|timeout|connection|network|econn|socket|unavailable/i;
+function classifyHarnessFailure(code: string, text: string): DispatchPoisonClassification {
+  const none: DispatchPoisonClassification = { tier: 'none', degradeOnRetry: false, maxAttempts: 0, reason: null };
+  if (!text) return none;
+
+  let kind: string | null = null;
+  let status: number | null = null;
+  let body = text;
+
+  if (code === 'codex_turn_failed') {
+    const match = CODEX_DETAIL_PATTERN.exec(text);
+    if (match) {
+      kind = match[1] ?? null;
+      status = match[2] ? Number(match[2]) : null;
+      body = match[3] ?? '';
+    }
+  }
+  if (status === null) {
+    const statusMatch = EXPLICIT_HTTP_STATUS_PATTERN.exec(body);
+    if (statusMatch) status = Number(statusMatch[1]);
+  }
+
+  // Step 1: Explicit HTTP status takes precedence over wrapper error kinds such as
+  // Codex `httpConnectionFailed (HTTP 422)` or Claude `unknown API Error: 400`.
+  if (status !== null) {
+    if (status >= 500 || NON_POISON_HTTP_STATUSES.has(status)) return none;
+    if (status >= 400 && status < 500) {
+      if (HARNESS_ACCOUNT_OR_AUTH_BODY_PATTERN.test(body)) return none;
+      if (isContentModerationDetail(body)) {
+        return { tier: 'fast', degradeOnRetry: true, maxAttempts: FAST_POISON_MAX_ATTEMPTS, reason: 'content_moderation_rejected' };
+      }
+      if (CONTEXT_LIMIT_DETAIL_PATTERN.test(body)) {
+        return { tier: 'fast', degradeOnRetry: true, maxAttempts: FAST_POISON_MAX_ATTEMPTS, reason: 'context_too_large' };
+      }
+      if (code === 'claude_model_unavailable' && ![400, 413, 422].includes(status)) return none;
+      return { tier: 'fast', degradeOnRetry: true, maxAttempts: FAST_POISON_MAX_ATTEMPTS, reason: 'permanent_model_4xx' };
+    }
+  }
+
+  // Step 2: Structured Codex error kinds when no HTTP status is present.
+  if (code === 'codex_turn_failed' && kind !== null) {
+    if (CODEX_PROTECTED_KINDS.has(kind)) return none;
+    if (kind === 'contextWindowExceeded') {
+      return { tier: 'fast', degradeOnRetry: true, maxAttempts: FAST_POISON_MAX_ATTEMPTS, reason: 'context_too_large' };
+    }
+    if (kind === 'invalidPrompt') {
+      return {
+        tier: 'fast',
+        degradeOnRetry: true,
+        maxAttempts: FAST_POISON_MAX_ATTEMPTS,
+        reason: isContentModerationDetail(body)
+          ? 'content_moderation_rejected'
+          : CONTEXT_LIMIT_DETAIL_PATTERN.test(body)
+            ? 'context_too_large'
+            : 'permanent_model_4xx',
+      };
+    }
+  }
+
+  // Step 3: Inspect pure error body (never the wrapper kind name) when status is absent.
+  if (HARNESS_BODY_TRANSIENT_OR_ACCOUNT_PATTERN.test(body)) return none;
+  if (isContentModerationDetail(body)) {
+    return { tier: 'fast', degradeOnRetry: true, maxAttempts: FAST_POISON_MAX_ATTEMPTS, reason: 'content_moderation_rejected' };
+  }
+  if (CONTEXT_LIMIT_DETAIL_PATTERN.test(body)) {
+    return { tier: 'fast', degradeOnRetry: true, maxAttempts: FAST_POISON_MAX_ATTEMPTS, reason: 'context_too_large' };
+  }
+  // Codex 0.166.0 collapses generic HTTP 400 into `CodexErrorInfo::Other` without a status field in local_config mode.
+  if (code === 'codex_turn_failed' && kind === 'other' && DETERMINISTIC_PROVIDER_400_BODY_PATTERN.test(body)) {
+    return { tier: 'fast', degradeOnRetry: true, maxAttempts: FAST_POISON_MAX_ATTEMPTS, reason: 'permanent_model_4xx' };
+  }
+  return none;
+}
 
 export const DEGRADED_DISPATCH_SYSTEM_ADDENDUM =
   '\n\n# Degraded minimal-context retry\n'
@@ -152,41 +237,7 @@ export function classifyDispatchPoisonFailure(
   // deterministic 4xx / context-limit / content-moderation evidence is present; missing model, auth, billing,
   // rate-limit, and transient transport/process failures stay strictly protected (`none`).
   if (HARNESS_DETERMINISTIC_REJECTION_CODES.has(code)) {
-    const text = typeof detail === 'string' ? detail : '';
-    if (!text || HARNESS_TRANSIENT_OR_ACCOUNT_PATTERN.test(text)) return none;
-    if (isContentModerationDetail(text)) {
-      return {
-        tier: 'fast',
-        degradeOnRetry: true,
-        maxAttempts: FAST_POISON_MAX_ATTEMPTS,
-        reason: 'content_moderation_rejected',
-      };
-    }
-    if (CONTEXT_LIMIT_DETAIL_PATTERN.test(text)) {
-      return {
-        tier: 'fast',
-        degradeOnRetry: true,
-        maxAttempts: FAST_POISON_MAX_ATTEMPTS,
-        reason: 'context_too_large',
-      };
-    }
-    if (code !== 'claude_model_unavailable' && HARNESS_DETERMINISTIC_4XX_PATTERN.test(text)) {
-      return {
-        tier: 'fast',
-        degradeOnRetry: true,
-        maxAttempts: FAST_POISON_MAX_ATTEMPTS,
-        reason: 'permanent_model_4xx',
-      };
-    }
-    if (code === 'claude_model_unavailable' && /\b(?:HTTP\s*|status(?:\s*code)?\s*[:=]?\s*)(400|413|422)\b/i.test(text)) {
-      return {
-        tier: 'fast',
-        degradeOnRetry: true,
-        maxAttempts: FAST_POISON_MAX_ATTEMPTS,
-        reason: 'permanent_model_4xx',
-      };
-    }
-    return none;
+    return classifyHarnessFailure(code, typeof detail === 'string' ? detail : '');
   }
 
   if (errorState === 'waiting_environment' || errorState === 'waiting_configuration' || errorState === 'waiting_permission') {
@@ -434,10 +485,23 @@ function sanitizeClaims(raw: unknown): Record<string, unknown> | undefined {
       typeof a === 'string' ? a : isRecord(a) ? pickScalars(a, ['login', 'assigned_by', 'by_bot'], 120) : null,
     ).filter(Boolean);
   }
+  if (Array.isArray(raw.pull_requests)) {
+    claims.pull_requests = raw.pull_requests.slice(0, 10).map((pr: unknown) =>
+      isRecord(pr)
+        ? {
+            ...pickScalars(pr, ['number', 'repository', 'author', 'draft', 'url', 'closes'], 300),
+            ...(clipText(pr.title, 200) !== null ? { title: clipText(pr.title, 200) } : {}),
+          }
+        : null,
+    ).filter(Boolean);
+  }
   if (Array.isArray(raw.linked_pull_requests)) {
     claims.linked_pull_requests = raw.linked_pull_requests.slice(0, 10).map((pr: unknown) =>
       isRecord(pr) ? pickScalars(pr, ['number', 'state', 'author', 'draft', 'url', 'by_bot'], 240) : null,
     ).filter(Boolean);
+  }
+  if (clipText(raw.unavailable, 300) !== null) {
+    claims.unavailable = clipText(raw.unavailable, 300);
   }
   if (Array.isArray(raw.comments)) {
     claims.comments_count = raw.comments.length;
@@ -659,7 +723,10 @@ export function degradeDispatchFacts(facts: unknown): Record<string, unknown> {
       ).filter(Boolean);
     }
     if (isRecord(dev.review)) {
-      minDev.review = pickScalars(dev.review, ['status', 'verdict', 'conclusion', 'actionable_findings', 'needs_human', 'head_sha', 'task_id', 'comment_id'], 160);
+      minDev.review = {
+        ...pickScalars(dev.review, ['status', 'verdict', 'conclusion', 'actionable_findings', 'needs_human', 'head_sha', 'task_id', 'comment_id'], 160),
+        ...(dev.review.summary || dev.review.recommendation ? { body_omitted: true } : {}),
+      };
     }
     if (isRecord(dev.basis)) {
       minDev.basis = pickScalars(dev.basis, ['kind', 'label', 'labeled_by', 'comment_id'], 160);
@@ -680,6 +747,7 @@ export function degradeDispatchFacts(facts: unknown): Record<string, unknown> {
   if (isRecord(facts.revisions)) {
     const rev = facts.revisions;
     const minRev: Record<string, unknown> = pickScalars(rev, [
+      'for_checks_or_conflicts', 'for_checks_failed', 'for_conflicts',
       'for_requests', 'for_this_author', 'for_patrol',
       'rounds_truncated', 'has_new_human_comments', 'human_comments_since_first_revision',
       'round', 'count', 'max_rounds', 'limit', 'remaining', 'source_task_id', 'pr_number', 'head_sha',
@@ -690,9 +758,21 @@ export function degradeDispatchFacts(facts: unknown): Record<string, unknown> {
       ).filter(Boolean);
     }
     if (Array.isArray(rev.rounds)) {
-      minRev.rounds = rev.rounds.slice(-20).map((rd: unknown) =>
-        isRecord(rd) ? pickScalars(rd, ['task_id', 'status', 'kind', 'round', 'head_sha', 'source', 'reason', 'created_at', 'updated_at'], 160) : null,
-      ).filter(Boolean);
+      minRev.rounds = rev.rounds.slice(-20).map((rd: unknown) => {
+        if (!isRecord(rd)) return null;
+        const item: Record<string, unknown> = pickScalars(rd, [
+          'round', 'task_id', 'task_round', 'status', 'role', 'kind',
+          'head_sha', 'published_sha', 'no_changes', 'error_code',
+          'source', 'reason', 'created_at', 'updated_at',
+        ], 160);
+        if (Array.isArray(rd.triggers)) {
+          item.triggers = rd.triggers
+            .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
+            .slice(0, 10)
+            .map(t => t.slice(0, 80));
+        }
+        return item;
+      }).filter(Boolean);
     }
     if (Array.isArray(rev.new_human_comments)) {
       minRev.new_human_comments = rev.new_human_comments.slice(-10).map((c: unknown) =>

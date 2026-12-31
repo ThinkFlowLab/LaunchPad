@@ -149,6 +149,33 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
   }
 
+  if (mode === 'http_400_unknown' || mode === 'http_400_transport_fallback') {
+    const reply = await fetch(process.env.ANTHROPIC_BASE_URL + '/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: arg('--model'), max_tokens: 256, messages: [{ role: 'user', content: 'fixture http 400 probe' }], tools: [] }),
+    });
+    await reply.text();
+    if (mode === 'http_400_unknown') {
+      send({
+        type: 'assistant',
+        error: 'unknown',
+        api_error_status: 400,
+        message: { id: 'fault-400', content: [{ type: 'text', text: 'API Error: 400 Bad Request' }] },
+      });
+      send({ type: 'result', subtype: 'success', is_error: true, num_turns: 0, result: 'API Error: 400 Bad Request' });
+    } else {
+      send({
+        type: 'assistant',
+        error: 'api_error',
+        message: { id: 'fault-400-fallback', content: [{ type: 'text', text: 'API Error: upstream rejected' }] },
+      });
+      send({ type: 'result', subtype: 'success', is_error: true, num_turns: 0, result: 'API Error: upstream rejected' });
+    }
+    process.exitCode = 1;
+    break;
+  }
+
   if (['auth_error', 'model_error', 'rate_error', 'transport_error'].includes(mode)) {
     if (mode === 'rate_error') {
       const reply = await fetch(process.env.ANTHROPIC_BASE_URL + '/v1/messages', {

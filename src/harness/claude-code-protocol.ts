@@ -14,7 +14,11 @@ export function wireUsage(v: any): ClaudeUsage | null {
   for (const k of ['cache_read_input_tokens', 'cache_creation_input_tokens']) if (v[k] !== undefined && !count(v[k])) return incompatible();
   return { input_tokens: v.input_tokens, output_tokens: v.output_tokens, cache_read_input_tokens: v.cache_read_input_tokens, cache_creation_input_tokens: v.cache_creation_input_tokens };
 }
-function faultDescription(value: any): string {
+function wireApiStatus(value: any): number | null {
+  const status = value?.api_error_status;
+  return Number.isSafeInteger(status) && status >= 100 && status <= 599 ? Number(status) : null;
+}
+function rawFaultText(value: any): string {
   return [
     value.error,
     ...(Array.isArray(value.errors) ? value.errors : []),
@@ -24,14 +28,35 @@ function faultDescription(value: any): string {
     typeof value.result === 'string' && value.is_error ? value.result : null,
   ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join(' ').replace(/\s+/g, ' ').trim();
 }
+function faultDescription(value: any): string {
+  const apiStatus = wireApiStatus(value);
+  const body = rawFaultText(value);
+  if (apiStatus !== null) {
+    return body ? `(HTTP ${apiStatus}) ${body}` : `(HTTP ${apiStatus})`;
+  }
+  return body;
+}
 function fault(value: any) {
+  const apiStatus = wireApiStatus(value);
+  const description = rawFaultText(value);
+  // Structured HTTP status from Claude Code 2.1.x (`api_error_status`) is authoritative over generic labels
+  // like `error: "unknown"` with `"API Error: 400 ..."`, which would otherwise hit the `/api.error/` transport regex.
+  if (apiStatus !== null) {
+    if (apiStatus === 401 || apiStatus === 402 || apiStatus === 403) return 'authentication';
+    if (apiStatus === 429) return 'rate_limit';
+    if (apiStatus === 408 || apiStatus >= 500) return 'transport';
+    if (apiStatus === 404 && /(?:model.*(?:not.found|unavailable|not.supported)|not[_\s-]?found.*model)/i.test(description)) return 'model';
+    if (apiStatus >= 400 && apiStatus < 500) return 'execution';
+  }
   const declared: Record<string,string> = { authentication_failed: 'authentication', billing_error: 'authentication', rate_limit: 'rate_limit', invalid_request: 'model', server_error: 'transport', api_error: 'transport' };
   if (value.error && value.error !== 'api_error' && declared[value.error]) return declared[value.error];
-  const description = faultDescription(value);
-  if (/authentication|unauthorized|invalid.api.key|\b40[13]\b/i.test(description)) return 'authentication';
+  if (/authentication|unauthorized|invalid.api.key|\b40[123]\b/i.test(description)) return 'authentication';
   if (/rate.limit|\b429\b/i.test(description)) return 'rate_limit';
-  if (/model.*(?:not.found|unavailable|not.supported)|\b404\b/i.test(description)) return 'model';
-  if (/api.error|server.error|overloaded|connection|network|\b5\d\d\b/i.test(description)) return 'transport';
+  if (/(?:model.*(?:not.found|unavailable|not.supported)|not[_\s-]?found.*model)|\b404\b/i.test(description)) return 'model';
+  // Classify deterministic HTTP 4xx (excluding 401/402/403/408/429) before `/api.error/` so "API Error: 400 ..."
+  // on `result` frames without `api_error_status` is not misclassified as transient transport.
+  if (/(?:api.error|http|status(?:\s*code)?)\s*[:=]?\s*(4(?:0[04-79]|1\d|2[0-8]|3\d|51))\b/i.test(description)) return 'execution';
+  if (/api.error|server.error|overloaded|connection|network|\b408\b|\b5\d\d\b/i.test(description)) return 'transport';
   return 'execution';
 }
 /** Pick only public fields; thinking, signatures, debug data and unknown vendor extensions never enter trace. */
@@ -57,13 +82,15 @@ export function claudeMessage(v: any): any {
       if (['thinking', 'redacted_thinking'].includes(c.type)) return [];
       return [{ type: 'unknown_block', block_type: typeof c.type === 'string' ? c.type : 'unknown' }];
     });
+    const apiStatus = wireApiStatus(v);
     const errorDetail = v.error ? faultDescription(v).slice(0, 500) || null : null;
-    return { type: v.type, session_id: v.session_id, id: v.message.id, content, usage: v.type === 'assistant' ? wireUsage(v.message.usage) : null, error: v.error ? fault(v) : null, ...(errorDetail ? { error_detail: errorDetail } : {}) };
+    return { type: v.type, session_id: v.session_id, id: v.message.id, content, usage: v.type === 'assistant' ? wireUsage(v.message.usage) : null, error: v.error ? fault(v) : null, ...(v.error && apiStatus !== null ? { error_status: apiStatus } : {}), ...(errorDetail ? { error_detail: errorDetail } : {}) };
   }
   if (v.type === 'result') {
     if (!['success', 'error_during_execution', 'error_max_turns', 'error_max_budget_usd', 'error_max_structured_output_retries'].includes(v.subtype) || typeof v.is_error !== 'boolean' || !count(v.num_turns)) return incompatible();
+    const apiStatus = wireApiStatus(v);
     const faultDetail = v.is_error ? faultDescription(v).slice(0, 500) || null : null;
-    return { type: 'result', session_id: v.session_id, subtype: v.subtype, is_error: v.is_error, num_turns: v.num_turns, usage: wireUsage(v.usage), fault: v.is_error ? fault(v) : null, ...(faultDetail ? { fault_detail: faultDetail } : {}) };
+    return { type: 'result', session_id: v.session_id, subtype: v.subtype, is_error: v.is_error, num_turns: v.num_turns, usage: wireUsage(v.usage), fault: v.is_error ? fault(v) : null, ...(v.is_error && apiStatus !== null ? { fault_status: apiStatus } : {}), ...(faultDetail ? { fault_detail: faultDetail } : {}) };
   }
   if (v.type === 'control_request') {
     if (typeof v.request_id !== 'string' || !object(v.request)) return incompatible();

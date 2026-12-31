@@ -106,6 +106,11 @@ export interface ContainerHarnessExit {
   stderr_tail: string;
 }
 
+export interface ContainerHarnessUpstreamHttpError {
+  status: number;
+  detail: string;
+}
+
 export interface RunningContainerHarness<T> {
   readonly started: Record<string, any>;
   readonly workspaceId: string;
@@ -113,6 +118,7 @@ export interface RunningContainerHarness<T> {
   readonly cliVersion: string;
   readonly platformTools: any[];
   readonly dispatcher: TaskToolDispatcher<T>;
+  lastUpstreamHttpError(): ContainerHarnessUpstreamHttpError | null;
   writeStdin(chunk: string | Buffer, closeAfter?: boolean): Promise<void>;
   closeStdin(): Promise<void>;
   interrupt(mode?: 'graceful' | 'kill', graceMs?: number): Promise<void>;
@@ -449,6 +455,7 @@ export async function withContainerHarnessSession<T, R>(
     if (launch.manualCancel && !cancelSignaled) { cancelSignaled = true; dispatcher.halt(); launch.manualCancel(paused); }
     notifyWake();
   };
+  let lastUpstreamHttpError: ContainerHarnessUpstreamHttpError | null = null;
   const modelGateway = !localConfig ? await registerModelGatewaySession({
     store: spec.store,
     task: spec.task,
@@ -467,6 +474,21 @@ export async function withContainerHarnessSession<T, R>(
     ...(launch.gatewayTiming ? { timing: launch.gatewayTiming } : {}),
     preferLoopback: transport.kind === 'local',
     ...(spec.pause && !acp ? { pause: { requested: () => spec.pause!.requested(), parked: () => pause() } } : {}),
+    onUpstreamHttpError: (status, detail, isSubagent, isCompaction) => {
+      if (!isSubagent && !isCompaction) {
+        lastUpstreamHttpError = { status, detail: spec.redactor.text(detail).slice(0, 500) };
+      }
+    },
+    onUpstreamTransportError: (_reason, isSubagent, isCompaction) => {
+      if (!isSubagent && !isCompaction) {
+        lastUpstreamHttpError = null;
+      }
+    },
+    onResponseComplete: (_summary, _tap, isSubagent, isCompaction) => {
+      if (!isSubagent && !isCompaction) {
+        lastUpstreamHttpError = null;
+      }
+    },
   }) : undefined;
   // At the limit a CLI that only waits for its model reply pauses too: the reply is stopped before the CLI sees it.
   const offLimit = !acp && modelGateway ? spec.pause?.onLimit(() => { if (modelGateway.freeze()) pause('Paused for maintenance while waiting for a model reply; the request is sent again after the update.'); }) : undefined;
@@ -982,6 +1004,7 @@ export async function withContainerHarnessSession<T, R>(
     cliVersion,
     platformTools,
     dispatcher,
+    lastUpstreamHttpError: () => lastUpstreamHttpError,
     writeStdin,
     closeStdin,
     interrupt,

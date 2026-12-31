@@ -486,6 +486,9 @@ test('POST /api/repositories/:id/dispatch/:eventId/skip enforces auth, validates
   assert.equal((await f.admin(`/api/repositories/101/dispatch/${headEv.id}/skip`, 'POST', { reason: 123 })).status, 400);
   assert.equal((await f.admin(`/api/repositories/101/dispatch/${headEv.id}/skip`, 'POST', { reason: 'a'.repeat(1001) })).status, 400);
 
+  // Healthy freshly-queued pending event (no error/attempts/backoff, age < 10m) is NOT skippable (409).
+  assert.equal((await f.admin(`/api/repositories/101/dispatch/${nextEv.id}/skip`, 'POST', { reason: 'should reject healthy pending' })).status, 409);
+
   // Start dispatcher so skipping headEv wakes and immediately processes nextEv.
   const disp = new Dispatcher(f.h.store, async (_store, context) => {
     assert.equal(String(context.event.id), nextEv.id);
@@ -527,17 +530,28 @@ test('POST /api/repositories/:id/dispatch/:eventId/skip enforces auth, validates
   assert.equal((await f.admin(`/api/repositories/101/dispatch/${headEv.id}/retry`, 'POST', {})).status, 409);
   assert.equal((await f.admin(`/api/repositories/101/dispatch/${nextEv.id}/skip`, 'POST', {})).status, 409);
 
-  // Skipping a stalled `dispatching` event releases its lease immediately.
+  // Live-lease `dispatching` event is protected (returns 409 / false); only lease-expired `dispatching` can be skipped.
   await queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue: { ...issue, number: 42 }, sender: alice }, 'skip-dispatching');
   const stalled = events(f.h).find(e => e.event_key.includes('issue.opened:42'));
   await disp.close();
   await f.h.store.pg.sql`UPDATE dispatch_events SET state='dispatching', lease='held-lease', lease_owner='inst-1', lease_until=${Date.now() + 300_000} WHERE id=${stalled.id}`;
-  assert.equal(await skipEvent(f.h.store, '101', stalled.id, '释放卡死租约', 'ops-admin'), true);
+  assert.equal((await f.admin(`/api/repositories/101/dispatch/${stalled.id}/skip`, 'POST', { reason: 'live lease must not skip' })).status, 409);
+  assert.equal(await skipEvent(f.h.store, '101', stalled.id, 'live lease must not skip', 'ops-admin'), false);
+
+  await f.h.store.pg.sql`UPDATE dispatch_events SET lease_until=${Date.now() - 1000} WHERE id=${stalled.id}`;
+  assert.equal(await skipEvent(f.h.store, '101', stalled.id, '释放过期卡死租约', 'ops-admin'), true);
   const [stalledAfter] = await f.h.store.pg.sql`SELECT state, lease, lease_owner, lease_until, error FROM dispatch_events WHERE id=${stalled.id}`;
   assert.equal(stalledAfter.state, 'failed');
   assert.equal(stalledAfter.lease, null);
   assert.equal(stalledAfter.lease_owner, null);
   assert.equal(stalledAfter.lease_until, null);
   assert.equal(JSON.parse(stalledAfter.error).previous_state, 'dispatching');
+
+  // An error-free `pending` event stalled beyond DEFAULT_DISPATCH_BACKLOG_AGE_MS (>= 10 min) IS skippable.
+  await queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue: { ...issue, number: 43 }, sender: alice }, 'skip-aged-pending');
+  const aged = events(f.h).find(e => e.event_key.includes('issue.opened:43'));
+  await f.h.store.pg.sql`UPDATE dispatch_events SET created_at=${new Date(Date.now() - 15 * 60_000).toISOString()} WHERE id=${aged.id}`;
+  assert.equal((await f.admin(`/api/repositories/101/dispatch/${aged.id}/skip`, 'POST', { reason: '滞留超过10分钟手动跳过' })).status, 201);
+  assert.equal(events(f.h).find(e => e.id === aged.id).state, 'failed');
   assert.equal(tasks(f.h).length, 0);
 });

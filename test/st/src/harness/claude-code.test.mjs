@@ -13,6 +13,7 @@ import { roleApi } from '../../../../dist/roles/api.js';
 import { resolveRole, roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
 import { instanceUsage, revokeRunTokens } from '../../../../dist/roles/role-run.js';
 import { claudeCodeRuntime, ClaudeJsonStream } from '../../../../dist/harness/claude-code-protocol.js';
+import { classifyDispatchPoisonFailure } from '../../../../dist/dispatch/poison.js';
 import { LocalRunnerWorker } from '../../../../dist/projects/local-runner-worker.js';
 import { claudeBinary } from '../../../../dist/harness/claude-code.js';
 import { contentHash } from '../../../../dist/roles/protocol.js';
@@ -424,5 +425,31 @@ test('wire parser rejects oversized and unterminated records without retaining p
   const stream = new ClaudeJsonStream(() => {});
   stream.push(Buffer.from('{"type":'));
   assert.throws(() => stream.end(), { code: 'claude_stream_truncated' });
+});
+
+test('Claude Code surfaces deterministic upstream HTTP 400 via api_error_status and gateway fallback for poison classification', async t => {
+  for (const mode of ['http_400_unknown', 'http_400_transport_fallback']) {
+    await t.test(mode, async t => {
+      const f = await claudeFixture(t, {
+        mode,
+        respond: async (_req, res) => {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Bad Request' } }));
+        },
+      });
+      let caught;
+      try {
+        await runRole(f.spec, 'dev', undefined, 'claude_code');
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught, 'expected runRole to reject');
+      assert.equal(caught.code, 'claude_execution_failed');
+      assert.match(String(caught.detail), /\(HTTP 400\)/);
+      const cls = classifyDispatchPoisonFailure(caught.code, caught.detail, caught.state);
+      assert.equal(cls.tier, 'fast');
+      assert.equal(cls.reason, 'permanent_model_4xx');
+    });
+  }
 });
 

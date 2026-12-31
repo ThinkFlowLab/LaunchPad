@@ -35,6 +35,7 @@ import {
   evaluatePoisonCircuitBreaker,
   shouldDegradeDispatchAttempt,
 } from './poison.js';
+import { DEFAULT_DISPATCH_BACKLOG_AGE_MS } from './backlog.js';
 import { evaluateUnifiedDispatchRules, inspectUnifiedDispatchRuleMode } from '../triggers/automation-rules.js';
 import { managerDecision } from './manager.js';
 import { isEmptyApprovedPullRequestReview } from '../review/blocking-state.js';
@@ -532,9 +533,10 @@ export async function retryEvent(store: Store, repositoryId: string, id: string)
 }
 
 /**
- * Operator-controlled escape hatch to skip a pending or stalled dispatching event,
+ * Operator-controlled escape hatch to skip an errored/stalled `pending` event or a lease-expired `dispatching` event,
  * marking it terminal `failed`, releasing any lease, running declined handoffs, auditing `dispatch.skip`,
  * and waking the dispatcher immediately so subsequent events on the same `thread_key` proceed.
+ * Healthy freshly-queued `pending` events and actively running `dispatching` events with a live lease are rejected.
  */
 export async function skipEvent(
   store: Store,
@@ -544,9 +546,23 @@ export async function skipEvent(
   actorId?: string,
 ): Promise<boolean> {
   return store.pg.transaction(async sql => {
-    const [current] = await sql<Row[]>`SELECT * FROM dispatch_events WHERE id=${id} AND repository_id=${repositoryId}
-      AND state IN ('pending', 'dispatching') FOR UPDATE`;
+    const [current] = await sql<Row[]>`SELECT *,
+        (lease_until > (extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS lease_live,
+        (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS db_now_ms
+      FROM dispatch_events
+      WHERE id=${id} AND repository_id=${repositoryId}
+        AND state IN ('pending', 'dispatching') FOR UPDATE`;
     if (!current) return false;
+    const nowMs = Number(current.db_now_ms ?? Date.now());
+    const createdAtMs = Date.parse(String(current.created_at ?? ''));
+    const isStalledOrErroredPending = current.state === 'pending' && (
+      current.error != null
+      || Number(current.attempts) > 0
+      || Number(current.next_run_at) > 0
+      || (Number.isFinite(createdAtMs) && nowMs - createdAtMs >= DEFAULT_DISPATCH_BACKLOG_AGE_MS)
+    );
+    const isExpiredDispatching = current.state === 'dispatching' && current.lease_live !== true;
+    if (!isStalledOrErroredPending && !isExpiredDispatching) return false;
     const nowIso = new Date().toISOString();
     const cleanReason = (typeof reason === 'string' && reason.trim() ? reason.trim() : '运维手动跳过阻塞分派事件').slice(0, 1000);
     let previousError: Record<string, any> | null = null;

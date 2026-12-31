@@ -14,6 +14,7 @@ import {
   SLOW_POISON_MAX_ATTEMPTS,
 } from '../../../../dist/dispatch/poison.js';
 import { claudeMessage } from '../../../../dist/harness/claude-code-protocol.js';
+import { turnFailure } from '../../../../dist/harness/app-server.js';
 
 test('classifyDispatchPoisonFailure separates fast poison, slow poison, harness rejections, and protected transient/account errors', () => {
   // Fast poison: permanent model 4xx (excluding 402 billing and 408/429 transient)
@@ -135,27 +136,167 @@ test('classifyDispatchPoisonFailure separates fast poison, slow poison, harness 
   }
 });
 
-test('claudeMessage preserves error_detail and fault_detail for deterministic rejection classification', () => {
+test('claudeMessage and turnFailure wire shapes map real Claude Code 2.1.319 and Codex 0.166.0 rejections accurately', () => {
   const sid = '11111111-1111-4111-8111-111111111111';
+
+  // Real Claude Code 2.1.319 HTTP 400 wire shape (`error: "unknown"` + `api_error_status: 400` + `"API Error: 400 ..."`)
+  const claude400 = claudeMessage({
+    type: 'assistant',
+    session_id: sid,
+    error: 'unknown',
+    api_error_status: 400,
+    message: { id: 'm-400', content: [{ type: 'text', text: 'API Error: 400 Bad Request' }] },
+  });
+  assert.equal(claude400.error, 'execution');
+  assert.equal(claude400.error_status, 400);
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_execution_failed', claude400.error_detail, 'retry_wait').reason,
+    'permanent_model_4xx',
+  );
+
+  // Real Claude Code 2.1.319 HTTP 400 moderation rejection
+  const claudeMod = claudeMessage({
+    type: 'assistant',
+    session_id: sid,
+    error: 'unknown',
+    api_error_status: 400,
+    message: { id: 'm-mod', content: [{ type: 'text', text: 'API Error: 400 Output data may contain inappropriate content.' }] },
+  });
+  assert.equal(claudeMod.error, 'execution');
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_execution_failed', claudeMod.error_detail, 'retry_wait').reason,
+    'content_moderation_rejected',
+  );
+
+  // Claude Code `result` frame without `api_error_status` carrying `"API Error: 400 ..."`
+  const claudeResult400 = claudeMessage({
+    type: 'result',
+    session_id: sid,
+    subtype: 'success',
+    is_error: true,
+    num_turns: 1,
+    result: 'API Error: 400 Bad Request',
+  });
+  assert.equal(claudeResult400.fault, 'execution');
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_execution_failed', claudeResult400.fault_detail, 'retry_wait').reason,
+    'permanent_model_4xx',
+  );
+
+  // Claude Code protected statuses via `api_error_status` (429 / 500 / 402 / 404 model not found)
+  const claude429 = claudeMessage({
+    type: 'assistant',
+    session_id: sid,
+    error: 'unknown',
+    api_error_status: 429,
+    message: { id: 'm-429', content: [{ type: 'text', text: 'API Error: 429 Too Many Requests' }] },
+  });
+  assert.equal(claude429.error, 'rate_limit');
+  assert.equal(classifyDispatchPoisonFailure('claude_rate_limited', claude429.error_detail, 'retry_wait').tier, 'none');
+
+  const claude500 = claudeMessage({
+    type: 'assistant',
+    session_id: sid,
+    error: 'unknown',
+    api_error_status: 500,
+    message: { id: 'm-500', content: [{ type: 'text', text: 'API Error: 500 Internal Server Error' }] },
+  });
+  assert.equal(claude500.error, 'transport');
+  assert.equal(classifyDispatchPoisonFailure('claude_transport_error', claude500.error_detail, 'retry_wait').tier, 'none');
+
+  const claude402 = claudeMessage({
+    type: 'assistant',
+    session_id: sid,
+    error: 'unknown',
+    api_error_status: 402,
+    message: { id: 'm-402', content: [{ type: 'text', text: 'API Error: 402 Payment Required' }] },
+  });
+  assert.equal(claude402.error, 'authentication');
+  assert.equal(classifyDispatchPoisonFailure('claude_authentication_failed', claude402.error_detail, 'waiting_configuration').tier, 'none');
+
+  const claude404Model = claudeMessage({
+    type: 'assistant',
+    session_id: sid,
+    error: 'unknown',
+    api_error_status: 404,
+    message: { id: 'm-404', content: [{ type: 'text', text: 'API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-missing"}}' }] },
+  });
+  assert.equal(claude404Model.error, 'model');
+  assert.equal(classifyDispatchPoisonFailure('claude_model_unavailable', claude404Model.error_detail, 'waiting_configuration').tier, 'none');
+
+  // Legacy fixture `invalid_request` without `api_error_status` keeps `claude_model_unavailable`
   const assistantErr = claudeMessage({
     type: 'assistant',
     session_id: sid,
     error: 'invalid_request',
-    message: { id: 'm1', content: [{ type: 'text', text: 'HTTP 400: prompt is too long' }] },
+    message: { id: 'm1', content: [{ type: 'text', text: 'Fixture provider failure' }] },
   });
   assert.equal(assistantErr.error, 'model');
-  assert.match(assistantErr.error_detail, /prompt is too long/);
+  assert.equal(classifyDispatchPoisonFailure('claude_model_unavailable', assistantErr.error_detail, 'waiting_configuration').tier, 'none');
 
-  const resultErr = claudeMessage({
-    type: 'result',
-    session_id: sid,
-    subtype: 'error_during_execution',
-    is_error: true,
-    num_turns: 1,
-    errors: ['HTTP 400 Bad Request: DataInspectionFailed'],
-  });
-  assert.equal(resultErr.fault, 'execution');
-  assert.match(resultErr.fault_detail, /DataInspectionFailed/);
+  // Real Codex 0.166.0 wire shapes via `turnFailure()`
+  // 1) Generic HTTP 400 collapsed to `other` with gateway fallback status
+  const codex400Gateway = turnFailure(
+    { error: { message: '{"error":{"message":"Bad Request"}}', codexErrorInfo: 'other' } },
+    s => s,
+    { status: 400, detail: 'Bad Request' },
+  );
+  assert.equal(codex400Gateway.code, 'codex_turn_failed');
+  assert.match(codex400Gateway.detail, /^other \(HTTP 400\):/);
+  assert.equal(classifyDispatchPoisonFailure(codex400Gateway.code, codex400Gateway.detail, codex400Gateway.state).reason, 'permanent_model_4xx');
+
+  // 2) Generic HTTP 400 collapsed to `other` in local_config mode (no gateway fallback)
+  const codex400Local = turnFailure(
+    { error: { message: '{"error":{"message":"Bad Request"}}', codexErrorInfo: 'other' } },
+    s => s,
+  );
+  assert.equal(classifyDispatchPoisonFailure(codex400Local.code, codex400Local.detail, codex400Local.state).reason, 'permanent_model_4xx');
+
+  // 3) Unexpected 422 wrapped as `httpConnectionFailed: { httpStatusCode: 422 }` (must NOT be shadowed by `connection`)
+  const codex422 = turnFailure(
+    { error: { message: 'unexpected status 422 Unprocessable Entity', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 422 } } } },
+    s => s,
+  );
+  assert.match(codex422.detail, /^httpConnectionFailed \(HTTP 422\):/);
+  assert.equal(classifyDispatchPoisonFailure(codex422.code, codex422.detail, codex422.state).reason, 'permanent_model_4xx');
+
+  // 4) 422 with moderation body maps to content_moderation_rejected
+  const codex422Mod = turnFailure(
+    { error: { message: 'DataInspectionFailed', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 422 } } } },
+    s => s,
+  );
+  assert.equal(classifyDispatchPoisonFailure(codex422Mod.code, codex422Mod.detail, codex422Mod.state).reason, 'content_moderation_rejected');
+
+  // 5) 503 wrapped as `httpConnectionFailed: { httpStatusCode: 503 }` stays protected
+  const codex503 = turnFailure(
+    { error: { message: 'Service Unavailable', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } } },
+    s => s,
+  );
+  assert.equal(classifyDispatchPoisonFailure(codex503.code, codex503.detail, codex503.state).tier, 'none');
+
+  // 6) Pure transport disconnect `httpConnectionFailed` (no httpStatusCode) ignores gateway fallback and stays protected
+  const codexDisconnect = turnFailure(
+    { error: { message: 'error sending request for url', codexErrorInfo: 'httpConnectionFailed' } },
+    s => s,
+    { status: 400, detail: 'stale' },
+  );
+  assert.ok(!codexDisconnect.detail.includes('HTTP 400'));
+  assert.equal(classifyDispatchPoisonFailure(codexDisconnect.code, codexDisconnect.detail, codexDisconnect.state).tier, 'none');
+
+  // 7) `invalidPrompt` and `contextWindowExceeded` (no HTTP status) classify as fast poison
+  const codexInvalidPrompt = turnFailure({ error: { message: 'invalid request payload', codexErrorInfo: 'invalidPrompt' } }, s => s);
+  assert.equal(classifyDispatchPoisonFailure(codexInvalidPrompt.code, codexInvalidPrompt.detail, codexInvalidPrompt.state).reason, 'permanent_model_4xx');
+
+  const codexCtx = turnFailure({ error: { message: 'too many tokens', codexErrorInfo: 'contextWindowExceeded' } }, s => s);
+  assert.equal(classifyDispatchPoisonFailure(codexCtx.code, codexCtx.detail, codexCtx.state).reason, 'context_too_large');
+
+  // 8) Auth / billing via gateway fallback on `other` remain strictly protected
+  const codex401 = turnFailure({ error: { message: 'Unauthorized', codexErrorInfo: 'other' } }, s => s, { status: 401, detail: 'bad key' });
+  assert.equal(codex401.code, 'codex_authentication_failed');
+  assert.equal(classifyDispatchPoisonFailure(codex401.code, codex401.detail, codex401.state).tier, 'none');
+
+  const codex402 = turnFailure({ error: { message: 'Payment Required', codexErrorInfo: 'other' } }, s => s, { status: 402, detail: 'no balance' });
+  assert.equal(classifyDispatchPoisonFailure(codex402.code, codex402.detail, codex402.state).tier, 'none');
 });
 
 test('shouldDegradeDispatchAttempt and evaluatePoisonCircuitBreaker enforce budgets, require degraded rescue, and reset across transient faults', () => {
@@ -277,14 +418,32 @@ test('degradeDispatchFacts preserves exact structured facts across all real even
       failed_jobs: [{ id: 10, name: 'unit-1', conclusion: 'failure', failed_steps: ['npm test'] }],
     },
     revisions: {
+      for_checks_or_conflicts: 3,
+      for_checks_failed: 2,
+      for_conflicts: 1,
       for_patrol: 1,
       for_requests: 2,
       for_this_author: 0,
       rounds_truncated: false,
-      rounds: [{ task_id: 't-1', status: 'pr_opened', round: 1, head_sha: 'b'.repeat(40) }],
+      rounds: [{
+        round: 1,
+        task_id: 't-1',
+        task_round: 2,
+        status: 'pr_opened',
+        role: 'dev',
+        triggers: ['pull_request.checks_failed', 'pull_request.conflicted'],
+        head_sha: 'b'.repeat(40),
+        published_sha: 'e'.repeat(40),
+        no_changes: false,
+        error_code: null,
+        goal: 'STRIP_ROUND_GOAL',
+        summary: 'STRIP_ROUND_SUMMARY',
+        created_at: '2026-12-31T00:00:00.000Z',
+        updated_at: '2026-12-31T00:05:00.000Z',
+      }],
       has_new_human_comments: true,
       human_comments_since_first_revision: 1,
-      new_human_comments: [{ type: 'comment', id: 'c1', author: 'bob', body: 'STRIP_HUMAN_COMMENT' }],
+      new_human_comments: [{ type: 'comment', id: 'c1', author: 'bob', body_excerpt: 'STRIP_HUMAN_COMMENT' }],
     },
   });
   assert.equal(checksDegraded.pr_number, 77);
@@ -294,10 +453,21 @@ test('degradeDispatchFacts preserves exact structured facts across all real even
   assert.equal(checksDegraded.check.workflow_run_id, 555);
   assert.equal(checksDegraded.check.failed_jobs[0].name, 'unit-1');
   assert.deepEqual(checksDegraded.check.failed_jobs[0].failed_steps, ['npm test']);
+  assert.equal(checksDegraded.revisions.for_checks_or_conflicts, 3);
+  assert.equal(checksDegraded.revisions.for_checks_failed, 2);
+  assert.equal(checksDegraded.revisions.for_conflicts, 1);
   assert.equal(checksDegraded.revisions.for_patrol, 1);
+  assert.equal(checksDegraded.revisions.rounds[0].task_round, 2);
+  assert.equal(checksDegraded.revisions.rounds[0].role, 'dev');
+  assert.deepEqual(checksDegraded.revisions.rounds[0].triggers, ['pull_request.checks_failed', 'pull_request.conflicted']);
+  assert.equal(checksDegraded.revisions.rounds[0].published_sha, 'e'.repeat(40));
+  assert.equal(checksDegraded.revisions.rounds[0].no_changes, false);
+  assert.equal(checksDegraded.revisions.rounds[0].error_code, null);
   assert.equal(checksDegraded.revisions.has_new_human_comments, true);
   assert.equal(checksDegraded.revisions.new_human_comments[0].body_omitted, true);
   assert.ok(!JSON.stringify(checksDegraded).includes('STRIP_PR_BODY'));
+  assert.ok(!JSON.stringify(checksDegraded).includes('STRIP_ROUND_GOAL'));
+  assert.ok(!JSON.stringify(checksDegraded).includes('STRIP_ROUND_SUMMARY'));
   assert.ok(!JSON.stringify(checksDegraded).includes('STRIP_HUMAN_COMMENT'));
 
   const conflictAndPatrol = degradeDispatchFacts({
@@ -450,7 +620,17 @@ test('degradeDispatchFacts preserves exact structured facts across all real even
       assignees: ['alice'],
       claims: {
         assignees: [{ login: 'alice', assigned_by: 'bot', by_bot: true }],
-        comments: [{ body: 'STRIP_CLAIM_COMMENT' }],
+        pull_requests: [{
+          number: 309,
+          repository: 'other/fork',
+          title: 'External fix PR',
+          author: 'carol',
+          draft: false,
+          url: 'https://github.example/other/fork/pull/309',
+          closes: true,
+        }],
+        unavailable: 'comments: github_rate_limited',
+        comments: [{ id: 'c1', author: 'bob', body: 'STRIP_CLAIM_COMMENT' }],
       },
     },
     requests: [{ type: 'comment', id: '777', author: 'bob', author_id: '42', body: 'STRIP_CARRIED_REQ_BODY', url: 'https://github.example/c/777' }],
@@ -464,6 +644,11 @@ test('degradeDispatchFacts preserves exact structured facts across all real even
   assert.equal(devLifecycle.development.status, 'waiting_permission');
   assert.equal(devLifecycle.development.bot_pull_request, false);
   assert.equal(devLifecycle.development.claims.assignees[0].by_bot, true);
+  assert.equal(devLifecycle.development.claims.pull_requests[0].number, 309);
+  assert.equal(devLifecycle.development.claims.pull_requests[0].repository, 'other/fork');
+  assert.equal(devLifecycle.development.claims.pull_requests[0].title, 'External fix PR');
+  assert.equal(devLifecycle.development.claims.pull_requests[0].closes, true);
+  assert.equal(devLifecycle.development.claims.unavailable, 'comments: github_rate_limited');
   assert.equal(devLifecycle.development.claims.comments_omitted, true);
   assert.equal(devLifecycle.requests[0].id, '777');
   assert.equal(devLifecycle.requests[0].body_omitted, true);

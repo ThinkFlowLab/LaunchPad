@@ -585,6 +585,31 @@ export async function runClaudeCode<T>(
     void activeSession?.interrupt('graceful', 500);
   };
 
+  const raiseExecutionFailure = (faultKind: string, rawDetail?: unknown, wireStatus?: unknown): never => {
+    const upstream = activeSession?.lastUpstreamHttpError() ?? null;
+    const status = Number.isSafeInteger(wireStatus) ? Number(wireStatus) : upstream?.status ?? null;
+    let effectiveFault = faultKind;
+    // If the CLI reported a generic `transport` fault while the gateway saw a deterministic upstream 4xx
+    // (excluding auth/billing 401/402/403 and transient 408/429), preserve it as a deterministic execution fault.
+    if (
+      effectiveFault === 'transport'
+      && status !== null
+      && status >= 400
+      && status < 500
+      && ![401, 402, 403, 408, 429].includes(status)
+    ) {
+      effectiveFault = 'execution';
+    }
+    const cleanDetail = typeof rawDetail === 'string' && rawDetail ? spec.redactor.text(rawDetail).slice(0, 500) : '';
+    const fallbackDetail = !cleanDetail && upstream?.detail ? spec.redactor.text(upstream.detail).slice(0, 500) : '';
+    const body = cleanDetail || fallbackDetail;
+    const hasStatusTag = /\(HTTP\s+\d{3}\)/i.test(body);
+    const detail = status !== null && !hasStatusTag
+      ? (body ? `(HTTP ${status}) ${body}` : `(HTTP ${status})`).slice(0, 500)
+      : (body || undefined);
+    return executionFailure(effectiveFault, detail);
+  };
+
   const stream = new ClaudeJsonStream((m, at) => {
     cursor = at;
     if (streamFailure) return;
@@ -642,7 +667,7 @@ export async function runClaudeCode<T>(
     }
     if (!initialized) return fail('claude_protocol_incompatible');
     if (m.type === 'assistant') {
-      if (m.error) return executionFailure(m.error, typeof m.error_detail === 'string' && m.error_detail ? spec.redactor.text(m.error_detail).slice(0, 500) : undefined);
+      if (m.error) return raiseExecutionFailure(m.error, m.error_detail, m.error_status);
       if (typeof m.id !== 'string') return fail('claude_protocol_incompatible');
       const before = seen.get(m.id);
       if (before && m.usage) {
@@ -792,10 +817,7 @@ export async function runClaudeCode<T>(
 
         if (result?.subtype?.startsWith('error_max_')) return fail('claude_budget_exhausted', 'needs_replan');
         if (result && (result.is_error || result.subtype !== 'success')) {
-          const detail = typeof result.fault_detail === 'string' && result.fault_detail
-            ? spec.redactor.text(result.fault_detail).slice(0, 500)
-            : undefined;
-          return executionFailure(result.fault ?? 'execution', detail);
+          return raiseExecutionFailure(result.fault ?? 'execution', result.fault_detail, result.fault_status);
         }
         if (exit.exit_code !== 0) {
           const rawExitDetail = (

@@ -453,6 +453,16 @@ async function runTurn(turnId, prompt) {
   notify('fixture/unknownNotification', { threadId: thread.id });
   send({ id: 99999, result: {} });
   if (flag('REROUTE')) { notify('model/rerouted', { threadId: thread.id, turnId, fromModel: thread.model, toModel: 'other-model', reason: 'highRiskCyberActivity' }); lateTool(); return; }
+  if (flag('FAIL_HTTP_400_OTHER')) {
+    const reply = await fetch(env.OPENAI_BASE_URL + '/responses', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.OPENAI_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: thread.model, input: 'fixture http 400 probe' }),
+    });
+    const body = await reply.text();
+    finish(turnId, 'failed', { message: body || 'opaque upstream rejection', codexErrorInfo: 'other', additionalDetails: null });
+    return;
+  }
   if (flag('FAIL')) { finish(turnId, 'failed', { message: 'unexpected status 401 Unauthorized', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } }, additionalDetails: null }); return; }
   if (!flag('NO_SUBMIT')) await tool('finish', flag('CONVERSATION') ? { message: 'A source-bound response' } : { summary: 'actual fixture result' });
   finish(turnId, 'completed');

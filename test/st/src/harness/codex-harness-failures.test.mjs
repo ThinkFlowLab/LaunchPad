@@ -10,6 +10,7 @@ import { runRole } from '../../../../dist/roles/run.js';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { TaskError } from '../../../../dist/agent/common.js';
 import { LineRpc, codexAppServer, enabledFeatures, deniedFeatures } from '../../../../dist/harness/app-server.js';
+import { classifyDispatchPoisonFailure } from '../../../../dist/dispatch/poison.js';
 import { codexConfiguration } from '../../../../dist/harness/codex.js';
 import { instanceUsage } from '../../../../dist/roles/role-run.js';
 import { roleHarness } from '../../../../dist/roles/harness.js';
@@ -181,5 +182,39 @@ test('legacy absolute Harness timeout no longer kills active execution; explicit
   cancel = true;
   await assert.rejects(observed, { code: 'task_cancelled' });
   assert.equal(f.events().some(e => e.code === 'harness_timeout'), false);
+});
+
+test('Codex propagates upstream HTTP 400 from model gateway onto CodexErrorInfo::Other for poison classification', async t => {
+  const upstream = createServer((_req, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'opaque upstream rejection' } }));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => new Promise(done => { upstream.close(done); upstream.closeAllConnections(); }));
+
+  const f = await fixture(t, { FIXTURE_FAIL_HTTP_400_OTHER: 'true' });
+  const credFile = join(f.root, 'codex-upstream.key');
+  writeFileSync(credFile, 'codex-fixture-key', { mode: 0o600 });
+  f.configure(
+    { FIXTURE_FAIL_HTTP_400_OTHER: 'true' },
+    {
+      model: 'gpt-fixture',
+      provider: { baseUrl: 'http://127.0.0.1:' + upstream.address().port, credentialFile: credFile, interfaceType: 'openai-responses' },
+    },
+  );
+
+  let caught;
+  try {
+    await runRole(f.spec, 'dev', undefined, 'codex');
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, 'expected runRole to reject');
+  assert.equal(caught.code, 'codex_turn_failed');
+  assert.match(String(caught.detail), /^other \(HTTP 400\):/);
+  const cls = classifyDispatchPoisonFailure(caught.code, caught.detail, caught.state);
+  assert.equal(cls.tier, 'fast');
+  assert.equal(cls.reason, 'permanent_model_4xx');
 });
 
