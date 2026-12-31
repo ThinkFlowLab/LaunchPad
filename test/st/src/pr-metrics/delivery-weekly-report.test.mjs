@@ -255,6 +255,60 @@ test('delivery weekly report outbox protection blocks disabled binding and chang
   assert.equal(f.wire.sent.filter(item => /交付效能周报/.test(JSON.stringify(item.content))).length, 1);
 });
 
+test('delivery weekly report stays out of Feishu group bindings at both fences, while a person keeps it', async t => {
+  const f = await environment(t);
+  const table = f.service.serviceBindings;
+  const binding = await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', f.group.id);
+
+  // The channel fence refuses both commands and the read, whatever the binding's own level grants.
+  for (const [operation, write] of [
+    ['delivery_weekly_report.send_now', true],
+    ['delivery_weekly_report.update', true],
+    ['get_delivery_weekly_report', false],
+  ]) {
+    await assert.rejects(
+      () => table.checkOperation(binding, operation, write),
+      error => error.status === 403 && error.code === 'operation_not_allowed',
+      `checkOperation must refuse ${operation}`,
+    );
+  }
+  // The read actor a group's management_query tool gets (tasks.read only) cannot read the report either.
+  const groupReader = await table.actor(binding, '101', ['tasks.read']);
+  await assert.rejects(
+    () => f.service.management.service.query(groupReader, { operation: 'get_delivery_weekly_report', target, arguments: {} }),
+    error => error.status === 403 && error.code === 'capability_forbidden',
+  );
+
+  // The management fence: the same request from a principal a chat is bound to. It holds config.write, so only the
+  // binding can be what refuses it.
+  const bound = await f.member('weekly-bound-' + randomId().slice(0, 6), { repository_ids: ['101'] });
+  const submit = async (operation, args) => bound.client('/api/management/commands', 'POST', {
+    operation, target, arguments: args, expected_revision: (await query(f, 'get_delivery_weekly_report')).value.revision,
+    idempotency_key: randomId(), source_conversation: 'weekly-fixture', source_message: 'weekly-fixture',
+  });
+  const allowed = await submit('delivery_weekly_report.update', { revision: 0, enabled: false });
+  assert.equal(allowed.status, 201, JSON.stringify(allowed.value));
+  assert.equal(allowed.value.state, 'succeeded', JSON.stringify(allowed.value));
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET principal_id=? WHERE id=?', bound.id, f.bindingId);
+  for (const [operation, args] of [['delivery_weekly_report.send_now', {}], ['delivery_weekly_report.update', { revision: 1, enabled: false }]]) {
+    const refused = await submit(operation, args);
+    assert.equal(refused.status, 403, JSON.stringify(refused.value));
+    assert.equal(refused.value.error, 'capability_forbidden');
+  }
+
+  // A binding principal that holds what a group tool's read actor holds (tasks.read) cannot read it over HTTP either.
+  const boundReader = await f.member('weekly-bound-reader-' + randomId().slice(0, 6), { repository_ids: ['101'] });
+  await seed(f.h.store, "UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=?", boundReader.id);
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET principal_id=? WHERE id=?', boundReader.id, f.bindingId);
+  assert.equal((await query(f, 'get_delivery_weekly_report', {}, boundReader.client)).status, 403);
+
+  // A person's own session is untouched, and none of the refusals configured, queued or sent a report.
+  const view = (await query(f, 'get_delivery_weekly_report')).value;
+  assert.equal(view.settings.enabled, false);
+  assert.equal(view.recent_runs.length, 0);
+  assert.equal((await f.h.store.pg.sql`SELECT count(*)::int n FROM channel_outbox`)[0].n, 0);
+});
+
 async function getRun(f, periodKey) {
   const rows = await f.h.store.pg.sql`SELECT * FROM delivery_weekly_report_runs WHERE repository_id='101' AND period_key=${periodKey}`;
   assert.equal(rows.length, 1);

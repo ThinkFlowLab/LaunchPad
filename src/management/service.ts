@@ -365,8 +365,13 @@ export class ManagementService {
     const principal=this.store.directory.principal(actor.principal_id);
     if(!principal||principal.kind!=='human')fail(403,'capability_forbidden');
   }
+  /**
+   * The operations a Feishu group's binding may never run, whatever its level grants: project secrets, the public board and
+   * the delivery weekly report (#195). A group would otherwise be able to reconfigure the report and send its own card with
+   * no console rate limit. Reading and writing it stays open to a person's own session and to their personal assistant.
+   */
   private async refuseGroupBinding(actor:ActorContext,operation:string): Promise<void> {
-    if(operation!=='project_secrets.add'&&!BOARD_MANAGEMENT_COMMAND_SET.has(operation))return;
+    if(operation!=='project_secrets.add'&&!BOARD_MANAGEMENT_COMMAND_SET.has(operation)&&!DELIVERY_WEEKLY_REPORT_MANAGEMENT_COMMAND_SET.has(operation))return;
     if(await channelGet(this.store, 'SELECT 1 FROM channel_service_bindings WHERE principal_id=?',actor.principal_id))fail(403,'capability_forbidden');
   }
   private async assertHumanProjectSecretsActor(actor:ActorContext): Promise<void> {

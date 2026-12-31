@@ -214,14 +214,19 @@ async function renderSchedules(panel, project) {
   async function send() {
     if (!live() || state.sending || !state.envelope) return;
     const replay = !!state.uncertain; state.sending = true; showReceipt();
-    try { state.receipt = await api(endpoint + '/commands', 'POST', state.envelope); state.uncertain = false; await finish(); }
+    // What the command answered, for the caller that submitted it: a panel renders its own receipt from it, while
+    // finish() may already have re-rendered this view and emptied state.receipt.
+    let outcome;
+    try { state.receipt = await api(endpoint + '/commands', 'POST', state.envelope); state.uncertain = false; outcome = { receipt: state.receipt }; await finish(); }
     catch (error) {
       if (!live()) return;
       if (revoked(error)) return;
       if (!replay && error.status >= 400 && error.status < 500 && !error.message.includes('idempotency_conflict')) { markConflict(state.envelope.operation,error.message); state.envelope = null; state.receipt = null; }
       else state.uncertain = true;
       status.textContent = (error.code === 'schedule_occurrence_in_progress' ? '上次检查还在进行，完成后才能再运行' : readErrorText(error)) + '。草稿已保留；先核对当前版本或原确认记录。';
+      outcome = { error };
     } finally { state.sending = false; state.update?.(); }
+    return outcome;
   }
   state.update = () => { if (!live()) return; if (state.receipt?.state === 'succeeded') void finish(); else showReceipt(); };
   const command = async (operation, args, expectedRevision = revision) => {
@@ -231,7 +236,7 @@ async function renderSchedules(panel, project) {
     const key = 'console-schedule:' + crypto.randomUUID();
     state.envelope = { operation, target, arguments: args, expected_revision: expectedRevision,
       idempotency_key: key, source_conversation: 'console:schedules', source_message: key };
-    state.receipt = null; state.uncertain = false; state.submittedFields = state.fields; state.submittedSubscriptionFields=state.subscription.fields; await send();
+    state.receipt = null; state.uncertain = false; state.submittedFields = state.fields; state.submittedSubscriptionFields=state.subscription.fields; return await send();
   };
   const select = (label, options) => {
     const input = document.createElement('select'); input.setAttribute('aria-label', label); input.dataset.scheduleField = label;

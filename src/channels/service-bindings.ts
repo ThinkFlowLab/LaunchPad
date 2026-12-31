@@ -12,6 +12,7 @@ import { githubWriteTierOptions } from '../roles/catalog.js';
 import { isCeiling, lowestTier, projectCeilings, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { commands } from '../management/catalog.js';
 import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
+import { DELIVERY_WEEKLY_REPORT_MANAGEMENT_COMMAND_SET, DELIVERY_WEEKLY_REPORT_MANAGEMENT_QUERY_SET } from '../pr-metrics/weekly-report.js';
 import { AUDIENCE_FAILURE_BACKOFF_MS, type ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
 import { applicationOrganizationsView, applicationTenants, applicationVisible, tenantName } from './applications.js';
@@ -474,12 +475,15 @@ export class ChannelServiceBindings {
   }
   /** Shared by both tool interfaces and by the execution fence of persisted commands. */
   async checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed'): Promise<void> {
-    // Project environments & secrets and public-board management queries/commands are restricted to project administrators' personal management assistant, never Feishu group assistants (#1464, #1541).
+    // Project environments & secrets, public-board management queries/commands and the delivery weekly report are restricted to
+    // project administrators' personal management assistant, never Feishu group assistants (#1464, #1541, #195).
     if (
       operation === 'list_project_secrets'
       || operation === 'project_secrets.add'
       || BOARD_MANAGEMENT_QUERY_SET.has(operation)
       || BOARD_MANAGEMENT_COMMAND_SET.has(operation)
+      || DELIVERY_WEEKLY_REPORT_MANAGEMENT_COMMAND_SET.has(operation)
+      || DELIVERY_WEEKLY_REPORT_MANAGEMENT_QUERY_SET.has(operation)
     ) fail(403, denied);
     const permissions = this.permissions(binding);
     if (permissions.project_tasks === 'create') {

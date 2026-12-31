@@ -31,6 +31,38 @@ function dwrErrorText(code) {
   return dwrErrorLabels[code] || code;
 }
 
+// The outcome of the last manual send, kept per project: a succeeded command re-renders the whole schedules view, so the
+// panel instance that sent it is already gone when its receipt arrives. The instance that replaced it may have drawn
+// before that, so every live instance of the project is told, and each writes the text into its own receipt line.
+const dwrSendReceipts = new Map();
+const dwrReceiptViews = new Set();
+
+function dwrShowSendReceipt(project, text) {
+  dwrSendReceipts.set(project, text);
+  for (const view of [...dwrReceiptViews]) {
+    if (!view.active()) { dwrReceiptViews.delete(view); continue; }
+    if (view.project === project) view.show(text);
+  }
+}
+
+/** What a `delivery_weekly_report.send_now` outcome means, in the panel's own words: queued, already queued, or a stable code. */
+function dwrSendReceiptText(outcome) {
+  if (!outcome) return '';
+  if (outcome.error) {
+    const error = outcome.error;
+    return `手动发送未提交：${dwrErrorText(error.code) || (typeof readErrorText === 'function' ? readErrorText(error) : String(error?.message || error))}`;
+  }
+  const receipt = outcome.receipt, result = receipt?.result || {};
+  if (!receipt) return '';
+  if (receipt.state === 'failed') return `手动发送失败：${dwrErrorText(result.error) || result.error || '未知原因'}`;
+  if (receipt.state !== 'succeeded') return '手动发送已提交，结果待核对。';
+  const period = result.period_key ? `（期次 ${result.period_key}）` : '';
+  if (result.error_code) return `手动发送未入队${period}：${dwrErrorText(result.error_code)}`;
+  if (result.already_queued) return `当前期次已在队列中，未重复入队${period}。`;
+  if (result.queued) return result.empty ? `当前期次已按空态入队${period}。` : `当前期次已入队发送${period}。`;
+  return `当前期次未入队${period}。`;
+}
+
 function dwrTime(value) {
   if (!value) return '未知';
   if (typeof timestamp === 'function') return timestamp(value);
@@ -38,7 +70,7 @@ function dwrTime(value) {
 }
 
 function renderDeliveryWeeklyReport(panel, ctx) {
-  const { read, command, busy, active } = ctx;
+  const { project, read, command, busy, active } = ctx;
   const host = element('section', '', 'delivery-weekly-report-panel');
   host.setAttribute('data-testid', 'delivery-weekly-report-panel');
   panel.append(host);
@@ -46,6 +78,9 @@ function renderDeliveryWeeklyReport(panel, ctx) {
   let data = null;
   let loadErr = '';
   let seq = 0;
+  let receiptLine = null;
+  const receiptView = { project, active, show: text => { if (receiptLine?.isConnected) receiptLine.textContent = text; } };
+  dwrReceiptViews.add(receiptView);
 
   const load = async () => {
     const id = ++seq;
@@ -59,12 +94,22 @@ function renderDeliveryWeeklyReport(panel, ctx) {
       if (!active() || id !== seq) return;
       // Without config.write the panel is not shown at all; other read failures stay local to this panel.
       if (err && (err.status === 403 || err.code === 'capability_forbidden' || err.code === 'forbidden')) {
+        dwrReceiptViews.delete(receiptView);
         host.remove();
         return;
       }
       loadErr = typeof readErrorText === 'function' ? readErrorText(err) : String(err?.message || err);
       draw();
     }
+  };
+
+  // A manual send of the current period. The receipt is kept for the whole view (a succeeded command re-renders it) and
+  // shown in whichever panel instance is live then; a receipt that left this instance live reloads its run rows.
+  const sendNow = async () => {
+    const outcome = await command('delivery_weekly_report.send_now', {}, data?.revision);
+    if (!outcome) return;
+    dwrShowSendReceipt(project, dwrSendReceiptText(outcome));
+    if (active() && outcome.receipt?.state === 'succeeded') void load();
   };
 
   const draw = () => {
@@ -188,11 +233,18 @@ function renderDeliveryWeeklyReport(panel, ctx) {
 
     const sendNowBtn = button('立即发送当前期次', () => {
       formErr.textContent = '';
-      void command('delivery_weekly_report.send_now', {}, data?.revision);
+      void sendNow();
     }, 'quiet');
     sendNowBtn.type = 'button';
-    sendNowBtn.disabled = locked || !settings.enabled;
+    // Without the background worker a manual send can only fail with 409 delivery_weekly_report_worker_unavailable, so the
+    // button is closed instead of offering a click that cannot succeed.
+    sendNowBtn.disabled = locked || !settings.enabled || !data.worker_available;
     sendNowBtn.setAttribute('data-testid', 'delivery-weekly-report-send-now');
+
+    const sendReceipt = element('p', dwrSendReceipts.get(project) || '', 'muted dwr-send-receipt');
+    sendReceipt.setAttribute('role', 'status');
+    sendReceipt.setAttribute('data-testid', 'delivery-weekly-report-send-receipt');
+    receiptLine = sendReceipt;
 
     const refreshBtn = button('刷新周报状态', () => void load(), 'quiet');
     refreshBtn.type = 'button';
@@ -232,8 +284,9 @@ function renderDeliveryWeeklyReport(panel, ctx) {
       enabledRow,
       targetField,
       scheduleGrid,
-      note('同一期次只生成一条运行记录与一条飞书消息（幂等键 delivery-weekly:<项目>:<期次>）。发送前会再次复核目标群仍活跃、绑定未更换、可读取本项目且配置未变更，任一失效则记为「已阻止」且不换群、不发送。'),
+      note('同一期次只生成一条运行记录与一条飞书消息（幂等键 delivery-weekly:<项目>:<期次>）。发送前会再次复核目标群仍活跃、绑定未更换、可读取本项目且配置未变更，任一失效则记为「已阻止」且不换群、不发送。手动发送当前期次会占用这一期次：之后的定时触发遇到已有运行记录会直接跳过（仅快照失败的重试窗口除外），本周不会再自动发送第二张卡片。'),
       formErr,
+      sendReceipt,
       element('div', '', 'actions'),
     );
     form.lastElementChild.append(saveBtn, sendNowBtn);
