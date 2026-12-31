@@ -996,44 +996,52 @@ test('spools and replays when sender disconnects after full body while upstream 
   assert.deepEqual(replayed, [{ id: 'disconnect-after-body', raw: '{"action":"opened","stalled":true}' }]);
 });
 
-test('a single persistently-500 poison delivery is deferred after poisonRotateThreshold retries so later healthy deliveries are not starved', async t => {
-  const spoolDir = mkdtempSync(join(tmpdir(), 'webhook-spool-poison-'));
-  t.after(() => rmSync(spoolDir, { recursive: true, force: true }));
+test('a single persistently-503 poison delivery is deferred once /readyz confirms upstream is healthy, while whole-upstream 503 outages preserve strict FIFO', async t => {
+  // 1. Healthy control plane (/readyz -> 200), but one poison delivery consistently triggers 503 (matching src/server.ts uncaught error mapping).
+  const poisonDir = mkdtempSync(join(tmpdir(), 'webhook-spool-poison-'));
+  t.after(() => rmSync(poisonDir, { recursive: true, force: true }));
 
   const replayedHealthy = [];
   let poisonAttempts = 0;
+  let readyzProbes = 0;
 
-  const upstream = http.createServer(async (req, res) => {
+  const healthyUpstream = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/readyz') {
+      readyzProbes += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
     await readStreamBytes(req);
     const id = String(req.headers['x-github-delivery'] || '');
     if (id === 'poison-1') {
       poisonAttempts += 1;
-      res.writeHead(500);
-      res.end('poison 500');
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'service_unavailable' }));
       return;
     }
     replayedHealthy.push(id);
     res.writeHead(200);
     res.end('ok');
   });
-  const upstreamPort = await listenServer(upstream);
-  t.after(() => closeServer(upstream));
+  const healthyPort = await listenServer(healthyUpstream);
+  t.after(() => closeServer(healthyUpstream));
 
-  const spool = new WebhookSpool({
-    spoolDir,
+  const poisonSpool = new WebhookSpool({
+    spoolDir: poisonDir,
     upstreamHost: '127.0.0.1',
-    upstreamPort,
+    upstreamPort: healthyPort,
     retryBaseMs: 15,
     retryMaxMs: 30,
     poisonRotateThreshold: 3,
     logger: { warn() {}, error() {} },
   });
-  spool.start();
-  t.after(() => spool.stop());
+  poisonSpool.start();
+  t.after(() => poisonSpool.stop());
 
   for (const id of ['poison-1', 'healthy-1', 'healthy-2', 'healthy-3']) {
     const body = Buffer.from(JSON.stringify({ id }));
-    const res = await spool.enqueue({
+    const res = await poisonSpool.enqueue({
       path: VALID_WEBHOOK_PATH,
       headers: makeWebhookHeaders(body, { deliveryId: id }),
       deliveryId: id,
@@ -1043,8 +1051,77 @@ test('a single persistently-500 poison delivery is deferred after poisonRotateTh
     assert.equal(res.ok, true);
   }
 
-  await waitFor(() => spool.stats().replayed === 3, { label: 'healthy deliveries replayed past poison head' });
+  await waitFor(() => poisonSpool.stats().replayed === 3, { label: 'healthy deliveries replayed past 503 poison head' });
   assert.deepEqual(replayedHealthy, ['healthy-1', 'healthy-2', 'healthy-3']);
   assert.ok(poisonAttempts >= 3, 'poison entry retried poisonRotateThreshold times before deferral');
-  assert.equal(spool.stats().queued, 1, 'poison entry remains queued for later retry or TTL expiry');
+  assert.ok(readyzProbes >= 1, '/readyz probed before deferring 503 head');
+  assert.equal(poisonSpool.stats().queued, 1, 'poison entry remains queued for later retry or TTL expiry');
+
+  // 2. Whole-upstream outage (/readyz -> 503 service_unavailable and all deliveries -> 503 for > poisonRotateThreshold cycles):
+  // must NOT reorder the head, so recovery delivers strictly in original FIFO order.
+  const outageDir = mkdtempSync(join(tmpdir(), 'webhook-spool-outage-fifo-'));
+  t.after(() => rmSync(outageDir, { recursive: true, force: true }));
+
+  let outageActive = true;
+  let outageAttempts = 0;
+  let outageReadyzProbes = 0;
+  const outageReplayed = [];
+
+  const outageUpstream = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/readyz') {
+      outageReadyzProbes += 1;
+      if (outageActive) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'service_unavailable' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    await readStreamBytes(req);
+    const id = String(req.headers['x-github-delivery'] || '');
+    if (outageActive) {
+      outageAttempts += 1;
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'service_unavailable' }));
+      return;
+    }
+    outageReplayed.push(id);
+    res.writeHead(200);
+    res.end('ok');
+  });
+  const outagePort = await listenServer(outageUpstream);
+  t.after(() => closeServer(outageUpstream));
+
+  const outageSpool = new WebhookSpool({
+    spoolDir: outageDir,
+    upstreamHost: '127.0.0.1',
+    upstreamPort: outagePort,
+    retryBaseMs: 15,
+    retryMaxMs: 25,
+    poisonRotateThreshold: 3,
+    logger: { warn() {}, error() {} },
+  });
+  outageSpool.start();
+  t.after(() => outageSpool.stop());
+
+  for (const id of ['outage-1', 'outage-2', 'outage-3']) {
+    const body = Buffer.from(JSON.stringify({ id }));
+    const res = await outageSpool.enqueue({
+      path: VALID_WEBHOOK_PATH,
+      headers: makeWebhookHeaders(body, { deliveryId: id }),
+      deliveryId: id,
+      event: 'issues',
+      body,
+    });
+    assert.equal(res.ok, true);
+  }
+
+  // Let at least two full poisonRotateThreshold cycles pass while upstream and /readyz both return 503.
+  await waitFor(() => outageAttempts >= 6 && outageReadyzProbes >= 2, { label: 'multiple outage 503 cycles and /readyz probes' });
+  outageActive = false;
+
+  await waitFor(() => outageSpool.stats().queued === 0 && outageSpool.stats().replayed === 3, { label: 'strict FIFO replay after 503 outage' });
+  assert.deepEqual(outageReplayed, ['outage-1', 'outage-2', 'outage-3']);
 });

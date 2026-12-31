@@ -610,6 +610,87 @@ export class WebhookSpool {
     });
   }
 
+  checkUpstreamHealthy() {
+    return new Promise(resolve => {
+      if (this.stopped) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const finish = healthy => {
+        if (settled) return;
+        settled = true;
+        if (this.activeReplayTimeout) {
+          this.clearTimeoutImpl(this.activeReplayTimeout);
+          this.activeReplayTimeout = null;
+        }
+        if (this.activeReplayReq === req) {
+          this.activeReplayReq = null;
+        }
+        resolve(healthy);
+      };
+
+      const req = this.httpImpl.request(
+        {
+          host: this.upstreamHost,
+          port: this.upstreamPort,
+          method: 'GET',
+          path: '/readyz',
+        },
+        res => {
+          const status = res.statusCode || 0;
+          if (status === 200) {
+            res.resume();
+            res.on('error', () => finish(false));
+            res.on('end', () => finish(true));
+            res.on('close', () => { if (!settled) finish(false); });
+            return;
+          }
+          // /readyz returns 503 with `{ ok: false, notes_volumes: ... }` when PostgreSQL `SELECT 1` succeeded
+          // but orphan notes volumes are over threshold; treat that as database-healthy for webhook ingestion.
+          if (status === 503) {
+            const chunks = [];
+            let size = 0;
+            res.on('data', chunk => {
+              if (size < 4096) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                chunks.push(buf.subarray(0, 4096 - size));
+                size += buf.length;
+              }
+            });
+            res.on('error', () => finish(false));
+            res.on('end', () => {
+              try {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                finish(Boolean(parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'notes_volumes')));
+              } catch {
+                finish(false);
+              }
+            });
+            res.on('close', () => { if (!settled) finish(false); });
+            return;
+          }
+          res.resume();
+          res.on('error', () => finish(false));
+          res.on('end', () => finish(false));
+          res.on('close', () => { if (!settled) finish(false); });
+        },
+      );
+
+      this.activeReplayReq = req;
+      const probeTimeoutMs = Math.min(2_000, this.replayTimeoutMs);
+      const timer = this.setTimeoutImpl(() => {
+        req.destroy();
+        finish(false);
+      }, probeTimeoutMs);
+      timer.unref?.();
+      this.activeReplayTimeout = timer;
+
+      req.on('error', () => finish(false));
+      req.end();
+    });
+  }
+
   async drainLoop() {
     if (this.replaying || this.stopped || !this.enabled) return;
     this.replaying = true;
@@ -665,21 +746,21 @@ export class WebhookSpool {
         if (this.stopped) break;
 
         this.recordError();
-        // Keep strict FIFO across upstream outages (connection errors and 502/503/504). Only when a single delivery
-        // repeatedly triggers HTTP 500 (or other non-502/503/504 5xx) while other entries wait behind it, defer it to
-        // the tail after poisonRotateThreshold consecutive failures so one poison payload cannot starve the rest.
-        const isPayloadServerError =
-          typeof outcome.status === 'number'
-          && outcome.status >= 500
-          && outcome.status < 600
-          && outcome.status !== 502
-          && outcome.status !== 503
-          && outcome.status !== 504;
-        if (isPayloadServerError) {
+        // When a single head delivery repeatedly returns HTTP 5xx (including control-plane 503 on uncaught per-delivery
+        // errors) while other items wait behind it, probe upstream /readyz first: if upstream and its database are
+        // healthy, defer the poison head behind other entries so healthy deliveries are not starved; if upstream is
+        // genuinely unhealthy, keep strict FIFO across the outage window.
+        if (typeof outcome.status === 'number' && outcome.status >= 500 && outcome.status < 600) {
           head.consecutiveServerErrors += 1;
           if (this.poisonRotateThreshold > 0 && head.consecutiveServerErrors >= this.poisonRotateThreshold && this.queue.length > 1) {
-            if (this.deferEntry(head.filename)) {
-              this.logger?.warn?.(`[webhook-spool] deferred head delivery after ${this.poisonRotateThreshold} consecutive HTTP ${outcome.status} responses (queued=${this.queue.length})`);
+            const upstreamHealthy = await this.checkUpstreamHealthy();
+            if (this.stopped) break;
+            if (upstreamHealthy) {
+              if (this.deferEntry(head.filename)) {
+                this.logger?.warn?.(`[webhook-spool] deferred head delivery after ${this.poisonRotateThreshold} consecutive HTTP ${outcome.status} responses while upstream /readyz is healthy (queued=${this.queue.length})`);
+              }
+            } else {
+              head.consecutiveServerErrors = 0;
             }
           }
         } else {
