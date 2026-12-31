@@ -588,6 +588,76 @@ test('plan commitment governance freezes elapsed/superseded next_week_plan and e
   assert.equal(updatedW53.report.weekly_plan[0].progress_updates.length, 1);
   assert.equal(updatedW53.report.weekly_plan[0].change_log[0].action, 'defer');
   assert.equal(updatedW53.report.weekly_plan[1].status, 'closed');
+  assert.equal(updatedW53.report.weekly_plan[2].locked_plan, undefined);
+  assert.equal(updatedW53.report.weekly_plan[2].origin_period_key, undefined);
+
+  // 8b. Reject forging locked_plan/origin_period_key on newly added or existing ad-hoc weekly items
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 2,
+      weekly_plan: [
+        updatedW53.report.weekly_plan[0],
+        updatedW53.report.weekly_plan[1],
+        updatedW53.report.weekly_plan[2],
+        {
+          id: 'wp_forged',
+          title: '伪造结转来源的新增事项',
+          status: 'in_progress',
+          progress: 10,
+          locked_plan: true,
+          origin_period_key: '2026-W52',
+        },
+      ],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'invalid_board_report_field',
+  );
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 2,
+      weekly_plan: [
+        updatedW53.report.weekly_plan[0],
+        updatedW53.report.weekly_plan[1],
+        { ...updatedW53.report.weekly_plan[2], locked_plan: true, origin_period_key: '2026-W52' },
+      ],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'invalid_board_report_field',
+  );
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 2,
+      weekly_plan: [
+        updatedW53.report.weekly_plan[0],
+        updatedW53.report.weekly_plan[1],
+        updatedW53.report.weekly_plan[2],
+        {
+          id: 'wp_forged_origin_only',
+          title: '仅伪造 origin_period_key 的新增事项',
+          status: 'in_progress',
+          progress: 10,
+          origin_period_key: '2026-W52',
+        },
+      ],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'invalid_board_report_field',
+  );
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2026-W53', {
+      expected_revision: 2,
+      weekly_plan: [
+        updatedW53.report.weekly_plan[0],
+        updatedW53.report.weekly_plan[1],
+        updatedW53.report.weekly_plan[2],
+        {
+          id: 'wp_forged_origin_item_only',
+          title: '仅伪造 origin_item_id 的新增事项',
+          status: 'in_progress',
+          progress: 10,
+          origin_item_id: 'nw_fake_1',
+        },
+      ],
+    }, 'u-admin', { nowMs: afterW52 }),
+    err => err.status === 400 && err.code === 'invalid_board_report_field',
+  );
 
   // 9. Reject tampering with or truncating historical progress_updates / change_log
   const [u1, u2, uAdhoc] = updatedW53.report.weekly_plan;

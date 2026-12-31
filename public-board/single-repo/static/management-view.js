@@ -103,7 +103,7 @@
   const tipAttr = (text) => (text ? ` data-tip="${esc(text)}"` : '');
 
   const pill = (text, tone = 'neutral', withDot = false) => {
-    const t = ['good', 'info', 'warn', 'bad', 'neutral'].includes(tone) ? tone : 'neutral';
+    const t = ['good', 'info', 'warn', 'bad', 'neutral', 'teal'].includes(tone) ? tone : 'neutral';
     return `<span class="mgmt-pill is-${t}${withDot ? ' has-dot' : ''}">${esc(text)}</span>`;
   };
 
@@ -1575,17 +1575,23 @@
     </section>`;
   }
 
+  function isCarriedWeeklyItem(item) {
+    return item?.locked_plan === true || Boolean(item?.origin_period_key);
+  }
+
   function renderWeeklyPlanSection(report, repoUrl) {
     const weekly = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
     if (!weekly.length) return '';
 
     const doneCount = weekly.filter((i) => i.status === 'done').length;
+    const addedCount = weekly.filter((i) => !isCarriedWeeklyItem(i)).length;
     const inProgCount = weekly.filter((i) => i.status === 'in_progress').length;
     const riskCount = weekly.filter((i) => i.status === 'at_risk').length;
     const blockedCount = weekly.filter((i) => i.status === 'blocked').length;
     const adjustedCount = weekly.filter((i) => i.status === 'adjusted').length;
     const closedCount = weekly.filter((i) => i.status === 'closed').length;
     const weeklyPills = [pill(`已完成 ${doneCount}/${weekly.length}`, 'good')];
+    if (addedCount > 0) weeklyPills.push(pill(`本周新增 ${addedCount}`, 'teal'));
     if (inProgCount > 0) weeklyPills.push(pill(`进行中 ${inProgCount}`, 'info'));
     if (riskCount > 0) weeklyPills.push(pill(`有风险 ${riskCount}`, 'warn'));
     if (blockedCount > 0) weeklyPills.push(pill(`已阻塞 ${blockedCount}`, 'bad'));
@@ -1596,9 +1602,10 @@
       const meta = WEEKLY_STATUS_META[item.status] || WEEKLY_STATUS_META.in_progress;
       const prog = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
       const refsHtml = (item.refs || []).map((r) => renderRefChip(r, repoUrl)).join('');
-      const originHtml = item.origin_period_key
-        ? `<span class="mgmt-origin-tag">承接自 ${esc(item.origin_period_key)}</span>`
-        : '';
+      const carried = isCarriedWeeklyItem(item);
+      const originHtml = carried
+        ? `<span class="mgmt-origin-tag" data-origin="carried">${item.origin_period_key ? `承接自 ${esc(item.origin_period_key)}` : '原定计划'}</span>`
+        : '<span class="mgmt-origin-tag is-added" data-origin="added">本周新增</span>';
       const updates = Array.isArray(item.progress_updates) ? item.progress_updates : [];
       const updatesHtml = updates.length
         ? `<ul class="mgmt-progress-log">${updates.map((u) => {

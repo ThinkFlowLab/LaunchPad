@@ -263,7 +263,7 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await expect(previewFrame.getByTestId('ie-wp-locked-title-0')).toContainText('完成全链路性能回归');
     await expect(previewFrame.getByTestId('ie-weekly-del-0')).toHaveCount(0);
 
-    // Append progress update + record explicit adjustment with reason, then save.
+    // Append progress update + record explicit adjustment with reason, plus add an ad-hoc weekly item marked「本周新增」, then save.
     await previewFrame.getByTestId('ie-weekly-add-progress-0').click();
     await previewFrame.getByTestId('ie-gov-text-0').fill('已完成 80% 集群压测验证');
     await previewFrame.getByTestId('ie-gov-submit-progress-0').click();
@@ -271,6 +271,12 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await previewFrame.getByTestId('ie-gov-adj-title-0').fill('1/2 完成全链路性能回归');
     await previewFrame.getByTestId('ie-gov-text-0').fill('配合外部压测机维护窗口顺延两天');
     await previewFrame.getByTestId('ie-gov-submit-adjust-0').click();
+    await previewFrame.getByTestId('ie-add-weekly').click();
+    const addedRow = previewFrame.getByTestId('ie-weekly-item-1');
+    await expect(addedRow).toHaveAttribute('data-added-plan', 'true', { timeout: 15000 });
+    await expect(previewFrame.getByTestId('ie-wp-added-badge-1')).toContainText('本周新增');
+    await previewFrame.getByTestId('ie-wp-title-1').fill('紧急修复网关超时问题');
+    await previewFrame.getByTestId('ie-wp-note-1').fill('上周未规划，本周临时插入并推进排查');
     await page.getByTestId('board-mgmt-save-btn').click();
     await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2099-W01 项目管理汇报', { timeout: 15000 });
 
@@ -281,12 +287,15 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await page.getByTestId('board-mgmt-back-current-btn').click();
     await expect(page.getByTestId('board-mgmt-mode-preview')).toBeVisible({ timeout: 15000 });
 
-    // Switch to read-only preview mode -> pure public board rendering with transparent audit log, carried legacy/quality items, filter group & zero admin labels!
+    // Switch to read-only preview mode -> pure public board rendering with transparent audit log, ad-hoc「本周新增」badge, carried legacy/quality items, filter group & zero admin labels!
     await page.getByTestId('board-mgmt-mode-preview').click();
     await expect(previewFrame.locator('#tab-management')).toContainText('历史遗留队列超时排查', { timeout: 15000 });
     await expect(previewFrame.locator('#tab-management')).toContainText('补齐 Nightly 稳定性压测用例');
     await expect(previewFrame.locator('#tab-management')).toContainText('待关注非排除 Issue');
     await expect(previewFrame.locator('#tab-management')).toContainText('承接自 2026-W52');
+    await expect(previewFrame.locator('#tab-management')).toContainText('本周新增 1');
+    await expect(previewFrame.locator('#tab-management')).toContainText('紧急修复网关超时问题');
+    await expect(previewFrame.locator('#tab-management [data-origin="added"]')).toContainText('本周新增');
     await expect(previewFrame.locator('#tab-management')).toContainText('已完成 80% 集群压测验证');
     await expect(previewFrame.locator('#tab-management')).toContainText('配合外部压测机维护窗口顺延两天');
     await expect(previewFrame.locator('#tab-management')).toContainText('生态建设');

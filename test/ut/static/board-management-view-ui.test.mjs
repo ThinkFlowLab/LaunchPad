@@ -433,7 +433,8 @@ test('GSBManagementView renders committed plan origin tags, append-only progress
   const html = M.render(snap, null, reportData, { window: '7d' });
   assert.match(html, /已调整 1/);
   assert.match(html, /已关闭 1/);
-  assert.match(html, /承接自 2026-W52/);
+  assert.match(html, /data-origin="carried">承接自 2026-W52<\/span>/);
+  assert.doesNotMatch(html, /本周新增/);
   assert.match(html, /RC2 已全量通过/);
   assert.match(html, /順延处理|顺延处理/);
   assert.match(html, /调整后：1\/2 正式发版/);
@@ -442,8 +443,32 @@ test('GSBManagementView renders committed plan origin tags, append-only progress
   assert.match(html, /已并入自动 Nightly 流水线/);
   assert.match(html, /计划已定稿/);
 
+  // Adding ad-hoc weekly items not planned last week clearly tags them as「本周新增」alongside carried items
+  const withAdhoc = {
+    ...reportData,
+    report: {
+      ...reportData.report,
+      weekly_plan: [
+        ...reportData.report.weekly_plan,
+        {
+          id: 'wp_adhoc_1',
+          title: '临时新增：紧急修复网关超时',
+          status: 'in_progress',
+          progress: 45,
+          note: '定位到重试退避窗口过短',
+          refs: ['#501'],
+        },
+      ],
+    },
+  };
+  const htmlWithAdhoc = M.render(snap, null, withAdhoc, { window: '7d' });
+  assert.match(htmlWithAdhoc, /mgmt-pill is-teal">本周新增 1<\/span>/);
+  assert.match(htmlWithAdhoc, /mgmt-origin-tag is-added" data-origin="added">本周新增<\/span>/);
+  assert.match(htmlWithAdhoc, /data-origin="carried">承接自 2026-W52<\/span>/);
+
   for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
     assert.equal(html.includes(forbidden), false, `governed plan HTML must not expose "${forbidden}"`);
+    assert.equal(htmlWithAdhoc.includes(forbidden), false, `governed plan HTML with ad-hoc item must not expose "${forbidden}"`);
   }
 });
 

@@ -798,7 +798,15 @@ function assertWeeklyPlanGovernance(
   existing: BoardReportWeeklyItem[] | null,
   incoming: BoardReportWeeklyItem[],
 ): void {
+  const prevById = new Map((existing ?? []).map(it => [it.id, it]));
   for (const item of incoming) {
+    const prev = prevById.get(item.id);
+    if (prev?.locked_plan !== true && (item.locked_plan === true || Boolean(item.origin_period_key) || Boolean(item.origin_item_id))) {
+      return fail(400, 'invalid_board_report_field', 'weekly_plan', {
+        item_id: item.id,
+        reason: 'committed_origin_rollover_only',
+      });
+    }
     const logs = item.change_log ?? [];
     if (item.status === 'adjusted') {
       const ok = logs.some(e => (e.action === 'adjust' || e.action === 'defer') && e.reason.trim().length > 0);
@@ -1049,7 +1057,10 @@ export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan', nowIso
         original_title: original_title || title,
         original_target,
         original_owner,
-      } : {}),
+      } : {
+        ...(origin_period_key ? { origin_period_key } : {}),
+        ...(origin_item_id ? { origin_item_id } : {}),
+      }),
       ...(progress_updates.length ? { progress_updates } : {}),
       ...(change_log.length ? { change_log } : {}),
     };

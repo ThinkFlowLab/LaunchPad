@@ -1500,6 +1500,7 @@ td.nowrap { white-space: nowrap; }
 .mgmt-pill.is-warn { background: var(--ci-warn-bg); color: var(--ci-warn-ink); border-color: var(--ci-warn-border); }
 .mgmt-pill.is-bad { background: var(--ci-bad-bg); color: var(--ci-bad-ink); border-color: var(--ci-bad-border); }
 .mgmt-pill.is-neutral { background: var(--ci-cancel-bg); color: var(--ci-cancel-ink); border-color: var(--ci-cancel-border); }
+.mgmt-pill.is-teal { background: var(--ci-teal-bg); color: var(--ci-teal-ink); border-color: var(--ci-teal-border); }
 
 .mgmt-section { display: flex; flex-direction: column; gap: 10px; scroll-margin-top: 72px; }
 .mgmt-sec-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
@@ -1875,6 +1876,12 @@ td.nowrap { white-space: nowrap; }
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
+}
+.mgmt-origin-tag.is-added {
+  border-color: var(--ci-teal-border);
+  background: var(--ci-teal-bg);
+  color: var(--ci-teal-ink);
+  font-weight: 600;
 }
 .mgmt-progress-log {
   margin: 6px 0 0;

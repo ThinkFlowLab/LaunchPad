@@ -1886,9 +1886,15 @@
     weeklySec.dataset.testid = 'ie-weekly-section';
     const wSecHead = el('div', 'mgmt-sec-head mgmt-sec-head-split');
     const wSecLeft = el('div', 'mgmt-sec-head-left');
-    wSecLeft.append(el('h2', '', `本周计划与完成情况（${weekly.length}）`));
+    const addedWeeklyCount = weekly.filter((i) => i.locked_plan !== true && !i.origin_period_key).length;
+    wSecLeft.append(
+      el('h2', '', `本周计划与完成情况（${weekly.length}）`),
+      el('span', 'sub', addedWeeklyCount > 0
+        ? `含本周新增 ${addedWeeklyCount} 项 · 上周结转自动锁定原定承诺`
+        : '上周结转自动锁定原定承诺；本周临时新增会标注「本周新增」'),
+    );
     const leftHeadTools = el('div', 'ie-sec-head-tools');
-    const addWpBtn = el('button', 'ie-btn', '+ 添加本周事项');
+    const addWpBtn = el('button', 'ie-btn', '+ 新增本周事项');
     addWpBtn.type = 'button';
     addWpBtn.disabled = weekly.length >= currentLimits().maxWeekly;
     addWpBtn.dataset.testid = 'ie-add-weekly';
@@ -1920,13 +1926,15 @@
     weeklySec.append(leftCard);
 
     if (!weekly.length) {
-      leftCard.append(el('div', 'empty', '尚未填写本周计划。点击上方「+ 添加本周事项」或使用顶栏「↻ 从上周结转」。'));
+      leftCard.append(el('div', 'empty', '尚未填写本周计划。点击上方「+ 新增本周事项」直接添加，或使用顶栏「↻ 从上周结转」。'));
     } else {
       weekly.forEach((item, idx) => {
         const isLocked = item.locked_plan === true;
-        const row = el('div', `ie-weekly-row${isLocked ? ' is-locked' : ''}${item.status === 'closed' ? ' is-closed' : ''}`);
+        const isAdded = !isLocked && !item.origin_period_key;
+        const row = el('div', `ie-weekly-row${isLocked ? ' is-locked' : isAdded ? ' is-added' : ''}${item.status === 'closed' ? ' is-closed' : ''}`);
         row.dataset.testid = `ie-weekly-item-${idx}`;
         if (isLocked) row.dataset.lockedPlan = 'true';
+        if (isAdded) row.dataset.addedPlan = 'true';
 
         const top = el('div', 'ie-weekly-row-top');
         const meta = WEEKLY_ALL_META[item.status] || WEEKLY_ALL_META.in_progress;
@@ -1951,12 +1959,18 @@
           const tInp = el('input', 'ie-inline-input');
           tInp.type = 'text';
           tInp.maxLength = 160;
-          tInp.placeholder = '输入本周事项标题…';
+          tInp.placeholder = '输入本周新增事项标题…';
           tInp.value = item.title || '';
           tInp.style.fontWeight = '600';
           tInp.dataset.testid = `ie-wp-title-${idx}`;
           tInp.addEventListener('input', () => { item.title = tInp.value; emitDraft(); });
           titleSlot.append(tInp);
+          if (isAdded) {
+            const addedBadge = el('span', 'ie-added-badge', '本周新增');
+            addedBadge.dataset.testid = `ie-wp-added-badge-${idx}`;
+            addedBadge.title = '本周临时新增事项（非上周计划结转），公开看板将标注「本周新增」；周期封存前可编辑或删除。';
+            titleSlot.append(addedBadge);
+          }
         }
         top.append(titleSlot);
 
