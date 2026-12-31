@@ -683,6 +683,227 @@ test('busy App with >500 newer deliveries ahead of an in-window failure recovers
   assert.ok(logs.some(l => l.includes('saved resume cursor rejected with HTTP 422')));
 });
 
+test('bounds detail URL inspections and persists url_mismatch skips so wrong-URL prefixes never livelock recovery', async t => {
+  let clock = Date.parse('2026-12-31T03:50:00.000Z');
+  const iso = offsetSec => new Date(clock + offsetSec * 1000).toISOString();
+  const detailCalls = [];
+  const redeliveredIds = [];
+  let hookUrl = '';
+  let stagingUrl = '';
+  let listResponse = [];
+  let detailUrls = new Map();
+
+  const githubUrl = await startFakeGithub(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://fake');
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/config') {
+      res.end(JSON.stringify({ url: hookUrl }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/deliveries') {
+      res.end(JSON.stringify(listResponse));
+      return;
+    }
+    const detail = /^\/app\/hook\/deliveries\/(\d+)$/.exec(parsed.pathname);
+    if (req.method === 'GET' && detail) {
+      const id = Number(detail[1]);
+      detailCalls.push(id);
+      res.end(JSON.stringify({ id, url: detailUrls.get(id) ?? null }));
+      return;
+    }
+    const attempt = /^\/app\/hook\/deliveries\/(\d+)\/attempts$/.exec(parsed.pathname);
+    if (req.method === 'POST' && attempt) {
+      redeliveredIds.push(Number(attempt[1]));
+      res.statusCode = 202;
+      res.end('{}');
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+
+  const h = await harness(t, undefined, { githubUrl });
+  const { admin } = await setup(h);
+  const appAcct = await account(admin, { type: 'github_app', app_id: '50', private_key: makePem(), token: undefined });
+  await repository(admin, appAcct.id, '101');
+  hookUrl = `https://prod.example.com${appAcct.path}`;
+  stagingUrl = `https://staging.example.com${appAcct.path}`;
+
+  // Realistic GitHub list response: NO inline `url` field. 5 older staging failures sit ahead of 2 prod failures.
+  listResponse = [
+    { id: 807, guid: 'g-prod-2', delivered_at: iso(-10), status_code: 502, event: 'issues', action: 'labeled', repository_id: 101 },
+    { id: 806, guid: 'g-prod-1', delivered_at: iso(-20), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+    { id: 805, guid: 'g-stg-5', delivered_at: iso(-30), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+    { id: 804, guid: 'g-stg-4', delivered_at: iso(-40), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+    { id: 803, guid: 'g-stg-3', delivered_at: iso(-50), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+    { id: 802, guid: 'g-stg-2', delivered_at: iso(-60), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+    { id: 801, guid: 'g-stg-1', delivered_at: iso(-70), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+  ];
+  detailUrls = new Map([
+    [801, stagingUrl],
+    [802, stagingUrl],
+    [803, stagingUrl],
+    [804, stagingUrl],
+    [805, stagingUrl],
+    [806, hookUrl],
+    [807, hookUrl],
+  ]);
+
+  const makeRecovery = () => new WebhookRecovery(h.store, {
+    apiUrl: githubUrl,
+    publicOrigin: 'https://prod.example.com',
+    maxDetailInspections: 3,
+    now: () => clock,
+    pacingConfig: { ...DISABLED_GITHUB_PACING },
+    log: () => {},
+  });
+
+  // Sweep 1: inspects only 3 oldest staging deliveries, persists url_mismatch skip for them, defers remaining 4.
+  const r1 = await makeRecovery().runOnce();
+  assert.deepEqual(detailCalls, [801, 802, 803]);
+  assert.equal(r1.skippedUrl, 3);
+  assert.equal(r1.skippedBudget, 4);
+  assert.equal(r1.redelivered, 0);
+
+  // Sweep 2: skips 801..803 with zero detail GETs, inspects 804..806 (2 staging + 1 prod), redelivers 806, defers 807.
+  detailCalls.length = 0;
+  const r2 = await makeRecovery().runOnce();
+  assert.deepEqual(detailCalls, [804, 805, 806]);
+  assert.equal(r2.skippedUrl, 5);
+  assert.equal(r2.redelivered, 1);
+  assert.equal(r2.skippedBudget, 1);
+  assert.deepEqual(redeliveredIds, [806]);
+
+  // Sweep 3: skips 801..805 with zero detail GETs, skips 806 (cooldown), inspects 807 once and redelivers it.
+  detailCalls.length = 0;
+  const r3 = await makeRecovery().runOnce();
+  assert.deepEqual(detailCalls, [807]);
+  assert.equal(r3.skippedUrl, 5);
+  assert.equal(r3.skippedCooldown, 1);
+  assert.equal(r3.redelivered, 1);
+  assert.equal(r3.skippedBudget, 0);
+  assert.deepEqual(redeliveredIds, [806, 807]);
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM webhook_recovery_state WHERE account_id=${appAcct.id}`)[0].n, 0);
+});
+
+test('fresh-head capped scan with budget-deferred candidates stays at head with original cutoff before advancing to nextCursor', async t => {
+  let clock = Date.parse('2026-12-31T03:55:00.000Z');
+  const startClock = clock;
+  const seenCursors = [];
+  const redeliveredIds = [];
+  let hookUrl = '';
+  let githubUrl = '';
+
+  const pages = new Map([
+    ['head', {
+      next: 'p2',
+      items: [
+        { id: 906, guid: 'f-6', delivered_at: new Date(startClock - 5 * 60_000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+        { id: 905, guid: 'f-5', delivered_at: new Date(startClock - 10 * 60_000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+        { id: 904, guid: 'f-4', delivered_at: new Date(startClock - 15 * 60_000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+        { id: 903, guid: 'f-3', delivered_at: new Date(startClock - 20 * 60_000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+      ],
+    }],
+    ['p2', {
+      next: 'p3',
+      items: [
+        { id: 902, guid: 'f-2', delivered_at: new Date(startClock - 55 * 60_000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+      ],
+    }],
+    ['p3', {
+      next: null,
+      items: [
+        { id: 901, guid: 'f-1', delivered_at: new Date(startClock - 58 * 60_000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+        { id: 900, guid: 'f-old', delivered_at: new Date(startClock - 70 * 60_000).toISOString(), status_code: 200, event: 'push', action: null, repository_id: 101 },
+      ],
+    }],
+  ]);
+
+  githubUrl = await startFakeGithub(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://fake');
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/config') {
+      res.end(JSON.stringify({ url: hookUrl }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/deliveries') {
+      const cursor = parsed.searchParams.get('cursor') || 'head';
+      seenCursors.push(cursor);
+      const page = pages.get(cursor);
+      if (page?.next) {
+        res.setHeader('Link', `<${githubUrl}/app/hook/deliveries?cursor=${page.next}&per_page=100>; rel="next"`);
+      }
+      res.end(JSON.stringify(page?.items ?? []));
+      return;
+    }
+    const detail = /^\/app\/hook\/deliveries\/(\d+)$/.exec(parsed.pathname);
+    if (req.method === 'GET' && detail) {
+      res.end(JSON.stringify({ id: Number(detail[1]), url: hookUrl }));
+      return;
+    }
+    const attempt = /^\/app\/hook\/deliveries\/(\d+)\/attempts$/.exec(parsed.pathname);
+    if (req.method === 'POST' && attempt) {
+      redeliveredIds.push(Number(attempt[1]));
+      res.statusCode = 202;
+      res.end('{}');
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+
+  const h = await harness(t, undefined, { githubUrl });
+  const { admin } = await setup(h);
+  const appAcct = await account(admin, { type: 'github_app', app_id: '51', private_key: makePem(), token: undefined });
+  await repository(admin, appAcct.id, '101');
+  hookUrl = `https://prod.example.com${appAcct.path}`;
+
+  const makeRecovery = () => new WebhookRecovery(h.store, {
+    apiUrl: githubUrl,
+    publicOrigin: 'https://prod.example.com',
+    lookbackMs: 60 * 60_000,
+    maxPages: 2,
+    maxRedeliveries: 3,
+    retryCooldownMs: 30 * 60_000,
+    now: () => clock,
+    pacingConfig: { ...DISABLED_GITHUB_PACING },
+    log: () => {},
+  });
+
+  // Sweep 1 (T=0): fresh head scans head+p2 (5 candidates > budget 3), redelivers oldest 3 (902,903,904),
+  // defers 905,906, and persists resume_cursor=NULL (head restart) with original cutoff rather than skipping to p3!
+  const s1 = await makeRecovery().runOnce();
+  assert.deepEqual(seenCursors, ['head', 'p2']);
+  assert.equal(s1.redelivered, 3);
+  assert.equal(s1.skippedBudget, 2);
+  assert.deepEqual(redeliveredIds, [902, 903, 904]);
+  const [st1] = await h.store.pg.sql`SELECT resume_cursor, resume_cutoff_at FROM webhook_recovery_state WHERE account_id=${appAcct.id}`;
+  assert.equal(st1.resume_cursor, null, 'must keep head restart state instead of skipping deferred candidates');
+  assert.equal(new Date(st1.resume_cutoff_at).getTime(), startClock - 60 * 60_000);
+
+  // Sweep 2 (T=+10m): restarts head+p2 using pinned original cutoff, skips 902..904 (cooldown), redelivers remaining
+  // 905,906, and ONLY NOW advances saved cursor to p3!
+  clock += 10 * 60_000;
+  seenCursors.length = 0;
+  const s2 = await makeRecovery().runOnce();
+  assert.deepEqual(seenCursors, ['head', 'p2']);
+  assert.equal(s2.redelivered, 2);
+  assert.equal(s2.skippedBudget, 0);
+  assert.deepEqual(redeliveredIds, [902, 903, 904, 905, 906]);
+  const [st2] = await h.store.pg.sql`SELECT resume_cursor FROM webhook_recovery_state WHERE account_id=${appAcct.id}`;
+  assert.equal(st2.resume_cursor, 'p3');
+
+  // Sweep 3 (T=+20m): resumes p3 under pinned original cutoff (even though 901 is now 78m old > 60m), recovers 901,
+  // reaches cutoff, and clears continuation state!
+  clock += 10 * 60_000;
+  seenCursors.length = 0;
+  const s3 = await makeRecovery().runOnce();
+  assert.deepEqual(seenCursors, ['p3']);
+  assert.equal(s3.redelivered, 1);
+  assert.deepEqual(redeliveredIds, [902, 903, 904, 905, 906, 901]);
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM webhook_recovery_state WHERE account_id=${appAcct.id}`)[0].n, 0);
+});
+
 test('enforces persistent retry cooldown & max attempts across restarts, advisory lock exclusion, and RetentionCleanup pruning', async t => {
   let clock = Date.parse('2026-12-31T04:00:00.000Z');
   const redeliveredIds = [];

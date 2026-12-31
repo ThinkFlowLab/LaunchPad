@@ -23,6 +23,8 @@ export const MAX_NODE_TIMER_MS = 2_147_483_647;
 export const DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES = 50;
 export const MAX_WEBHOOK_RECOVERY_MAX_PAGES = 200;
 export const DEFAULT_WEBHOOK_RECOVERY_MAX_REDELIVERIES = 50;
+/** Per-sweep cap on `GET /app/hook/deliveries/{id}` detail lookups so wrong-URL blocks never exhaust app quota. */
+export const DEFAULT_WEBHOOK_RECOVERY_MAX_DETAIL_INSPECTIONS = 100;
 export const DEFAULT_WEBHOOK_RECOVERY_MAX_ATTEMPTS_PER_GUID = 3;
 export const DEFAULT_WEBHOOK_RECOVERY_RETRY_COOLDOWN_MS = 10 * 60_000;
 export const MAX_WEBHOOK_RECOVERY_RETRY_COOLDOWN_MS = 60 * 60_000;
@@ -68,6 +70,7 @@ export interface WebhookRecoveryOptions {
   lookbackMs?: number;
   maxPages?: number;
   maxRedeliveries?: number;
+  maxDetailInspections?: number;
   maxAttemptsPerGuid?: number;
   retryCooldownMs?: number;
   now?: () => number;
@@ -523,6 +526,7 @@ export class WebhookRecovery {
   private readonly lookbackMs: number;
   private readonly maxPages: number;
   private readonly maxRedeliveries: number;
+  private readonly maxDetailInspections: number;
   private readonly maxAttemptsPerGuid: number;
   private readonly retryCooldownMs: number;
   private readonly now: () => number;
@@ -558,6 +562,10 @@ export class WebhookRecovery {
       Math.min(MAX_WEBHOOK_RECOVERY_MAX_PAGES, Math.floor(options.maxPages ?? DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES)),
     );
     this.maxRedeliveries = Math.max(1, Math.floor(options.maxRedeliveries ?? DEFAULT_WEBHOOK_RECOVERY_MAX_REDELIVERIES));
+    this.maxDetailInspections = Math.max(
+      1,
+      Math.floor(options.maxDetailInspections ?? DEFAULT_WEBHOOK_RECOVERY_MAX_DETAIL_INSPECTIONS),
+    );
     this.maxAttemptsPerGuid = Math.max(1, Math.floor(options.maxAttemptsPerGuid ?? DEFAULT_WEBHOOK_RECOVERY_MAX_ATTEMPTS_PER_GUID));
     this.retryCooldownMs = Math.max(0, Math.floor(options.retryCooldownMs ?? DEFAULT_WEBHOOK_RECOVERY_RETRY_COOLDOWN_MS));
     this.now = options.now ?? (() => Date.now());
@@ -660,12 +668,12 @@ export class WebhookRecovery {
     const result = emptyResult();
     const accounts = await accountRows(this.store);
     const appAccounts = accounts.filter(account => account.type === 'github_app' && numericId(account.app_id));
-    let remainingBudget = this.maxRedeliveries;
+    const budget = { redeliveries: this.maxRedeliveries, detailInspections: this.maxDetailInspections };
 
     for (const account of appAccounts) {
-      if (this.isInterrupted() || remainingBudget <= 0) break;
+      if (this.isInterrupted() || budget.redeliveries <= 0) break;
       try {
-        remainingBudget = await this.scanAccount(account, remainingBudget, result);
+        await this.scanAccount(account, budget, result);
       } catch (error) {
         result.erroredAccounts++;
         const reason = error instanceof Error ? error.message : String(error);
@@ -691,7 +699,11 @@ export class WebhookRecovery {
     return result;
   }
 
-  private async scanAccount(account: Row, remainingBudget: number, result: WebhookRecoveryRunResult): Promise<number> {
+  private async scanAccount(
+    account: Row,
+    budget: { redeliveries: number; detailInspections: number },
+    result: WebhookRecoveryRunResult,
+  ): Promise<void> {
     const accountId = String(account.id);
     const appId = String(account.app_id);
 
@@ -702,14 +714,14 @@ export class WebhookRecovery {
     } catch {
       result.erroredAccounts++;
       this.log(`account ${accountId}: unable to open sealed credentials; skipping`);
-      return remainingBudget;
+      return;
     }
-    if (!privateKey) return remainingBudget;
+    if (!privateKey) return;
 
     const endpointRows = await this.store.pg.sql<{ id: string }[]>`
       SELECT id FROM endpoints WHERE account_id = ${accountId} ORDER BY created_at, id`;
     const endpointIds = new Set(endpointRows.map(row => String(row.id)));
-    if (endpointIds.size === 0) return remainingBudget;
+    if (endpointIds.size === 0) return;
 
     const expectedOrigin = this.expectedOrigin();
     const bucket = appBucket(accountId);
@@ -731,11 +743,11 @@ export class WebhookRecovery {
     const configCheck = await this.gatewayJson('GET', '/app/hook/config', getJwt, bucket);
     if (configCheck.kind === 'rate_limited') {
       result.rateLimitedAccounts++;
-      return remainingBudget;
+      return;
     }
     if (configCheck.kind === 'network_error') {
       result.erroredAccounts++;
-      return remainingBudget;
+      return;
     }
     if (configCheck.kind === 'http_error') {
       if (configCheck.status !== 404) {
@@ -745,7 +757,7 @@ export class WebhookRecovery {
         result.accountsSkippedUrl++;
         this.logUrlMismatchOnce(accountId, 'config_404', 'GET /app/hook/config returned HTTP 404');
       }
-      return remainingBudget;
+      return;
     }
     const configuredUrl = configCheck.body && typeof configCheck.body === 'object'
       ? (configCheck.body as Record<string, unknown>).url
@@ -757,17 +769,20 @@ export class WebhookRecovery {
         ? `hook config origin mismatch (expected=${expectedOrigin ?? 'any'}, actual=${configMatch.actualOrigin ?? 'invalid'})`
         : `hook config URL ${configMatch.reason}`;
       this.logUrlMismatchOnce(accountId, `${configMatch.reason}:${configMatch.actualOrigin ?? ''}:${expectedOrigin ?? ''}`, detail);
-      return remainingBudget;
+      return;
     }
     this.warnedUrlMismatch.delete(accountId);
 
     const nowMs = this.now();
     const retentionFloorMs = nowMs - MAX_WEBHOOK_RECOVERY_LOOKBACK_MS;
     const savedState = await this.loadScanState(accountId);
+    const hadSavedState = savedState !== null;
     let resumeCursor: string | null = null;
     let cutoffMs = nowMs - this.lookbackMs;
-    if (savedState?.resumeCursor && savedState.resumeCutoffAtMs !== null) {
+    if (savedState && savedState.resumeCutoffAtMs !== null) {
       if (savedState.resumeCutoffAtMs >= retentionFloorMs) {
+        // `resumeCursor === null` with a persisted `resumeCutoffAtMs` means a previous fresh-head scan deferred
+        // candidates due to redelivery/detail budget; restart from head while pinning the original lookback cutoff.
         resumeCursor = savedState.resumeCursor;
         cutoffMs = savedState.resumeCutoffAtMs;
       } else {
@@ -781,7 +796,7 @@ export class WebhookRecovery {
       cutoffMs,
       result,
     });
-    if (pageScan.aborted) return remainingBudget;
+    if (pageScan.aborted) return;
 
     let accountSkippedBudget = 0;
     let deliveryLoopAborted = false;
@@ -811,26 +826,39 @@ export class WebhookRecovery {
           }
           const attempt = attemptMap.get(candidate.guid);
           if (attempt) {
+            // A delivery already verified to target another environment/endpoint never changes its historical URL;
+            // skip immediately with zero GitHub detail GETs unless a newer delivery_id arrived for this guid.
+            if (attempt.skipReason === 'url_mismatch' && attempt.lastDeliveryId === candidate.deliveryId) {
+              result.skippedUrl++;
+              continue;
+            }
             if (attempt.attempts >= this.maxAttemptsPerGuid) {
               result.skippedMaxAttempts++;
               continue;
             }
             const requiredCooldownMs = retryCooldownForAttempt(attempt.attempts, this.retryCooldownMs);
-            if (this.now() - attempt.lastAttemptAtMs < requiredCooldownMs) {
+            if (attempt.attempts > 0 && this.now() - attempt.lastAttemptAtMs < requiredCooldownMs) {
               result.skippedCooldown++;
               continue;
             }
           }
-          if (remainingBudget <= 0) {
+          if (budget.redeliveries <= 0) {
             result.skippedBudget++;
             accountSkippedBudget++;
             continue;
           }
 
           // Verify the failed delivery's original target URL matches this instance & account (protects against replaying
-          // pre-cutover failures from another environment or deleted endpoint).
+          // pre-cutover failures from another environment or deleted endpoint). Detail GETs are strictly budgeted and
+          // URL-mismatch verdicts are persisted so large old-origin backlogs make monotonic progress without livelock.
           let targetUrl = candidate.url;
           if (!targetUrl) {
+            if (budget.detailInspections <= 0) {
+              result.skippedBudget++;
+              accountSkippedBudget++;
+              continue;
+            }
+            budget.detailInspections--;
             const detail = await this.gatewayJson('GET', `/app/hook/deliveries/${candidate.deliveryId}`, getJwt, bucket);
             if (detail.kind === 'rate_limited') {
               result.rateLimitedAccounts++;
@@ -843,12 +871,13 @@ export class WebhookRecovery {
               break;
             }
             if (detail.kind === 'http_error') {
-              // 404/422 means the delivery cannot be inspected or is gone; fail-closed and skip this entry.
+              // 404/422 means the delivery cannot be inspected or is gone; fail-closed and persist skip for this id.
               if (detail.status >= 500) {
                 result.erroredAccounts++;
                 deliveryLoopAborted = true;
                 break;
               }
+              await this.recordUrlMismatchSkip(accountId, candidate.guid, candidate.deliveryId, this.now());
               result.skippedUrl++;
               continue;
             }
@@ -858,6 +887,7 @@ export class WebhookRecovery {
             targetUrl = typeof detailUrl === 'string' && detailUrl.trim() ? detailUrl.trim() : null;
           }
           if (!matchesInstanceEndpointUrl(targetUrl, accountId, endpointIds, expectedOrigin)) {
+            await this.recordUrlMismatchSkip(accountId, candidate.guid, candidate.deliveryId, this.now());
             result.skippedUrl++;
             continue;
           }
@@ -881,23 +911,27 @@ export class WebhookRecovery {
             }
             // Non-rate-limit 4xx (e.g. 422 expired/unredeliverable, 404, 400): record attempt so it cools down and caps out.
             await this.recordAttempt(accountId, candidate.guid, candidate.deliveryId, this.now());
-            remainingBudget--;
+            budget.redeliveries--;
             this.log(`account ${accountId}: redeliver delivery ${candidate.deliveryId} (${candidate.event}) returned HTTP ${redeliver.status}`);
             continue;
           }
 
           await this.recordAttempt(accountId, candidate.guid, candidate.deliveryId, this.now());
-          remainingBudget--;
+          budget.redeliveries--;
           result.redelivered++;
         }
       }
     }
 
     // Persist or clear scan continuation state so busy Apps that exceed `maxPages` before reaching `cutoffMs` resume
-    // through older unscanned pages on the next sweep instead of silently dropping older in-window failures.
-    // Do not advance past a chunk whose delivery loop aborted early due to rate limits or transient upstream errors.
+    // through older unscanned pages on the next sweep, while any chunk with budget-deferred candidates (including a
+    // fresh head chunk where `effectiveStartCursor === null`) stays restartable at the original cutoff instead of
+    // skipping ahead to `nextCursor`.
     if (!this.isInterrupted() && !deliveryLoopAborted) {
-      if (pageScan.hitPageCap && pageScan.nextCursor) {
+      if (accountSkippedBudget > 0) {
+        if (pageScan.hitPageCap) result.accountsHitPageCap++;
+        await this.saveScanState(accountId, pageScan.effectiveStartCursor, cutoffMs, this.now());
+      } else if (pageScan.hitPageCap && pageScan.nextCursor) {
         result.accountsHitPageCap++;
         const oldestIso = pageScan.oldestDeliveredAtMs !== null ? new Date(pageScan.oldestDeliveredAtMs).toISOString() : 'unknown';
         const cutoffIso = new Date(cutoffMs).toISOString();
@@ -905,19 +939,11 @@ export class WebhookRecovery {
           `account ${accountId}: reached max_pages=${this.maxPages} before lookback cutoff `
           + `(oldest_scanned=${oldestIso}, cutoff=${cutoffIso}); saved cursor to continue older deliveries on next sweep`,
         );
-        const cursorToSave = accountSkippedBudget > 0 && pageScan.effectiveStartCursor
-          ? pageScan.effectiveStartCursor
-          : pageScan.nextCursor;
-        await this.saveScanState(accountId, cursorToSave, cutoffMs, this.now());
-      } else if (accountSkippedBudget > 0 && pageScan.effectiveStartCursor) {
-        // Keep the current resume cursor until budget-deferred candidates in this chunk have been redelivered.
-        await this.saveScanState(accountId, pageScan.effectiveStartCursor, cutoffMs, this.now());
-      } else if (resumeCursor !== null) {
+        await this.saveScanState(accountId, pageScan.nextCursor, cutoffMs, this.now());
+      } else if (hadSavedState) {
         await this.clearScanState(accountId);
       }
     }
-
-    return remainingBudget;
   }
 
   private async fetchDeliveryPages(
@@ -1135,7 +1161,7 @@ export class WebhookRecovery {
     return { resumeCursor: cursor, resumeCutoffAtMs: Number.isFinite(ts) ? ts : null };
   }
 
-  private async saveScanState(accountId: string, resumeCursor: string, cutoffMs: number, nowMs: number): Promise<void> {
+  private async saveScanState(accountId: string, resumeCursor: string | null, cutoffMs: number, nowMs: number): Promise<void> {
     await this.store.pg.sql`
       INSERT INTO webhook_recovery_state (account_id, resume_cursor, resume_cutoff_at, updated_at)
       VALUES (${accountId}, ${resumeCursor}, ${new Date(cutoffMs)}, ${new Date(nowMs)})
@@ -1152,11 +1178,17 @@ export class WebhookRecovery {
   private async loadRecoveryAttempts(
     accountId: string,
     guids: readonly string[],
-  ): Promise<Map<string, { attempts: number; lastAttemptAtMs: number }>> {
-    const map = new Map<string, { attempts: number; lastAttemptAtMs: number }>();
+  ): Promise<Map<string, { attempts: number; lastAttemptAtMs: number; lastDeliveryId: number | null; skipReason: string | null }>> {
+    const map = new Map<string, { attempts: number; lastAttemptAtMs: number; lastDeliveryId: number | null; skipReason: string | null }>();
     if (guids.length === 0) return map;
-    const rows = await this.store.pg.sql<{ guid: string; attempts: number; last_attempt_at: Date | string }[]>`
-      SELECT guid, attempts, last_attempt_at
+    const rows = await this.store.pg.sql<{
+      guid: string;
+      attempts: number;
+      last_attempt_at: Date | string;
+      last_delivery_id: number | null;
+      skip_reason: string | null;
+    }[]>`
+      SELECT guid, attempts, last_attempt_at, last_delivery_id, skip_reason
       FROM webhook_recovery_attempts
       WHERE account_id = ${accountId}
         AND guid = ANY(${guids}::text[])`;
@@ -1167,6 +1199,8 @@ export class WebhookRecovery {
       map.set(String(row.guid), {
         attempts: Number(row.attempts ?? 0),
         lastAttemptAtMs: Number.isFinite(ts) ? ts : 0,
+        lastDeliveryId: row.last_delivery_id == null ? null : Number(row.last_delivery_id),
+        skipReason: row.skip_reason == null ? null : String(row.skip_reason),
       });
     }
     return map;
@@ -1175,11 +1209,23 @@ export class WebhookRecovery {
   private async recordAttempt(accountId: string, guid: string, deliveryId: number, nowMs: number): Promise<void> {
     const at = new Date(nowMs);
     await this.store.pg.sql`
-      INSERT INTO webhook_recovery_attempts (account_id, guid, last_delivery_id, attempts, last_attempt_at)
-      VALUES (${accountId}, ${guid}, ${deliveryId}, 1, ${at})
+      INSERT INTO webhook_recovery_attempts (account_id, guid, last_delivery_id, attempts, skip_reason, last_attempt_at)
+      VALUES (${accountId}, ${guid}, ${deliveryId}, 1, NULL, ${at})
       ON CONFLICT (account_id, guid) DO UPDATE SET
         last_delivery_id = excluded.last_delivery_id,
         attempts = webhook_recovery_attempts.attempts + 1,
+        skip_reason = NULL,
+        last_attempt_at = excluded.last_attempt_at`;
+  }
+
+  private async recordUrlMismatchSkip(accountId: string, guid: string, deliveryId: number, nowMs: number): Promise<void> {
+    const at = new Date(nowMs);
+    await this.store.pg.sql`
+      INSERT INTO webhook_recovery_attempts (account_id, guid, last_delivery_id, attempts, skip_reason, last_attempt_at)
+      VALUES (${accountId}, ${guid}, ${deliveryId}, 0, 'url_mismatch', ${at})
+      ON CONFLICT (account_id, guid) DO UPDATE SET
+        last_delivery_id = excluded.last_delivery_id,
+        skip_reason = 'url_mismatch',
         last_attempt_at = excluded.last_attempt_at`;
   }
 }
