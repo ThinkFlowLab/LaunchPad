@@ -54,7 +54,7 @@ const fail = (
   throw new TaskError(code, state, detail);
 };
 
-const executionFailure = (fault: string): never =>
+const executionFailure = (fault: string, detail?: string): never =>
   fail(
     ({
       authentication: 'claude_authentication_failed',
@@ -63,6 +63,7 @@ const executionFailure = (fault: string): never =>
       transport: 'claude_transport_error',
     } as Record<string, string>)[fault] ?? 'claude_execution_failed',
     ['rate_limit', 'transport', 'execution'].includes(fault) ? 'retry_wait' : 'waiting_configuration',
+    detail,
   );
 
 const FORBIDDEN_CLAUDE_TOOLS = new Set([
@@ -641,7 +642,7 @@ export async function runClaudeCode<T>(
     }
     if (!initialized) return fail('claude_protocol_incompatible');
     if (m.type === 'assistant') {
-      if (m.error) return executionFailure(m.error);
+      if (m.error) return executionFailure(m.error, typeof m.error_detail === 'string' && m.error_detail ? spec.redactor.text(m.error_detail).slice(0, 500) : undefined);
       if (typeof m.id !== 'string') return fail('claude_protocol_incompatible');
       const before = seen.get(m.id);
       if (before && m.usage) {
@@ -790,7 +791,12 @@ export async function runClaudeCode<T>(
         });
 
         if (result?.subtype?.startsWith('error_max_')) return fail('claude_budget_exhausted', 'needs_replan');
-        if (result && (result.is_error || result.subtype !== 'success')) return executionFailure(result.fault ?? 'execution');
+        if (result && (result.is_error || result.subtype !== 'success')) {
+          const detail = typeof result.fault_detail === 'string' && result.fault_detail
+            ? spec.redactor.text(result.fault_detail).slice(0, 500)
+            : undefined;
+          return executionFailure(result.fault ?? 'execution', detail);
+        }
         if (exit.exit_code !== 0) {
           const rawExitDetail = (
             exit.stderr_tail ||

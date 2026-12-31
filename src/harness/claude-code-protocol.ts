@@ -14,10 +14,20 @@ export function wireUsage(v: any): ClaudeUsage | null {
   for (const k of ['cache_read_input_tokens', 'cache_creation_input_tokens']) if (v[k] !== undefined && !count(v[k])) return incompatible();
   return { input_tokens: v.input_tokens, output_tokens: v.output_tokens, cache_read_input_tokens: v.cache_read_input_tokens, cache_creation_input_tokens: v.cache_creation_input_tokens };
 }
+function faultDescription(value: any): string {
+  return [
+    value.error,
+    ...(Array.isArray(value.errors) ? value.errors : []),
+    ...(Array.isArray(value.message?.content)
+      ? value.message.content.filter((c: any) => c?.type === 'text').map((c: any) => c.text)
+      : []),
+    typeof value.result === 'string' && value.is_error ? value.result : null,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join(' ').replace(/\s+/g, ' ').trim();
+}
 function fault(value: any) {
   const declared: Record<string,string> = { authentication_failed: 'authentication', billing_error: 'authentication', rate_limit: 'rate_limit', invalid_request: 'model', server_error: 'transport', api_error: 'transport' };
   if (value.error && value.error !== 'api_error' && declared[value.error]) return declared[value.error];
-  const description = [value.error, ...(Array.isArray(value.errors) ? value.errors : []), ...(value.message?.content ?? []).filter((c: any) => c?.type === 'text').map((c: any) => c.text)].filter(v => typeof v === 'string').join(' ');
+  const description = faultDescription(value);
   if (/authentication|unauthorized|invalid.api.key|\b40[13]\b/i.test(description)) return 'authentication';
   if (/rate.limit|\b429\b/i.test(description)) return 'rate_limit';
   if (/model.*(?:not.found|unavailable|not.supported)|\b404\b/i.test(description)) return 'model';
@@ -47,11 +57,13 @@ export function claudeMessage(v: any): any {
       if (['thinking', 'redacted_thinking'].includes(c.type)) return [];
       return [{ type: 'unknown_block', block_type: typeof c.type === 'string' ? c.type : 'unknown' }];
     });
-    return { type: v.type, session_id: v.session_id, id: v.message.id, content, usage: v.type === 'assistant' ? wireUsage(v.message.usage) : null, error: v.error ? fault(v) : null };
+    const errorDetail = v.error ? faultDescription(v).slice(0, 500) || null : null;
+    return { type: v.type, session_id: v.session_id, id: v.message.id, content, usage: v.type === 'assistant' ? wireUsage(v.message.usage) : null, error: v.error ? fault(v) : null, ...(errorDetail ? { error_detail: errorDetail } : {}) };
   }
   if (v.type === 'result') {
     if (!['success', 'error_during_execution', 'error_max_turns', 'error_max_budget_usd', 'error_max_structured_output_retries'].includes(v.subtype) || typeof v.is_error !== 'boolean' || !count(v.num_turns)) return incompatible();
-    return { type: 'result', session_id: v.session_id, subtype: v.subtype, is_error: v.is_error, num_turns: v.num_turns, usage: wireUsage(v.usage), fault: v.is_error ? fault(v) : null };
+    const faultDetail = v.is_error ? faultDescription(v).slice(0, 500) || null : null;
+    return { type: 'result', session_id: v.session_id, subtype: v.subtype, is_error: v.is_error, num_turns: v.num_turns, usage: wireUsage(v.usage), fault: v.is_error ? fault(v) : null, ...(faultDetail ? { fault_detail: faultDetail } : {}) };
   }
   if (v.type === 'control_request') {
     if (typeof v.request_id !== 'string' || !object(v.request)) return incompatible();

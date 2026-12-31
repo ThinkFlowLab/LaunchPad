@@ -448,9 +448,9 @@ test('after three refusals the event is ignored with the refusals kept', async t
   assert.equal(JSON.parse(event.refusals).length, 3); assert.equal(tasks(f.h).length, 0);
 });
 
-test('dispatch survives more than eight invalid decisions, reports 3/6/9, and gives recovery evidence to the next Manager',async t=>{
+test('dispatch survives more than eight transient failures, reports 3/6/9, and gives recovery evidence to the next Manager',async t=>{
  const f=await fixture(t);let declined=0;registerPostgresDispatchHook('retry-recovery-fixture',async(_store,action)=>{if(action.kind==='declined')declined++;});
- f.state.decide=()=>({decision:'continue',option_ids:['continue:not-offered'],reason:'invalid fixture choice'});
+ f.state.status=503;
  await queueWebhook(f.h.store,'101','issues',{action:'opened',issue,sender:alice},'recovery-input');const event=events(f.h)[0];
  const options=JSON.parse(event.options);options[0].hook='retry-recovery-fixture';await seed(f.h.store, 'UPDATE dispatch_events SET options=? WHERE id=?',JSON.stringify(options),event.id);
  const runRetry = async dispatcher => {
@@ -468,7 +468,8 @@ test('dispatch survives more than eight invalid decisions, reports 3/6/9, and gi
  assert.equal(detail.recovery.failures.length,8);assert.deepEqual(detail.recovery.reports.map(r=>r.attempt),[9,6,3]);assert.equal(detail.event.attempts,10);
  const older=(await f.admin('/api/repositories/101/dispatch/'+event.id+'?failure_before='+detail.recovery.next_before_attempt)).value;assert.deepEqual(older.recovery.failures.map(r=>r.attempt),[2,1]);assert.equal(older.recovery.next_before_attempt,null);assert.equal((await f.admin('/api/repositories/101/dispatch/'+event.id+'?failure_before=nope')).status,400);
  await f.dispatcher.close();const recovered=new Dispatcher(f.h.store);t.after(()=>recovered.close());
- f.state.decide=input=>{assert.equal(input.recovery.failures[0].attempt,10);assert.equal(input.recovery.failures[0].error.code,'agent_turn_limit');return {decision:'ignore',option_ids:[],reason:'Manager chooses no work after reviewing current facts'};};
+ f.state.status=200;
+ f.state.decide=input=>{assert.equal(input.recovery.failures[0].attempt,10);assert.equal(input.recovery.failures[0].error.code,'model_http_503');return {decision:'ignore',option_ids:[],reason:'Manager chooses no work after reviewing current facts'};};
  await runRetry(recovered);
  assert.equal(events(f.h)[0].state,'decided');assert.equal(events(f.h)[0].decision,'ignore');assert.equal(declined,1,'only an actual Manager decision ends the owning work');
  assert.equal((await f.h.store.pg.sql`SELECT count(*) n FROM dispatch_failures WHERE event_id=${event.id}`)[0].n,10);

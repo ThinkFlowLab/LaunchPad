@@ -283,7 +283,8 @@ function turnFailure(turn: { error?: { message: string; codexErrorInfo?: unknown
   const message = clean(String(turn.error?.message ?? '')).slice(0, 500);
   if (info === 'unauthorized' || status === 401 || status === 403) return new TaskError('codex_authentication_failed', 'waiting_configuration', message);
   if (info === 'modelNotFound') return new TaskError('codex_model_unavailable', 'waiting_configuration', message);
-  return new TaskError('codex_turn_failed', 'retry_wait', `${errorKind(info) ?? 'unknown'}: ${message}`);
+  const statusTag = status !== null ? ` (HTTP ${status})` : '';
+  return new TaskError('codex_turn_failed', 'retry_wait', `${errorKind(info) ?? 'unknown'}${statusTag}: ${message}`);
 }
 
 function declinePayload(method: string): unknown {

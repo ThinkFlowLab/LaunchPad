@@ -5,6 +5,8 @@ import { repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { configureDispatch, Dispatcher, skipEvent } from '../../../../dist/dispatch/worker.js';
 import { dispatchRecovery, registerPostgresDispatchHook } from '../../../../dist/dispatch/store.js';
+import { requestObservation } from '../../../../dist/releases/observe.js';
+import { readRelease } from '../../../../dist/releases/storage.js';
 import { TaskError } from '../../../../dist/agent/common.js';
 import { seed } from '../../../fixtures/store.mjs';
 import { auditGet } from '../../../fixtures/identity-copies.mjs';
@@ -113,7 +115,7 @@ test('deterministic model_http_400 triggers degraded minimal-context retry and r
   assert.ok(Array.isArray(capturedInput.github.writes_made));
 });
 
-test('persistent model_http_422 trips fast circuit breaker after 3 attempts, immediately unblocks same-thread successor, runs declined handoff, audits, and remains manually retryable', async t => {
+test('persistent model_http_422 trips fast circuit breaker after 3 attempts, immediately unblocks same-thread successor, preserves hook binding, audits, and remains manually retryable', async t => {
   const f = await fixture(t);
   let declinedReasons = [];
   registerPostgresDispatchHook('poison-breaker-hook', async (_store, action) => {
@@ -188,7 +190,7 @@ test('persistent model_http_422 trips fast circuit breaker after 3 attempts, imm
 
   assert.equal(e2Handled, true);
   assert.equal(successor.state, 'decided', 'same-thread successor unblocked immediately');
-  assert.deepEqual(declinedReasons, ['model_http_422']);
+  assert.deepEqual(declinedReasons, [], 'retryable circuit break does not emit final declined handoff');
   assert.equal(
     (await auditGet(f.h.store, "SELECT count(*) n FROM audit WHERE action='dispatch.poison_skipped' AND resource_id=?", e1.id)).n,
     1,
@@ -292,6 +294,89 @@ test('content moderation model_response_invalid trips fast breaker in 3 attempts
   await forceDueAndRun(f, ctxEv.id, ctxDisp);
   assert.deepEqual(ctxModes, [false, true]);
   assert.equal(events(f.h).find(e => e.id === ctxEv.id).state, 'decided');
+
+  // Case D: repeated invalid decisions ending in `agent_turn_limit` trip slow breaker in 5 attempts and unblock successor
+  await queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue: { ...issue, number: 14 }, sender: alice }, 'turn-limit-e1');
+  await queueWebhook(f.h.store, '101', 'issue_comment', { action: 'created', issue: { ...issue, number: 14 }, sender: alice, comment: { id: 9301, body: 'after turn limit', author_association: 'MEMBER' } }, 'turn-limit-e2');
+  const tlE1 = events(f.h).find(e => e.event_key.includes('issue.opened:14'));
+  const tlE2 = events(f.h).find(e => e.event_key.includes('turn-limit-e2'));
+  const tlDisp = new Dispatcher(f.h.store, async (_store, context) => {
+    if (String(context.event.id) === tlE1.id) {
+      throw new TaskError('agent_turn_limit', 'failed', 'repeated invalid decisions');
+    }
+    return { decision: 'ignore', option_ids: [], reason: 'turn-limit successor ok' };
+  });
+  t.after(() => tlDisp.close());
+  for (let i = 0; i < 5; i++) await forceDueAndRun(f, tlE1.id, tlDisp);
+  await drainScheduledPoll(tlDisp);
+  await tlDisp.tick();
+  await tlDisp.idle();
+  const tlRow = events(f.h).find(e => e.id === tlE1.id);
+  assert.equal(tlRow.state, 'failed');
+  assert.equal(JSON.parse(tlRow.error).circuit_breaker_reason, 'persistent_model_output_failure');
+  assert.equal(events(f.h).find(e => e.id === tlE2.id).state, 'decided');
+
+  // Case E: Codex/Claude deterministic 400 rejections trip fast breaker in 3 attempts
+  await queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue: { ...issue, number: 15 }, sender: alice }, 'codex-400');
+  const codexEv = events(f.h).find(e => e.event_key.includes('issue.opened:15'));
+  const codexDisp = new Dispatcher(f.h.store, async () => {
+    throw new TaskError('codex_turn_failed', 'retry_wait', 'badRequest (HTTP 400): rejected prompt');
+  });
+  t.after(() => codexDisp.close());
+  for (let i = 0; i < 3; i++) await forceDueAndRun(f, codexEv.id, codexDisp);
+  assert.equal(events(f.h).find(e => e.id === codexEv.id).state, 'failed');
+  assert.equal(JSON.parse(events(f.h).find(e => e.id === codexEv.id).error).circuit_breaker_reason, 'permanent_model_4xx');
+});
+
+test('manual /retry after poison circuit break preserves release.observe binding so created task attaches cleanly', async t => {
+  const f = await fixture(t);
+  await f.dispatcher.close();
+  const now = new Date().toISOString();
+  const relId = 'rel-poison-observe-1';
+  await f.h.store.pg.sql`INSERT INTO project_releases(id,repository_id,version,target_sha,actor_id,stage,revision,data,created_at,updated_at)
+    VALUES(${relId},'101','v1.0.0',${'a'.repeat(40)},'admin','running',1,${JSON.stringify({ run_id: 777, run_attempt: 1, run_url: 'https://github.example/runs/777' })},${now},${now})`;
+  const relRow = await readRelease(f.h.store, relId, '101');
+  await requestObservation(f.h.store, relRow);
+
+  const obsEvent = events(f.h).find(e => e.type === 'release.manual');
+  assert.ok(obsEvent);
+  const beforeBreak = JSON.parse((await readRelease(f.h.store, relId, '101')).data);
+  assert.equal(beforeBreak.observation_event, obsEvent.event_key);
+
+  // Trip the fast breaker on the release.observe dispatch event.
+  const failingDisp = new Dispatcher(f.h.store, async () => {
+    throw new TaskError('model_http_422', 'failed', 'upstream 422');
+  });
+  t.after(() => failingDisp.close());
+  for (let i = 0; i < 3; i++) await forceDueAndRun(f, obsEvent.id, failingDisp);
+  assert.equal(events(f.h).find(e => e.id === obsEvent.id).state, 'failed');
+
+  // Binding remains intact after retryable break (not wiped by a premature declined handoff).
+  const afterBreak = JSON.parse((await readRelease(f.h.store, relId, '101')).data);
+  assert.equal(afterBreak.observation_event, obsEvent.event_key);
+  assert.equal(afterBreak.observation_task, null);
+
+  // Manual retry decides to create the observation task; the real release.observe hook binds observation_task cleanly.
+  await failingDisp.close();
+  const recoveringDisp = new Dispatcher(f.h.store, async (_store, context) => ({
+    decision: 'create',
+    option_ids: [context.options[0].id],
+    reason: '恢复后执行发布 CI 观察',
+    model: 'fixture',
+  }));
+  t.after(() => recoveringDisp.close());
+
+  assert.equal((await f.admin(`/api/repositories/101/dispatch/${obsEvent.id}/retry`, 'POST', {})).status, 201);
+  await recoveringDisp.tick();
+  await recoveringDisp.idle();
+
+  const decided = events(f.h).find(e => e.id === obsEvent.id);
+  assert.equal(decided.state, 'decided');
+  const createdTaskId = JSON.parse(decided.result).created[0];
+  assert.ok(createdTaskId);
+  const afterRetry = JSON.parse((await readRelease(f.h.store, relId, '101')).data);
+  assert.equal(afterRetry.observation_task, createdTaskId);
+  assert.equal(afterRetry.observation_event, null);
 });
 
 test('transient errors never trip circuit breaker and break consecutive poison streak', async t => {

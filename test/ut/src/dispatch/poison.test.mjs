@@ -4,6 +4,7 @@ import {
   buildDegradedDispatchRecovery,
   classifyDispatchPoisonFailure,
   compactDispatchRecoveryForPrompt,
+  DEGRADED_INSTRUCTION_MAX_CHARS,
   degradeDispatchFacts,
   evaluatePoisonCircuitBreaker,
   FAST_POISON_MAX_ATTEMPTS,
@@ -12,9 +13,10 @@ import {
   shouldDegradeDispatchAttempt,
   SLOW_POISON_MAX_ATTEMPTS,
 } from '../../../../dist/dispatch/poison.js';
+import { claudeMessage } from '../../../../dist/harness/claude-code-protocol.js';
 
-test('classifyDispatchPoisonFailure separates fast poison, slow poison, and strictly protected transient/config errors', () => {
-  // Fast poison: permanent model 4xx (excluding 408/429)
+test('classifyDispatchPoisonFailure separates fast poison, slow poison, harness rejections, and protected transient/account errors', () => {
+  // Fast poison: permanent model 4xx (excluding 402 billing and 408/429 transient)
   for (const code of ['model_http_400', 'model_http_404', 'model_http_413', 'model_http_422']) {
     const res = classifyDispatchPoisonFailure(code, 'Bad Request', 'failed');
     assert.equal(res.tier, 'fast', code);
@@ -45,16 +47,58 @@ test('classifyDispatchPoisonFailure separates fast poison, slow poison, and stri
     assert.equal(res.reason, 'content_moderation_rejected', detail);
   }
 
-  // Slow poison safety net: persistent non-transient model/output failures
-  for (const code of ['model_response_invalid', 'dispatch_decision_invalid', 'agent_output_invalid', 'manager_dispatch_failed', 'model_request_invalid']) {
+  // Fast poison via Codex / Claude Code harnesses when deterministic 4xx, context-limit, or moderation is present
+  assert.equal(
+    classifyDispatchPoisonFailure('codex_turn_failed', 'badRequest (HTTP 400): invalid request body', 'retry_wait').reason,
+    'permanent_model_4xx',
+  );
+  assert.equal(
+    classifyDispatchPoisonFailure('codex_turn_failed', 'contextWindowExceeded: maximum context length exceeded', 'retry_wait').reason,
+    'context_too_large',
+  );
+  assert.equal(
+    classifyDispatchPoisonFailure('codex_turn_failed', 'other: DataInspectionFailed', 'retry_wait').reason,
+    'content_moderation_rejected',
+  );
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_execution_failed', 'HTTP 400 Bad Request: malformed content', 'retry_wait').reason,
+    'permanent_model_4xx',
+  );
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_execution_failed', 'prompt is too long: 250000 tokens > 200000 maximum', 'retry_wait').reason,
+    'context_too_large',
+  );
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_execution_failed', 'Output blocked by content_filter', 'retry_wait').reason,
+    'content_moderation_rejected',
+  );
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_model_unavailable', 'invalid_request HTTP 400: prompt is too long', 'waiting_configuration').reason,
+    'context_too_large',
+  );
+  assert.equal(
+    classifyDispatchPoisonFailure('claude_model_unavailable', 'invalid_request DataInspectionFailed', 'waiting_configuration').reason,
+    'content_moderation_rejected',
+  );
+
+  // Slow poison safety net: persistent non-transient model/output/decision failures (including agent_turn_limit)
+  for (const code of [
+    'model_response_invalid',
+    'dispatch_decision_invalid',
+    'agent_output_invalid',
+    'manager_dispatch_failed',
+    'model_request_invalid',
+    'agent_turn_limit',
+  ]) {
     const res = classifyDispatchPoisonFailure(code, 'malformed json payload', 'failed');
     assert.equal(res.tier, 'slow', code);
     assert.equal(res.reason, 'persistent_model_output_failure', code);
     assert.equal(res.maxAttempts, SLOW_POISON_MAX_ATTEMPTS, code);
   }
 
-  // Strictly protected: transient external, infra, environment, auth/config, turn limit, and cancellation
+  // Strictly protected: transient external, infra, environment, billing/auth/config, and cancellation
   const protectedCases = [
+    ['model_http_402', 'insufficient balance', 'failed'],
     ['model_http_408', 'timeout', 'retry_wait'],
     ['model_http_429', 'rate limited', 'retry_wait'],
     ['model_http_500', 'internal error', 'retry_wait'],
@@ -71,19 +115,50 @@ test('classifyDispatchPoisonFailure separates fast poison, slow poison, and stri
     ['role_authority_revoked', 'revoked', 'waiting_configuration'],
     ['model_authentication_failed', 'HTTP 401 invalid key', 'waiting_configuration'],
     ['model_not_configured', 'no model', 'waiting_configuration'],
-    ['agent_turn_limit', 'ran out of turns', 'failed'],
     ['dispatch_cancelled', 'cancelled', 'cancelled'],
     ['model_request_invalid', 'waiting config', 'waiting_configuration'],
+    ['codex_turn_failed', 'usageLimitExceeded (HTTP 429): too many requests', 'retry_wait'],
+    ['codex_turn_failed', 'serverError (HTTP 503): service unavailable', 'retry_wait'],
+    ['codex_turn_failed', 'other (HTTP 402): payment required', 'retry_wait'],
+    ['codex_turn_failed', 'unknown: connection reset by peer', 'retry_wait'],
+    ['claude_execution_failed', 'API overloaded (HTTP 529)', 'retry_wait'],
+    ['claude_execution_failed', 'HTTP 429 rate_limit exceeded', 'retry_wait'],
+    ['claude_execution_failed', 'billing insufficient_quota HTTP 402', 'retry_wait'],
+    ['claude_execution_failed', '', 'retry_wait'],
+    ['claude_model_unavailable', 'model not found: claude-unknown', 'waiting_configuration'],
+    ['claude_model_unavailable', 'Fixture provider failure', 'waiting_configuration'],
   ];
   for (const [code, detail, state] of protectedCases) {
     const res = classifyDispatchPoisonFailure(code, detail, state);
-    assert.equal(res.tier, 'none', `${code} (${state})`);
-    assert.equal(res.degradeOnRetry, false, `${code} (${state})`);
+    assert.equal(res.tier, 'none', `${code} (${state}): ${detail}`);
+    assert.equal(res.degradeOnRetry, false, `${code} (${state}): ${detail}`);
   }
 });
 
+test('claudeMessage preserves error_detail and fault_detail for deterministic rejection classification', () => {
+  const sid = '11111111-1111-4111-8111-111111111111';
+  const assistantErr = claudeMessage({
+    type: 'assistant',
+    session_id: sid,
+    error: 'invalid_request',
+    message: { id: 'm1', content: [{ type: 'text', text: 'HTTP 400: prompt is too long' }] },
+  });
+  assert.equal(assistantErr.error, 'model');
+  assert.match(assistantErr.error_detail, /prompt is too long/);
+
+  const resultErr = claudeMessage({
+    type: 'result',
+    session_id: sid,
+    subtype: 'error_during_execution',
+    is_error: true,
+    num_turns: 1,
+    errors: ['HTTP 400 Bad Request: DataInspectionFailed'],
+  });
+  assert.equal(resultErr.fault, 'execution');
+  assert.match(resultErr.fault_detail, /DataInspectionFailed/);
+});
+
 test('shouldDegradeDispatchAttempt and evaluatePoisonCircuitBreaker enforce budgets, require degraded rescue, and reset across transient faults', () => {
-  // Fast tier lifecycle: 1 normal -> 2 degraded -> 3 degraded -> trip
   assert.equal(shouldDegradeDispatchAttempt([]).degraded, false);
 
   const f1 = evaluatePoisonCircuitBreaker([], { code: 'model_http_400', detail: '400', errorState: 'failed', degraded: false });
@@ -123,10 +198,8 @@ test('shouldDegradeDispatchAttempt and evaluatePoisonCircuitBreaker enforce budg
     { attempt: 53, error: { code: 'model_http_400', detail: 'DataInspectionFailed' } },
   ];
   assert.equal(shouldDegradeDispatchAttempt(legacyHist).degraded, true);
-  // If somehow evaluated without degraded=true, it still demands a degraded rescue first
   const legacyNoDegrade = evaluatePoisonCircuitBreaker(legacyHist, { code: 'model_http_400', detail: 'DataInspectionFailed', errorState: 'failed', degraded: false });
   assert.deepEqual([legacyNoDegrade.trip, legacyNoDegrade.nextAttemptDegraded], [false, true]);
-  // Once the degraded rescue also fails, it trips immediately
   const legacyDegradedFail = evaluatePoisonCircuitBreaker(legacyHist, { code: 'model_http_400', detail: 'DataInspectionFailed', errorState: 'failed', degraded: true });
   assert.deepEqual([legacyDegradedFail.trip, legacyDegradedFail.degradedAttempts], [true, 1]);
 
@@ -136,107 +209,265 @@ test('shouldDegradeDispatchAttempt and evaluatePoisonCircuitBreaker enforce budg
     const hint = shouldDegradeDispatchAttempt(slowHist);
     assert.equal(hint.degraded, attempt >= 3, `attempt ${attempt} degraded`);
     const evalRes = evaluatePoisonCircuitBreaker(slowHist, {
-      code: 'dispatch_decision_invalid',
-      detail: 'bad output',
+      code: 'agent_turn_limit',
+      detail: 'ran out of turns',
       errorState: 'failed',
       degraded: hint.degraded,
     });
     assert.equal(evalRes.trip, attempt === 5, `attempt ${attempt} trip`);
     slowHist = [
-      { attempt, error: { code: 'dispatch_decision_invalid', detail: 'bad output', poison_tier: 'slow', ...(hint.degraded ? { degraded: true } : {}) } },
+      { attempt, error: { code: 'agent_turn_limit', detail: 'ran out of turns', poison_tier: 'slow', ...(hint.degraded ? { degraded: true } : {}) } },
       ...slowHist,
     ];
   }
 });
 
-test('degradeDispatchFacts strips free-form bodies while preserving structured decision facts', () => {
-  const raw = {
-    event: 'issue_comment',
-    action: 'edited',
+test('degradeDispatchFacts preserves exact structured facts across all real event producers while stripping free text', () => {
+  // 1. Event trigger (`src/triggers/engine.ts`) with long operator-authored instruction
+  const longInstruction = 'Check release readiness: ' + 'step '.repeat(500); // ~2525 chars (< 4000)
+  const triggerDegraded = degradeDispatchFacts({
+    event_type: 'issue_comment.created',
+    repository: 'owner/repo',
     actor: 'alice',
-    bot_pull_request: false,
-    body_excerpt: 'TOP_LEVEL_SECRET_TEXT',
-    object: {
-      number: 42,
-      title: 'Fix parser crash',
-      state: 'open',
-      author: 'alice',
-      labels: ['bug', { name: 'bot-develop' }],
-      body_excerpt: 'LONG_SENSITIVE_ISSUE_BODY_THAT_TRIGGERS_400',
-      head: 'a'.repeat(40),
-      base: 'main',
-      url: 'https://github.example/o/r/pull/42',
+    issue_number: 88,
+    body_excerpt: 'STRIP_TRIGGER_BODY',
+    comment_body_excerpt: 'STRIP_TRIGGER_COMMENT',
+    trigger_id: 'trig-9',
+    trigger_name: 'Release triage rule',
+    instruction: longInstruction,
+  });
+  assert.equal(triggerDegraded.trigger_id, 'trig-9');
+  assert.equal(triggerDegraded.trigger_name, 'Release triage rule');
+  assert.equal(triggerDegraded.instruction, longInstruction.trim());
+  assert.equal(triggerDegraded.instruction_truncated, undefined);
+  assert.ok(!JSON.stringify(triggerDegraded).includes('STRIP_TRIGGER_'));
+
+  // Instruction over 4000 chars is explicitly marked truncated
+  const overInstruction = degradeDispatchFacts({ instruction: 'A'.repeat(DEGRADED_INSTRUCTION_MAX_CHARS + 50) });
+  assert.equal(overInstruction.instruction.length, DEGRADED_INSTRUCTION_MAX_CHARS);
+  assert.equal(overInstruction.instruction_truncated, true);
+
+  // 2. Bot PR checks_failed, conflicted, patrol (`src/review/bot-pr-wake.ts`)
+  const checksDegraded = degradeDispatchFacts({
+    event: 'workflow_run',
+    action: 'completed',
+    actor: 'alice',
+    bot_pull_request: true,
+    pr_number: 77,
+    head_sha: 'b'.repeat(40),
+    root_issue_number: 12,
+    merge_group: true,
+    merge_group_sha: 'c'.repeat(40),
+    merge_group_branch: 'gh-readonly-queue/main/pr-77-ccccccc',
+    merge_group_base_ref: 'main',
+    dequeued_reason: 'CI_FAILURE',
+    object: { number: 77, title: 'Fix bug', state: 'open', body_excerpt: 'STRIP_PR_BODY' },
+    check: {
+      source: 'workflow_run',
+      name: 'CI / unit',
+      workflow_name: 'CI',
+      run_or_suite_id: '555',
+      workflow_run_id: 555,
+      check_suite_id: 666,
+      check_run_id: null,
+      attempt: 2,
+      conclusion: 'failure',
+      url: 'https://github.example/runs/555',
+      summary: 'Unit shard failed',
+      failed_jobs: [{ id: 10, name: 'unit-1', conclusion: 'failure', failed_steps: ['npm test'] }],
     },
-    trigger: {
-      event: 'issue_comment',
-      action: 'edited',
-      reason: 'comment',
-      actor: 'alice',
-      edited: true,
-      previous: { body: 'PREVIOUS_LONG_COMMENT_TEXT' },
+    revisions: {
+      for_patrol: 1,
+      for_requests: 2,
+      for_this_author: 0,
+      rounds_truncated: false,
+      rounds: [{ task_id: 't-1', status: 'pr_opened', round: 1, head_sha: 'b'.repeat(40) }],
+      has_new_human_comments: true,
+      human_comments_since_first_revision: 1,
+      new_human_comments: [{ type: 'comment', id: 'c1', author: 'bob', body: 'STRIP_HUMAN_COMMENT' }],
     },
-    comment: {
-      id: '9001',
-      author: 'alice',
-      association: 'MEMBER',
-      body: 'SENSITIVE_COMMENT_BODY_CONTENT',
-      url: 'https://github.example/o/r/issues/42#issuecomment-9001',
+  });
+  assert.equal(checksDegraded.pr_number, 77);
+  assert.equal(checksDegraded.root_issue_number, 12);
+  assert.equal(checksDegraded.merge_group_base_ref, 'main');
+  assert.equal(checksDegraded.dequeued_reason, 'CI_FAILURE');
+  assert.equal(checksDegraded.check.workflow_run_id, 555);
+  assert.equal(checksDegraded.check.failed_jobs[0].name, 'unit-1');
+  assert.deepEqual(checksDegraded.check.failed_jobs[0].failed_steps, ['npm test']);
+  assert.equal(checksDegraded.revisions.for_patrol, 1);
+  assert.equal(checksDegraded.revisions.has_new_human_comments, true);
+  assert.equal(checksDegraded.revisions.new_human_comments[0].body_omitted, true);
+  assert.ok(!JSON.stringify(checksDegraded).includes('STRIP_PR_BODY'));
+  assert.ok(!JSON.stringify(checksDegraded).includes('STRIP_HUMAN_COMMENT'));
+
+  const conflictAndPatrol = degradeDispatchFacts({
+    pr_number: 77,
+    root_issue_number: 12,
+    internal_patrol: true,
+    no_external_notifications: true,
+    changes_since_last_check: ['conflicted', 'environment_or_policy_changed'],
+    environment_changes: ['capability_ceiling:comment->develop'],
+    conflict: {
+      pr_number: 77,
+      head_sha: 'b'.repeat(40),
+      head_ref: 'bot/issue-12',
+      base_sha: 'd'.repeat(40),
+      base_ref: 'main',
+      mergeable: false,
+      mergeable_state: 'dirty',
+      detected_via: 'reconcile',
+      url: 'https://github.example/pull/77',
     },
-    review: {
-      id: '7001',
-      author: 'bob',
-      state: 'APPROVED',
-      body: 'LONG_REVIEW_TEXT_CONTENT',
+    patrol: {
+      is_conflicted: true,
+      mergeable: false,
+      mergeable_state: 'dirty',
+      base_moved: true,
+      previous_base_sha: 'e'.repeat(40),
+      current_base_sha: 'd'.repeat(40),
+      checks_pending: false,
+      failed_checks: [{ name: 'unit', conclusion: 'failure', url: 'https://github.example/runs/1' }],
+      unresolved_changes_requested: [{ id: 91, author: 'bob', body: 'STRIP_REVIEW_BODY' }],
+      stalled_tasks: [{ task_id: 't-stalled', status: 'retry_wait' }],
+      last_pr_task: { task_id: 't-last', status: 'pr_opened' },
     },
+  });
+  assert.equal(conflictAndPatrol.conflict.base_ref, 'main');
+  assert.equal(conflictAndPatrol.conflict.mergeable_state, 'dirty');
+  assert.equal(conflictAndPatrol.patrol.base_moved, true);
+  assert.equal(conflictAndPatrol.patrol.failed_checks[0].name, 'unit');
+  assert.equal(conflictAndPatrol.patrol.unresolved_changes_requested[0].body_omitted, true);
+  assert.equal(conflictAndPatrol.patrol.stalled_tasks[0].task_id, 't-stalled');
+  assert.deepEqual(conflictAndPatrol.environment_changes, ['capability_ceiling:comment->develop']);
+  assert.ok(!JSON.stringify(conflictAndPatrol).includes('STRIP_REVIEW_BODY'));
+
+  // 3. Actions failure (`src/actions/analysis.ts`) with real `job_id`, `log_problem`, `output_tail`
+  const actionsDegraded = degradeDispatchFacts({
+    run: { id: 901, attempt: 2, workflow: 'Release', tag_run: true, tag: 'v1.2.3', head_sha: 'a'.repeat(40), url: 'https://github.example/runs/901' },
+    failed_jobs: [{ job_id: 444555, name: 'build-linux', log_problem: 'truncated', output_tail: 'STRIP_RAW_JOB_LOG_OUTPUT' }],
+  });
+  assert.equal(actionsDegraded.run.tag_run, true);
+  assert.equal(actionsDegraded.run.tag, 'v1.2.3');
+  assert.equal(actionsDegraded.failed_jobs[0].job_id, 444555);
+  assert.equal(actionsDegraded.failed_jobs[0].log_problem, 'truncated');
+  assert.equal(actionsDegraded.failed_jobs[0].output_tail_omitted, true);
+  assert.ok(!JSON.stringify(actionsDegraded).includes('STRIP_RAW_JOB_LOG_OUTPUT'));
+
+  // 4. Same-head blocking (`src/review/blocking-state.ts`) with real `needs_human` & `pending_blockers_total`
+  const blockingDegraded = degradeDispatchFacts({
     bot_review_blocking: {
       blocking: true,
       head_sha: 'a'.repeat(40),
       has_changes_requested: true,
       has_blocking_check_run: true,
-      pending_blockers: [{ id: 'f1', severity: 'high', path: 'src/a.ts', title: 'SENSITIVE_EXCERPT' }],
+      pending_blockers_total: 7,
+      pending_blockers: [{ title: 'STRIP_BLOCKER_TITLE', severity: 'high', needs_human: true, path: 'src/a.ts' }],
+    },
+  });
+  assert.equal(blockingDegraded.bot_review_blocking.pending_blockers_total, 7);
+  assert.equal(blockingDegraded.bot_review_blocking.pending_blockers[0].needs_human, true);
+  assert.equal(blockingDegraded.bot_review_blocking.pending_blockers[0].severity, 'high');
+  assert.equal(blockingDegraded.bot_review_blocking.pending_blockers[0].path, 'src/a.ts');
+  assert.equal(blockingDegraded.bot_review_blocking.pending_blockers[0].title_omitted, true);
+  assert.ok(!JSON.stringify(blockingDegraded).includes('STRIP_BLOCKER_TITLE'));
+
+  // 5. PR overlap (`src/review/pr-overlap.ts`) with real `active_development_tasks` / `task_id` / `open_bot_pull_requests`
+  const overlapDegraded = degradeDispatchFacts({
+    event: 'review_overlap',
+    review_task_id: 'rev-task-1',
+    overlap_reasons: ['Both PRs modify src/dispatch/worker.ts'],
+    linked_pull_request: {
+      number: 205,
+      title: 'Human fix',
+      state: 'open',
+      author: 'carol',
+      body_excerpt: 'STRIP_OVERLAP_PR_BODY',
+      draft: false,
+      head: 'f'.repeat(40),
+      base: 'main',
+      url: 'https://github.example/pull/205',
+      matched_by: 'review_overlap',
+      linked_issue_number: 58,
+    },
+    active_development_tasks: [{
+      task_id: 'dev-task-9',
+      status: 'running',
+      kind: 'task.request',
+      object_type: 'issue',
+      object_number: 58,
+      target_ref: 'main',
+      summary: 'STRIP_LONG_TASK_SUMMARY',
+      bot_pr_number: 201,
+      root_issue_number: 58,
+      created_at: '2026-12-31T00:00:00.000Z',
+    }],
+    open_bot_pull_requests: [{
+      number: 201,
+      branch: 'bot/issue-58',
+      head_sha: 'a'.repeat(40),
+      base_ref: 'main',
+      title: 'STRIP_BOT_PR_TITLE',
+      html_url: 'https://github.example/pull/201',
+      draft: false,
+      root_issue_number: 58,
+      source_task_id: 'dev-task-9',
+      source_task_status: 'running',
+    }],
+    repository_active_work: {
+      active_development_tasks: [{ task_id: 'dev-task-9', status: 'running', object_number: 58 }],
+      open_bot_pull_requests: [{ number: 201, branch: 'bot/issue-58', root_issue_number: 58 }],
+    },
+  });
+  assert.equal(overlapDegraded.review_task_id, 'rev-task-1');
+  assert.deepEqual(overlapDegraded.overlap_reasons, ['Both PRs modify src/dispatch/worker.ts']);
+  assert.equal(overlapDegraded.linked_pull_request.matched_by, 'review_overlap');
+  assert.equal(overlapDegraded.linked_pull_request.linked_issue_number, 58);
+  assert.equal(overlapDegraded.linked_pull_request.body_omitted, true);
+  assert.equal(overlapDegraded.active_development_tasks[0].task_id, 'dev-task-9');
+  assert.equal(overlapDegraded.active_development_tasks[0].bot_pr_number, 201);
+  assert.equal(overlapDegraded.open_bot_pull_requests[0].number, 201);
+  assert.equal(overlapDegraded.repository_active_work.active_development_tasks[0].task_id, 'dev-task-9');
+  assert.ok(!JSON.stringify(overlapDegraded).includes('STRIP_OVERLAP_PR_BODY'));
+  assert.ok(!JSON.stringify(overlapDegraded).includes('STRIP_LONG_TASK_SUMMARY'));
+
+  // 6. Review published, development stopped & carried requests (`src/review/development.ts`)
+  const devLifecycle = degradeDispatchFacts({
+    review_task: 'rev-10',
+    carried_from: 'dev-10',
+    review: {
+      summary: 'STRIP_REV_SUMMARY',
+      recommendation: 'STRIP_REV_REC',
+      conclusion: 'ready_for_development',
+      actionable_findings: 3,
     },
     development: {
+      task_id: 'dev-10',
+      status: 'waiting_permission',
       label: 'bot-develop',
       labeled_by: 'alice',
+      bot_pull_request: false,
+      detail: '开发标签已移除',
       assignees: ['alice'],
-      review: { task_id: 't1', conclusion: 'ready', summary: 'HUGE_REVIEW_SUMMARY', recommendation: 'HUGE_REC' },
+      claims: {
+        assignees: [{ login: 'alice', assigned_by: 'bot', by_bot: true }],
+        comments: [{ body: 'STRIP_CLAIM_COMMENT' }],
+      },
     },
-    revisions: { for_requests: 2, for_this_author: 1 },
-    run: { id: 99, attempt: 1, head_sha: 'a'.repeat(40), workflow: 'CI', display_title: 'Build' },
-    failed_jobs: [{ id: 1, name: 'unit', conclusion: 'failure' }],
-  };
-
-  const degraded = degradeDispatchFacts(raw);
-  const serialized = JSON.stringify(degraded);
-  for (const forbidden of [
-    'TOP_LEVEL_SECRET_TEXT',
-    'LONG_SENSITIVE_ISSUE_BODY_THAT_TRIGGERS_400',
-    'PREVIOUS_LONG_COMMENT_TEXT',
-    'SENSITIVE_COMMENT_BODY_CONTENT',
-    'LONG_REVIEW_TEXT_CONTENT',
-    'HUGE_REVIEW_SUMMARY',
-    'HUGE_REC',
-    'SENSITIVE_EXCERPT',
-  ]) {
-    assert.ok(!serialized.includes(forbidden), `must omit ${forbidden}`);
-  }
-  assert.equal(degraded.degraded_omitted_text, true);
-  assert.equal(degraded.object.number, 42);
-  assert.equal(degraded.object.body_omitted, true);
-  assert.deepEqual(degraded.object.labels, ['bug', 'bot-develop']);
-  assert.equal(degraded.trigger.edited, true);
-  assert.equal(degraded.trigger.previous_omitted, true);
-  assert.equal(degraded.comment.id, '9001');
-  assert.equal(degraded.comment.body_omitted, true);
-  assert.equal(degraded.review.state, 'APPROVED');
-  assert.equal(degraded.review.body_omitted, true);
-  assert.equal(degraded.bot_review_blocking.blocking, true);
-  assert.equal(degraded.bot_review_blocking.pending_blockers_count, 1);
-  assert.equal(degraded.development.label, 'bot-develop');
-  assert.equal(degraded.development.review.conclusion, 'ready');
-  assert.deepEqual(degraded.revisions, { for_requests: 2, for_this_author: 1 });
-  assert.equal(degraded.run.workflow, 'CI');
-  assert.equal(degraded.failed_jobs.length, 1);
+    requests: [{ type: 'comment', id: '777', author: 'bob', author_id: '42', body: 'STRIP_CARRIED_REQ_BODY', url: 'https://github.example/c/777' }],
+  });
+  assert.equal(devLifecycle.review_task, 'rev-10');
+  assert.equal(devLifecycle.carried_from, 'dev-10');
+  assert.equal(devLifecycle.review.conclusion, 'ready_for_development');
+  assert.equal(devLifecycle.review.actionable_findings, 3);
+  assert.equal(devLifecycle.review.body_omitted, true);
+  assert.equal(devLifecycle.development.task_id, 'dev-10');
+  assert.equal(devLifecycle.development.status, 'waiting_permission');
+  assert.equal(devLifecycle.development.bot_pull_request, false);
+  assert.equal(devLifecycle.development.claims.assignees[0].by_bot, true);
+  assert.equal(devLifecycle.development.claims.comments_omitted, true);
+  assert.equal(devLifecycle.requests[0].id, '777');
+  assert.equal(devLifecycle.requests[0].body_omitted, true);
+  assert.ok(!JSON.stringify(devLifecycle).includes('STRIP_'));
 });
 
 test('compactDispatchRecoveryForPrompt bounds bloated failure history and buildDegradedDispatchRecovery omits error details', () => {
@@ -245,7 +476,7 @@ test('compactDispatchRecoveryForPrompt bounds bloated failure history and buildD
     failures: Array.from({ length: 8 }, (_, idx) => ({
       attempt: 20 - idx,
       created_at: '2026-12-31T00:00:00.000Z',
-      error: { code: 'agent_turn_limit', detail: hugeDetail },
+      error: { code: 'model_http_503', detail: hugeDetail },
       next_run_at: 123456,
       report: idx % 3 === 0 ? 1 : 0,
       ref: `dispatch_failures:e1:${20 - idx}`,
@@ -255,7 +486,7 @@ test('compactDispatchRecoveryForPrompt bounds bloated failure history and buildD
     reports: Array.from({ length: 10 }, (_, idx) => ({
       attempt: 18 - idx,
       created_at: '2026-12-31T00:00:00.000Z',
-      error: { code: 'agent_turn_limit', detail: hugeDetail },
+      error: { code: 'model_http_503', detail: hugeDetail },
       next_run_at: 123456,
       ref: `dispatch_failures:e1:${18 - idx}`,
     })),
@@ -266,7 +497,7 @@ test('compactDispatchRecoveryForPrompt bounds bloated failure history and buildD
   const compacted = compactDispatchRecoveryForPrompt(bloated);
   assert.ok(Buffer.byteLength(JSON.stringify(compacted)) <= PROMPT_RECOVERY_MAX_BYTES);
   assert.equal(compacted.failures[0].attempt, 20);
-  assert.equal(compacted.failures[0].error.code, 'agent_turn_limit');
+  assert.equal(compacted.failures[0].error.code, 'model_http_503');
   assert.ok(compacted.failures[0].error.detail.length < 320);
 
   const degradedRecovery = buildDegradedDispatchRecovery({

@@ -488,18 +488,23 @@ export class Dispatcher {
         if (circuitBroken) this.store.audit('system', 'dispatch.poison_skipped', event.id, event.repository_id);
         if (stopDispatch) {
           unblocked = true;
-          let hasHandoff = false;
-          for (const option of dispatchPayloads(this.store, current).options(true)) {
-            if (option.hook) {
-              hasHandoff = true;
-              await enqueueDispatchHandoff(this.store, `failure:${event.id}:${attempt}:${option.id}`, {
-                kind: 'declined', hook: option.hook, event: current, reason: code, ref: option.ref ?? null,
-              });
+          // Only terminal non-retryable stops (`cancelled`) send final `declined` handoffs; a retryable
+          // circuit break keeps external hook bindings (e.g. `release.observe`) intact so manual `/retry`
+          // can still bind the created task cleanly.
+          if (cancelled) {
+            let hasHandoff = false;
+            for (const option of dispatchPayloads(this.store, current).options(true)) {
+              if (option.hook) {
+                hasHandoff = true;
+                await enqueueDispatchHandoff(this.store, `failure:${event.id}:${attempt}:${option.id}`, {
+                  kind: 'declined', hook: option.hook, event: current, reason: code, ref: option.ref ?? null,
+                });
+              }
             }
-          }
-          if (hasHandoff) {
-            const prefix = `failure:${event.id}:${attempt}:`;
-            await this.store.pg.afterCommit(() => resumeDispatchHandoffs(this.store, prefix));
+            if (hasHandoff) {
+              const prefix = `failure:${event.id}:${attempt}:`;
+              await this.store.pg.afterCommit(() => resumeDispatchHandoffs(this.store, prefix));
+            }
           }
           await this.store.notifications.notify('dispatch', 'retry');
         }
