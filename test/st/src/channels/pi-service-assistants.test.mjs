@@ -199,7 +199,7 @@ test('a mention merged into a Pi group turn joins after the tool batch, refuses 
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '没有相关内容' }; };
   f.modelState.respond = async (body, res) => {
     bodies.push(body);
-    if (bodies.length === 1) return call(res, 'start_own_task', { title: '群聊', instruction: '看看群里在聊什么' });
+    if (bodies.length === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: { title: '群聊', instruction: '看看群里在聊什么' } });
     if (bodies.length === 2) return call(res, 'stay_silent', {});
     return say(res, '王成照：最近一次失败是 lint。');
   };
@@ -215,7 +215,7 @@ test('a mention merged into a Pi group turn joins after the tool batch, refuses 
   assert.ok(delivered);
   const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns ORDER BY created_at LIMIT 1'));
   assert.deepEqual((await channelAll(f.h.store, 'SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE ?', turn.id, 'tool_%')).map(e => [e.type, e.name]),
-    [['tool_call', 'start_own_task'], ['tool_result', 'start_own_task'], ['tool_call', 'stay_silent'], ['tool_error', 'stay_silent']]);
+    [['tool_call', 'platform_call:own_tasks/start'], ['tool_result', 'platform_call:own_tasks/start'], ['tool_call', 'stay_silent'], ['tool_error', 'stay_silent']]);
   const view = (await f.admin(`/api/channels/chats/${f.chat.id}/timeline`)).value.conversation.turns[0];
   assert.equal(view.silent, undefined); assert.match(view.reply, /最近一次失败是 lint/);
 });
@@ -466,7 +466,8 @@ for (const personal of [false, true]) test(`#1359 Feishu ${personal ? 'private' 
   assert.equal((await done(f, req)).state, 'completed');
   assert.ok(bodies.length >= 1);
   const offeredTools = (bodies[0].tools ?? []).map(tool => tool.function.name);
-  assert.ok(offeredTools.includes('set_feishu_card'), 'Feishu card turn must offer set_feishu_card');
+  if (personal) assert.ok(offeredTools.includes('set_feishu_card'), 'Feishu personal card turn must offer set_feishu_card');
+  else assert.ok(offeredTools.includes('platform_call'), 'Feishu group card turn must offer platform_call');
   assert.ok(!offeredTools.includes('read_skill'), 'native Pi service turn with assistant computer must omit read_skill');
   const systemText = bodies[0].messages.filter(m => m.role === 'system' || m.role === 'developer').map(text).join('\n');
   assert.ok(!systemText.includes('via read_skill'), 'card instructions must not direct the model to call omitted read_skill');

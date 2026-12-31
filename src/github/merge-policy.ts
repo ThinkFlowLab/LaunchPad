@@ -62,9 +62,10 @@ const levels = (conversation: boolean): Record<AutoMergePolicy, string> => ({
   non_bot_only: `The project's auto-merge policy is non_bot_only: you may merge a pull request the bot did not open when the repository's rules allow it. A pull request the bot opened is merged only when ${request(conversation)}.`,
   allow_all: "The project's auto-merge policy is allow_all: you may merge any pull request, the bot's own included, when the repository's rules allow it.",
 });
-const how = ' Merging is github_write PUT /pulls/{n}/merge: the control plane adds the pull request to the merge queue when its base branch requires one and merges it directly otherwise, refuses a merge the policy does not allow, refuses merging pull requests that modify .github/workflows/ (even under allow_all; a human maintainer must review and merge them on GitHub), and refuses one when it cannot tell whether the base branch requires a queue. '
+const howFor = (githubWriteRef = 'github_write') => ` Merging is ${githubWriteRef} PUT /pulls/{n}/merge: the control plane adds the pull request to the merge queue when its base branch requires one and merges it directly otherwise, refuses a merge the policy does not allow, refuses merging pull requests that modify .github/workflows/ (even under allow_all; a human maintainer must review and merge them on GitHub), and refuses one when it cannot tell whether the base branch requires a queue. `
   + 'A write that moves the default branch without a pull request (POST /merges into it, PATCH or DELETE of its ref, a file written on it) counts as merging the bot\'s own change: below allow_all it needs the same maintainer request, so prefer a pull request. '
   + 'The repository decides what a merge needs (required checks, reviews, labels and rulesets, its contributing rules and the project\'s prompts): read them and the pull request\'s current state first, and merge only what they allow.';
+const how = howFor('github_write');
 const short = (conversation: boolean, level: AutoMergePolicy) => levels(conversation)[level].replace("The project's auto-merge policy is " + level + ':', level + ':');
 /** The merge boundary an agent that can merge in one project is told, for the project's current policy. */
 export function mergeBoundary(policy: AutoMergePolicy, conversation = false): string { return levels(conversation)[policy] + how; }
@@ -72,11 +73,14 @@ export function mergeBoundary(policy: AutoMergePolicy, conversation = false): st
  * The merge boundary of an assistant that serves several repositories: each repository's policy, then what each level
  * present means. Never lists more than a few dozen repositories; the rest follow the same rule from their own policy.
  */
-export function scopedMergeBoundary(projects: { full_name: string; policy: AutoMergePolicy }[]): string {
+export function scopedMergeBoundary(
+  projects: { full_name: string; policy: AutoMergePolicy }[],
+  githubWriteRef = 'github_write',
+): string {
   if (!projects.length) return '';
   const shown = projects.slice(0, 30), present = autoMergePolicies.filter(level => projects.some(p => p.policy === level));
   return ` Merging follows each repository's auto-merge policy (${shown.map(p => `${p.full_name}: ${p.policy}`).join('; ')}${projects.length > shown.length ? '; the others: see their project policy' : ''}). `
-    + present.map(level => short(true, level)).join(' ') + how;
+    + present.map(level => short(true, level)).join(' ') + howFor(githubWriteRef);
 }
 /** Compact per-repository auto-merge policy summary for slimmed group prompts; full merge mechanics live in the built-in skill. */
 export function compactScopedMergeBoundary(projects: { full_name: string; policy: AutoMergePolicy }[]): string {

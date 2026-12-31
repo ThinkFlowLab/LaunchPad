@@ -88,14 +88,20 @@ function normalizeTableHeaderTextSize(value: string): 'normal' | 'heading' {
   return value === 'heading' || value.startsWith('heading-') || ['large', 'x_large', 'xx_large'].includes(value) ? 'heading' : 'normal';
 }
 
-export function feishuCardPrompt(nativeSkills: boolean, withReplyTarget = false, includeSkillHint = true): string {
+export function feishuCardPrompt(
+  nativeSkills: boolean,
+  withReplyTarget = false,
+  includeSkillHint = true,
+  surface: 'direct' | 'platform_call' = 'direct',
+): string {
+  const cardRef = surface === 'platform_call' ? 'platform_call (feishu/card)' : feishuCardToolName;
   const skillHint = !includeSkillHint
     ? ''
     : nativeSkills
       ? ' Consult the natively loaded feishu-cards skill (feishu-cards/SKILL.md) before designing cards.'
       : ' Read feishu-cards/SKILL.md via read_skill before designing cards.';
   const targetHint = withReplyTarget ? ' (accepts reply_to_message_id/thread_id/reply_in_thread)' : '';
-  return ` Default Feishu reply is Markdown (post); call ${feishuCardToolName}${targetHint} on demand only when tables, charts, or structured cards genuinely improve clarity, then finish with a brief plain-text fallback summary.${skillHint}`;
+  return ` Default Feishu reply is Markdown (post); call ${cardRef}${targetHint} on demand only when tables, charts, or structured cards genuinely improve clarity, then finish with a brief plain-text fallback summary.${skillHint}`;
 }
 
 export const feishuCardInstructions = feishuCardPrompt(false);
@@ -170,13 +176,14 @@ const feishuCardSchema = {
   additionalProperties: false,
 };
 
-export function makeFeishuCardTool(withReplyTarget = false) {
+export function makeFeishuCardTool(withReplyTarget = false, surface: 'direct' | 'platform_call' = 'direct') {
+  const replyRef = surface === 'platform_call' ? 'platform_call (feishu/reply_target)' : replyTargetToolName;
   return {
     type: 'function',
     function: {
       name: feishuCardToolName,
       description: withReplyTarget
-        ? `${feishuCardBaseDescription} Optional reply_to_message_id, thread_id, and reply_in_thread are shortcuts that share the same validation and state as ${replyTargetToolName}.`
+        ? `${feishuCardBaseDescription} Optional reply_to_message_id, thread_id, and reply_in_thread are shortcuts that share the same validation and state as ${replyRef}.`
         : feishuCardBaseDescription,
       parameters: {
         type: 'object',
@@ -1532,12 +1539,15 @@ export class FeishuCardTurn {
     private readonly replyTarget?: ReplyTargetTurn,
     // Who this chat's cards may mention (#1529), read at each staging; without it every mention shows as plain text.
     private readonly mentionable?: () => ((id: string) => string | undefined) | Promise<(id: string) => string | undefined>,
+    private readonly surface: 'direct' | 'platform_call' = 'direct',
   ) {}
   get staged(): StagedFeishuCard | null { return this.current; }
   reset(): void { this.current = null; }
   async execute(args: unknown): Promise<Json> {
+    const cardRef = this.surface === 'platform_call' ? 'platform_call (feishu/card)' : feishuCardToolName;
+    const replyRef = this.surface === 'platform_call' ? 'platform_call (feishu/reply_target)' : replyTargetToolName;
     if (!args || typeof args !== 'object' || Array.isArray(args)) {
-      return { error: 'invalid_arguments', detail: 'set_feishu_card takes a JSON object.' };
+      return { error: 'invalid_arguments', detail: `${cardRef} takes a JSON object.` };
     }
     const input = args as Json;
     const hasTargetField = input.reply_to_message_id !== undefined || input.thread_id !== undefined || input.reply_in_thread !== undefined;
@@ -1548,11 +1558,11 @@ export class FeishuCardTurn {
       ? ['clear', 'fallback_text', 'card', 'reply_to_message_id', 'thread_id', 'reply_in_thread']
       : ['clear', 'fallback_text', 'card']);
     if (Object.keys(input).some(key => !allowedKeys.has(key))) {
-      return { error: 'invalid_arguments', detail: 'set_feishu_card received unsupported argument fields.' };
+      return { error: 'invalid_arguments', detail: `${cardRef} received unsupported argument fields.` };
     }
     if (input.clear === true) {
       if (hasTargetField) {
-        return { error: 'invalid_arguments', detail: `Use ${replyTargetToolName} to change or clear the reply target; set_feishu_card({ clear: true }) only clears the staged card.` };
+        return { error: 'invalid_arguments', detail: `Use ${replyRef} to change or clear the reply target; ${cardRef} with { clear: true } only clears the staged card.` };
       }
       this.current = null;
       return { staged: false, cleared: true, notice: 'Staged Feishu card cleared; this turn will reply with normal Markdown.' };

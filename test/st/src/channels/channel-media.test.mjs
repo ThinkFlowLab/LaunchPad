@@ -9,7 +9,7 @@ import { feishuMarkdown, markdownPosts, postText } from '../../../../dist/channe
 import { MediaTurn, artifactBytes, channelResourcePath, detectedMime, incomingFiles, inboundBytes, mediaPermission, safeFilename, sweepOrphanChannelResources } from '../../../../dist/channels/media.js';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { serviceTools } from '../../../../dist/channels/service-session.js';
+import { createProjectTaskTool } from '../../../../dist/channels/service-tool-catalog.js';
 import { saveModelMetadata } from '../../../../dist/models/catalog.js';
 import { requestLimit } from '../../../../dist/agent/tool-context.js';
 import { ChannelService } from '../../../../dist/channels/service.js';
@@ -107,11 +107,11 @@ test('a bound group inspects a real post image through the model and sends previ
     if (step === 2) {
       const image = body.messages.find(m => Array.isArray(m.content))?.content.find(p => p.type === 'image_url');
       assert.equal(image.image_url.url, 'data:image/png;base64,' + png.toString('base64'));
-      return call(res, 'attach_message_resource', { resource_id: ids[0] });
+      return call(res, 'platform_call', { action: 'call', endpoint: 'media/attach_resource', arguments: { resource_id: ids[0] } });
     }
-    if (step === 3) return call(res, 'attach_message_resource', { resource_id: ids[1] });
-    if (step === 4) return call(res, 'create_reply_file', { name: 'report.md', content: '# Two image resources inspected through the supported input path' });
-    if (step === 5) return call(res, 'set_reply_target', { thread_id: 'omt_source' });
+    if (step === 3) return call(res, 'platform_call', { action: 'call', endpoint: 'media/attach_resource', arguments: { resource_id: ids[1] } });
+    if (step === 4) return call(res, 'platform_call', { action: 'call', endpoint: 'media/create_reply_file', arguments: { name: 'report.md', content: '# Two image resources inspected through the supported input path' } });
+    if (step === 5) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { thread_id: 'omt_source' } });
     return say(res, '**Image received**\n\n- [x] available\n\n```txt\nfixture pixels\n```');
   };
   const event = inGroup(''), message = event.event.message;
@@ -239,7 +239,7 @@ test('a revoked group binding during upload blocks the image send and cross-proj
   f.modelState.respond=async(body,res)=>{
     const observed=results(body);
     if(!observed.length)return call(res,'list_message_resources',{});
-    if(observed.length===1)return call(res,'attach_message_resource',{resource_id:observed[0].resources[0].resource_id});
+    if(observed.length===1)return call(res,'platform_call',{action:'call',endpoint:'media/attach_resource',arguments:{resource_id:observed[0].resources[0].resource_id}});
     return say(res,'Image follows.');
   };
   f.wire.state.mediaHandler=async url=>{
@@ -619,7 +619,7 @@ test('import_message_resource -> computer processing -> view_workspace_image clo
     if (!toolList.length) toolList = body.tools.map(tool => tool.function.name);
     const obs = results(body);
     if (!obs.length) return call(res, 'list_message_resources', {});
-    if (obs.length === 1) { resourceId = obs[0].resources[0].resource_id; return call(res, 'import_message_resource', { resource_id: resourceId, path: 'raw.bmp' }); }
+    if (obs.length === 1) { resourceId = obs[0].resources[0].resource_id; return call(res, 'platform_call', { action: 'call', endpoint: 'media/import_resource', arguments: { resource_id: resourceId, path: 'raw.bmp' } }); }
     if (obs.length === 2) {
       // Simulate offline image conversion inside /workspace: verify imported BMP bytes, then emit PNG.
       return call(res, 'run_command', { command: `node -e "const fs=require('fs'); if(fs.readFileSync('raw.bmp').subarray(0,2).toString()!=='BM') process.exit(2); fs.writeFileSync('converted.png', Buffer.from('${png.toString('base64')}', 'base64'))"` });
@@ -677,7 +677,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   assert.equal(detectedMime(threeGp, 'application/octet-stream', 'clip.3gp'), 'application/octet-stream');
 
   // Verify create_project_task schema never bundles Feishu attachments.
-  const createTaskTool = serviceTools.find(tool => tool.function.name === 'create_project_task');
+  const createTaskTool = createProjectTaskTool;
   assert.ok(createTaskTool);
   assert.equal(createTaskTool.function.parameters.properties.media, undefined);
   assert.equal(createTaskTool.function.parameters.properties.resource_ids, undefined);
@@ -732,53 +732,65 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
     const secretId = resources.find(r => r.name.includes('secret')).resource_id;
     if (obs.length === 1) {
       // Invalid: nesting media inside body.media must be strictly rejected with misplacement diagnosis and top-level example.
-      return call(res, 'github_write', {
-        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
-        body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})`, media: [`resource:${shotId}`] },
+      return call(res, 'platform_call', {
+        action: 'call', endpoint: 'github/write', arguments: {
+          repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
+          body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})`, media: [`resource:${shotId}`] },
+        },
       });
     }
     if (obs.length === 2) {
       misplacedBodyMediaResult = obs[1];
       // Invalid: omitting top-level media while referencing resource:<id> must return actionable self-correction detail.
-      return call(res, 'github_write', {
-        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
-        body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})` },
+      return call(res, 'platform_call', {
+        action: 'call', endpoint: 'github/write', arguments: {
+          repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
+          body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})` },
+        },
       });
     }
     if (obs.length === 3) {
       missingMediaResult = obs[2];
       // Valid: PNG via ![...](resource:...) and MP4 via [...](resource:...) without assistant computer.
-      return call(res, 'github_write', {
-        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
-        body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})\n\nRecording:\n[Repro](resource:${vidId})` },
-        media: [`resource:${shotId}`, `resource:${vidId}`],
+      return call(res, 'platform_call', {
+        action: 'call', endpoint: 'github/write', arguments: {
+          repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
+          body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})\n\nRecording:\n[Repro](resource:${vidId})` },
+          media: [`resource:${shotId}`, `resource:${vidId}`],
+        },
       });
     }
     if (obs.length === 4) {
       groupWriteResult = obs[3];
       // Invalid: using image syntax ![...]() for an MP4 attachment must be refused before publishing.
-      return call(res, 'github_write', {
-        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'wrong-syntax',
-        body: { body: `![Wrong](resource:${vidId})` },
-        media: [`resource:${vidId}`],
+      return call(res, 'platform_call', {
+        action: 'call', endpoint: 'github/write', arguments: {
+          repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'wrong-syntax',
+          body: { body: `![Wrong](resource:${vidId})` },
+          media: [`resource:${vidId}`],
+        },
       });
     }
     if (obs.length === 5) {
       wrongSyntaxResult = obs[4];
       // Invalid: unknown/unauthorized resource_id.
-      return call(res, 'github_write', {
-        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'foreign-res',
-        body: { body: '![Other](resource:nonexistent_res_99)' },
-        media: ['resource:nonexistent_res_99'],
+      return call(res, 'platform_call', {
+        action: 'call', endpoint: 'github/write', arguments: {
+          repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'foreign-res',
+          body: { body: '![Other](resource:nonexistent_res_99)' },
+          media: ['resource:nonexistent_res_99'],
+        },
       });
     }
     if (obs.length === 6) {
       foreignResourceResult = obs[5];
       // Invalid: image containing a secret is blocked by assertMediaRedacted.
-      return call(res, 'github_write', {
-        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'secret-img',
-        body: { body: `![Secret](resource:${secretId})` },
-        media: [`resource:${secretId}`],
+      return call(res, 'platform_call', {
+        action: 'call', endpoint: 'github/write', arguments: {
+          repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'secret-img',
+          body: { body: `![Secret](resource:${secretId})` },
+          media: [`resource:${secretId}`],
+        },
       });
     }
     secretResult = obs[6];
@@ -908,10 +920,12 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
       });
     }
     if (obs.length === 1) {
-      return call(res, 'github_write', {
-        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'group-rel-media',
-        body: { body: 'Group crop:\n![GroupCrop](workspace:frames/group-crop.png)' },
-        media: ['workspace:frames/group-crop.png'],
+      return call(res, 'platform_call', {
+        action: 'call', endpoint: 'github/write', arguments: {
+          repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'group-rel-media',
+          body: { body: 'Group crop:\n![GroupCrop](workspace:frames/group-crop.png)' },
+          media: ['workspace:frames/group-crop.png'],
+        },
       });
     }
     groupRelWriteResult = obs[1];

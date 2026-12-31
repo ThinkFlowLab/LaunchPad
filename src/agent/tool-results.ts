@@ -20,12 +20,15 @@ export interface ResultSessionOptions {
   inlineBytes?: number;
   /** Tool names that explicitly paginate or load curated platform skills and keep the full `batchBytes` ceiling. */
   passthroughTools?: ReadonlySet<string>;
+  /** Optional call-level predicate (e.g. `platform_call` metadata discovery `list`/`describe`) keeping full `batchBytes` while regular `call` payloads follow `inlineBytes`. */
+  shouldPassthrough?: (name: string, args: unknown) => boolean;
 }
 
 /** A trusted caller supplies the execution computer owner and its live authorization guard. */
 export class ResultSession {
   readonly inlineBytes: number;
   readonly passthroughTools: ReadonlySet<string> | undefined;
+  readonly shouldPassthrough: ((name: string, args: unknown) => boolean) | undefined;
   constructor(
     readonly store: Store,
     readonly scope: TrajectoryScope,
@@ -39,6 +42,7 @@ export class ResultSession {
       ? Math.min(options!.inlineBytes!, batchBytes)
       : batchBytes;
     this.passthroughTools = options?.passthroughTools;
+    this.shouldPassthrough = options?.shouldPassthrough;
   }
   outputRedactor(includeConfigured = false) {
     const redactor = new Redactor();
@@ -89,7 +93,7 @@ export class ResultSession {
       const raw=await (name==='read_tool_result'&&interceptRead?this.read(args):execute());
       const value=this.outputRedactor().clean(raw);
       await (active.getStore()??this).guard();
-      const passthrough=name==='read_tool_result'||Boolean(this.passthroughTools?.has(name));
+      const passthrough=name==='read_tool_result'||Boolean(this.passthroughTools?.has(name))||Boolean(this.shouldPassthrough?.(name, args));
       const limit=passthrough?batchBytes:this.inlineBytes;
       return await boundedResult(value, limit, value => this.preserve(value, name));
     },true);

@@ -6,8 +6,8 @@ import { channelGet } from '../../../../dist/channels/repo.js';
 // Scenarios per group working mode (participation): which messages show the processing indicator, which reach the model, and
 // what the model is told about its mode. Feishu and the model are local protocol fixtures.
 const say = (res, content) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 1, completion_tokens: 1 } })); };
-const call = (res, name) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null,
-  tool_calls: [{ id: 'step', type: 'function', function: { name, arguments: '{}' } }] } }], usage: { prompt_tokens: 1, completion_tokens: 1 } })); };
+const call = (res, name, args = {}) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null,
+  tool_calls: [{ id: 'step', type: 'function', function: { name, arguments: JSON.stringify(args) } }] } }], usage: { prompt_tokens: 1, completion_tokens: 1 } })); };
 const incoming = body => body.messages.filter(m => m.role === 'user').map(m => { try { return JSON.parse(m.content); } catch { return {}; } }).filter(m => m.incoming_during_turn);
 const row = async (f, receipt) => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id));
 const done = (f, receipt) => until(() => row(f, receipt), r => ['completed', 'failed'].includes(r?.state));
@@ -34,7 +34,7 @@ function hold(t) {
 
 test('mention-only group: chat without an @ during a turn reaches the assistant without a processing indicator (#458)', async t => {
   const held = hold(t), f = await group(t, 'mentions'), tool = held(f); let calls = 0, first, second;
-  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) { first = body; return call(res, 'start_own_task'); } second = body; return say(res, '李雷：统计已完成。韩梅梅：PR #12 仍在等待检视。'); };
+  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) { first = body; return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: {} }); } second = body; return say(res, '李雷：统计已完成。韩梅梅：PR #12 仍在等待检视。'); };
   const request = inGroup('接着查吧', 'ou_alice'), initial = await post(f.h, f.id, request);
   await until(() => tool.running());
   // The requester chats without an @ (the reported case), then someone else @-mentions the assistant.
@@ -66,7 +66,7 @@ test('mention-only group: chat without an @ while the assistant is idle stays in
 
 for (const mode of ['all', 'questions']) test(`${mode === 'all' ? 'all-messages' : 'questions'} group: only an @ gets a processing indicator, the assistant is told its mode (#458)`, async t => {
   const held = hold(t), f = await group(t, mode), tool = held(f); let calls = 0, first, second;
-  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) { first = body; return call(res, 'start_own_task'); } second = body; return say(res, '韩梅梅：CI 已恢复。'); };
+  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) { first = body; return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: {} }); } second = body; return say(res, '韩梅梅：CI 已恢复。'); };
   const start = chat('CI 怎么又挂了？'), initial = await post(f.h, f.id, start);
   await until(() => tool.running());
   const aside = chat('早上好冷啊', 'ou_carol'), call_ = inGroup('也帮我看下 CI 吧？', 'ou_bob');
@@ -150,7 +150,7 @@ test('questions mode: a request for help without punctuation starts a real turn 
 
 test('questions mode: a message during a running turn is reported as one that would start a reply (#534)', async t => {
   const held = hold(t), f = await group(t, 'questions'), tool = held(f); let calls = 0, second;
-  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) return call(res, 'start_own_task'); second = body; return say(res, '收到。'); };
+  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: {} }); second = body; return say(res, '收到。'); };
   const initial = await post(f.h, f.id, chat('这个怎么弄？'));
   await until(() => tool.running());
   const follow = await post(f.h, f.id, chat('报错了，帮我看下'));
@@ -167,7 +167,7 @@ test('questions mode: a message waiting while a turn starts is merged as one tha
   // Hold the turn between claiming the chat and opening it, so the second message is still queued when the turn opens.
   f.service.renewal = () => gate;
   let calls = 0, second;
-  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) return call(res, 'start_own_task'); second = body; return say(res, '收到。'); };
+  f.modelState.respond = async (body, res) => { calls++; if (calls === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: {} }); second = body; return say(res, '收到。'); };
   const initial = await post(f.h, f.id, chat('这个怎么弄？'));
   await until(() => f.service.business.has(f.chat.id));
   const follow = await post(f.h, f.id, chat('报错了，帮我看下'));

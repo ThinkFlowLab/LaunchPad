@@ -98,6 +98,10 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
     name: '飞书互动卡片',
     description: '飞书 Card JSON 2.0 布局、VChart 图表与交互卡片规范（仅飞书渠道生效）。',
   },
+  'launchpad-tools': {
+    name: '平台统一工具手册',
+    description: '面向群聊助手与管理助手的 platform_call 统一平台能力入口（list / describe / call）与各领域按需操作参考。',
+  },
   'public-board-customization': {
     name: '公开看板定制',
     description: '配置项目公开看板基础参数、维护项目级独立看板脚本与自定义静态站标签、占位登记密钥并经试跑验证后发布。',

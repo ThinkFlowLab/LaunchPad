@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { commands, commandSchema, managementTools, querySchema, validate } from '../../../../dist/management/catalog.js';
+import {
+  commands,
+  commandSchema,
+  describeManagementCommand,
+  managementTools,
+  querySchema,
+  validate,
+  validateManagementCommand,
+} from '../../../../dist/management/catalog.js';
 import {
   AUTOMATION_RULE_MANAGEMENT_COMMANDS,
   AUTOMATION_RULE_MANAGEMENT_QUERIES,
@@ -15,14 +23,17 @@ test('the API and assistant expose the trigger commands in service order with th
   assert.deepEqual(commandSchema.properties.operation.enum.filter(isTrigger), EVENT_TRIGGER_MANAGEMENT_COMMANDS);
 
   const tool = managementTools.find(tool => tool.function.name === 'management_command');
-  const variants = tool.function.parameters.anyOf.map(schema => schema.properties)
-    .filter(variant => isTrigger(variant.operation.enum[0]));
-  assert.deepEqual(variants.map(variant => variant.operation.enum[0]), EVENT_TRIGGER_MANAGEMENT_COMMANDS);
-  for (const variant of variants) {
-    const name = variant.operation.enum[0];
+  assert.deepEqual(tool.function.parameters.properties.operation.enum.filter(isTrigger), EVENT_TRIGGER_MANAGEMENT_COMMANDS);
+  for (const name of EVENT_TRIGGER_MANAGEMENT_COMMANDS) {
     assert.equal(commands[name].capability, 'schedules.manage', name);
-    assert.deepEqual(variant.arguments, commands[name].arguments, name);
+    const described = describeManagementCommand(name);
+    assert.ok(described, name);
+    assert.deepEqual(described.schema.properties.arguments, commands[name].arguments, name);
   }
+  assert.throws(
+    () => validateManagementCommand({ operation: 'event_trigger.pause', target: { project_id: '101' }, arguments: { id: 't1', unknown: true }, expected_revision: 'rev-1' }),
+    { code: 'unexpected_management_field' },
+  );
 });
 
 test('a trigger may target a pull request for review or controlled pull_request writes while rejecting unknown writes', () => {

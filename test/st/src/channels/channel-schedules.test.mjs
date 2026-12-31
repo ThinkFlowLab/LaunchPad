@@ -143,15 +143,19 @@ test('any member of an active bound group manages its own timers through the ass
   const ask = { action: 'create', name: '群巡检', prompt: '每天早 8 点统计昨天的 PR 和 Issue 情况并在群里汇报。', cron: '0 8 * * *' };
   // #1206: every active bound group may manage its own conversation timers, even at GitHub read-only with project schedules off.
   await level('read');
-  scriptedModel(f, [['conversation_schedules', ask], done => ['conversation_schedules', { action: 'pause', id: done[0].schedule.id }],
-    done => `已创建「${done[1].schedule.name}」，状态 ${done[1].schedule.state}`]);
+  let describedSchedule;
+  scriptedModel(f, [
+    ['platform_call', { action: 'describe', endpoint: 'feishu/schedules' }],
+    done => { describedSchedule = done[0]; return ['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: ask }]; },
+    done => ['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: { action: 'pause', id: done[1].schedule.id } }],
+    done => `已创建「${done[2].schedule.name}」，状态 ${done[2].schedule.state}`,
+  ]);
   let row = await finished(f.h, (await post(f.h, f.id, inGroup('每天早 8 点统计昨天的 PR 和 Issue 情况', 'ou_stranger'))).value.operation_id);
   assert.equal(row.state, 'completed', row.error);
-  assert.ok(offeredTools(f).includes('conversation_schedules'));
-  const scheduleTool = f.requests.at(-1).tools.find(tool => tool.function.name === 'conversation_schedules');
-  assert.match(scheduleTool.function.description, /without mid-turn progress narration.*separate completed result messages/i);
+  assert.ok(offeredTools(f).includes('platform_call'));
+  assert.match(describedSchedule.description, /without mid-turn progress narration.*separate completed result messages/i);
   assert.ok(!offeredTools(f).includes('github_write'), 'conversation timers stay decoupled from GitHub writes');
-  assert.match(f.requests.at(-1).messages[0].content, /conversation_schedules manages this group's own timers/);
+  assert.match(f.requests.at(-1).messages[0].content, /platform_call \(feishu\/schedules\) manages this group's own timers/);
   const saved = (await channelGet(f.h.store, 'SELECT * FROM channel_schedules'));
   assert.deepEqual({ kind: saved.kind, chat: saved.chat_id, owner: saved.owner_id, by: saved.created_by, state: saved.state, reason: saved.reason },
     { kind: 'group', chat: group.id, owner: null, by: (await binding()).principal_id, state: 'paused', reason: 'user_paused' });
@@ -262,7 +266,7 @@ test('two groups each run their own timers by their own assistant and answer in 
   const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', second.id));
   assert.equal((await f.admin('/api/channels/chats/' + second.id + '/service-binding', 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, level: 'comment', expected_revision: binding.revision })).status, 200);
-  scriptedModel(f, [['conversation_schedules', { action: 'list' }], done => ['conversation_schedules', { action: 'update', id: done[0].schedules[0].id, cron: '0 10 * * 1-5' }],
+  scriptedModel(f, [['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: { action: 'list' } }], done => ['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: { action: 'update', id: done[0].schedules[0].id, cron: '0 10 * * 1-5' } }],
     done => `已改到 10:00，下次运行 ${new Date(done[1].schedule.next_at).toISOString()}`]);
   const ask = inGroup('把这个定时改到 10 点', 'ou_carol'); ask.event.message.chat_id = 'oc_group_second';
   const row = await finished(f.h, (await post(f.h, f.id, ask)).value.operation_id); assert.equal(row.state, 'completed', row.error);
@@ -408,17 +412,18 @@ test('conversation_schedules and group_schedules expose native run_at guidance a
   const group = await boundGroup(f, ['101']);
   const futureIso = new Date(Date.now() + 2 * 3600_000).toISOString();
 
-  // Group chat: assistant creates a one-shot timer with run_at via conversation_schedules.
+  // Group chat: assistant creates a one-shot timer with run_at via platform_call feishu/schedules.
+  let describedGroupSched;
   scriptedModel(f, [
-    ['conversation_schedules', { action: 'create', name: '14点复查', prompt: '检查 PR 状态并汇报。', run_at: futureIso }],
-    done => `已设置一次性复查，计划时间 ${new Date(done[0].schedule.run_at).toISOString()}`,
+    ['platform_call', { action: 'describe', endpoint: 'feishu/schedules' }],
+    done => { describedGroupSched = done[0]; return ['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: { action: 'create', name: '14点复查', prompt: '检查 PR 状态并汇报。', run_at: futureIso } }]; },
+    done => `已设置一次性复查，计划时间 ${new Date(done[1].schedule.run_at).toISOString()}`,
   ]);
   const groupRow = await finished(f.h, (await post(f.h, f.id, inGroup('两小时后帮我检查一次 PR 状态', 'ou_alice'))).value.operation_id);
   assert.equal(groupRow.state, 'completed', groupRow.error);
-  const groupTool = f.requests.at(-1).tools.find(tool => tool.function.name === 'conversation_schedules');
-  assert.ok(groupTool.function.parameters.properties.run_at, 'conversation_schedules exposes run_at parameter');
-  assert.match(groupTool.function.description, /run_at.*one-shot/i);
-  assert.match(groupTool.function.description, /never simulate a one-shot timer with a yearly cron/i);
+  assert.ok(describedGroupSched.arguments_schema.properties.run_at, 'feishu/schedules exposes run_at parameter');
+  assert.match(describedGroupSched.description, /run_at.*one-shot/i);
+  assert.match(describedGroupSched.description, /never simulate a one-shot timer with a yearly cron/i);
   assert.match(f.requests.at(-1).messages[0].content, /always use run_at directly rather than a yearly cron/i);
 
   // Private chat: management assistant creates a one-shot private timer via conversation_schedules and a group one-shot via group_schedules.
@@ -449,7 +454,7 @@ test('in-flight schedule runs survive self-delete, self-pause and self-update an
   // 1. Group recurring timer deletes itself during its own run: run completes, message delivers, zero maintainer alerts.
   const selfDelete = (await timer(f.admin, group, { name: '巡检自删', prompt: '发现目标已完成后删除本定时任务并汇报。', cron: '0 9 * * *' })).value.schedule;
   scriptedModel(f, [
-    ['conversation_schedules', { action: 'delete', id: selfDelete.id }],
+    ['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: { action: 'delete', id: selfDelete.id } }],
     '目标已完成，我已自动删除本巡检任务。',
   ]);
   const at1 = Date.now() - 1000; await due(f, selfDelete.id, at1);
@@ -465,7 +470,7 @@ test('in-flight schedule runs survive self-delete, self-pause and self-update an
   // 2. Group recurring timer pauses itself during its own run: run completes and delivers final report cleanly.
   const selfPause = (await timer(f.admin, group, { name: '巡检自停', prompt: '完成后暂停本定时任务并汇报。', cron: '0 10 * * *' })).value.schedule;
   scriptedModel(f, [
-    ['conversation_schedules', { action: 'pause', id: selfPause.id }],
+    ['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: { action: 'pause', id: selfPause.id } }],
     '本轮达标，已暂停后续巡检。',
   ]);
   const at2 = Date.now() - 1000; await due(f, selfPause.id, at2);
@@ -479,7 +484,7 @@ test('in-flight schedule runs survive self-delete, self-pause and self-update an
   const rescheduleTarget = Date.now() + 3 * 3600_000;
   const selfReschedule = (await timer(f.admin, group, { name: '一次延期', prompt: '若未就绪则改到 3 小时后再查。', cron: undefined, run_at: Date.now() + 60_000 })).value.schedule;
   scriptedModel(f, [
-    ['conversation_schedules', { action: 'update', id: selfReschedule.id, run_at: rescheduleTarget }],
+    ['platform_call', { action: 'call', endpoint: 'feishu/schedules', arguments: { action: 'update', id: selfReschedule.id, run_at: rescheduleTarget } }],
     'PR 尚未合入，已改期至 3 小时后再次检查。',
   ]);
   const at3 = Date.now() - 1000; await due(f, selfReschedule.id, at3);

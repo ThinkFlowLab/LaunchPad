@@ -48,10 +48,10 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(segments(platform, '使用虚拟电脑')).toHaveCount(0);
     await expect(segments(platform, '使用任务浏览器')).toHaveCount(0);
     await expect(platform).toContainText('不影响本群定时任务');
-    // #1555, #576: group assistant binds built-in service skills directly (defaults: feishu-cards, merge-digest, automation-rules, feishu-schedules-and-events, feishu-github-and-media).
+    // #1555, #576, #577: group assistant binds built-in service skills directly (defaults include launchpad-tools and the core SOP skills).
     const groupSkills = page.getByTestId('group-skills');
     await expect(groupSkills).toBeVisible();
-    for (const defaultSkill of ['feishu-cards', 'merge-digest', 'automation-rules', 'feishu-schedules-and-events', 'feishu-github-and-media']) {
+    for (const defaultSkill of ['feishu-cards', 'launchpad-tools', 'merge-digest', 'automation-rules', 'feishu-schedules-and-events', 'feishu-github-and-media']) {
       await expect(groupSkills.locator(`input[data-skill-id="${defaultSkill}"]`)).toBeChecked();
     }
     await expect(groupSkills.locator('input[data-skill-id="layered-ci-gates"]')).not.toBeChecked();
@@ -128,6 +128,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     expect(JSON.parse((await channelGet(h.store, 'SELECT skill_ids FROM channel_service_bindings')).skill_ids)).toEqual([
       'layered-ci-gates',
       'feishu-cards',
+      'launchpad-tools',
       'merge-digest',
       'automation-rules',
       'feishu-schedules-and-events',

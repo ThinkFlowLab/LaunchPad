@@ -19,7 +19,7 @@ test('an edited supplemental message has a Chinese status in the conversation at
     await repositoryAssistant(f);await boundGroup(f);
     f.service.serviceSessions.own.invoke=async()=>{executing=true;await held;return {conclusion:'核对完成'};};
     f.modelState.respond=async(_body,res)=>{
-      const message=++calls===1?{role:'assistant',content:null,tool_calls:[{id:'own',type:'function',function:{name:'start_own_task',arguments:'{}'}}]}
+      const message=++calls===1?{role:'assistant',content:null,tool_calls:[{id:'own',type:'function',function:{name:'platform_call',arguments:JSON.stringify({action:'call',endpoint:'own_tasks/start',arguments:{}})}}]}
         :{role:'assistant',content:'已根据当前消息回答。'};
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message}]}));
     };
@@ -52,7 +52,7 @@ test('conversation shows the actual messages merged into a running turn on wide 
     f.service.serviceSessions.own.invoke = async () => { executing = true; await held; return { conclusion: '核对完成' }; };
     f.modelState.respond = async (_body, res) => {
       calls++;
-      const message = calls === 1 ? { role: 'assistant', content: null, tool_calls: [{ id: 'own', type: 'function', function: { name: 'start_own_task', arguments: '{}' } }] }
+      const message = calls === 1 ? { role: 'assistant', content: null, tool_calls: [{ id: 'own', type: 'function', function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'own_tasks/start', arguments: {} }) } }] }
         : { role: 'assistant', content: '已一并回应两位提问人。' };
       res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } }));
     };
@@ -128,8 +128,8 @@ test('project tasks, independent conclusions and private assistant answers remai
       if (body.messages[0].content.includes('You are now working on one of your own independent tasks')) message = { role: 'assistant', content: '文档核对结论：入口已列出。' };
       else {
         const done = body.messages.filter(m => m.role === 'tool').length;
-        const steps = [['start_own_task', { title: '核对入口文档', instruction: '整理入口文档并给出结论。' }],
-          ['create_project_task', { repository: 'agent-test-zone/admin-fixture-101', request: '核对群助手页面入口并提交报告', contract: { goal: '核对页面入口', scope: ['static/channels.js'], criteria: ['记录实际入口'], endpoint: '提交报告' } }]];
+        const steps = [['platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: { title: '核对入口文档', instruction: '整理入口文档并给出结论。' } }],
+          ['platform_call', { action: 'call', endpoint: 'tasks/create', arguments: { repository: 'agent-test-zone/admin-fixture-101', request: '核对群助手页面入口并提交报告', contract: { goal: '核对页面入口', scope: ['static/channels.js'], criteria: ['记录实际入口'], endpoint: '提交报告' } } }]];
         message = done < steps.length ? { role: 'assistant', content: null, tool_calls: [{ id: 'step-' + done, type: 'function', function: { name: steps[done][0], arguments: JSON.stringify(steps[done][1]) } }] }
           : { role: 'assistant', content: '文档已核对，项目任务已创建。' };
       }
@@ -229,7 +229,7 @@ test('conversation workspace shows a running group progress message and lets its
     f.modelState.respond = async (body, res) => {
       if (body.messages.some(m => m.role === 'tool')) return await new Promise(() => {});
       res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null,
-        tool_calls: [{ id: 'progress', type: 'function', function: { name: 'send_message', arguments: JSON.stringify({ text: '正在核对项目证据，请稍等。' }) } }] } }], usage: { prompt_tokens: 12, completion_tokens: 4 } }));
+        tool_calls: [{ id: 'progress', type: 'function', function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/send_message', arguments: { text: '正在核对项目证据，请稍等。' } }) } }] } }], usage: { prompt_tokens: 12, completion_tokens: 4 } }));
     };
     await post(f.h, f.id, inGroup('请核对项目证据。', 'ou_bob'));
     await until(() => f.wire.sent.find(row => JSON.stringify(row.content).includes('正在核对项目证据')));

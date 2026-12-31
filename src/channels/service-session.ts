@@ -21,47 +21,57 @@ import { groupAssistant, groupBindingModel, modelGaps } from '../service-roles/r
 import type { ManagementService } from '../management/service.js';
 import { pausedGroupNotice } from '../management/presentation.js';
 import { assistantComputerNames, ownerId } from '../service-roles/assistant-computers.js';
-import { checkoutRepositoryName, executeCheckoutRepository } from '../service-roles/checkout.js';
-import { commands, managementTools, validate } from '../management/catalog.js';
-import { OwnTasks, ownTaskNames, type OwnTaskHost } from '../service-roles/own-tasks.js';
+import { checkoutRepositoryName, checkoutRepositoryTool, executeCheckoutRepository } from '../service-roles/checkout.js';
+import { commands } from '../management/catalog.js';
+import { OwnTasks, ownTaskTools, type OwnTaskHost } from '../service-roles/own-tasks.js';
 import { ownTaskStopped } from '../service-roles/view.js';
-import { bindingScope, bindingWebSearch, groupRepositoryTier, scopeProjects, type ChannelServiceBindings } from './service-bindings.js';
+import { bindingScope, bindingWebSearch, groupBindingAllowsManagementOp, groupRepositoryTier, scopeProjects, type ChannelServiceBindings } from './service-bindings.js';
 import { searchServiceUrl, WebSearchTurn, webSearchName } from '../service-roles/web-search.js';
 import { webReadName, webReadService, WebReadTurn } from '../service-roles/web-read.js';
 import { feishuPrincipal } from './binding.js';
 import type { ChannelLedger } from './ledger.js';
 import { queryTopicSummaries, recentTopicSummaryIndex } from './topic-summaries.js';
 import type { ChannelEvent, ChannelMention } from './types.js';
-import { ChannelMedia, MediaTurn, mediaTools } from './media.js';
-import { createStageMessageQueue, feishuSendMessageTool, scheduledSendMessageTool, sendMessageName, stageMessageAtomic, stageMessageLimit } from '../service-roles/stage-messages.js';
+import { ChannelMedia, MediaTurn, mediaViewTools, mediaWriteTools } from './media.js';
+import { createStageMessageQueue, feishuSendMessageTool, scheduledSendMessageTool, sendMessageTool, stageMessageAtomic, stageMessageLimit } from '../service-roles/stage-messages.js';
 import { staySilent, staySilentName, staySilentTool } from '../service-roles/stay-silent.js';
 import { directMention, type TurnMessages } from './turn-messages.js';
 import type { ChannelMembers } from './members.js';
-import { conversationScheduleName, type ChannelSchedules } from './schedules.js';
-import { conversationSubscriptionName, eventFilterScriptAssistName } from './event-catalog.js';
+import { conversationScheduleName, conversationScheduleTool, type ChannelSchedules } from './schedules.js';
+import { eventFilterScriptAssistTool, groupConversationSubscriptionTool } from './event-catalog.js';
 import type { ChannelEventSubscriptions } from './event-subscriptions.js';
 import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, serviceSkillScope } from '../roles/skill-store.js';
-import { feishuCardToolName, feishuCardToolWithReplyTarget, FeishuCardTurn, type StagedFeishuCard } from './cards.js';
-import { messageRelationFields, replyTargetToolName, ReplyTargetTurn, type ResolvedReplyTarget } from './reply-target.js';
+import { FeishuCardTurn, makeFeishuCardTool, type StagedFeishuCard } from './cards.js';
+import { makeReplyTargetTool, messageRelationFields, ReplyTargetTurn, type ResolvedReplyTarget } from './reply-target.js';
 import { configuredRedactor, publicContent, publicText } from '../core/redaction.js';
 import { activeProjectToolsForProjects } from '../projects/tools.js';
-import { compactFeedbackGuidance, executeSubmitFeedback, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME } from '../feedback/tool.js';
+import { executeSubmitFeedback, isFeedbackEnabled, makeCompactFeedbackGuidance, submitFeedbackTool } from '../feedback/tool.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
 import { sshAccess, toAssistantSshTarget, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { groupSystemPrompt } from './service-prompt.js';
-import { computerTool, listChatMembers, offered, serviceTools } from './service-tool-catalog.js';
+import { computerTool, createProjectTaskTool, GROUP_PLATFORM_ENDPOINT_EXAMPLES, listChatMembers, manageProjectTaskTool, offered, serviceTools } from './service-tool-catalog.js';
 import { LIST_OPEN_PULL_REQUESTS_TOOL_NAME } from '../github/open-prs.js';
+import { scopedGithubWriteTool } from '../github/write-tools.js';
 import {
   executePreparePersonalPrMerge,
-  PREPARE_PERSONAL_PR_MERGE_TOOL_NAME,
+  preparePersonalPrMergeTool,
 } from '../personal-delegates/feishu-merge.js';
+import {
+  buildManagementPlatformEndpoints,
+  PLATFORM_CALL_TOOL_NAME,
+  isPlatformCallMetadataCall,
+  PlatformCallDispatcher,
+  shortToolSummary,
+} from '../service-roles/platform-call.js';
 import { channelAll, channelGet, channelRun, channelTransaction, lockChannelKey } from './repo.js';
 import { registeredProject } from '../projects/registry.js';
 
 export { serviceTools } from './service-tool-catalog.js';
 
-/** Strict allowlist of tools permitted in read-only event subscription callback turns (anti-prompt-injection boundary). */
+/** Strict allowlist of tools permitted in read-only event subscription callback turns (anti-prompt-injection boundary).
+ * `platform_call` enforces the matching read-only endpoint allowlist live across `list`, `describe`, and `call`
+ * (only permitted `query/*`, `feishu/card`, `feishu/script_assist` when active, and `own_tasks/*`). */
 export const READ_ONLY_GROUP_SUBSCRIPTION_TOOLS: ReadonlySet<string> = new Set([
   'read_tool_result',
   'list_projects',
@@ -75,11 +85,8 @@ export const READ_ONLY_GROUP_SUBSCRIPTION_TOOLS: ReadonlySet<string> = new Set([
   LIST_OPEN_PULL_REQUESTS_TOOL_NAME,
   'list_project_tasks',
   'read_project_task',
-  'management_query',
   readSkillName,
-  feishuCardToolName,
-  eventFilterScriptAssistName,
-  ...ownTaskNames,
+  PLATFORM_CALL_TOOL_NAME,
 ]);
 
 /** Tools whose explicit pagination or curated built-in skill payloads bypass the tighter 8 KiB group inline cap. */
@@ -246,10 +253,11 @@ export class ChannelServiceSessions {
     // and never infers a duration from neighbouring events.
     // Written one after another in the order they happened; the turn waits for them before it ends.
     let events: Promise<unknown> = Promise.resolve();
+    let isAllowedPlatformStep = (_name: string) => false;
     const event = (type: string, name = '', call = '') => {
       const at = Date.now();
       events = events.then(() => channelRun(this.store, 'INSERT INTO channel_service_events(turn_id,type,name,call_id,started_at,ended_at,created_at) VALUES(?,?,?,?,?,?,?)', id, type,
-        !name || name === staySilentName || serviceTools.some(tool => tool.function.name === name) || piNativeTools.includes(name) ? name : 'unknown_tool',
+        !name || name === staySilentName || serviceTools.some(tool => tool.function.name === name) || piNativeTools.includes(name) || isAllowedPlatformStep(name) ? name : 'unknown_tool',
         call || null, type === 'tool_call' ? at : null, type === 'tool_result' || type === 'tool_error' ? at : null, at))
         .catch(error => console.error('[channels] turn step not recorded:', error));
     };
@@ -365,7 +373,7 @@ export class ChannelServiceSessions {
     const eventSub = !!turn.eventSubscription;
     const readOnlyTurn = !!turn.eventSubscription?.readOnly;
     const systemCallback = scheduled || !!turn.taskResult || eventSub;
-    const replyTargetTurn = !scheduled && !eventSub && (turn.event || turn.taskResult) ? new ReplyTargetTurn(this.store, chat.id, () => ({ projects: scope, fence })) : undefined;
+    const replyTargetTurn = !scheduled && !eventSub && (turn.event || turn.taskResult) ? new ReplyTargetTurn(this.store, chat.id, () => ({ projects: scope, fence }), 'platform_call (feishu/reply_target)') : undefined;
     const stageQueue = createStageMessageQueue();
     // A progress message (#435): serialized per turn and committed atomically inside a locked transaction so concurrent
     // send_message calls assign strictly sequential numbers and never collide on (turn_id, sequence).
@@ -398,6 +406,7 @@ export class ChannelServiceSessions {
       }),
       value => redactor.text(value),
       replyTargetTurn ? (args => replyTargetTurn.resolve(args)) : undefined,
+      'platform_call (feishu/send_message)',
     ));
     // Without assistant computers in this deployment the computer tools are not offered at all.
     const computing = !!this.management.assistants?.available();
@@ -463,7 +472,7 @@ export class ChannelServiceSessions {
     );
     const media=this.media&&turn.event?new MediaTurn(this.media,chat.id,turn.event.message_id,check,computers,project=>{
       if(!this.bindings.reachable(binding,project,['tasks.read']))fail(403,'repository_out_of_scope');
-    },scope,fence,()=>model.capabilities?.image_input!==false):undefined;
+    },scope,fence,()=>model.capabilities?.image_input!==false,'platform_call (media/import_resource)'):undefined;
     // Sender names for the model, display data only; a namer reads the cached member list once.
     const naming = async () => { const name = await this.members?.namer(chat); return (m: Json): Json => {
       const known = m.sender_type === 'user' ? name?.({ id: String(m.sender_id), tenant: String(m.sender_tenant) }) : undefined;
@@ -482,50 +491,266 @@ export class ChannelServiceSessions {
     const availableTools = () => serviceTools
       .filter(t => offered(permissions(), t.function.name)
         && (!readOnlyTurn || READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(t.function.name))
-        && (t.function.name !== conversationSubscriptionName || !!this.eventSubscriptions)
-        && (t.function.name !== eventFilterScriptAssistName || (readOnlyTurn && !!turn.eventSubscription?.scriptAssist))
-        && (t.function.name !== sendMessageName || !!turn.stage)
-        && (t.function.name !== replyTargetToolName || !!replyTargetTurn)
         && (t.function.name !== readSkillName || (!nativeServiceSkills() && !!activeReadSkillTool))
-        && (t.function.name !== SUBMIT_FEEDBACK_TOOL_NAME || (!readOnlyTurn && isFeedbackEnabled(this.store)))
         && (t.function.name !== webSearchName || !!webSearch)
         && (t.function.name !== webReadName || !!webRead)
-        && (!mediaTools.includes(t as any) || !!media)
+        && (!mediaViewTools.includes(t as any) || !!media)
         && (!computerTool(t.function.name) || (!readOnlyTurn && computing)))
-      .map(t => t.function.name === readSkillName && activeReadSkillTool ? activeReadSkillTool
-        : t.function.name === sendMessageName ? (scheduled ? scheduledSendMessageTool : replyTargetTurn ? feishuSendMessageTool : t)
-        : !replyTargetTurn ? t
-        : t.function.name === feishuCardToolName ? feishuCardToolWithReplyTarget
-        : t);
+      .map(t => t.function.name === readSkillName && activeReadSkillTool ? activeReadSkillTool : t);
     const members = this.members;
     const cardTurn = new FeishuCardTurn(this.origin, value => publicText(redactor.text(value), configuredRedactor(this.store)), replyTargetTurn,
-      members && (() => members.mentionable(chat, turn.event ? { id: turn.event.actor_id, tenant: turn.event.actor_tenant } : turn.taskResult?.requester)));
+      members && (() => members.mentionable(chat, turn.event ? { id: turn.event.actor_id, tenant: turn.event.actor_tenant } : turn.taskResult?.requester)), 'platform_call');
+    const groupCardTool = makeFeishuCardTool(!!replyTargetTurn, 'platform_call');
+    const groupReplyTargetTool = makeReplyTargetTool('platform_call');
+    const groupSendTool = scheduled ? scheduledSendMessageTool : replyTargetTurn ? feishuSendMessageTool : sendMessageTool;
+    const groupSendDescription = groupSendTool.function.description.replaceAll('set_feishu_card', 'platform_call (feishu/card)');
     let ownHost: OwnTaskHost | undefined;
     const startedAt = new Date().toISOString();
     const skillsRead = new Set<string>();
     const recentTools = new RecentToolTracker(20);
     let untrustedCheckout = false;
     let effectiveSystem = '';
-    // Reached only through resultFiles.execute, which runs verify() before and after each call.
-    const executeRaw = async (name: string, args: unknown, key: string, ownTaskId?: string): Promise<unknown> => {
-      check();
-      if (!serviceTools.some(t => t.function.name === name) || !offered(permissions(), name)
-        || (readOnlyTurn && !READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(name))
-        || (name === conversationSubscriptionName && !this.eventSubscriptions)
-        || (name === eventFilterScriptAssistName && (!readOnlyTurn || !turn.eventSubscription?.scriptAssist || !!ownTaskId))
-        || (name === sendMessageName && !turn.stage)
-        || (name === webSearchName && !webSearch)
-        || (name === webReadName && !webRead)
-        || (name === replyTargetToolName && (!replyTargetTurn || !!ownTaskId))
-        || (ownTaskId && (name === sendMessageName || name === feishuCardToolName))) return { error: 'tool_not_allowed' };
-      if (!args || typeof args !== 'object' || Array.isArray(args)) return { error: 'invalid_arguments' };
-      await channelRun(this.store, 'UPDATE channel_service_turns SET tool_calls=tool_calls+1 WHERE id=?', id);
-      try {
-        const input = args as Json;
-        if (name === SUBMIT_FEEDBACK_TOOL_NAME) {
+    const ownTaskEndpointMap: Array<{ endpoint: string; legacyName: string }> = [
+      { endpoint: 'own_tasks/start', legacyName: 'start_own_task' },
+      { endpoint: 'own_tasks/continue', legacyName: 'continue_own_task' },
+      { endpoint: 'own_tasks/list', legacyName: 'list_own_tasks' },
+      { endpoint: 'own_tasks/read', legacyName: 'read_own_task' },
+      { endpoint: 'own_tasks/manage', legacyName: 'manage_own_task' },
+    ];
+    const mediaEndpointMap: Array<{ endpoint: string; legacyName: string; needsComputer: boolean }> = [
+      { endpoint: 'media/import_resource', legacyName: 'import_message_resource', needsComputer: true },
+      { endpoint: 'media/attach_resource', legacyName: 'attach_message_resource', needsComputer: false },
+      { endpoint: 'media/attach_workspace_file', legacyName: 'attach_workspace_file', needsComputer: true },
+      { endpoint: 'media/create_reply_file', legacyName: 'create_reply_file', needsComputer: false },
+    ];
+    const platformCall = new PlatformCallDispatcher([
+      ...buildManagementPlatformEndpoints({
+        requireProjectTarget: true,
+        allowQuery: op => offered(permissions(), 'management_query') && groupBindingAllowsManagementOp(permissions(), op, false),
+        allowCommand: op => !readOnlyTurn && offered(permissions(), 'management_command') && groupBindingAllowsManagementOp(permissions(), op, true),
+        executeQuery: async (op, target, innerArgs) => {
+          const capability = ['search_knowledge', 'read_knowledge', 'knowledge_versions'].includes(op) ? 'knowledge.read' : 'tasks.read';
+          await this.bindings.checkOperation(binding, op, false, target.task_id);
+          const project = this.bindings.project(binding, target.project_id, ['tasks.read', capability]);
+          if (!project) return { error: 'repository_out_of_scope' };
+          const actor = await this.bindings.actor(binding, project.id, ['tasks.read', capability]);
+          return await this.management.query(actor, { operation: op, target: { ...target, project_id: project.id }, arguments: innerArgs });
+        },
+        executeCommand: async (op, target, innerArgs, expectedRevision, ctx) => {
+          const capability = commands[op]!.capability;
+          await this.bindings.checkOperation(binding, op, true, target.task_id);
+          const project = this.bindings.project(binding, target.project_id, ['tasks.read', capability]);
+          if (!project) return { error: 'repository_out_of_scope' };
+          const actor = await this.bindings.actor(binding, project.id, ['tasks.read', capability]);
+          return await this.management.submit(actor, {
+            operation: op,
+            target: { ...target, project_id: project.id },
+            arguments: innerArgs,
+            expected_revision: expectedRevision,
+            idempotency_key: digest(chat.id + ':' + turn.source_message + ':' + ctx.key),
+            source_conversation: chat.id,
+            source_message: 'feishu:' + turn.source_message,
+          } as any);
+        },
+      }),
+      {
+        endpoint: 'github/write',
+        domain: 'github',
+        summary: shortToolSummary(scopedGithubWriteTool.function.description),
+        description: scopedGithubWriteTool.function.description,
+        schema: () => scopedGithubWriteTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['github/write']!,
+        available: () => !readOnlyTurn && offered(permissions(), 'github_write'),
+        validateSchema: false,
+        execute: input => write(input),
+      },
+      {
+        endpoint: 'tasks/create',
+        domain: 'tasks',
+        summary: shortToolSummary(createProjectTaskTool.function.description),
+        description: createProjectTaskTool.function.description,
+        schema: () => createProjectTaskTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['tasks/create']!,
+        available: () => !readOnlyTurn && offered(permissions(), 'create_project_task'),
+        validateSchema: false,
+        execute: (input, ctx) => tasks('create_project_task', input, ctx.key),
+      },
+      {
+        endpoint: 'tasks/manage',
+        domain: 'tasks',
+        summary: shortToolSummary(manageProjectTaskTool.function.description),
+        description: manageProjectTaskTool.function.description,
+        schema: () => manageProjectTaskTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['tasks/manage']!,
+        available: () => !readOnlyTurn && offered(permissions(), 'manage_project_task'),
+        validateSchema: false,
+        execute: (input, ctx) => tasks('manage_project_task', input, ctx.key),
+      },
+      {
+        endpoint: 'feishu/card',
+        domain: 'feishu',
+        summary: shortToolSummary(groupCardTool.function.description),
+        description: groupCardTool.function.description,
+        schema: () => groupCardTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feishu/card']!,
+        available: ctx => !ctx.ownTaskId,
+        validateSchema: false,
+        execute: input => cardTurn.execute(input),
+      },
+      {
+        endpoint: 'feishu/reply_target',
+        domain: 'feishu',
+        summary: shortToolSummary(groupReplyTargetTool.function.description),
+        description: groupReplyTargetTool.function.description,
+        schema: () => groupReplyTargetTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feishu/reply_target']!,
+        available: ctx => !readOnlyTurn && !!replyTargetTurn && !ctx.ownTaskId,
+        validateSchema: false,
+        execute: input => replyTargetTurn ? replyTargetTurn.execute(input) : { error: 'tool_not_allowed' },
+      },
+      {
+        endpoint: 'feishu/send_message',
+        domain: 'feishu',
+        summary: shortToolSummary(groupSendDescription),
+        description: groupSendDescription,
+        schema: () => groupSendTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feishu/send_message']!,
+        available: ctx => !readOnlyTurn && !!turn.stage && !ctx.ownTaskId,
+        validateSchema: false,
+        execute: input => progress(input),
+      },
+      {
+        endpoint: 'feishu/schedules',
+        domain: 'feishu',
+        summary: shortToolSummary(conversationScheduleTool.function.description),
+        description: conversationScheduleTool.function.description,
+        schema: () => conversationScheduleTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feishu/schedules']!,
+        available: () => !readOnlyTurn && offered(permissions(), conversationScheduleName),
+        validateSchema: false,
+        execute: input => this.schedules ? this.schedules.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' },
+      },
+      {
+        endpoint: 'feishu/subscriptions',
+        domain: 'feishu',
+        summary: shortToolSummary(groupConversationSubscriptionTool.function.description),
+        description: groupConversationSubscriptionTool.function.description,
+        schema: () => groupConversationSubscriptionTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feishu/subscriptions']!,
+        available: () => !readOnlyTurn && !!this.eventSubscriptions,
+        validateSchema: false,
+        execute: input => this.eventSubscriptions ? this.eventSubscriptions.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' },
+      },
+      {
+        endpoint: 'feishu/script_assist',
+        domain: 'feishu',
+        summary: shortToolSummary(eventFilterScriptAssistTool.function.description),
+        description: eventFilterScriptAssistTool.function.description,
+        schema: () => eventFilterScriptAssistTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feishu/script_assist']!,
+        available: ctx => readOnlyTurn && !!turn.eventSubscription?.scriptAssist && !ctx.ownTaskId,
+        validateSchema: false,
+        execute: input => turn.eventSubscription?.scriptAssist ? turn.eventSubscription.scriptAssist(input) : { error: 'tool_not_allowed' },
+      },
+      {
+        endpoint: 'feishu/personal_pr_merge',
+        domain: 'feishu',
+        summary: shortToolSummary(preparePersonalPrMergeTool.function.description),
+        description: preparePersonalPrMergeTool.function.description,
+        schema: () => preparePersonalPrMergeTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feishu/personal_pr_merge']!,
+        available: ctx => !readOnlyTurn && !ctx.ownTaskId,
+        validateSchema: false,
+        execute: input => executePreparePersonalPrMerge({
+          store: this.store,
+          connectorId: String(chat.connector_id),
+          connectorAppId: String(chat.app_id),
+          chatId: String(chat.chat_id),
+          actorOpenId: turn.event?.actor_id ? String(turn.event.actor_id) : null,
+          actorTenant: turn.event?.actor_tenant ? String(turn.event.actor_tenant) : null,
+          resolveRepository: selected => {
+            const project = this.bindings.project(binding, selected);
+            if (!project) return fail(403, 'repository_out_of_scope');
+            return registeredProject(this.store, project.id)!;
+          },
+          deliverCard: this.deliverDirectCard ? (card, idem) => this.deliverDirectCard!(chat, card, idem) : undefined,
+          githubUrl: this.githubUrl,
+          consoleOrigin: this.origin || undefined,
+        }, input),
+      },
+      ...ownTaskEndpointMap.map(({ endpoint, legacyName }) => {
+        const tool = ownTaskTools.find(t => t.function.name === legacyName)!;
+        const description = tool.function.description.replaceAll('continue_own_task', 'platform_call (own_tasks/continue)');
+        return {
+          endpoint,
+          domain: 'own_tasks',
+          summary: shortToolSummary(description),
+          description,
+          schema: () => tool.function.parameters as Json,
+          example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES[endpoint]!,
+          available: (ctx: { ownTaskId?: string }) => !!ownHost && !ctx.ownTaskId,
+          validateSchema: false,
+          execute: (input: Json) => ownHost ? this.own.invoke(legacyName, input, ownHost) : { error: 'tool_not_allowed' },
+        };
+      }),
+      ...mediaEndpointMap.map(({ endpoint, legacyName, needsComputer }) => {
+        const tool = mediaWriteTools.find(t => t.function.name === legacyName)!;
+        return {
+          endpoint,
+          domain: 'media',
+          summary: shortToolSummary(tool.function.description),
+          description: tool.function.description,
+          schema: () => tool.function.parameters as Json,
+          example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES[endpoint]!,
+          available: () => !readOnlyTurn && !!media && offered(permissions(), legacyName) && (!needsComputer || computing),
+          validateSchema: false,
+          execute: (input: Json) => media ? media.execute(legacyName, input) : { error: 'channel_resource_source_required' },
+        };
+      }),
+      {
+        endpoint: 'computer/checkout',
+        domain: 'computer',
+        summary: shortToolSummary(checkoutRepositoryTool.function.description),
+        description: checkoutRepositoryTool.function.description,
+        schema: () => checkoutRepositoryTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['computer/checkout']!,
+        available: () => !readOnlyTurn && computing && offered(permissions(), checkoutRepositoryName),
+        validateSchema: false,
+        execute: async input => {
+          if (!computers) return { error: 'computer_not_configured' };
+          const chosen = this.bindings.project(binding, input.repository, ['tasks.read']);
+          if (chosen) await this.bindings.actor(binding, chosen.id, ['tasks.read']);
+          const out = await executeCheckoutRepository({
+            store: this.store,
+            redactor,
+            guard,
+            resolveRepository: selected => {
+              const project = this.bindings.project(binding, selected, ['tasks.read']);
+              if (!project) return fail(404, 'repository_out_of_scope');
+              return registeredProject(this.store, project.id) ?? fail(404, 'repository_not_found');
+            },
+            scopes: () => githubReadScopes(permissions()),
+            computer: computers,
+            gitCache: this.management.gitCache,
+            apiUrl: this.githubUrl,
+          }, input);
+          if (input.pull_request || input.pr || input.ref || input.branch) untrustedCheckout = true;
+          return out;
+        },
+      },
+      {
+        endpoint: 'feedback/submit',
+        domain: 'feedback',
+        summary: shortToolSummary(submitFeedbackTool.function.description),
+        description: submitFeedbackTool.function.description,
+        schema: () => submitFeedbackTool.function.parameters as Json,
+        example: () => GROUP_PLATFORM_ENDPOINT_EXAMPLES['feedback/submit']!,
+        available: () => !readOnlyTurn && isFeedbackEnabled(this.store),
+        validateSchema: false,
+        execute: async (input, ctx) => {
           const reachSnapshot = this.bindings.reach(binding);
           const skillBundleFiles = resolvedSkills.files.map(f => ({ path: f.path, bytes: f.bytes ?? Buffer.byteLength(f.content) }));
-          const res = await executeSubmitFeedback({
+          return await executeSubmitFeedback({
             store: this.store,
             idempotencyScope: 'group_assistant:' + id,
             extraSecrets: redactor.values,
@@ -568,47 +793,41 @@ export class ChannelServiceSessions {
               execution: {
                 conversation_id: String(chat.id),
                 turn_id: id,
-                own_task_id: ownTaskId ?? null,
+                own_task_id: ctx.ownTaskId ?? null,
                 started_at: startedAt,
                 recent_tools: recentTools.snapshot(),
               },
             }),
           }, input);
-          recentTools.record(name, res.accepted ? 'ok' : 'error', res.error ?? null);
-          return res;
-        }
+        },
+      },
+    ]);
+    isAllowedPlatformStep = stepName => stepName === `${PLATFORM_CALL_TOOL_NAME}:list`
+      || (stepName.startsWith(`${PLATFORM_CALL_TOOL_NAME}:`) && platformCall.hasEndpoint(stepName.slice(PLATFORM_CALL_TOOL_NAME.length + 1)));
+    // Reached only through resultFiles.execute, which runs verify() before and after each call.
+    const executeRaw = async (name: string, args: unknown, key: string, ownTaskId?: string): Promise<unknown> => {
+      check();
+      if (!serviceTools.some(t => t.function.name === name) || !offered(permissions(), name)
+        || (readOnlyTurn && !READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(name))
+        || (name === webSearchName && !webSearch)
+        || (name === webReadName && !webRead)
+        || (mediaViewTools.some(t => t.function.name === name) && !media)
+        || (computerTool(name) && (readOnlyTurn || !computing))) return { error: 'tool_not_allowed' };
+      if (!args || typeof args !== 'object' || Array.isArray(args)) return { error: 'invalid_arguments' };
+      await channelRun(this.store, 'UPDATE channel_service_turns SET tool_calls=tool_calls+1 WHERE id=?', id);
+      const input = args as Json;
+      const recordedToolName = name === PLATFORM_CALL_TOOL_NAME && typeof input.endpoint === 'string' && input.endpoint.trim()
+        ? `${name}:${input.endpoint.trim()}`
+        : name;
+      try {
         const runTool = async (): Promise<unknown> => {
+        if (name === PLATFORM_CALL_TOOL_NAME) return await platformCall.execute(input, { key, ownTaskId });
         if(name==='read_tool_result')return resultFiles.read(input);
         if (name === readSkillName) { if (!hasSkills) return { error: 'tool_not_allowed' }; const out = readSkill(input, resolvedSkills); if (typeof out?.path === 'string') skillsRead.add(out.path); return out; }
-        if (name === feishuCardToolName) return cardTurn.execute(input);
-        if (name === replyTargetToolName) return replyTargetTurn ? replyTargetTurn.execute(input) : { error: 'tool_not_allowed' };
-        if (name === sendMessageName) return await progress(input);
         if (name === webSearchName) return webSearch ? await webSearch.execute(input) : { error: 'tool_not_allowed' };
         if (name === webReadName) return webRead ? await webRead.execute(input) : { error: 'tool_not_allowed' };
-        if(mediaTools.some(t=>t.function.name===name))return media?await media.execute(name,input):{error:'channel_resource_source_required'};
+        if(mediaViewTools.some(t=>t.function.name===name))return media?await media.execute(name,input):{error:'channel_resource_source_required'};
         if(assistantComputerNames.includes(name))return computers?await computers.execute(name,input):{error:'computer_not_configured'};
-        if (name === checkoutRepositoryName) {
-          if (!computers) return { error: 'computer_not_configured' };
-          // The repository's authority is checked here: the resolver below runs synchronously.
-          const chosen = this.bindings.project(binding, input.repository, ['tasks.read']);
-          if (chosen) await this.bindings.actor(binding, chosen.id, ['tasks.read']);
-          const out = await executeCheckoutRepository({
-            store: this.store,
-            redactor,
-            guard,
-            resolveRepository: selected => {
-              const project = this.bindings.project(binding, selected, ['tasks.read']);
-              if (!project) return fail(404, 'repository_out_of_scope');
-              return registeredProject(this.store, project.id) ?? fail(404, 'repository_not_found');
-            },
-            scopes: () => githubReadScopes(permissions()),
-            computer: computers,
-            gitCache: this.management.gitCache,
-            apiUrl: this.githubUrl,
-          }, input);
-          if (input.pull_request || input.pr || input.ref || input.branch) untrustedCheckout = true;
-          return out;
-        }
         if (name === 'list_projects') {
           fields(input, []);
           const reach = this.bindings.reach(binding);
@@ -646,52 +865,17 @@ export class ChannelServiceSessions {
           const value = part === 'content' ? String(found.content ?? '') : JSON.stringify(found.resources ?? []);
           return { ...excerpt((await naming())(found), 0), part, offset, text: value.slice(offset, offset + limit), next_offset: offset + limit < value.length ? offset + limit : null, total_characters: value.length };
         }
-        if(name==='management_query'||name==='management_command'){
-          const write=name==='management_command',operation=String(input.operation);
-          validate(managementTools[write?1:0]!.function.parameters,input);
-          const target=input.target as Json,capability=write?commands[operation]!.capability:['search_knowledge','read_knowledge','knowledge_versions'].includes(operation)?'knowledge.read':'tasks.read';
-          await this.bindings.checkOperation(binding, operation, write, target.task_id);
-          const project=this.bindings.project(binding,target.project_id,['tasks.read',capability]);
-          if(!project)return {error:'repository_out_of_scope'};
-          const actor=await this.bindings.actor(binding,project.id,['tasks.read',capability]),scoped={...input,target:{...target,project_id:project.id}};
-          return await (write?this.management.submit(actor,{...scoped,idempotency_key:digest(chat.id+':'+turn.source_message+':'+key),source_conversation:chat.id,source_message:'feishu:'+turn.source_message} as any)
-            :this.management.query(actor,scoped));
-        }
         if (['github_read', 'github_search', 'read_job_log', LIST_OPEN_PULL_REQUESTS_TOOL_NAME].includes(name)) return await github(name, input);
-        if (name === PREPARE_PERSONAL_PR_MERGE_TOOL_NAME) {
-          if (readOnlyTurn || ownTaskId) return { error: 'tool_not_allowed' };
-          return await executePreparePersonalPrMerge({
-            store: this.store,
-            connectorId: String(chat.connector_id),
-            connectorAppId: String(chat.app_id),
-            chatId: String(chat.chat_id),
-            actorOpenId: turn.event?.actor_id ? String(turn.event.actor_id) : null,
-            actorTenant: turn.event?.actor_tenant ? String(turn.event.actor_tenant) : null,
-            resolveRepository: selected => {
-              const project = this.bindings.project(binding, selected);
-              if (!project) return fail(403, 'repository_out_of_scope');
-              return registeredProject(this.store, project.id)!;
-            },
-            deliverCard: this.deliverDirectCard ? (card, idem) => this.deliverDirectCard!(chat, card, idem) : undefined,
-            githubUrl: this.githubUrl,
-            consoleOrigin: this.origin || undefined,
-          }, input);
-        }
-        if (name === 'github_write') return await write(input);
-        if (ownTaskNames.includes(name)) return ownHost ? await this.own.invoke(name, input, ownHost) : { error: 'tool_not_allowed' };
-        if (name === conversationScheduleName) return this.schedules ? this.schedules.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' };
-        if (name === conversationSubscriptionName) return this.eventSubscriptions ? this.eventSubscriptions.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' };
-        if (name === eventFilterScriptAssistName) return turn.eventSubscription?.scriptAssist ? turn.eventSubscription.scriptAssist(input) : { error: 'tool_not_allowed' };
         return await tasks(name, input, key);
         };
         const out = await runTool();
         const errCode = out && typeof out === 'object' && 'error' in out && typeof (out as { error?: unknown }).error === 'string' ? (out as { error: string }).error : null;
-        recentTools.record(name, errCode ? 'error' : 'ok', errCode);
+        recentTools.record(recordedToolName, errCode ? 'error' : 'ok', errCode);
         return out;
       } catch (error) {
         // A refused or failed call is an observation for the model; a changed source or stopped turn ends the turn.
         if (!(error instanceof HttpError || error instanceof TaskError)) throw error;
-        recentTools.record(name, 'error', error.code);
+        recentTools.record(recordedToolName, 'error', error.code);
         await verify();
         if (error.code === 'operation_not_allowed') return { error: error.code, detail: 'The group binding does not permit this operation.' };
         if (error.code === 'channel_service_task_not_owned') return { error: error.code, detail: 'This group may add instructions to or cancel only tasks created through its own binding.' };
@@ -706,7 +890,11 @@ export class ChannelServiceSessions {
       verify,
       redactor.values,
       () => !readOnlyTurn && computing && permitsTool(permissions(), 'run_command'),
-      { inlineBytes: serviceToolResultInlineBytes, passthroughTools: GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS },
+      {
+        inlineBytes: serviceToolResultInlineBytes,
+        passthroughTools: GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS,
+        shouldPassthrough: isPlatformCallMetadataCall,
+      },
     );
     const execute=(name:string,args:unknown,key:string,ownTaskId?:string)=>resultFiles.execute(name,args,()=>executeRaw(name,args,key,ownTaskId),false);
     try {
@@ -741,7 +929,7 @@ export class ChannelServiceSessions {
         scheduled, taskResult: !!turn.taskResult, eventSubscription: eventSub, allowSilence: turn.allowSilence, replyTarget: !!replyTargetTurn,
         media: !!media, nativeServiceSkills: nativeServiceSkills(), skills: resolvedSkills.skills,
         computerOffered, projectTools: mountedProjectTools.length > 0, sshTargets: availableSshTargets,
-        feedbackGuidance: !readOnlyTurn && feedbackEnabled ? compactFeedbackGuidance : undefined,
+        feedbackGuidance: !readOnlyTurn && feedbackEnabled ? makeCompactFeedbackGuidance('platform_call (feedback/submit)') : undefined,
       });
       effectiveSystem = system;
       // A turn that may stay silent ends silently only through stay_silent (#489); own tasks never get the tool.
@@ -773,7 +961,7 @@ export class ChannelServiceSessions {
           const harnessRole = { id: roleId, harness, revision: binding.revision, permissions: JSON.stringify(granted) };
           // An own task works its question through on the same driver, in a session of its own (#312).
           ownHost = { owner: { service_role_id: roleId, kind: 'channel', owner_id: binding.id, principal_id: binding.principal_id, fence }, system,
-            tools: () => availableTools().filter(t => t.function.name !== feishuCardToolName && t.function.name !== replyTargetToolName), execute, check:guard, redact: value => redactor.text(value),
+            tools: () => availableTools(), execute, check:guard, redact: value => redactor.text(value),
             run: async input => serviceHarnessTurn({ ...turnSpec, system: input.system, prompt: input.prompt, tools: input.tools, guard: input.check,
               ...(!readOnlyTurn && computing && permitsTool(granted, 'run_command') ? { assistantSsh: { ...groupSshProvider, subject: groupSshProvider.subject + ':own:' + input.scope, verify:input.check, live: () => groupSshProvider.live() && !ownTaskStopped(this.store, input.scope) } } : {}),
               execute: async (name, args) => execute(name, args, 'harness:' + randomId(), input.scope) } as import('../agent/runtime.js').AgentSpec<string>, services, harnessRole, computers, chat.id + ':' + fence + ':' + input.scope, media) };
@@ -785,9 +973,11 @@ export class ChannelServiceSessions {
           // The harness runs the tools itself; each call is still a step of this turn.
           const harnessTurn = (spec: Partial<import('../agent/runtime.js').AgentSpec<unknown>>, control?: ServiceTurnControl) =>
             serviceHarnessTurn({ ...turnSpec, ...spec, execute: async (name: string, args: unknown) => {
-              const call = randomId(); event('tool_call', name, call);
-              try { const result = await execute(name, args, 'harness:' + randomId()) as Json; event(result?.error ? 'tool_error' : 'tool_result', name, call); return result; }
-              catch (error) { event('tool_error', name, call); throw error; }
+              const call = randomId();
+              const stepName = name === PLATFORM_CALL_TOOL_NAME ? platformCall.recordedStepName(args) : name;
+              event('tool_call', stepName, call);
+              try { const result = await execute(name, args, 'harness:' + randomId()) as Json; event(result?.error ? 'tool_error' : 'tool_result', stepName, call); return result; }
+              catch (error) { event('tool_error', stepName, call); throw error; }
             } } as import('../agent/runtime.js').AgentSpec<string>, services, harnessRole, computers, chat.id + ':' + fence, media, control);
           if (!steersServiceTurns(harness)) { reply = await harnessTurn({}, isolatedSession ? { ephemeral: true } : undefined); return; }
           const currentMessage = turn.event ? {

@@ -141,7 +141,7 @@ test('timeline pages newest messages without duplication and keeps tombstones an
 
 test('assistant steps stay linked to their chat, paginated and erased with local history', async t => {
   const f = await channelFixture(t); await repositoryAssistant(f); const chat = await boundGroup(f);
-  scriptedModel(f, [['send_message', { text: '正在核对当前项目。' }], ['list_projects', {}], '当前项目已核对。']);
+  scriptedModel(f, [['platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '正在核对当前项目。' } }], ['list_projects', {}], '当前项目已核对。']);
   const receipt = await post(f.h, f.id, inGroup('查看项目范围', 'ou_bob'));
   assert.equal((await finished(f.h, receipt.value.operation_id)).state, 'completed');
   await until(async () => (await channelGet(f.h.store, "SELECT state FROM channel_outbox WHERE idempotency_key LIKE '%:stage:1'")), row => row?.state === 'sent');
@@ -181,8 +181,8 @@ test('a project task delegated by the group is linked to its conversation and di
   const f = await channelFixture(t);
   await repositoryAssistant(f, { project_tasks: 'create' });
   const chat = await boundGroup(f);
-  scriptedModel(f, [['create_project_task', { repository: 'agent-test-zone/admin-fixture-101', request: '核对群助手的页面入口并给出报告',
-    contract: { goal: '核对群助手的入口', scope: ['static/channels.js'], criteria: ['报告包含实际路径'], endpoint: '提交核对报告' } }], '任务已交给项目团队。']);
+  scriptedModel(f, [['platform_call', { action: 'call', endpoint: 'tasks/create', arguments: { repository: 'agent-test-zone/admin-fixture-101', request: '核对群助手的页面入口并给出报告',
+    contract: { goal: '核对群助手的入口', scope: ['static/channels.js'], criteria: ['报告包含实际路径'], endpoint: '提交核对报告' } } }], '任务已交给项目团队。']);
   const receipt = await post(f.h, f.id, inGroup('请创建项目任务核对页面入口', 'ou_bob'));
   assert.equal((await finished(f.h, receipt.value.operation_id)).state, 'completed');
   const related = await f.admin(`/api/channels/chats/${chat.id}/tasks`);
@@ -235,7 +235,7 @@ test('whole-chat membership access keeps historical group replies visible across
     { member_id_type: 'open_id', member_id: 'ou_next', tenant_key: 'actor-tenant' },
   );
   const chat = await boundGroup(f, ['101']);
-  scriptedModel(f, [['send_message', { text: '旧范围的执行进展。' }], ['list_projects', {}], '旧范围的完整历史回答。']);
+  scriptedModel(f, [['platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '旧范围的执行进展。' } }], ['list_projects', {}], '旧范围的完整历史回答。']);
   const first = await post(f.h, f.id, inGroup('核对原范围')); assert.equal((await finished(f.h, first.value.operation_id)).state, 'completed');
   await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE idempotency_key=?', first.value.operation_id + ':business-result')), row => row?.state === 'sent');
   const old = await f.member('old-scope-viewer', { repository_ids: ['101'] }), next = await f.member('new-scope-viewer', { repository_ids: ['102'] });
@@ -482,8 +482,8 @@ test('in-group non-admin member gets read-only visibility, per-repo task filteri
   await repositoryAssistant(f, { project_tasks: 'create' });
   const group = await boundGroup(f, ['101', '102']);
   scriptedModel(f, [
-    ['create_project_task', { repository: 'agent-test-zone/admin-fixture-101', request: '核对 101 仓库状态', contract: { goal: '核对 101', scope: ['README.md'], criteria: ['完成'], endpoint: '提交' } }],
-    ['create_project_task', { repository: 'agent-test-zone/admin-fixture-102', request: '核对 102 仓库状态', contract: { goal: '核对 102', scope: ['README.md'], criteria: ['完成'], endpoint: '提交' } }],
+    ['platform_call', { action: 'call', endpoint: 'tasks/create', arguments: { repository: 'agent-test-zone/admin-fixture-101', request: '核对 101 仓库状态', contract: { goal: '核对 101', scope: ['README.md'], criteria: ['完成'], endpoint: '提交' } } }],
+    ['platform_call', { action: 'call', endpoint: 'tasks/create', arguments: { repository: 'agent-test-zone/admin-fixture-102', request: '核对 102 仓库状态', contract: { goal: '核对 102', scope: ['README.md'], criteria: ['完成'], endpoint: '提交' } } }],
     '已分别为两个仓库创建任务。',
   ]);
   const receipt = await post(f.h, f.id, inGroup('请创建 101 和 102 的任务', 'ou_bob'));

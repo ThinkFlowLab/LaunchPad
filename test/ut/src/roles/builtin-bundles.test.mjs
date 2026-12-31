@@ -57,6 +57,7 @@ test('skills/bundles.json declares built-in quick-select presets and exact defau
     'dev-practices',
     'feishu-cards',
     'public-board',
+    'launchpad-tools',
     'merge-digest',
     'project-cognition',
     'issue-review',
@@ -110,6 +111,7 @@ test('skills/bundles.json declares built-in quick-select presets and exact defau
     'ci-gates',
     'feishu-cards',
     'public-board',
+    'launchpad-tools',
     'merge-digest',
     'project-cognition',
   ]);
@@ -118,28 +120,33 @@ test('skills/bundles.json declares built-in quick-select presets and exact defau
     'feishu-cards',
     'public-board-customization',
     'public-board-design',
+    'launchpad-tools',
     'merge-digest',
     'project-cognition',
   ]);
   assert.deepEqual(defaultServiceRoleSkillSlugs(groupAssistant), [
     'feishu-cards',
+    'launchpad-tools',
     'merge-digest',
     'automation-rules',
     'feishu-schedules-and-events',
     'feishu-github-and-media',
   ]);
   assert.deepEqual(requiredServiceRoleSkillSlugs(groupAssistant), [
+    'launchpad-tools',
     'automation-rules',
     'feishu-schedules-and-events',
     'feishu-github-and-media',
   ]);
   assert.deepEqual(requiredServiceRoleSkillSlugs('repository-assistant'), [
+    'launchpad-tools',
     'automation-rules',
     'feishu-schedules-and-events',
     'feishu-github-and-media',
   ]);
   assert.deepEqual(requiredServiceRoleSkillSlugs(managementAssistant), []);
   assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-cards').channels, ['feishu']);
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'launchpad-tools').name, '平台统一工具手册');
   assert.equal(serviceBuiltinSkills().find(s => s.id === 'automation-rules').channels, null);
   assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-schedules-and-events').channels, ['feishu']);
   assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-github-and-media').channels, ['feishu']);
@@ -290,12 +297,12 @@ test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, 
 
 
   const webDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'web');
-  assert.deepEqual(webDefault.skillIds, ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
-  assert.deepEqual(webDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
+  assert.deepEqual(webDefault.skillIds, ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'launchpad-tools', 'merge-digest', 'project-cognition']);
+  assert.deepEqual(webDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'launchpad-tools', 'merge-digest', 'project-cognition']);
 
   const feishuDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'feishu');
-  assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
-  assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
+  assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'launchpad-tools', 'merge-digest', 'project-cognition']);
+  assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'launchpad-tools', 'merge-digest', 'project-cognition']);
   for (const skills of [webDefault, feishuDefault]) {
     assert.equal(readSkill({ path: 'references/pr-flow.md' }, skills).path, 'layered-ci-gates/references/pr-flow.md');
   }
@@ -326,7 +333,7 @@ test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, 
 
   const restored = await updateServiceRole(s, 'admin', managementAssistant, { expected_revision: viaLegacy.revision, skill_ids: null });
   assert.equal(restored.skill_ids, null);
-  assert.deepEqual(restored.effective_skill_ids, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
+  assert.deepEqual(restored.effective_skill_ids, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'launchpad-tools', 'merge-digest', 'project-cognition']);
 });
 
 test('legacy repository-assistant binding keeps default feishu-cards and conflicting inline bundle paths are rejected (#1359, #1555)', async t => {
@@ -335,6 +342,7 @@ test('legacy repository-assistant binding keeps default feishu-cards and conflic
   // 1. Untouched pre-#1249 group binding carrying legacy `repository-assistant` service_role_id with NULL skill_ids.
   const expectedGroupDefaults = [
     'feishu-cards',
+    'launchpad-tools',
     'merge-digest',
     'automation-rules',
     'feishu-schedules-and-events',
@@ -348,10 +356,11 @@ test('legacy repository-assistant binding keeps default feishu-cards and conflic
   assert.ok(!legacyGroupSkills.files.some(f => f.path.endsWith('LICENSE')));
 
   // 1b. Existing customized group bindings (explicit skill_ids such as ['feishu-cards'] or []) still retain all
-  // platform-required core SOP skills while honoring opt-in/opt-out of optional skills like feishu-cards / merge-digest (#576).
+  // platform-required core SOP skills while honoring opt-in/opt-out of optional skills like feishu-cards / merge-digest (#576, #577).
   const customCardsOnly = resolveServiceRoleSkills(s, ['feishu-cards'], groupAssistant, 'feishu');
   assert.deepEqual(customCardsOnly.skillIds, [
     'feishu-cards',
+    'launchpad-tools',
     'automation-rules',
     'feishu-schedules-and-events',
     'feishu-github-and-media',
@@ -359,6 +368,7 @@ test('legacy repository-assistant binding keeps default feishu-cards and conflic
   assert.ok(!customCardsOnly.skillIds.includes('merge-digest'));
   const customEmpty = resolveServiceRoleSkills(s, [], groupAssistant, 'feishu');
   assert.deepEqual(customEmpty.skillIds, [
+    'launchpad-tools',
     'automation-rules',
     'feishu-schedules-and-events',
     'feishu-github-and-media',

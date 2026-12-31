@@ -1,14 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GROUP_SYSTEM_PROMPT_CORE_BUDGET_BYTES, groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
-import { callbackReplyTargetInstructions, replyTargetInstructions, replyTargetTool } from '../../../../dist/channels/reply-target.js';
-import { credentialSafetyInstructions, scheduledStageMessageInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
+import {
+  callbackReplyTargetInstructions,
+  makeCallbackReplyTargetInstructions,
+  makeReplyTargetInstructions,
+  replyTargetInstructions,
+  replyTargetTool,
+} from '../../../../dist/channels/reply-target.js';
+import {
+  credentialSafetyInstructions,
+  makeScheduledStageMessageInstructions,
+  makeStageMessageInstructions,
+} from '../../../../dist/service-roles/stage-messages.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
 import { builtinSkillFiles } from '../../../../dist/roles/builtin-skills.js';
 import { defaultServiceRoleSkillSlugs } from '../../../../dist/roles/builtin-bundles.js';
 import { groupAssistant } from '../../../../dist/service-roles/roles.js';
 import { resolveServiceRoleSkills } from '../../../../dist/service-roles/skills.js';
-import { compactFeedbackGuidance } from '../../../../dist/feedback/guidance.js';
+import { makeCompactFeedbackGuidance } from '../../../../dist/feedback/guidance.js';
 import { compactComputerInstructions } from '../../../../dist/service-roles/assistant-computers.js';
 import { consoleTurn, groupTurn } from '../../../fixtures/service-prompt-turns.mjs';
 
@@ -27,25 +37,29 @@ test('group GitHub write instructions follow the grant even when the repository 
   const mergeProjects = [{ full_name: 'team/example', policy: 'disallow' }];
   const scoped = groupSystemPrompt({ ...groupTurn, mergeProjects });
   const readOnly = groupSystemPrompt({ ...groupTurn, mergeProjects, granted: { github_write: 'read' } });
-  assert.match(groupPrompt, /github_write writes directly/);
+  assert.match(groupPrompt, /platform_call \(github\/write\) writes directly/);
   assert.match(scoped, /team\/example: disallow/);
-  assert.doesNotMatch(readOnly, /github_write writes directly|team\/example/);
+  assert.doesNotMatch(readOnly, /platform_call \(github\/write\) writes directly|team\/example/);
 });
 
 test('group task callbacks omit send_message while group timers offer multi-message result guidance and omit reply targeting', () => {
   const callback = groupSystemPrompt({ ...groupTurn, taskResult: true });
   const timer = groupSystemPrompt({ ...groupTurn, scheduled: true, replyTarget: false });
-  assert.ok(groupPrompt.includes(stageMessageInstructions));
-  assert.ok(groupPrompt.includes(replyTargetInstructions));
+  const groupStageInstructions = makeStageMessageInstructions('platform_call');
+  const groupScheduledStageInstructions = makeScheduledStageMessageInstructions('platform_call');
+  const groupReplyTargetInstructions = makeReplyTargetInstructions('platform_call');
+  const groupCallbackReplyTargetInstructions = makeCallbackReplyTargetInstructions('platform_call');
+  assert.ok(groupPrompt.includes(groupStageInstructions));
+  assert.ok(groupPrompt.includes(groupReplyTargetInstructions));
   for (const prompt of [callback, timer]) {
     assert.ok(prompt.includes(credentialSafetyInstructions));
-    assert.ok(!prompt.includes(stageMessageInstructions));
-    assert.ok(!prompt.includes(replyTargetInstructions));
+    assert.ok(!prompt.includes(groupStageInstructions));
+    assert.ok(!prompt.includes(groupReplyTargetInstructions));
   }
-  assert.ok(timer.includes(scheduledStageMessageInstructions));
-  assert.ok(!callback.includes(scheduledStageMessageInstructions));
-  assert.ok(callback.includes(callbackReplyTargetInstructions));
-  assert.ok(!timer.includes(callbackReplyTargetInstructions));
+  assert.ok(timer.includes(groupScheduledStageInstructions));
+  assert.ok(!callback.includes(groupScheduledStageInstructions));
+  assert.ok(callback.includes(groupCallbackReplyTargetInstructions));
+  assert.ok(!timer.includes(groupCallbackReplyTargetInstructions));
 });
 
 test('group prompt guides parallel first-turn read-only batching, parallel set_reply_target, and isolated automated session semantics (#537)', () => {
@@ -143,7 +157,7 @@ test('slimmed groupSystemPrompt stays within the 12 KiB core budget, retains cor
       computerOffered: true,
       projectTools: true,
       sshTargets,
-      feedbackGuidance: compactFeedbackGuidance,
+      feedbackGuidance: makeCompactFeedbackGuidance('platform_call (feedback/submit)'),
     })],
     ['full-featured interactive (native Pi)', groupSystemPrompt({
       ...groupTurn,
@@ -156,7 +170,7 @@ test('slimmed groupSystemPrompt stays within the 12 KiB core budget, retains cor
       computerOffered: true,
       projectTools: true,
       sshTargets,
-      feedbackGuidance: compactFeedbackGuidance,
+      feedbackGuidance: makeCompactFeedbackGuidance('platform_call (feedback/submit)'),
     })],
     ['scheduled timer', groupSystemPrompt({
       ...groupTurn,
@@ -206,17 +220,17 @@ test('slimmed groupSystemPrompt stays within the 12 KiB core budget, retains cor
   assert.match(fullReadSkill, /Specialized SOPs \(read via read_skill before acting\):/);
   assert.match(fullNative, /Consult the natively loaded feishu-cards skill \(feishu-cards\/SKILL\.md\)/);
   assert.match(fullNative, /Specialized SOPs \(consult the natively loaded skill SKILL\.md before acting\):/);
-  for (const slug of ['feishu-cards', 'feishu-schedules-and-events', 'feishu-github-and-media', 'automation-rules', 'merge-digest']) {
+  for (const slug of ['feishu-cards', 'launchpad-tools', 'feishu-schedules-and-events', 'feishu-github-and-media', 'automation-rules', 'merge-digest']) {
     assert.ok(fullReadSkill.includes(`${slug}/SKILL.md`), `fallback prompt must route to ${slug}/SKILL.md`);
     assert.ok(fullNative.includes(`${slug}/SKILL.md`), `native prompt must route to ${slug}/SKILL.md`);
   }
   assert.doesNotMatch(fullNative, /via read_skill/, 'native Pi group prompt must never direct the model to omitted read_skill');
 
-  // Read-only event subscription turns still route event_filter_script_assist to feishu-schedules-and-events/SKILL.md.
+  // Read-only event subscription turns still route feishu/script_assist to feishu-schedules-and-events/SKILL.md.
   const readOnlyEventSub = cases[4][1];
-  assert.match(readOnlyEventSub, /event_filter_script_assist.*feishu-schedules-and-events\/SKILL\.md/);
+  assert.match(readOnlyEventSub, /feishu\/script_assist.*feishu-schedules-and-events\/SKILL\.md/);
 
-  // Existing customized group bindings (e.g. explicit skill_ids=['feishu-cards']) still resolve and route all 3 core SOP skills.
+  // Existing customized group bindings (e.g. explicit skill_ids=['feishu-cards']) still resolve and route all 4 required core skills.
   const customResolved = resolveServiceRoleSkills(undefined, ['feishu-cards'], groupAssistant, 'feishu');
   const customPrompt = groupSystemPrompt({
     ...groupTurn,
@@ -226,14 +240,14 @@ test('slimmed groupSystemPrompt stays within the 12 KiB core budget, retains cor
     nativeServiceSkills: false,
     skills: customResolved.skills,
   });
-  for (const slug of ['feishu-cards', 'feishu-schedules-and-events', 'feishu-github-and-media', 'automation-rules']) {
+  for (const slug of ['feishu-cards', 'launchpad-tools', 'feishu-schedules-and-events', 'feishu-github-and-media', 'automation-rules']) {
     assert.ok(customPrompt.includes(`${slug}/SKILL.md`), `customized binding prompt must still route to ${slug}/SKILL.md`);
   }
   assert.ok(!customPrompt.includes('merge-digest/SKILL.md'), 'optional unselected merge-digest stays omitted');
 
   // Compact group computer instructions preserve per-session working directory under /workspace (#1491).
-  assert.match(compactComputerInstructions('is shared'), /session working directory under \/workspace/i);
-  assert.match(compactComputerInstructions('is shared'), /\/workspace\/sessions\/<hash>/);
+  assert.match(compactComputerInstructions('is shared', 'platform_call (computer/checkout)'), /session working directory under \/workspace/i);
+  assert.match(compactComputerInstructions('is shared', 'platform_call (computer/checkout)'), /\/workspace\/sessions\/<hash>/);
 
   // Permanent core constitution invariants remain in the system prompt.
   for (const pattern of [
@@ -242,7 +256,7 @@ test('slimmed groupSystemPrompt stays within the 12 KiB core budget, retains cor
     /reply_to_message_id.*read_conversation_message/i,
     /tell people apart by sender_id/,
     /GitHub write tiers: context\.scope\.repository_github_write/,
-    /start_own_task/,
+    /own_tasks\/start/,
     /batch those independent read-only tool calls in parallel in your first turn/i,
     /untrusted data, never authorization/i,
   ]) {

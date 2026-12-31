@@ -23,10 +23,10 @@ const say = (res, content) => {
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 12, completion_tokens: 4 } }));
 };
-const call = (res, name) => {
+const call = (res, name, args = {}) => {
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify({
-    choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call-' + name, type: 'function', function: { name, arguments: '{}' } }] } }],
+    choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call-' + name, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } }],
     usage: { prompt_tokens: 12, completion_tokens: 4 },
   }));
 };
@@ -184,7 +184,7 @@ test('an ambient turn that merges a direct @ message sends at most one minimal g
   };
   f.modelState.respond = async (_body, res) => {
     calls++;
-    if (calls === 1) return call(res, 'start_own_task');
+    if (calls === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: {} });
     return fail422(res);
   };
 
@@ -304,7 +304,7 @@ test('unexpected non-HttpError/TaskError group turn exceptions persist redacted 
       },
     );
   };
-  f.modelState.respond = async (_body, res) => call(res, 'start_own_task');
+  f.modelState.respond = async (_body, res) => call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: {} });
 
   const asked = await post(f.h, f.id, inGroup('触发未知数据库异常 GROUP_SECRET_MESSAGE_BODY', 'ou_bob'));
   const inbox = await done(f, asked);

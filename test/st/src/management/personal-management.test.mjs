@@ -22,7 +22,7 @@ test('multi-project greetings use the shared management agent and private histor
   const f=await channelFixture(t);let channel=true;
   f.modelState.respond=async(body,res)=>{
     // A private chat's conversation also manages that chat's timers (#851); conversation_subscriptions is offered when the user has an active Feishu private chat or manageable bound group (#159).
-    assert.deepEqual(body.tools.map(t=>t.function.name),['read_tool_result','management_query','management_command','project_tools_list','project_tools_publish','project_tools_rollback','start_repository',...(channel?['conversation_schedules']:[]),'conversation_subscriptions','start_own_task','continue_own_task','list_own_tasks','read_own_task','manage_own_task','github_read','github_search','read_job_log','list_open_pull_requests','read_skill',...(channel?['set_feishu_card','prepare_personal_pr_merge','set_reply_target']:[]),'github_write',
+    assert.deepEqual(body.tools.map(t=>t.function.name),['read_tool_result','management_query','management_command','platform_call','project_tools_list','project_tools_publish','project_tools_rollback','start_repository',...(channel?['conversation_schedules']:[]),'conversation_subscriptions','start_own_task','continue_own_task','list_own_tasks','read_own_task','manage_own_task','github_read','github_search','read_job_log','list_open_pull_requests','read_skill',...(channel?['set_feishu_card','prepare_personal_pr_merge','set_reply_target']:[]),'github_write',
       ...(channel?['list_message_resources','read_message_text','read_message_resource','view_message_image','attach_message_resource','create_reply_file']:[]),...(channel?[]:['create_html_artifact']),'submit_feedback','send_message']);
     assert.equal(input(body).scope,'platform');assert.equal(input(body).request,'你好');
     assert.match(body.messages[0].content,/No project is preselected/);
@@ -304,7 +304,7 @@ test('the management assistant works a side question in its own task with the us
   // Inside the own task: the same management tools, no own-task tools, a context of its own; on a harness the turn ends
   // with finish (serviceHarnessTurn gives an own task no steering). The own task's system never promises the artifact
   // tool its list does not carry: the prompt and the tool list name the same abilities (#56).
-  assert.deepEqual(ownBodies[0].tools.map(t=>t.function.name),['read_tool_result','management_query','management_command','project_tools_list','project_tools_publish','project_tools_rollback','start_repository','github_read','github_search','read_job_log','list_open_pull_requests','read_skill','github_write','submit_feedback','finish']);
+  assert.deepEqual(ownBodies[0].tools.map(t=>t.function.name),['read_tool_result','management_query','management_command','platform_call','project_tools_list','project_tools_publish','project_tools_rollback','start_repository','github_read','github_search','read_job_log','list_open_pull_requests','read_skill','github_write','submit_feedback','finish']);
   assert.ok(ownBodies[0].messages[0].content.includes('create_html_artifact') === false);
   assert.ok(ownBodies[0].tools.some(t=>t.function.name==='create_html_artifact') === false);
   assert.equal(JSON.parse(ownBodies[0].messages[1].content).instruction,'数一数我能访问几个项目');
@@ -335,7 +335,7 @@ test('the management assistant reads a built-in skill on demand, by its own path
   // What the model knows before reading: the skill's name, purpose and entry path.
   assert.match(description,/layered-ci-gates\/SKILL\.md \(Design or review a repository's CI as cumulative gates/);
   const results=w.history.events.filter(e=>e.type==='tool_result'&&e.data.name==='read_skill').map(e=>e.data.result);
-  assert.deepEqual(results[0].skills.map(s=>s.name),['layered-ci-gates','public-board-customization','public-board-design','merge-digest','project-cognition']);
+  assert.deepEqual(results[0].skills.map(s=>s.name),['layered-ci-gates','public-board-customization','public-board-design','launchpad-tools','merge-digest','project-cognition']);
   assert.ok(results[0].skills[0].files.some(file=>file.path==='layered-ci-gates/references/layers.md'));
   assert.ok(!results[0].skills[0].files.some(file=>file.path.endsWith('LICENSE')));
   assert.match(results[1].content,/^---\nname: layered-ci-gates/);

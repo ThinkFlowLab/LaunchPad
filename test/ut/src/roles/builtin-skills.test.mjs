@@ -159,8 +159,8 @@ test('group assistant built-in service skills preserve migrated SOP contracts (#
   const lateRef = readFile('automation-rules', 'references/late-schedules.md');
   assert.equal(
     lateRef,
-    readFileSync(new URL('../../../../docs/prompts/late-schedules.md', import.meta.url), 'utf8'),
-    'automation-rules/references/late-schedules.md must stay byte-for-byte synced with docs/prompts/late-schedules.md',
+    readFileSync(new URL('../../../../docs/prompts/late-schedules.md', import.meta.url), 'utf8').replaceAll('`github_write`', '`platform_call` (`github/write`)'),
+    'automation-rules/references/late-schedules.md must stay synced with docs/prompts/late-schedules.md (with github_write adapted to platform_call github/write for group assistants)',
   );
   for (const rule of [
     /# Late scheduled workflow runs/,
@@ -172,11 +172,11 @@ test('group assistant built-in service skills preserve migrated SOP contracts (#
 
   const schedules = readFile('feishu-schedules-and-events');
   for (const rule of [
-    /conversation_schedules/,
+    /feishu\/schedules/,
     /always use `run_at` directly/i,
     /Actions Schedule Guard/,
     /scheduled_timers/,
-    /conversation_subscriptions/,
+    /feishu\/subscriptions/,
     /33 GitHub and LaunchPad platform\/alert events/i,
     /pull_request_review_comment\.created/,
     /review\.hotspot\.concurrency/,
@@ -185,15 +185,15 @@ test('group assistant built-in service skills preserve migrated SOP contracts (#
     /QuickJS WASM sandbox/i,
     /describe_schema/,
     /preview_dry_run/,
-    /event_filter_script_assist/,
+    /feishu\/script_assist/,
   ]) assert.match(schedules, rule, `feishu-schedules-and-events/SKILL.md missing ${rule}`);
 
   const ghMedia = readFile('feishu-github-and-media');
   for (const rule of [
     /list_message_resources/,
-    /import_message_resource/,
+    /media\/import_resource/,
     /view_workspace_image/,
-    /attach_message_resource/,
+    /media\/attach_resource/,
     /platform-hosted media/i,
     /never.*body\.media/i,
     /!\[Screenshot\]\(resource:<resource_id>\)/,
@@ -215,4 +215,6 @@ test('group assistant built-in service skills preserve migrated SOP contracts (#
   const cards = readFile('feishu-cards');
   assert.match(cards, /\{ clear: true \}/);
   assert.match(cards, /reply_to_message_id/);
+  assert.match(cards, /feishu\/card/);
+  assert.match(cards, /feishu\/reply_target/);
 });

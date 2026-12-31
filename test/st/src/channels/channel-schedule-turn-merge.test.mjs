@@ -22,8 +22,12 @@ const reply = (res, message) => {
   res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } }));
 };
 const say = (res, content) => reply(res, { role: 'assistant', content });
-const call = (res, name, args = {}, id = 'call-' + name) =>
-  reply(res, { role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+const call = (res, name, args = {}, id = 'call-' + name) => {
+  const mapped = { send_message: 'feishu/send_message', start_own_task: 'own_tasks/start', set_feishu_card: 'feishu/card' }[name];
+  const toolName = mapped ? 'platform_call' : name;
+  const toolArgs = mapped ? { action: 'call', endpoint: mapped, arguments: args } : args;
+  return reply(res, { role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name: toolName, arguments: JSON.stringify(toolArgs) } }] });
+};
 const incoming = body => body.messages
   .filter(m => m.role === 'user')
   .map(m => { try { return JSON.parse(m.content); } catch { return {}; } })
@@ -152,7 +156,7 @@ test('a mid-turn arriving one-shot timer merges into a long-running group timer 
         tool_calls: Array.from({ length: 12 }, (_, i) => ({
           id: 'send-' + i,
           type: 'function',
-          function: { name: 'send_message', arguments: JSON.stringify({ text: i === 0 ? '长耗时巡检结果：一切正常。' : i === 1 ? '发版一次性提醒：10:05 准时封板。' : '独立结果消息 #' + (i + 1) }) },
+          function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/send_message', arguments: { text: i === 0 ? '长耗时巡检结果：一切正常。' : i === 1 ? '发版一次性提醒：10:05 准时封板。' : '独立结果消息 #' + (i + 1) } }) },
         })),
       });
     }
@@ -611,19 +615,22 @@ test('a human message arriving during an isolated group timer or read-only event
     await timerHold.wait;
     return { conclusion: '巡检完成' };
   };
-  let timerSteps = 0;
+  let timerSteps = 0, humanSteps = 0;
   f.modelState.respond = async (body, res) => {
     const sys = body.messages[0].content;
     if (sys.includes("started by one of this group's timers")) {
       timerSteps++;
       // Human message must never be merged into the isolated timer turn.
       assert.equal(incoming(body).some(b => b.messages?.length), false, 'human message must NOT merge into an isolated timer turn');
-      if (timerSteps === 1) return call(res, 'start_own_task', { title: 'timer', instruction: 'check' }, 'call-t1');
+      if (timerSteps === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: { title: 'timer', instruction: 'check' } }, 'call-t1');
       assert.equal(incoming(body).some(b => b.scheduled_timers?.some(s => s.name === '并发合并定时')), true, 'concurrent timer still merges');
       return say(res, '定时巡检与封板提醒均已完成。');
     }
     sawHumanTurn = true;
-    humanTurnHadReplyTarget = (body.tools ?? []).some(tool => tool.function.name === 'set_reply_target');
+    humanSteps++;
+    if (humanSteps === 1) return call(res, 'platform_call', { action: 'list', domain: 'feishu' }, 'call-h-list');
+    const feishuList = body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content))[0];
+    humanTurnHadReplyTarget = (feishuList?.endpoints ?? []).some(entry => entry.endpoint === 'feishu/reply_target');
     return say(res, '已收到你的提问，主会话完整回复。');
   };
 
@@ -664,17 +671,20 @@ test('a human message arriving during an isolated group timer or read-only event
     await subHold.wait;
     return { conclusion: '只读分析完毕' };
   };
-  let subSteps = 0;
+  let subSteps = 0, humanAfterSubSteps = 0;
   f.modelState.respond = async (body, res) => {
     const sys = body.messages[0].content;
     if (sys.includes('STRICT READ-ONLY MODE')) {
       subSteps++;
       assert.equal(incoming(body).some(b => b.messages?.length), false, 'human message must NOT merge into read-only event subscription turn');
-      if (subSteps === 1) return call(res, 'start_own_task', { title: 'ro', instruction: 'ro' }, 'call-ro');
+      if (subSteps === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: { title: 'ro', instruction: 'ro' } }, 'call-ro');
       return say(res, '只读事件分析汇报完成。');
     }
     sawHumanAfterSub = true;
-    sawWriteToolOnHuman = (body.tools ?? []).some(tool => tool.function.name === 'set_reply_target');
+    humanAfterSubSteps++;
+    if (humanAfterSubSteps === 1) return call(res, 'platform_call', { action: 'list', domain: 'feishu' }, 'call-hs-list');
+    const feishuList = body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content))[0];
+    sawWriteToolOnHuman = (feishuList?.endpoints ?? []).some(entry => entry.endpoint === 'feishu/reply_target');
     return say(res, '事件订阅后的人类提问独立回复完成。');
   };
 

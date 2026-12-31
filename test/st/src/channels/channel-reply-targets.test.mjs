@@ -39,12 +39,12 @@ test('group and private turns expose complete parent_id/reply_to_message_id/root
     if (calls === 1) {
       firstContext = JSON.parse(body.messages[1].content).context;
       assert.match(body.messages[0].content, /never automatically attaches your replies/i);
-      assert.ok(body.tools.some(tool => tool.function.name === 'set_reply_target'));
-      return call(res, 'start_own_task', { title: '核对', instruction: '检查状态' });
+      assert.ok(body.tools.some(tool => tool.function.name === 'platform_call'));
+      return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: { title: '核对', instruction: '检查状态' } });
     }
     if (calls === 2) {
       mergedBatch = incoming(body)[0];
-      return call(res, 'send_message', { text: '中途同步给全群' });
+      return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '中途同步给全群' } });
     }
     return say(res, '汇总结论：两个问题都已核对。');
   };
@@ -191,11 +191,11 @@ test('group assistant explicitly targets messages and threads via send_message, 
   const stepResults = [];
   f.modelState.respond = async (body, res) => {
     const obs = observations(body);
-    if (obs.length === 0) return call(res, 'send_message', { text: '给 Alice 的引用回复', reply_to_message_id: msgA.event.message.message_id });
-    if (obs.length === 1) return call(res, 'send_message', { text: '发进话题 B 的进展', thread_id: 'omt_topic_b' });
-    if (obs.length === 2) return call(res, 'set_reply_target', { reply_to_message_id: msgA.event.message.message_id, reply_in_thread: true });
-    if (obs.length === 3) return call(res, 'set_reply_target', { clear: true });
-    if (obs.length === 4) return call(res, 'set_feishu_card', { card: sampleCard, thread_id: 'omt_topic_b' });
+    if (obs.length === 0) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '给 Alice 的引用回复', reply_to_message_id: msgA.event.message.message_id } });
+    if (obs.length === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '发进话题 B 的进展', thread_id: 'omt_topic_b' } });
+    if (obs.length === 2) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: msgA.event.message.message_id, reply_in_thread: true } });
+    if (obs.length === 3) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { clear: true } });
+    if (obs.length === 4) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/card', arguments: { card: sampleCard, thread_id: 'omt_topic_b' } });
     stepResults.push(...obs);
     return say(res, '卡片汇总已发至话题 B。');
   };
@@ -329,13 +329,13 @@ test('invalid, cross-chat, recalled, synthetic and conflicting reply targets ret
   let recordedObs = [];
   f.modelState.respond = async (body, res) => {
     const obs = observations(body);
-    if (obs.length === 0) return call(res, 'set_reply_target', { reply_to_message_id: foreign.event.message.message_id });
-    if (obs.length === 1) return call(res, 'set_reply_target', { thread_id: 'omt_other_group' });
-    if (obs.length === 2) return call(res, 'set_reply_target', { reply_to_message_id: recalled.event.message.message_id });
-    if (obs.length === 3) return call(res, 'set_reply_target', { reply_to_message_id: 'card-act-synthetic-1' });
-    if (obs.length === 4) return call(res, 'set_reply_target', { reply_to_message_id: mainMsg.event.message.message_id, thread_id: 'omt_local' });
-    if (obs.length === 5) return call(res, 'send_message', { text: '冲突参数', thread_id: 'omt_local', reply_in_thread: false });
-    if (obs.length === 6) return call(res, 'set_reply_target', { reply_to_message_id: mainMsg.event.message.message_id });
+    if (obs.length === 0) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: foreign.event.message.message_id } });
+    if (obs.length === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { thread_id: 'omt_other_group' } });
+    if (obs.length === 2) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: recalled.event.message.message_id } });
+    if (obs.length === 3) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: 'card-act-synthetic-1' } });
+    if (obs.length === 4) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: mainMsg.event.message.message_id, thread_id: 'omt_local' } });
+    if (obs.length === 5) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '冲突参数', thread_id: 'omt_local', reply_in_thread: false } });
+    if (obs.length === 6) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: mainMsg.event.message.message_id } });
     recordedObs = obs;
     return say(res, '修正后成功回复主消息');
   };
@@ -364,6 +364,26 @@ test('group and private timer turns refuse set_reply_target and reply target fie
     let offeredTools = [], sendToolSchema = null, obs1, obs2, obs3;
     f.modelState.respond = async (body, res) => {
       const obs = observations(body);
+      if (kind === '群') {
+        if (obs.length === 0) {
+          offeredTools = body.tools.map(tool => tool.function.name);
+          return call(res, 'platform_call', { action: 'describe', endpoint: 'feishu/send_message' }, 'desc-send');
+        }
+        if (obs.length === 1) {
+          sendToolSchema = obs[0].arguments_schema?.properties ?? null;
+          return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: 'om_any' } });
+        }
+        if (obs.length === 2) {
+          obs1 = obs[1];
+          return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/card', arguments: { card: sampleCard, thread_id: 'omt_any' } });
+        }
+        if (obs.length === 3) {
+          obs2 = obs[2];
+          return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '不应带回复目标', reply_to_message_id: 'om_any' } });
+        }
+        obs3 = obs[3];
+        return say(res, `${kind}定时完成`);
+      }
       if (obs.length === 0) {
         offeredTools = body.tools.map(tool => tool.function.name);
         sendToolSchema = body.tools.find(tool => tool.function.name === 'send_message')?.function.parameters.properties ?? null;
@@ -373,12 +393,7 @@ test('group and private timer turns refuse set_reply_target and reply target fie
         obs1 = obs[0];
         return call(res, 'set_feishu_card', { card: sampleCard, thread_id: 'omt_any' });
       }
-      if (obs.length === 2 && kind === '群') {
-        obs2 = obs[1];
-        return call(res, 'send_message', { text: '不应带回复目标', reply_to_message_id: 'om_any' });
-      }
-      if (kind === '群') obs3 = obs[2];
-      else obs2 = obs[1];
+      obs2 = obs[1];
       return say(res, `${kind}定时完成`);
     };
     const schedule = (await f.admin(`/api/channels/chats/${target.id}/schedules`, 'POST', {
@@ -391,8 +406,8 @@ test('group and private timer turns refuse set_reply_target and reply target fie
     await until(() => f.wire.sent.length > before);
     assert.ok(!offeredTools.includes('set_reply_target'));
     if (kind === '群') {
-      assert.ok(offeredTools.includes('send_message'), 'group timer offers send_message for multi-message results');
-      assert.deepEqual(Object.keys(sendToolSchema), ['text'], 'group timer send_message omits reply target fields');
+      assert.ok(offeredTools.includes('platform_call'), 'group timer offers platform_call');
+      assert.deepEqual(Object.keys(sendToolSchema), ['text'], 'group timer feishu/send_message omits reply target fields');
       assert.equal(obs3.error, 'invalid_arguments');
     } else {
       assert.ok(!offeredTools.includes('send_message'));
@@ -417,7 +432,7 @@ test('outbox delivery revalidates reply target before sending and falls back to 
   const req = inGroup('帮我回复 Bob 的那条消息', 'ou_alice');
   f.modelState.respond = async (body, res) => {
     const obs = observations(body);
-    if (obs.length === 0) return call(res, 'set_reply_target', { reply_to_message_id: targetMsg.event.message.message_id });
+    if (obs.length === 0) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: targetMsg.event.message.message_id } });
     return say(res, '入队后锚点撤回仍须送达的最终答复');
   };
   const receipt = await post(f.h, f.id, req);
@@ -454,7 +469,7 @@ test('outbox delivery revalidates reply target before sending and falls back to 
   const reqThread = inGroup('发到话题 omt_reanchor', 'ou_alice');
   f.modelState.respond = async (body, res) => {
     const obs = observations(body);
-    if (obs.length === 0) return call(res, 'set_reply_target', { thread_id: 'omt_reanchor' });
+    if (obs.length === 0) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { thread_id: 'omt_reanchor' } });
     return say(res, '根消息撤回后重锚到话题子消息');
   };
   const rThread = await post(f.h, f.id, reqThread);
@@ -487,7 +502,7 @@ test('outbox delivery revalidates reply target before sending and falls back to 
   const reqRemote = inGroup('回复那条远端已撤回的消息', 'ou_alice');
   f.modelState.respond = async (body, res) => {
     const obs = observations(body);
-    if (obs.length === 0) return call(res, 'set_reply_target', { reply_to_message_id: remoteMsg.event.message.message_id });
+    if (obs.length === 0) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: remoteMsg.event.message.message_id } });
     return say(res, '远端拒绝后自动回退到主消息流');
   };
   const rRemote = await post(f.h, f.id, reqRemote);
@@ -594,7 +609,7 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
   const gReq = inGroup('回复话题 omt_ambiguous_thread', 'ou_alice');
   gf.modelState.respond = async (body, res) => {
     const obs = observations(body);
-    if (obs.length === 0) return call(res, 'set_reply_target', { thread_id: 'omt_ambiguous_thread' });
+    if (obs.length === 0) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { thread_id: 'omt_ambiguous_thread' } });
     return say(res, '已送达但响应丢失的话题答复');
   };
   const gReceipt = await post(gf.h, gf.id, gReq);
@@ -623,7 +638,7 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
   const expReq = inGroup('请回复超时锚点', 'ou_alice');
   gf.modelState.respond = async (body, res) => {
     const obs = observations(body);
-    if (obs.length === 0) return call(res, 'set_reply_target', { reply_to_message_id: expAnchor.event.message.message_id });
+    if (obs.length === 0) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: expAnchor.event.message.message_id } });
     return say(res, '超过去重窗口不得重发');
   };
   const expReceipt = await post(gf.h, gf.id, expReq);

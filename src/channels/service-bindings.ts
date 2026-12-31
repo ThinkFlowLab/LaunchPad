@@ -263,6 +263,36 @@ async function grantScope(sql: Queryable, principal: string, chat: string, rows:
       ${sql.json(serviceCapabilities(permissions))}, 'explicit_delegation', ${grantor}, 'channel_service_binding', ${'channel:' + chat}, now()
     FROM unnest(${rows.map(() => randomId())}::text[], ${rows.map(row => row.tenant_id)}::text[], ${rows.map(row => row.project_id)}::text[]) AS r(id, tenant_id, project_id)`;
 }
+const GROUP_DISALLOWED_MANAGEMENT_QUERIES = new Set<string>([
+  'list_projects',
+  'get_capabilities',
+  'get_computer_defaults',
+  'list_precompiled_images',
+  'get_cross_repo_delivery_snapshot',
+  'list_project_secrets',
+]);
+const GROUP_DISALLOWED_MANAGEMENT_COMMANDS = new Set<string>([
+  'computer.update_defaults',
+  'computer.cancel_build',
+  'project_secrets.add',
+]);
+
+/**
+ * Whether a group binding's permission level allows a management query or command operation before per-task ownership checks.
+ * Shared as single source of truth by `checkOperation()` and `platform_call` endpoint filtering (`list` / `describe` / `call`).
+ */
+export function groupBindingAllowsManagementOp(permissions: RolePermissions, operation: string, write: boolean): boolean {
+  // Project environments & secrets, public-board management, and platform-global operations are restricted to the
+  // personal management assistant, never Feishu group assistants (#1464, #1541, #577).
+  if (!write && (GROUP_DISALLOWED_MANAGEMENT_QUERIES.has(operation) || BOARD_MANAGEMENT_QUERY_SET.has(operation))) return false;
+  if (write && (GROUP_DISALLOWED_MANAGEMENT_COMMANDS.has(operation) || BOARD_MANAGEMENT_COMMAND_SET.has(operation))) return false;
+  if (permissions.project_tasks === 'create') {
+    if (!write && ['list_tasks', 'get_task'].includes(operation)) return true;
+    if (write && ['task.create', 'task.instructions', 'task.cancel'].includes(operation)) return true;
+  }
+  return permitsManagement(permissions, operation, write);
+}
+
 /** A binding's own permission items (#849). Read by the group's tools, its commands and the tasks it created. */
 export function bindingPermissions(binding: Row): RolePermissions {
   return normalizePermissions(JSON.parse(binding.permissions ?? '{}'), true);
@@ -474,22 +504,12 @@ export class ChannelServiceBindings {
   }
   /** Shared by both tool interfaces and by the execution fence of persisted commands. */
   async checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed'): Promise<void> {
-    // Project environments & secrets and public-board management queries/commands are restricted to project administrators' personal management assistant, never Feishu group assistants (#1464, #1541).
-    if (
-      operation === 'list_project_secrets'
-      || operation === 'project_secrets.add'
-      || BOARD_MANAGEMENT_QUERY_SET.has(operation)
-      || BOARD_MANAGEMENT_COMMAND_SET.has(operation)
-    ) fail(403, denied);
     const permissions = this.permissions(binding);
-    if (permissions.project_tasks === 'create') {
-      if (['list_tasks', 'get_task', 'task.create'].includes(operation)) return;
-      if (['task.instructions', 'task.cancel'].includes(operation)) {
-        if (typeof taskId === 'string' && (await channelGet(this.store, 'SELECT 1 FROM channel_service_tasks WHERE task_id=? AND binding_id=?', taskId, binding.id))) return;
-        return fail(403, 'channel_service_task_not_owned');
-      }
+    if (!groupBindingAllowsManagementOp(permissions, operation, write)) fail(403, denied);
+    if (permissions.project_tasks === 'create' && write && ['task.instructions', 'task.cancel'].includes(operation)) {
+      if (typeof taskId === 'string' && (await channelGet(this.store, 'SELECT 1 FROM channel_service_tasks WHERE task_id=? AND binding_id=?', taskId, binding.id))) return;
+      return fail(403, 'channel_service_task_not_owned');
     }
-    if (!permitsManagement(permissions, operation, write)) fail(403, denied);
   }
   /** A management command submitted from a group: binding, source chat, the binding's level and grantor authority must still hold. */
   async guardCommand(binding: Row, command: Row, event?: ChannelEvent): Promise<void> {

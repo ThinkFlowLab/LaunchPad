@@ -55,6 +55,7 @@ async function github(t) {
 }
 const reply = (res, message) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
 const call = (res, name, args) => reply(res, { role: 'assistant', content: null, tool_calls: [{ id: 'call-' + name, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+const platformCall = (res, endpoint, args = {}, action = 'call') => call(res, 'platform_call', action === 'call' ? { action, endpoint, arguments: args } : endpoint ? { action, endpoint } : { action });
 const say = (res, content) => reply(res, { role: 'assistant', content });
 const observations = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
 const done = (f, receipt) => until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id)), r => r && ['completed', 'failed'].includes(r.state));
@@ -507,7 +508,7 @@ test('other roles\' tasks follow the binding\'s items: read lists progress, writ
   // write: pause through ManagementService, with the same receipt the console shows.
   await f.setLevel({ project_tasks: 'write' });
   script = (body, res, seen) => !seen.length ? call(res, 'read_project_task', { repository: repo(101), task_id: 'blocked' })
-    : seen.length === 1 ? call(res, 'manage_project_task', { repository: repo(101), task_id: 'blocked', operation: 'pause', expected_revision: seen[0].revision }) : say(res, '已暂停 blocked 任务。');
+    : seen.length === 1 ? platformCall(res, 'tasks/manage', { repository: repo(101), task_id: 'blocked', operation: 'pause', expected_revision: seen[0].revision }) : say(res, '已暂停 blocked 任务。');
   const pause = await post(f.h, f.id, groupMessage('暂停 blocked 任务'));
   assert.equal((await done(f, pause)).state, 'completed');
   const receipt = observations(f.requests.at(-1))[1]; assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt));
@@ -518,12 +519,12 @@ test('other roles\' tasks follow the binding\'s items: read lists progress, writ
   assert.equal((await f.admin('/api/management/commands/' + receipt.id)).value.state, 'succeeded');
   // A stale revision is refused and the observation names the task's current one (#1361); nothing changes.
   const paused = (await f.admin('/api/management/query', 'POST', { operation: 'get_task', target: { project_id: '101', task_id: 'blocked' }, arguments: {} })).value.revision;
-  script = (body, res, seen) => !seen.length ? call(res, 'manage_project_task', { repository: repo(101), task_id: 'blocked', operation: 'cancel', expected_revision: 'obsolete-revision' }) : say(res, '任务已变化。');
+  script = (body, res, seen) => !seen.length ? platformCall(res, 'tasks/manage', { repository: repo(101), task_id: 'blocked', operation: 'cancel', expected_revision: 'obsolete-revision' }) : say(res, '任务已变化。');
   await done(f, await post(f.h, f.id, groupMessage('取消 blocked 任务')));
   assert.deepEqual(observations(f.requests.at(-1))[0], { error: 'management_revision_conflict', detail: { current_revision: paused } });
   assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='blocked'").status, 'paused');
   // The foreign task is out of scope even with write access.
-  script = (body, res, seen) => !seen.length ? call(res, 'manage_project_task', { repository: repo(201), task_id: 'foreign', operation: 'cancel', expected_revision: 'x' }) : say(res, '不在范围内。');
+  script = (body, res, seen) => !seen.length ? platformCall(res, 'tasks/manage', { repository: repo(201), task_id: 'foreign', operation: 'cancel', expected_revision: 'x' }) : say(res, '不在范围内。');
   await done(f, await post(f.h, f.id, groupMessage('取消 foreign 任务')));
   assert.equal(observations(f.requests.at(-1))[0].error, 'repository_out_of_scope');
   // Revoking the permission while a turn runs ends that turn; its reply is never delivered.
@@ -623,21 +624,24 @@ test('the dispatch level hands work to a project only through its Manager: creat
   const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings'));
   let script, tools, system;
   f.modelState.respond = async (body, res) => { tools = body.tools.map(tool => tool.function.name); system = body.messages[0].content; return script(body, res, observations(body)); };
-  // read (a new binding's level): no task tools, and the prompt says so.
-  script = (body, res, seen) => seen.length ? say(res, '不能派活。') : call(res, 'create_project_task', { repository: repo(101), request: '修复卡片链接', contract });
+  // read (a new binding's level): no task endpoints, and the prompt says so.
+  script = (body, res, seen) => seen.length ? say(res, '不能派活。') : platformCall(res, 'tasks/create', { repository: repo(101), request: '修复卡片链接', contract });
   await done(f, await post(f.h, f.id, groupMessage('帮忙建个任务修复卡片链接')));
   assert.ok(!tools.includes('create_project_task')); assert.equal(observations(f.requests.at(-1))[0].error, 'tool_not_allowed');
   assert.match(system, /cannot create, delegate or assign work/);
   // dispatch: a new task goes to the project team through the management service, as the binding principal.
   assert.equal((await f.setLevel('dispatch')).level, 'dispatch');
   const before = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n;
-  script = (body, res, seen) => seen.length ? say(res, '已交给 Manager。') : call(res, 'create_project_task', { repository: repo(101), request: '修复群聊卡片链接无法点击的问题', contract });
+  script = (body, res, seen) => !seen.length ? platformCall(res, undefined, {}, 'list')
+    : seen.length === 1 ? platformCall(res, 'tasks/create', { repository: repo(101), request: '修复群聊卡片链接无法点击的问题', contract }) : say(res, '已交给 Manager。');
   const created = await post(f.h, f.id, groupMessage('帮忙建个任务修复卡片链接'));
   assert.equal((await done(f, created)).state, 'completed');
-  for (const name of ['create_project_task', 'list_project_tasks', 'read_project_task', 'manage_project_task', 'start_own_task']) assert.ok(tools.includes(name), name);
+  for (const name of ['list_project_tasks', 'read_project_task', 'platform_call']) assert.ok(tools.includes(name), name);
   for (const name of ['delegate_role', 'delegate_roles', 'create_task']) assert.ok(!tools.includes(name), name);
+  const [listedEndpoints, receipt] = observations(f.requests.at(-1));
+  const endpoints = listedEndpoints.endpoints.map(entry => entry.endpoint);
+  for (const ep of ['tasks/create', 'tasks/manage', 'own_tasks/start']) assert.ok(endpoints.includes(ep), ep);
   assert.match(system, /only through its Manager/); assert.match(system, /never choose which role executes/);
-  const receipt = observations(f.requests.at(-1))[0];
   assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt)); assert.equal(receipt.repository, repo(101));
   assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, before + 1);
   const command = copyGet(f.h.store, 'SELECT * FROM management_commands WHERE id=?', receipt.id), task = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', receipt.result.id);
@@ -651,7 +655,7 @@ test('the dispatch level hands work to a project only through its Manager: creat
     { binding_id: binding.id, chat_id: f.chat.id, source_message: created.value.operation_id });
   // A dispatch group can add an instruction and cancel this task, but only write can change its contract.
   script = (body, res, seen) => !seen.length ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
-    : seen.length === 1 ? call(res, 'manage_project_task', { repository: repo(101), task_id: task.id, operation: 'instructions', instruction: '优先修手机端', expected_revision: seen[0].revision }) : say(res, '已补充说明。');
+    : seen.length === 1 ? platformCall(res, 'tasks/manage', { repository: repo(101), task_id: task.id, operation: 'instructions', instruction: '优先修手机端', expected_revision: seen[0].revision }) : say(res, '已补充说明。');
   await done(f, await post(f.h, f.id, groupMessage('补充：优先修手机端')));
   const [, instruction] = observations(f.requests.at(-1));
   assert.equal(instruction.state, 'succeeded', JSON.stringify(instruction)); assert.equal(instruction.operation, 'task.instructions');
@@ -661,9 +665,9 @@ test('the dispatch level hands work to a project only through its Manager: creat
       return say(res, `${repo(101)} 的「修复群聊卡片链接无法点击的问题」任务已取消。`);
     }
     return !seen.length ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
-      : seen.length === 1 ? call(res, 'manage_project_task', { repository: repo(101), task_id: task.id, operation: 'contract', contract: { ...contract, criteria: ['链接在桌面和手机上都能打开', '有回归测试'] }, expected_revision: seen[0].revision })
+      : seen.length === 1 ? platformCall(res, 'tasks/manage', { repository: repo(101), task_id: task.id, operation: 'contract', contract: { ...contract, criteria: ['链接在桌面和手机上都能打开', '有回归测试'] }, expected_revision: seen[0].revision })
       : seen.length === 2 ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
-      : seen.length === 3 ? call(res, 'manage_project_task', { repository: repo(101), task_id: task.id, operation: 'cancel', expected_revision: seen[2].revision })
+      : seen.length === 3 ? platformCall(res, 'tasks/manage', { repository: repo(101), task_id: task.id, operation: 'cancel', expected_revision: seen[2].revision })
       : say(res, '已取消。');
   };
   await done(f, await post(f.h, f.id, groupMessage('加上回归测试的要求，然后取消吧')));
@@ -699,25 +703,31 @@ test('a group assistant works a side question in its own task with the same tool
     const seen = observations(body);
     if (own(body)) {
       ownBodies.push(body);
-      return seen.length ? say(res, 'admin-fixture-101 有 1 个未关闭的 PR：#7 Bind group assistants。') : call(res, 'github_read', { repository: repo(101), path: '/pulls?state=open' });
+      if (!seen.length) return platformCall(res, undefined, {}, 'list');
+      return seen.length === 1 ? call(res, 'github_read', { repository: repo(101), path: '/pulls?state=open' })
+        : say(res, 'admin-fixture-101 有 1 个未关闭的 PR：#7 Bind group assistants。');
     }
     return main(body, res, seen);
   };
-  main = (body, res, seen) => !seen.length ? call(res, 'start_own_task', { title: '整理未关闭的 PR', instruction: '列出 bot 仓库未关闭的 PR' }) : say(res, '整理好了：' + seen[0].conclusion);
+  main = (body, res, seen) => !seen.length ? platformCall(res, 'own_tasks/start', { title: '整理未关闭的 PR', instruction: '列出 bot 仓库未关闭的 PR' }) : say(res, '整理好了：' + seen[0].conclusion);
   // A group scoped to one repository bills group-assistant and that project (#849, #1249).
   const roleRequests = () => copyGet(f.h.store, "SELECT count(*) n FROM model_requests WHERE service_role_id='group-assistant' AND repository_id='101'").n;
   const billed = roleRequests();
   assert.equal((await done(f, await post(f.h, f.id, groupMessage('有哪些未关闭的 PR？')))).state, 'completed');
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('整理好了') && JSON.stringify(s.content).includes('#7')));
-  // The own task had the turn's tools minus its own-task tools, and a context of its own.
+  // The own task had the turn's tools minus its own-task & group-messaging platform_call endpoints, and a context of its own.
   const inner = ownBodies[0];
   assert.ok(inner.tools.some(t => t.function.name === 'github_read'));
   assert.ok(!inner.tools.some(t => ['start_own_task', 'continue_own_task', 'list_own_tasks', 'send_message', 'set_reply_target', 'set_feishu_card'].includes(t.function.name)));
+  const innerListed = observations(ownBodies[1])[0].endpoints.map(entry => entry.endpoint);
+  for (const forbidden of ['own_tasks/start', 'own_tasks/continue', 'own_tasks/list', 'feishu/send_message', 'feishu/reply_target', 'feishu/card']) {
+    assert.ok(!innerListed.includes(forbidden), `own task must hide ${forbidden}`);
+  }
   assert.equal(JSON.parse(inner.messages[1].content).instruction, '列出 bot 仓库未关闭的 PR');
   const row = copyGet(f.h.store, 'SELECT * FROM service_role_own_tasks');
   assert.equal(row.owner_kind, 'channel'); assert.equal(row.owner_id, binding.id); assert.equal(row.principal_id, binding.principal_id);
   assert.equal(row.state, 'completed'); assert.equal(row.rounds, 1); assert.ok(!row.history.includes('#7'), 'history is sealed');
-  // Billed like the turn itself: main turn requests plus the own task's two.
+  // Billed like the turn itself: main turn requests plus the own task's requests.
   assert.ok(roleRequests() >= billed + 4);
   // Roster changes retain the exact authorization fence, including its pre-existing context revision.
   const beforeFence=(await f.service.serviceBindings.fence(f.chat.id));
@@ -725,7 +735,7 @@ test('a group assistant works a side question in its own task with the same tool
   await f.service.ledger.accept({...source,kind:'audience_changed'});
   assert.equal((await f.service.serviceBindings.fence(f.chat.id)),beforeFence);
   // Continue it later: it sees its earlier round; listing shows the latest conclusion.
-  main = (body, res, seen) => !seen.length ? call(res, 'list_own_tasks', {}) : seen.length === 1 ? call(res, 'continue_own_task', { task_id: seen[0].own_tasks[0].task_id, instruction: '再看看有没有草稿 PR' })
+  main = (body, res, seen) => !seen.length ? platformCall(res, 'own_tasks/list', {}) : seen.length === 1 ? platformCall(res, 'own_tasks/continue', { task_id: seen[0].own_tasks[0].task_id, instruction: '再看看有没有草稿 PR' })
     : say(res, '补充：' + seen[1].conclusion);
   assert.equal((await done(f, await post(f.h, f.id, groupMessage('再看看有没有草稿？')))).state, 'completed');
   const [listed, continued] = observations(f.requests.at(-1));
@@ -736,7 +746,7 @@ test('a group assistant works a side question in its own task with the same tool
   assert.equal(copyGet(f.h.store, 'SELECT rounds FROM service_role_own_tasks').rounds, 2);
   // A changed level changes the group's fence: the old own task is no longer visible or continuable.
   await f.setLevel({ project_tasks: 'read' });
-  main = (body, res, seen) => !seen.length ? call(res, 'list_own_tasks', {}) : seen.length === 1 ? call(res, 'continue_own_task', { task_id: row.id, instruction: '继续' }) : say(res, '没有可继续的独立任务。');
+  main = (body, res, seen) => !seen.length ? platformCall(res, 'own_tasks/list', {}) : seen.length === 1 ? platformCall(res, 'own_tasks/continue', { task_id: row.id, instruction: '继续' }) : say(res, '没有可继续的独立任务。');
   assert.equal((await done(f, await post(f.h, f.id, groupMessage('继续刚才的独立任务')))).state, 'completed');
   const [hidden, refused] = observations(f.requests.at(-1));
   assert.deepEqual(hidden.own_tasks, []); assert.equal(refused.error, 'own_task_not_found');
@@ -796,7 +806,7 @@ test('a group assistant reads ten repositories with one tool call each in a sing
 
 test('a group timer hands work to the Manager like a message would; the task is linked to the group and its result returns there (#330)', async t => {
   const f = await fixture(t); assert.equal((await f.bind({ level: 'dispatch' })).status, 200);
-  f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已交给 Manager。') : call(res, 'create_project_task', { repository: repo(101), request: '修复群聊卡片链接无法点击的问题', contract });
+  f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已交给 Manager。') : platformCall(res, 'tasks/create', { repository: repo(101), request: '修复群聊卡片链接无法点击的问题', contract });
   const created = await f.admin('/api/channels/chats/' + f.chat.id + '/schedules', 'POST', { name: '每周派活', prompt: '把群聊卡片链接的修复交给 bot 仓库的项目团队。', timezone: 'Asia/Shanghai', cron: '0 10 * * 1' });
   assert.equal(created.status, 201, JSON.stringify(created.value));
   const before = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n;
@@ -866,22 +876,22 @@ test('four groups in one project enforce task scope in both tool interfaces and 
   }
   const fresh = { repository: repoName, request: '核对项目文档', contract };
   for (const mode of ['none', 'read']) {
-    const { result, tools } = await invoke(mode, 'create_project_task', fresh);
+    const { result, tools } = await invoke(mode, 'platform_call', { action: 'call', endpoint: 'tasks/create', arguments: fresh });
     assert.equal(result.error, 'tool_not_allowed');
     assert.equal(tools.includes('list_project_tasks'), mode === 'read');
     assert.equal(tools.includes('read_project_task'), mode === 'read');
     assert.ok(!tools.includes('manage_project_task'));
   }
-  const created = await invoke('write', 'create_project_task', fresh);
+  const created = await invoke('write', 'platform_call', { action: 'call', endpoint: 'tasks/create', arguments: fresh });
   assert.equal(created.result.state, 'succeeded');
   const foreign = created.result.result.id;
   for (const task_id of ['blocked', foreign]) {
     const detail = await invoke('create', 'read_project_task', { repository: repoName, task_id });
     const expected_revision = detail.result.revision;
-    const dedicated = await invoke('create', 'manage_project_task', { repository: repoName, task_id, operation: 'cancel', expected_revision });
+    const dedicated = await invoke('create', 'platform_call', { action: 'call', endpoint: 'tasks/manage', arguments: { repository: repoName, task_id, operation: 'cancel', expected_revision } });
     assert.equal(dedicated.result.error, 'channel_service_task_not_owned');
-    const generic = await invoke('create', 'management_command', { operation: 'task.instructions', target: { project_id: '101', task_id },
-      arguments: { instruction: '修改验收' }, expected_revision });
+    const generic = await invoke('create', 'platform_call', { action: 'call', endpoint: 'management/task.instructions', arguments: { target: { project_id: '101', task_id },
+      arguments: { instruction: '修改验收' }, expected_revision } });
     assert.equal(generic.result.error, 'channel_service_task_not_owned');
     const binding = groups.create.binding;
     await assert.rejects(async () => f.service.serviceBindings.guardCommand(binding, { source_conversation: binding.chat_id, project_id: '101',
@@ -890,8 +900,8 @@ test('four groups in one project enforce task scope in both tool interfaces and 
   for (const operation of ['contract', 'pause', 'retry', 'cancel']) {
     const task_id = 'blocked';
     const { result: detail } = await invoke('write', 'read_project_task', { repository: repoName, task_id });
-    const changed = await invoke('write', 'manage_project_task', { repository: repoName, task_id, operation,
-      ...(operation === 'contract' ? { contract } : {}), expected_revision: detail.revision });
+    const changed = await invoke('write', 'platform_call', { action: 'call', endpoint: 'tasks/manage', arguments: { repository: repoName, task_id, operation,
+      ...(operation === 'contract' ? { contract } : {}), expected_revision: detail.revision } });
     assert.equal(changed.result.state, 'succeeded', JSON.stringify(changed.result));
   }
 });
@@ -905,20 +915,20 @@ test('a group task creation refusal names the accepted contract endpoints and cr
   const requests = [];
   f.modelState.respond = async (body, res) => {
     const seen = observations(body); requests.push({ tools: body.tools, seen });
-    if (!seen.length) return call(res, 'create_project_task', contract('pull_request'));
-    if (seen.at(-1).state === 'failed') return call(res, 'create_project_task', contract('reviewable_pull_request'));
+    if (!seen.length) return platformCall(res, 'tasks/create', {}, 'describe');
+    if (seen.length === 1) return platformCall(res, 'tasks/create', contract('pull_request'));
+    if (seen.at(-1).state === 'failed') return platformCall(res, 'tasks/create', contract('reviewable_pull_request'));
     return say(res, '已交给项目团队修复卡片登录跳转。');
   };
   const before = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n;
   const row = await done(f, await post(f.h, f.id, groupMessage('让项目团队修复卡片登录跳转')));
   assert.equal(row.state, 'completed', row.error);
-  // The schema the model reads states the three values and the development mapping.
-  const tool = requests[0].tools.find(entry => entry.function.name === 'create_project_task');
-  const endpoint = tool.function.parameters.properties.contract.properties.endpoint;
+  // The schema the model reads via platform_call describe states the three values and the development mapping.
+  const [described, refused, created] = requests.at(-1).seen;
+  const endpoint = described.arguments_schema.properties.contract.properties.endpoint;
   assert.deepEqual(endpoint.enum, ['report', 'review', 'reviewable_pull_request']);
-  assert.match(tool.function.description, /development/); assert.match(tool.function.description, /reviewable_pull_request/);
+  assert.match(described.description, /development/); assert.match(described.description, /reviewable_pull_request/);
   // A wrong value comes back as a failure receipt that names the accepted ones, and no task was created for it.
-  const [refused, created] = requests.at(-1).seen;
   assert.equal(refused.state, 'failed'); assert.equal(refused.result.error, 'invalid_task_endpoint');
   assert.deepEqual(refused.result.detail.accepted, ['report', 'review', 'reviewable_pull_request']);
   assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM management_commands WHERE operation='task.create' AND state='failed'").n, 1);
@@ -938,8 +948,9 @@ test('explicit group and private requests change another author’s Issue metada
       system = body.messages[0].content;
       const count = observations(body).length;
       const action = ['labels', 'assignees'][count];
-      return action ? call(res, 'github_write', { repository: repo(101), method: 'POST', path: '/issues/12/' + action,
-        body: { [action]: [count === 0 ? 'bug' : 'alice'] }, key: action }) : say(res, '已更新 #12。');
+      if (!action) return say(res, '已更新 #12。');
+      const writeArgs = { repository: repo(101), method: 'POST', path: '/issues/12/' + action, body: { [action]: [count === 0 ? 'bug' : 'alice'] }, key: action };
+      return kind === 'service' ? platformCall(res, 'github/write', writeArgs) : call(res, 'github_write', writeArgs);
     };
     const row = await done(f, await post(f.h, f.id, issueEvent('给 #12 加 bug 标签，指派给 alice')));
     assert.equal(row.state, 'completed', row.error);
@@ -957,22 +968,24 @@ test('a group whose level writes Issues files one in a repository in scope with 
   await f.setLevel({ github_write: 'issue' });
   // The project's capability ceiling (#850) is the top of the group's tier: a new Issue needs issue (#1540).
   await seedTable(f.h.store, "UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
-  const write = (repository, key) => ['github_write', { repository, method: 'POST', path: '/issues', key, body: { title: 'Parser drops the last line', body: 'Reported in the group by @carol.' } }];
+  const write = (repository, key) => ['platform_call', { action: 'call', endpoint: 'github/write', arguments: { repository, method: 'POST', path: '/issues', key, body: { title: 'Parser drops the last line', body: 'Reported in the group by @carol.' } } }];
   f.modelState.respond = async (body, res) => {
     offered.push(body.tools.map(tool => tool.function.name));
     const seen = observations(body);
-    if (seen.length === 0) return call(res, ...write(repo(101), 'group-report'));
-    if (seen.length === 1) return call(res, ...write(repo(201), 'elsewhere'));
+    if (seen.length === 0) return call(res, 'platform_call', { action: 'list', domain: 'github' });
+    if (seen.length === 1) return call(res, ...write(repo(101), 'group-report'));
+    if (seen.length === 2) return call(res, ...write(repo(201), 'elsewhere'));
     return say(res, '已提报 Issue #44。');
   };
   const row = await done(f, await post(f.h, f.id, groupMessage('bot 帮我把这个问题提报成 Issue')));
   assert.equal(row.state, 'completed', row.error);
-  const seen = observations(f.requests.at(-1));
-  assert.equal(seen[0].repository, repo(101), JSON.stringify(seen[0])); assert.deepEqual([seen[0].result.number, seen[0].result.status], [44, 201]);
-  assert.equal(seen[1].error, 'repository_out_of_scope');
-  assert.ok(offered[0].includes('github_write'));
+  const [githubList, wrote101, refused201] = observations(f.requests.at(-1));
+  assert.ok(githubList.endpoints.some(entry => entry.endpoint === 'github/write'));
+  assert.equal(wrote101.repository, repo(101), JSON.stringify(wrote101)); assert.deepEqual([wrote101.result.number, wrote101.result.status], [44, 201]);
+  assert.equal(refused201.error, 'repository_out_of_scope');
+  assert.ok(offered[0].includes('platform_call'));
   // #1170: the group's prompt states each repository's auto-merge policy as it is now, not a fixed ban.
-  const system = f.requests.find(body => body.tools?.some(tool => tool.function.name === 'github_write')).messages[0].content;
+  const system = f.requests.at(-1).messages[0].content;
   assert.ok(system.includes(`${repo(101)}: disallow`), system); assert.match(system, /disallow: never merge a pull request on your own/);
   // The write token carries exactly Issues write for this repository, and is revoked after the call.
   const posted = f.gh.state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/issues'));
@@ -984,13 +997,21 @@ test('a group whose level writes Issues files one in a repository in scope with 
   const ledger = copyGet(f.h.store, "SELECT * FROM github_writes WHERE state='sent'"), actor = JSON.parse(ledger.actor);
   assert.deepEqual([ledger.repository_id, ledger.method, ledger.path, ledger.status, ledger.html_url], ['101', 'POST', '/issues', 201, 'https://github.com/agent-test-zone/admin-fixture-101/issues/44']);
   assert.deepEqual([actor.kind, actor.service_role_id, actor.conversation_id], ['service', 'group-assistant', f.chat.id]); assert.ok(actor.grantor_id);
-  // With Issues read only, the tool is not offered and a call the model makes anyway is refused before GitHub.
+  // With Issues read only, github/write is omitted from list and a forced call is refused before GitHub.
   await f.setLevel('read'); offered.length = 0;
-  f.modelState.respond = async (body, res) => { offered.push(body.tools.map(tool => tool.function.name)); return observations(body).length ? say(res, '不能提报。') : call(res, ...write(repo(101), 'again')); };
+  f.modelState.respond = async (body, res) => {
+    offered.push(body.tools.map(tool => tool.function.name));
+    const seen = observations(body);
+    if (!seen.length) return call(res, 'platform_call', { action: 'list', domain: 'github' });
+    if (seen.length === 1) return call(res, ...write(repo(101), 'again'));
+    return say(res, '不能提报。');
+  };
   const second = await done(f, await post(f.h, f.id, groupMessage('bot 再提报一个')));
   assert.equal(second.state, 'completed', second.error);
   assert.ok(!offered[0].includes('github_write'));
-  assert.equal(observations(f.requests.at(-1))[0].error, 'tool_not_allowed');
+  const [readList, readRefused] = observations(f.requests.at(-1));
+  assert.deepEqual(readList.endpoints, []);
+  assert.equal(readRefused.error, 'tool_not_allowed');
   assert.equal(f.gh.state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/issues')).length, 1);
 });
 
@@ -1001,7 +1022,7 @@ test('a develop group starts a workflow someone asks for and gets its run link, 
   const level = await f.setLevel('dispatch');
   assert.deepEqual([level.level, level.github_write, level.permissions.github_actions], ['dispatch', 'develop', 'read']);
   await seedTable(h.store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
-  const nightly = ['github_write', { repository: repo(101), method: 'POST', path: '/actions/workflows/nightly.yml/dispatches', key: 'nightly', body: { ref: 'main' } }];
+  const nightly = ['platform_call', { action: 'call', endpoint: 'github/write', arguments: { repository: repo(101), method: 'POST', path: '/actions/workflows/nightly.yml/dispatches', key: 'nightly', body: { ref: 'main' } } }];
   f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已触发 Nightly。') : call(res, ...nightly);
   const row = await done(f, await post(h, f.id, groupMessage('bot 跑一下 Nightly')));
   assert.equal(row.state, 'completed', row.error);
@@ -1058,23 +1079,26 @@ test('a project administrator binds one group at read and another at dispatch; e
   const grants = async chat => JSON.parse((await channelGet(h.store, "SELECT g.capabilities FROM scoped_grants g JOIN channel_service_bindings b ON b.principal_id=g.principal_id WHERE b.chat_id=?", chat)).capabilities);
   assert.deepEqual([(await grants(f.chat.id)), (await grants(chatB.id))], [['tasks.read', 'knowledge.read'], ['tasks.read', 'tasks.write', 'knowledge.read']]);
   let offered;
-  const create = (seen, res, request) => seen.length ? say(res, '已处理。') : call(res, 'create_project_task', { repository: repo(101), request, contract });
+  const create = (seen, res, request) => !seen.length ? platformCall(res, undefined, {}, 'list')
+    : seen.length === 1 ? platformCall(res, 'tasks/create', { repository: repo(101), request, contract }) : say(res, '已处理。');
   // Group B: a member without a platform account and one with only read access both hand work to the Manager.
   await knowledgeActor(h.store, 'reader', '101', ['tasks.read']); await bindFixture(h, f.id, 'reader', 'ou_reader');
   for (const [speaker, request] of [['ou_stranger', '外部成员请求修复卡片链接'], ['ou_reader', '只读成员请求补充回归测试']]) {
     f.modelState.respond = async (body, res) => { offered = body.tools.map(tool => tool.function.name); return create(observations(body), res, request); };
     assert.equal((await done(f, await post(h, f.id, groupMessage(request, speaker, 'oc_group_2')))).state, 'completed');
-    const receipt = observations(f.requests.at(-1))[0];
+    const [listed, receipt] = observations(f.requests.at(-1));
     assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt));
     assert.equal((await channelGet(h.store, 'SELECT chat_id FROM channel_service_tasks WHERE task_id=?', receipt.result.id)).chat_id, chatB.id);
-    assert.ok(offered.includes('create_project_task') && offered.includes('manage_project_task') && offered.includes('github_write'));
+    assert.ok(offered.includes('platform_call'));
+    const eps = listed.endpoints.map(entry => entry.endpoint);
+    assert.ok(eps.includes('tasks/create') && eps.includes('tasks/manage') && eps.includes('github/write'));
   }
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE external_actor='ou_stranger'").n, 0, 'the speaker never needed an account');
   // Group A: neither a task nor a GitHub write, whoever asks, and a forced call is refused before anything is sent.
   const tasks = copyGet(h.store, 'SELECT count(*) n FROM tasks').n;
-  for (const [name, args] of [['create_project_task', { repository: repo(101), request: '不该创建', contract }],
-    ['github_write', { repository: repo(101), method: 'POST', path: '/issues', key: 'read-group', body: { title: 'No' } }]]) {
-    f.modelState.respond = async (body, res) => { offered = body.tools.map(tool => tool.function.name); return observations(body).length ? say(res, '本群只读。') : call(res, name, args); };
+  for (const [endpoint, args] of [['tasks/create', { repository: repo(101), request: '不该创建', contract }],
+    ['github/write', { repository: repo(101), method: 'POST', path: '/issues', key: 'read-group', body: { title: 'No' } }]]) {
+    f.modelState.respond = async (body, res) => { offered = body.tools.map(tool => tool.function.name); return observations(body).length ? say(res, '本群只读。') : platformCall(res, endpoint, args); };
     assert.equal((await done(f, await post(h, f.id, groupMessage('帮忙写一下', 'ou_project_admin')))).state, 'completed');
     assert.equal(observations(f.requests.at(-1))[0].error, 'tool_not_allowed');
     for (const tool of ['create_project_task', 'manage_project_task', 'github_write']) assert.ok(!offered.includes(tool), tool);
@@ -1180,8 +1204,8 @@ test('upgrading from pre-#1249 migrates role permissions, model, prompt and harn
   let system;
   f.modelState.respond = async (body, res) => {
     system = body.messages[0].content; const seen = observations(body);
-    if (!seen.length) return call(res, 'create_project_task', { repository: repo(101), request: '迁移后仍可派活', contract });
-    if (seen.length === 1) return call(res, 'manage_project_task', { repository: repo(101), task_id: seen[0].result.id, operation: 'pause', expected_revision: 'x' });
+    if (!seen.length) return platformCall(res, 'tasks/create', { repository: repo(101), request: '迁移后仍可派活', contract });
+    if (seen.length === 1) return platformCall(res, 'tasks/manage', { repository: repo(101), task_id: seen[0].result.id, operation: 'pause', expected_revision: 'x' });
     if (seen.length === 2) return call(res, 'read_role_memory', { key: 'release-window' });
     return say(res, '已派活。');
   };
@@ -1396,15 +1420,15 @@ test('decoupled group permissions default project_memory to read, preserve store
   f.modelState.respond = async (body, res) => {
     offered = body.tools.map(tool => tool.function.name);
     const seen = observations(body);
-    if (!seen.length) return call(res, 'management_query', { operation: 'search_knowledge', target: { project_id: repo(101) }, arguments: { query: 'bot' } });
-    if (seen.length === 1) return call(res, 'create_project_task', { repository: repo(101), request: '只读加派活测试', contract });
-    if (seen.length === 2) return call(res, 'github_write', { repository: repo(101), method: 'POST', path: '/issues', key: 'no-write', body: { title: 'Denied' } });
+    if (!seen.length) return platformCall(res, 'query/search_knowledge', { target: { project_id: repo(101) }, arguments: { query: 'bot' } });
+    if (seen.length === 1) return platformCall(res, 'tasks/create', { repository: repo(101), request: '只读加派活测试', contract });
+    if (seen.length === 2) return platformCall(res, 'github/write', { repository: repo(101), method: 'POST', path: '/issues', key: 'no-write', body: { title: 'Denied' } });
     return say(res, '完成验证。');
   };
   const row = await done(f, await post(h, f.id, groupMessage('查一下知识并派活')));
   assert.equal(row.state, 'completed', row.error);
-  assert.ok(offered.includes('create_project_task') && offered.includes('management_query') && offered.includes('conversation_schedules'));
-  assert.ok(!offered.includes('github_write'));
+  assert.ok(offered.includes('platform_call'));
+  assert.ok(!offered.includes('github_write') && !offered.includes('management_query') && !offered.includes('create_project_task'));
   const groupSystem = f.requests.at(-1).messages[0].content;
   const groupSeed = JSON.parse(f.requests.at(-1).messages[1].content);
   assert.match(groupSystem, /same launchpad bot platform/);
@@ -1603,19 +1627,20 @@ test('expanding Feishu app scope preserves group bindings losslessly; shrinking 
   assert.ok(notice);
 });
 
-test('existing group binding with custom explicit skill_ids still retains platform core SOP skills at API and runtime (#576)', async t => {
+test('existing group binding with custom explicit skill_ids still retains platform core SOP and launchpad-tools skills at API and runtime (#576, #577)', async t => {
   const f = await fixture(t), { h } = f;
-  // Save a binding with explicit custom skill_ids=['feishu-cards'] (simulating an existing customized group before #576).
+  // Save a binding with explicit custom skill_ids=['feishu-cards'] (simulating an existing customized group before #576/#577).
   const bound = await f.bind({ skill_ids: ['feishu-cards'] });
   assert.equal(bound.status, 200, JSON.stringify(bound.value));
   assert.deepEqual(bound.value.skill_ids, ['feishu-cards']);
   assert.deepEqual(bound.value.effective_skill_ids, [
     'feishu-cards',
+    'launchpad-tools',
     'automation-rules',
     'feishu-schedules-and-events',
     'feishu-github-and-media',
   ]);
-  // Verify runtime offers read_skill for migrated core SOP skills and routes to them in the system prompt, while omitting unselected merge-digest.
+  // Verify runtime offers read_skill for migrated core SOP & unified tool skills and routes to them in the system prompt, while omitting unselected merge-digest.
   f.modelState.respond = async (body, res) => {
     const seen = observations(body);
     if (seen.length === 0) return call(res, 'read_skill', { path: 'automation-rules/SKILL.md' });
@@ -1626,6 +1651,7 @@ test('existing group binding with custom explicit skill_ids still retains platfo
   assert.equal(row.state, 'completed', row.error);
   const lastReq = f.requests.at(-1);
   const sys = lastReq.messages[0].content;
+  assert.match(sys, /launchpad-tools\/SKILL\.md/);
   assert.match(sys, /automation-rules\/SKILL\.md/);
   assert.match(sys, /feishu-schedules-and-events\/SKILL\.md/);
   assert.doesNotMatch(sys, /merge-digest\/SKILL\.md/);
@@ -1634,4 +1660,79 @@ test('existing group binding with custom explicit skill_ids still retains platfo
   assert.match(seen[0].content, /permission_display\.summary_zh/);
   assert.equal(seen[1].path, 'feishu-github-and-media/SKILL.md');
   assert.match(seen[1].content, /!\[Screenshot\]\(resource:<resource_id>\)/);
+});
+
+test('group assistant keeps serialized tools under 25 KB and enforces live permissions, schema hiding, and self-explanatory errors on platform_call (#577)', async t => {
+  const f = await fixture(t), { h } = f;
+  assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101'] } })).status, 200);
+  await f.setLevel({
+    github_write: 'develop',
+    project_tasks: 'write',
+    project_memory: 'read',
+    project_configuration: 'read',
+    schedules: 'write',
+  });
+  let firstToolsBytes = 0;
+  f.modelState.respond = async (body, res) => {
+    if (!firstToolsBytes) firstToolsBytes = Buffer.byteLength(JSON.stringify(body.tools), 'utf8');
+    const seen = observations(body);
+    if (seen.length === 0) return platformCall(res, undefined, {}, 'list');
+    // Describe an unauthorized management endpoint (board.* / project_secrets.* / project_configuration write) -> must refuse without schema.
+    if (seen.length === 1) return platformCall(res, 'management/board.save', {}, 'describe');
+    if (seen.length === 2) return platformCall(res, 'management/manager.update', {}, 'describe');
+    // Describe an authorized query endpoint -> returns exact schema + example.
+    if (seen.length === 3) return platformCall(res, 'query/get_effective_config', {}, 'describe');
+    // Call with unexpected argument field -> self-explanatory expected_arguments returned.
+    if (seen.length === 4) return platformCall(res, 'query/get_effective_config', { target: { project_id: repo(101) }, arguments: { bogus: 1 } });
+    // Retry with the valid arguments -> succeeds cleanly.
+    if (seen.length === 5) return platformCall(res, 'query/get_effective_config', { target: { project_id: repo(101) }, arguments: {} });
+    // Describe query/list_tasks on group -> requires target.project_id; empty target returns self-explanatory error, scoped target succeeds.
+    if (seen.length === 6) return platformCall(res, 'query/list_tasks', {}, 'describe');
+    if (seen.length === 7) return platformCall(res, 'query/list_tasks', { target: {}, arguments: {} });
+    if (seen.length === 8) return platformCall(res, 'query/list_tasks', { target: { project_id: repo(101) }, arguments: {} });
+    return say(res, '已完成平台统一工具自检。');
+  };
+  const row = await done(f, await post(h, f.id, groupMessage('检查一下平台统一工具')));
+  assert.equal(row.state, 'completed', row.error);
+  assert.ok(firstToolsBytes > 0 && firstToolsBytes < 25 * 1024, `live group tools payload ${firstToolsBytes} bytes must stay < 25 KB`);
+  const [listed, deniedBoard, deniedConfigWrite, describedCfg, badCfg, okCfg, describedTasks, badTasksTarget, okTasks] = observations(f.requests.at(-1));
+  const endpoints = listed.endpoints.map(entry => entry.endpoint);
+  assert.ok(endpoints.includes('query/get_effective_config'));
+  assert.ok(endpoints.includes('query/list_tasks'));
+  assert.ok(endpoints.includes('github/write'));
+  assert.ok(endpoints.includes('tasks/create'));
+  assert.ok(!endpoints.some(ep => ep.startsWith('management/board.') || ep.startsWith('query/list_boards') || ep.includes('project_secrets')));
+  for (const hiddenPlatformOp of [
+    'query/list_projects',
+    'query/get_capabilities',
+    'query/get_computer_defaults',
+    'query/list_precompiled_images',
+    'query/get_cross_repo_delivery_snapshot',
+    'management/computer.update_defaults',
+    'management/computer.cancel_build',
+  ]) {
+    assert.ok(!endpoints.includes(hiddenPlatformOp), `group list must hide platform-only ${hiddenPlatformOp}`);
+  }
+  assert.ok(!endpoints.includes('management/manager.update'), 'read-only project_configuration must hide management/manager.update');
+  assert.equal(deniedBoard.error, 'tool_not_allowed');
+  assert.equal(deniedBoard.arguments_schema, undefined);
+  assert.equal(deniedConfigWrite.error, 'tool_not_allowed');
+  assert.equal(deniedConfigWrite.arguments_schema, undefined);
+  assert.equal(describedCfg.endpoint, 'query/get_effective_config');
+  assert.ok(describedCfg.arguments_schema);
+  assert.ok(describedCfg.example);
+  assert.equal(badCfg.error, 'unexpected_management_field', JSON.stringify(badCfg));
+  assert.ok(badCfg.expected_arguments, `validation failure must attach expected_arguments: ${JSON.stringify(badCfg)}`);
+  assert.ok(!okCfg.error, JSON.stringify(okCfg));
+  assert.deepEqual(describedTasks.arguments_schema.properties.target.required, ['project_id']);
+  assert.equal(badTasksTarget.error, 'invalid_management_arguments', JSON.stringify(badTasksTarget));
+  assert.ok(badTasksTarget.expected_arguments, 'missing group target.project_id must return expected_arguments');
+  assert.ok(!okTasks.error && Array.isArray(okTasks.tasks), JSON.stringify(okTasks));
+
+  // Console timeline records validated platform_call:<endpoint> step names (never untrusted raw args).
+  const turn = await channelGet(h.store, 'SELECT id FROM channel_service_turns WHERE chat_id=? ORDER BY created_at DESC LIMIT 1', f.chat.id);
+  const stepNames = (await channelAll(h.store, "SELECT name FROM channel_service_events WHERE turn_id=? AND type='tool_call'", turn.id)).map(e => e.name);
+  assert.ok(stepNames.includes('platform_call:list'), JSON.stringify(stepNames));
+  assert.ok(stepNames.includes('platform_call:query/get_effective_config'), JSON.stringify(stepNames));
+  assert.ok(stepNames.includes('platform_call:query/list_tasks'), JSON.stringify(stepNames));
 });

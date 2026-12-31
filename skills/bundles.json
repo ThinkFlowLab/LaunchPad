@@ -73,6 +73,22 @@
       ]
     },
     {
+      "id": "launchpad-tools",
+      "name": "平台统一工具手册",
+      "description": "面向群聊助手与管理助手的 platform_call 统一平台能力入口（list / describe / call）与各领域按需操作参考。",
+      "skills": [
+        "launchpad-tools"
+      ],
+      "default_roles": [],
+      "service_roles": [
+        "management-assistant",
+        "group-assistant"
+      ],
+      "required_service_roles": [
+        "group-assistant"
+      ]
+    },
+    {
       "id": "merge-digest",
       "name": "待合入 PR 汇总与交互合入",
       "description": "面向管理助手与飞书群聊助手的定期 PR 合入汇总（list_open_pull_requests + 无匹配静默）及飞书个人权限确认合入指引。",

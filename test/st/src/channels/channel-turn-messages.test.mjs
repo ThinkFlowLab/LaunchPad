@@ -7,8 +7,11 @@ import { seed } from '../../../fixtures/store.mjs';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 const say = (res, content) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
-const call = (res, name) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null,
-  tool_calls: [{ id: 'step', type: 'function', function: { name, arguments: '{}' } }] } }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
+const call = (res, name, args = {}) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null,
+  tool_calls: [{ id: 'step', type: 'function', function: { name, arguments: JSON.stringify(args) } }] } }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
+const ownStart = (res, personal = false) => personal
+  ? call(res, 'start_own_task')
+  : call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: {} });
 const incoming = body => body.messages.filter(m => m.role === 'user').map(m => { try { return JSON.parse(m.content); } catch { return {}; } }).filter(m => m.incoming_during_turn);
 const row = async (f, receipt) => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id));
 const done = (f, receipt) => until(() => row(f, receipt), r => ['completed', 'failed'].includes(r?.state));
@@ -61,7 +64,7 @@ test('a text preamble followed by a tool call resumes admission and incorporates
     calls++;
     if (calls === 1) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' }); chunk(res, { content: '先核对一下' }); await finishTool.wait;
-      chunk(res, { tool_calls: [{ index: 0, id: 'tool', type: 'function', function: { name: 'start_own_task', arguments: '{}' } }] }, 'tool_calls');
+      chunk(res, { tool_calls: [{ index: 0, id: 'tool', type: 'function', function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'own_tasks/start', arguments: {} }) } }] }, 'tool_calls');
       return res.end('data: [DONE]\n\n');
     }
     assert.deepEqual(incoming(body)[0].messages.map(m => m.message_id), [older.event.message.message_id, newer.event.message.message_id]);
@@ -88,7 +91,7 @@ test('verified self mentions stay distinct from ambient participation and same-n
     scope: { kind: 'repositories', repositories: ['101'] }, participation: 'all', enabled: true, expected_revision: binding.revision })).status, 200);
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '核对完成' }; };
   f.modelState.respond = async (body, res) => {
-    calls++; if (calls === 1) { assert.equal(JSON.parse(body.messages[1].content).context.current_message.is_direct_mention,true); return call(res,'start_own_task'); }
+    calls++; if (calls === 1) { assert.equal(JSON.parse(body.messages[1].content).context.current_message.is_direct_mention,true); return ownStart(res); }
     const batch = incoming(body)[0];
     assert.deepEqual(batch.messages.map(m => m.is_direct_mention), [true,false,false]);
     assert.deepEqual(batch.messages.map(m => m.mentions), normalized);
@@ -137,7 +140,7 @@ test('messages during a tool are injected together at the next step with their f
   let calls = 0;
   f.modelState.respond = async (body, res) => {
     calls++;
-    if (calls === 1) return call(res, 'start_own_task');
+    if (calls === 1) return ownStart(res);
     const additions = incoming(body); assert.equal(additions.length, 1);
     assert.deepEqual(additions[0].messages.map(m => m.sender_id), ['ou_bob', 'ou_alice', 'ou_alice']);
     assert.deepEqual(additions[0].messages.map(m => m.same_sender_as_request), [false, true, true]);
@@ -180,7 +183,7 @@ for (const personal of [false, true]) test(`${personal ? 'private' : 'group'} me
   const send = event => post(f.h, f.id, event), message = text => personal ? envelope(text) : inGroup(text);
   const own = personal ? f.service.management.own : f.service.serviceSessions.own;
   own.invoke = async () => { executing = true; await held.wait; return { conclusion: '核对完成' }; };
-  f.modelState.respond = async (_body, res) => ++calls === 1 ? call(res, 'start_own_task') : say(res, '已回答补充问题');
+  f.modelState.respond = async (_body, res) => ++calls === 1 ? ownStart(res, personal) : say(res, '已回答补充问题');
   const initial = await send(message('开始')); await until(() => executing);
   const extraEvent = message('补充问题'), extra = await send(extraEvent); assert.equal((await row(f, extra)).state, 'merged');
   await indicator(f, extra, 'active');
@@ -260,7 +263,7 @@ test('group timers keep incoming human questions queued for the persistent main 
     calls++;
     if (calls <= 2) {
       assert.match(body.messages[0].content, /started by one of this group's timers/);
-      if (calls === 1) return call(res, 'start_own_task');
+      if (calls === 1) return ownStart(res);
       assert.equal(incoming(body).length, 0, 'isolated timer turn must not absorb human messages');
       return say(res, '定时巡检已完成');
     }
@@ -296,7 +299,7 @@ test('an active agent accepts more than 32 messages beyond two minutes without i
   const held = gate(t), f = await group(t); let calls = 0, executing = false, clock = Date.now(); f.service.turnMessages.clock = () => clock;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '工具完成' }; };
   f.modelState.respond = async (body, res) => {
-    calls++; if (calls === 1) return call(res, 'start_own_task');
+    calls++; if (calls === 1) return ownStart(res);
     assert.equal(incoming(body)[0].messages.length, 40); return say(res, '所有补充已在原回合处理');
   };
   const initial = await post(f.h, f.id, inGroup('开始')); await until(() => executing);
@@ -361,7 +364,7 @@ test('restart recovery preserves memberships and returns only required unanswere
 test('restart resumes a durable final outbox without reopening completed merged messages (#458)', async t => {
   const held = gate(t), f = await group(t); let calls = 0, executing = false;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '完成' }; };
-  f.modelState.respond = async (_body, res) => { calls++; if(calls === 1)return call(res, 'start_own_task'); say(res, '重启后只投递一次'); };
+  f.modelState.respond = async (_body, res) => { calls++; if(calls === 1)return ownStart(res); say(res, '重启后只投递一次'); };
   const initial = await post(f.h, f.id, inGroup('开始')); await until(() => executing);
   const extra = await post(f.h, f.id, inGroup('补充')); clearInterval(f.service.timer); held.release(); await done(f, initial);
   assert.equal(sent(f).some(s => s.includes('重启后只投递一次')), false);
@@ -394,7 +397,7 @@ test('queued messages accepted before a turn starts are claimed once and do not 
 for (const kind of ['sensitive', 'recalled']) test(`a ${kind} merged message is never injected or included in a final answer (#458)`, async t => {
   const held = gate(t), f = await group(t); let calls = 0, executing = false;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '完成' }; };
-  f.modelState.respond = async (body, res) => { calls++; assert.ok(!JSON.stringify(body).includes('must-stay-private')); return calls===1?call(res, 'start_own_task'):say(res,'原问题正常完成'); };
+  f.modelState.respond = async (body, res) => { calls++; assert.ok(!JSON.stringify(body).includes('must-stay-private')); return calls===1?ownStart(res):say(res,'原问题正常完成'); };
   const initial = await post(f.h, f.id, inGroup('开始')); await until(() => executing);
   const event = inGroup(kind === 'sensitive' ? '绑定消息 /confirm must-stay-private' : '将被撤回的问题'), extra = await post(f.h, f.id, event);
   if (kind === 'recalled') await post(f.h, f.id, { header: { ...event.header, event_id: 'recall-' + event.header.event_id, event_type: 'im.message.recalled_v1' },
@@ -417,7 +420,7 @@ test('private management stop also returns its merged messages to a new manageme
 test('a fence change after completion but before delivery returns undelivered merged inputs without replaying the old draft (#458)', async t => {
   const held = gate(t), f = await group(t); let calls = 0, executing = false;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '完成' }; };
-  f.modelState.respond = async (_body, res) => { calls++; if (calls === 1) return call(res, 'start_own_task'); say(res, calls < 3 ? '不能交付的旧回答' : '当前范围的新回答'); };
+  f.modelState.respond = async (_body, res) => { calls++; if (calls === 1) return ownStart(res); say(res, calls < 3 ? '不能交付的旧回答' : '当前范围的新回答'); };
   const initial = await post(f.h, f.id, inGroup('开始')); await until(() => executing);
   const extra = await post(f.h, f.id, inGroup('需要最终送达的补充')); clearInterval(f.service.timer); held.release(); await done(f, initial);
   await seed(f.h.store, 'UPDATE channel_chats SET context_revision=context_revision+1 WHERE id=?', f.chat.id);
@@ -438,7 +441,7 @@ for (const [answer, merged] of [['', 'peer'], ['CI 日志结论：测试超时',
     await participation(f, 'all');
     f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '日志已读' }; };
     f.modelState.respond = async (body, res) => {
-      calls++; if (calls === 1) return call(res, 'start_own_task');
+      calls++; if (calls === 1) return ownStart(res);
       if (calls === 2) batch = incoming(body)[0]; return say(res, answer);
     };
     const quiet = inGroup('大家看下这个 CI 日志'); quiet.event.message.mentions = [];
@@ -518,7 +521,7 @@ test('a group reply really mentions current members and the sender it answers; a
   let staged;
   f.modelState.respond = async (body, res) => {
     if (!staged) { staged = true; res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'card', type: 'function',
-      function: { name: 'set_feishu_card', arguments: JSON.stringify({ card: { elements: [{ tag: 'markdown', content: '<at user_id="ou_alice">A</at> 请合入；<at id=ou_mallory></at> 看看' }] } }) } }] } }] })); }
+      function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/card', arguments: { card: { elements: [{ tag: 'markdown', content: '<at user_id="ou_alice">A</at> 请合入；<at id=ou_mallory></at> 看看' }] } } }) } }] } }] })); }
     staged = JSON.parse(body.messages.at(-1).content); return say(res, '已发卡片');
   };
   await done(f, await post(f.h, f.id, inGroup('发个卡片', 'ou_carol')));
@@ -532,10 +535,10 @@ test('each merged message allows one more progress message in the turn (#458)', 
   const held = gate(t), f = await group(t); let calls = 0, executing = false, results;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '完成' }; };
   const progress = (res, count) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null,
-    tool_calls: Array.from({ length: count }, (_, i) => ({ id: 'p' + i, type: 'function', function: { name: 'send_message', arguments: JSON.stringify({ text: '发现 ' + i }) } })) } }] })); };
+    tool_calls: Array.from({ length: count }, (_, i) => ({ id: 'p' + i, type: 'function', function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/send_message', arguments: { text: '发现 ' + i } }) } })) } }] })); };
   f.modelState.respond = async (body, res) => {
     calls++;
-    if (calls === 1) return call(res, 'start_own_task');
+    if (calls === 1) return ownStart(res);
     if (calls === 2) { assert.equal(incoming(body)[0].messages.length, 2); return progress(res, 13); }
     results = body.messages.filter(m => m.role === 'tool').slice(-13).map(m => JSON.parse(m.content)); return say(res, '结论');
   };
@@ -551,7 +554,7 @@ test('private recalling an already injected supplemental message refreshes only 
   f.service.management.own.invoke=async()=>({conclusion:'只读旁支已完成'});
   f.modelState.respond=async(body,res)=>{
     calls++;
-    if(calls===1){first.release();await allowFirst.wait;return call(res,'start_own_task');}
+    if(calls===1){first.release();await allowFirst.wait;return ownStart(res);}
     if(calls===2){assert.match(JSON.stringify(body),/supplement-to-recall/);second.release();await allowSecond.wait;return say(res,'依赖撤回补充的草稿');}
     assert.ok(!JSON.stringify(body).includes('supplement-to-recall'));
     assert.match(JSON.stringify(body),/recalled/);return say(res,'原问题正常完成');
@@ -570,8 +573,8 @@ test('group recalling an already injected supplemental message marks it changed 
   f.service.serviceSessions.own.invoke=async()=>({conclusion:'只读旁支已完成'});
   f.modelState.respond=async(body,res)=>{
     calls++;
-    if(calls===1){first.release();await allowFirst.wait;return call(res,'start_own_task');}
-    if(calls===2){assert.match(JSON.stringify(body),/supplement-to-recall/);second.release();await allowSecond.wait;return call(res,'start_own_task');}
+    if(calls===1){first.release();await allowFirst.wait;return ownStart(res);}
+    if(calls===2){assert.match(JSON.stringify(body),/supplement-to-recall/);second.release();await allowSecond.wait;return ownStart(res);}
     thirdBody=body;
     return say(res,'已感知撤回并完成原问题');
   };

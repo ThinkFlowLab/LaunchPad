@@ -41,7 +41,7 @@ const extractCallbackPayload = requestText => {
 async function createGroupTask(f, groupChatId = 'oc_group', requestText = '请修复任务结果回传问题', target = { type: 'issue', number: 1827 }) {
   const sentBefore = f.wire.sent.length;
   scriptedModel(f, [
-    ['create_project_task', { repository: repo101, request: requestText, contract, target, intent: 'report' }],
+    ['platform_call', { action: 'call', endpoint: 'tasks/create', arguments: { repository: repo101, request: requestText, contract, target, intent: 'report' } }],
     '已派发给项目团队处理。',
   ]);
   const msg = inGroup('请派发一个任务修复 #1827', 'ou_bob');
@@ -92,7 +92,7 @@ test('group-delegated generic task completion wakes group assistant with structu
       callbackSystem = req.messages[0].content;
       callbackTools = (req.tools ?? []).map(tool => tool.function.name);
       callbackPayload = extractCallbackPayload(ctx.request);
-      return ['set_reply_target', { reply_to_message_id: sourceMessageId }];
+      return ['platform_call', { action: 'call', endpoint: 'feishu/reply_target', arguments: { reply_to_message_id: sourceMessageId } }];
     },
     () => `<at user_id="ou_bob">Bob</at> #1827 的修复已完成，已提交 [PR #1828](https://github.com/agent-test-zone/admin-fixture-101/pull/1828)，[控制台详情](https://console.example.test/#/tasks/${taskId})。`,
   ]);
@@ -121,8 +121,7 @@ test('group-delegated generic task completion wakes group assistant with structu
   assert.doesNotMatch(callbackSystem, /This message did not mention you\./);
   assert.ok(!callbackTools.includes('send_message'), 'no mid-turn progress messages in task result callback');
   assert.ok(callbackTools.includes('stay_silent'));
-  assert.ok(callbackTools.includes('set_reply_target'));
-  assert.ok(callbackTools.includes('set_feishu_card'));
+  assert.ok(callbackTools.includes('platform_call'));
 
   // Verify structured callback payload.
   assert.equal(callbackPayload.event_type, 'project_task_result');
@@ -195,11 +194,15 @@ test('group assistant callback supports set_feishu_card and deduplicates duplica
     () => {
       callbackCalls++;
       return [
-        'set_feishu_card',
+        'platform_call',
         {
-          card: {
-            header: { title: '任务完成汇报', template: 'green' },
-            elements: [{ tag: 'markdown', content: '已完成处理，详情见 [PR #99](https://github.com/agent-test-zone/admin-fixture-101/pull/99)。' }],
+          action: 'call',
+          endpoint: 'feishu/card',
+          arguments: {
+            card: {
+              header: { title: '任务完成汇报', template: 'green' },
+              elements: [{ tag: 'markdown', content: '已完成处理，详情见 [PR #99](https://github.com/agent-test-zone/admin-fixture-101/pull/99)。' }],
+            },
           },
         },
       ];
@@ -856,12 +859,16 @@ test('group-delegated task suppresses subsequent external GitHub auto-continuati
   // Group explicitly adds instructions to this running/queued task via group assistant management_command.
   scriptedModel(f, [
     ['read_project_task', { repository: repo101, task_id: taskGroupFollowup }],
-    done => ['manage_project_task', {
-      repository: repo101,
-      task_id: taskGroupFollowup,
-      operation: 'instructions',
-      instruction: '请重点检查并发加锁顺序',
-      expected_revision: done[0].revision,
+    done => ['platform_call', {
+      action: 'call',
+      endpoint: 'tasks/manage',
+      arguments: {
+        repository: repo101,
+        task_id: taskGroupFollowup,
+        operation: 'instructions',
+        instruction: '请重点检查并发加锁顺序',
+        expected_revision: done[0].revision,
+      },
     }],
     '已追加补充指令。',
   ]);

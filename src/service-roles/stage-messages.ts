@@ -33,9 +33,17 @@ export const feishuSendMessageTool = { type: 'function', function: { name: sendM
   parameters: { type: 'object', properties: { text: textParameter, ...replyTargetProperties },
     required: ['text'], additionalProperties: false } } };
 /** The same contract for the system prompt, so the model knows when to send and the limit before it calls the tool. */
-export const stageMessageInstructions = `${credentialSafetyInstructions} Keep people informed with ${sendMessageName} while you work: before work that will take a while (several tool calls, searches across repositories or files, log investigation, commands on a computer), first send one short message saying what you are about to do, so nobody waits in silence. While working, send another only for a key finding, new evidence or an intermediate conclusion; never send messages without substance such as "still working", "仍在执行" or "请稍候", and do not repeat them in your final answer. When the turn may end without an answer (a group message without an @ to you), send nothing until you know you will answer. ${allowance} Attachments go only with your final answer, and your final answer (the reply without tool calls) is sent automatically at the end of the turn.`;
+export function makeStageMessageInstructions(surface: 'direct' | 'platform_call' = 'direct'): string {
+  const ref = surface === 'platform_call' ? 'platform_call (feishu/send_message)' : sendMessageName;
+  return `${credentialSafetyInstructions} Keep people informed with ${ref} while you work: before work that will take a while (several tool calls, searches across repositories or files, log investigation, commands on a computer), first send one short message saying what you are about to do, so nobody waits in silence. While working, send another only for a key finding, new evidence or an intermediate conclusion; never send messages without substance such as "still working", "仍在执行" or "请稍候", and do not repeat them in your final answer. When the turn may end without an answer (a group message without an @ to you), send nothing until you know you will answer. ${allowance} Attachments go only with your final answer, and your final answer (the reply without tool calls) is sent automatically at the end of the turn.`;
+}
 /** Multi-message result contract for group scheduled timer turns (#379): no empty progress chatter, separate result messages allowed. */
-export const scheduledStageMessageInstructions = `${credentialSafetyInstructions} You have ${sendMessageName} available to post completed, independent result messages to this group during this timer turn (never for opening announcements or empty progress chatter such as "starting", "fetching data", "still working", "正在查询", "仍在执行", or "请稍候"). ${scheduledAllowance}`;
+export function makeScheduledStageMessageInstructions(surface: 'direct' | 'platform_call' = 'direct'): string {
+  const ref = surface === 'platform_call' ? 'platform_call (feishu/send_message)' : sendMessageName;
+  return `${credentialSafetyInstructions} You have ${ref} available to post completed, independent result messages to this group during this timer turn (never for opening announcements or empty progress chatter such as "starting", "fetching data", "still working", "正在查询", "仍在执行", or "请稍候"). ${scheduledAllowance}`;
+}
+export const stageMessageInstructions = makeStageMessageInstructions('direct');
+export const scheduledStageMessageInstructions = makeScheduledStageMessageInstructions('direct');
 
 export interface StageMessageLimitReached {
   limitReached: true;
@@ -91,11 +99,12 @@ export async function stageMessageAtomic(
   commit: (text: string, target?: ResolvedReplyTarget) => StageMessageCommitResult | Promise<StageMessageCommitResult>,
   redact: (value: string) => string,
   resolveTarget?: (input: Json) => ({ target: ResolvedReplyTarget | null } | { error: string; detail: string }) | Promise<{ target: ResolvedReplyTarget | null } | { error: string; detail: string }>,
+  toolRef: string = sendMessageName,
 ): Promise<Json> {
   const input = args && typeof args === 'object' && !Array.isArray(args) ? args as Json : null;
   const allowedKeys = resolveTarget ? new Set(['text', 'reply_to_message_id', 'thread_id', 'reply_in_thread']) : new Set(['text']);
   if (!input || Object.keys(input).some(key => !allowedKeys.has(key)) || typeof input.text !== 'string' || !input.text.trim() || input.text.length > maxChars)
-    return { error: 'invalid_arguments', detail: `${sendMessageName} takes one non-empty text of at most ${maxChars} characters${resolveTarget ? ' (plus optional reply_to_message_id, thread_id, reply_in_thread)' : ''}.` };
+    return { error: 'invalid_arguments', detail: `${toolRef} takes one non-empty text of at most ${maxChars} characters${resolveTarget ? ' (plus optional reply_to_message_id, thread_id, reply_in_thread)' : ''}.` };
   let target: ResolvedReplyTarget | undefined;
   if (resolveTarget) {
     const resolved = await resolveTarget(input);
@@ -119,6 +128,7 @@ export async function stageMessage(
   redact: (value: string) => string,
   limit: number | (() => number) = stageMessageLimit,
   resolveTarget?: (input: Json) => ({ target: ResolvedReplyTarget | null } | { error: string; detail: string }) | Promise<{ target: ResolvedReplyTarget | null } | { error: string; detail: string }>,
+  toolRef: string = sendMessageName,
 ): Promise<Json> {
   return stageMessageAtomic(args, async (text, target) => {
     const count = typeof sent === 'function' ? await sent() : sent;
@@ -127,5 +137,5 @@ export async function stageMessage(
     const sequence = count + 1, remaining = Math.max(0, effectiveLimit - sequence);
     await post(text, sequence, target);
     return { sequence, remaining };
-  }, redact, resolveTarget);
+  }, redact, resolveTarget, toolRef);
 }

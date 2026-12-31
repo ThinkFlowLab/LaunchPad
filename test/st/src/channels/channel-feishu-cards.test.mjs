@@ -75,7 +75,7 @@ test('group assistant reads feishu-cards skill, sends Card JSON 2.0, records rea
   // 1) Normal rich Card JSON 2.0 send + read_skill
   scriptedModel(f, [
     ['read_skill', { path: 'feishu-cards/SKILL.md' }],
-    ['set_feishu_card', sampleRichCard],
+    ['platform_call', { action: 'call', endpoint: 'feishu/card', arguments: sampleRichCard }],
     '已为你整理结构化卡片。',
   ]);
   const msg1 = inGroup('帮我整理一下当前状态', 'ou_alice');
@@ -117,7 +117,7 @@ test('group assistant reads feishu-cards skill, sends Card JSON 2.0, records rea
     return null;
   };
   scriptedModel(f, [
-    ['set_feishu_card', { ...sampleRichCard, fallback_text: '降级后的完整 Markdown 内容' }],
+    ['platform_call', { action: 'call', endpoint: 'feishu/card', arguments: { ...sampleRichCard, fallback_text: '降级后的完整 Markdown 内容' } }],
     '卡片已准备。',
   ]);
   const msg2 = inGroup('再来一份状态卡', 'ou_alice');
@@ -136,7 +136,7 @@ test('interactive card handles view switch, paginated_list filter/page, followup
   const group = await boundGroup(f, ['101'], 'oc_group_interactive');
 
   scriptedModel(f, [
-    ['set_feishu_card', {
+    ['platform_call', { action: 'call', endpoint: 'feishu/card', arguments: {
       card: {
         header: { title: '交互式多视图卡片', template: 'indigo' },
         receipt: true,
@@ -176,7 +176,7 @@ test('interactive card handles view switch, paginated_list filter/page, followup
           { id: 'refresh', label: '刷新数据', prompt: '请重新查询并刷新最新结果', type: 'primary' },
         ],
       },
-    }],
+    } }],
     '交互卡片已发送。',
   ]);
 
@@ -464,7 +464,7 @@ test('private chat supports rich interactive cards with owner isolation, Web con
     name: '定时检查', prompt: '生成状态卡', interval_minutes: 30, timezone: 'Asia/Shanghai',
   })).value;
   scriptedModel(f, [
-    ['set_feishu_card', sampleRichCard],
+    ['platform_call', { action: 'call', endpoint: 'feishu/card', arguments: sampleRichCard }],
     '定时检查完成。',
   ]);
   const sentBefore = f.wire.sent.length;
@@ -478,7 +478,7 @@ test('private chat supports rich interactive cards with owner isolation, Web con
 
   // 4) stay_silent discards a previously staged card during a timer run
   scriptedModel(f, [
-    ['set_feishu_card', sampleRichCard],
+    ['platform_call', { action: 'call', endpoint: 'feishu/card', arguments: sampleRichCard }],
     ['stay_silent', { reason: 'nothing to report after recheck' }],
   ]);
   const sentBeforeSilent = f.wire.sent.length;
@@ -521,7 +521,7 @@ test('untouched pre-#1249 legacy repository-assistant group binding keeps feishu
 
   scriptedModel(f, [
     ['read_skill', { path: 'feishu-cards/SKILL.md' }],
-    ['set_feishu_card', sampleRichCard],
+    ['platform_call', { action: 'call', endpoint: 'feishu/card', arguments: sampleRichCard }],
     '已按旧绑定默认 feishu-cards 输出卡片。',
   ]);
   const msg = inGroup('请输出一张状态卡片', 'ou_alice');

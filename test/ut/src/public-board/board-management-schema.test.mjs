@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { commands, commandSchema, managementTools, validate } from '../../../../dist/management/catalog.js';
+import {
+  commands,
+  commandSchema,
+  describeManagementCommand,
+  managementTools,
+  validate,
+  validateManagementCommand,
+} from '../../../../dist/management/catalog.js';
 import { BOARD_MANAGEMENT_COMMANDS } from '../../../../dist/public-board/config.js';
 
 test('the management API and assistant expose the same ordered board commands and arguments', () => {
@@ -8,13 +15,17 @@ test('the management API and assistant expose the same ordered board commands an
   assert.deepEqual(boardNames(commandSchema.properties.operation.enum), BOARD_MANAGEMENT_COMMANDS);
 
   const tool = managementTools.find(tool => tool.function.name === 'management_command');
-  const variants = tool.function.parameters.anyOf.map(schema => schema.properties);
-  assert.deepEqual(boardNames(variants.map(v => v.operation.enum[0])), BOARD_MANAGEMENT_COMMANDS);
+  assert.deepEqual(boardNames(tool.function.parameters.properties.operation.enum), BOARD_MANAGEMENT_COMMANDS);
   for (const name of BOARD_MANAGEMENT_COMMANDS) {
     assert.equal(commands[name].capability, 'config.write', name);
-    const variant = variants.find(v => v.operation.enum[0] === name);
-    assert.deepEqual(variant.arguments, commands[name].arguments, name);
+    const described = describeManagementCommand(name);
+    assert.ok(described, name);
+    assert.deepEqual(described.schema.properties.arguments, commands[name].arguments, name);
   }
+  assert.throws(
+    () => validateManagementCommand({ operation: 'board.extension.delete', target: { project_id: '101' }, arguments: { slug: 'metrics', unknown: true }, expected_revision: 'rev-1' }),
+    { code: 'unexpected_management_field' },
+  );
 });
 
 test('board extension dry runs accept a draft but reject undeclared runtime permissions', () => {

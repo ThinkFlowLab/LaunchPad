@@ -66,21 +66,29 @@ test('group conversation_subscriptions (scheme B): @bot configures L3 task.needs
 
   // 1. Any group member via @bot manages subscriptions for this group, locked strictly to bound scope ['101'].
   scriptedModel(f, [
-    ['conversation_subscriptions', {
-      action: 'create',
-      name: 'DigitalMate L3 失败排查',
-      prompt: '总结失败的 L3 用例根因，并附上已建 Issue 链接。',
-      projects: ['agent-test-zone/admin-fixture-101'],
-      events: ['task.needs_human'],
-      filters: { task_sources: ['actions.run_failed'], workflow_run_name: 'L3 UI E2E*' },
+    ['platform_call', {
+      action: 'call',
+      endpoint: 'feishu/subscriptions',
+      arguments: {
+        action: 'create',
+        name: 'DigitalMate L3 失败排查',
+        prompt: '总结失败的 L3 用例根因，并附上已建 Issue 链接。',
+        projects: ['agent-test-zone/admin-fixture-101'],
+        events: ['task.needs_human'],
+        filters: { task_sources: ['actions.run_failed'], workflow_run_name: 'L3 UI E2E*' },
+      },
     }],
     // Out-of-scope repository must be refused even by a group member via @bot.
-    ['conversation_subscriptions', {
-      action: 'create',
-      name: '越权订阅',
-      prompt: 'test',
-      projects: ['agent-test-zone/admin-fixture-102'],
-      events: ['issue.opened'],
+    ['platform_call', {
+      action: 'call',
+      endpoint: 'feishu/subscriptions',
+      arguments: {
+        action: 'create',
+        name: '越权订阅',
+        prompt: 'test',
+        projects: ['agent-test-zone/admin-fixture-102'],
+        events: ['issue.opened'],
+      },
     }],
     done => `已创建订阅 ${done[0].subscription.id}，越权结果：${done[1].error}`,
   ]);
@@ -136,11 +144,26 @@ test('group conversation_subscriptions (scheme B): @bot configures L3 task.needs
       capturedSystem = f.requests.at(-1).messages[0].content;
       capturedPrompt = typeof context.request === 'string' ? context.request : JSON.stringify(context);
       capturedTools = offeredTools(f);
-      // Attempting a write tool inside a read-only subscription turn must be refused with tool_not_allowed.
+      // Inspect authorized endpoints via platform_call list in strict read-only mode.
+      return ['platform_call', { action: 'list' }];
+    },
+    () => {
+      // Attempting a write endpoint through platform_call inside a read-only subscription turn must be refused with tool_not_allowed.
+      return ['platform_call', { action: 'call', endpoint: 'github/write', arguments: { repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', body: { title: 'Injected' } } }];
+    },
+    () => {
+      // Legacy standalone write tool name is also refused with tool_not_allowed.
       return ['github_write', { repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', body: { title: 'Injected' } }];
     },
     done => {
-      assert.equal(done[0].error, 'tool_not_allowed');
+      const listed = (done[0].endpoints ?? []).map(entry => entry.endpoint);
+      assert.ok(!listed.includes('github/write'), 'read-only platform_call list must hide github/write');
+      assert.ok(!listed.includes('tasks/create'), 'read-only platform_call list must hide tasks/create');
+      assert.ok(!listed.includes('feishu/subscriptions'), 'read-only platform_call list must hide feishu/subscriptions');
+      assert.ok(!listed.includes('feishu/send_message'), 'read-only platform_call list must hide feishu/send_message');
+      assert.ok(listed.includes('feishu/card'), 'read-only platform_call list keeps feishu/card');
+      assert.equal(done[1].error, 'tool_not_allowed');
+      assert.equal(done[2].error, 'tool_not_allowed');
       return '检测到 L3 UI E2E - Checkout 失败，根因：结算页超时。已提 Issue：https://github.com/agent-test-zone/admin-fixture-101/issues/88';
     },
   ]);
@@ -168,7 +191,7 @@ test('group conversation_subscriptions (scheme B): @bot configures L3 task.needs
   ]) {
     assert.ok(!capturedTools.includes(forbidden), `read-only subscription turn must not expose ${forbidden}`);
   }
-  assert.ok(capturedTools.includes('list_projects') && capturedTools.includes('github_read') && capturedTools.includes('stay_silent') && capturedTools.includes('set_feishu_card'));
+  assert.ok(capturedTools.includes('list_projects') && capturedTools.includes('github_read') && capturedTools.includes('stay_silent') && capturedTools.includes('platform_call'));
   assert.match(capturedSystem, /STRICT READ-ONLY MODE \(write_policy="read_only"\)/);
   assert.match(capturedPrompt, /untrusted_event_data/);
   assert.match(capturedPrompt, /L3 UI E2E - Checkout/);
@@ -930,9 +953,9 @@ function filter(event, helpers) {
   assert.equal(delivered402.script_decision, 'match');
   assert.equal(wakeRequests.length, 1, 'ignored event must spend 0 LLM calls');
 
-  // Verify strict read-only boundary: event_filter_script_assist is available, write tools & conversation_subscriptions are NOT.
+  // Verify strict read-only boundary: platform_call (with feishu/script_assist) is available, write tools & conversation_subscriptions are NOT.
   const toolNames = (wakeRequests[0].tools ?? []).map(tool => tool.function.name);
-  assert.ok(toolNames.includes('event_filter_script_assist'));
+  assert.ok(toolNames.includes('platform_call'));
   assert.ok(toolNames.includes('stay_silent'));
   assert.ok(!toolNames.includes('conversation_subscriptions'), 'read-only callback must NOT expose conversation_subscriptions write tool');
   assert.ok(!toolNames.includes('github_write'));
@@ -971,7 +994,7 @@ function filter(event, helpers) {
       replyChatCompletion(res, {
         role: 'assistant',
         content: null,
-        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'event_filter_script_assist', arguments: JSON.stringify({ action: 'describe_schema' }) } }],
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/script_assist', arguments: { action: 'describe_schema' } }) } }],
       }, { stream: Boolean(body.stream) });
       return;
     }
@@ -981,7 +1004,7 @@ function filter(event, helpers) {
       replyChatCompletion(res, {
         role: 'assistant',
         content: null,
-        tool_calls: [{ id: 'c2', type: 'function', function: { name: 'event_filter_script_assist', arguments: JSON.stringify({ action: 'preview_dry_run', filter_script: refinedScript }) } }],
+        tool_calls: [{ id: 'c2', type: 'function', function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/script_assist', arguments: { action: 'preview_dry_run', filter_script: refinedScript } }) } }],
       }, { stream: Boolean(body.stream) });
       return;
     }
@@ -995,11 +1018,15 @@ function filter(event, helpers) {
           id: 'c3',
           type: 'function',
           function: {
-            name: 'event_filter_script_assist',
+            name: 'platform_call',
             arguments: JSON.stringify({
-              action: 'propose_script_update',
-              filter_script: refinedScript,
-              summary: '将 session 过期类问题纳入认证匹配规则，避免继续归为 unknown。',
+              action: 'call',
+              endpoint: 'feishu/script_assist',
+              arguments: {
+                action: 'propose_script_update',
+                filter_script: refinedScript,
+                summary: '将 session 过期类问题纳入认证匹配规则，避免继续归为 unknown。',
+              },
             }),
           },
         }],
@@ -1015,11 +1042,15 @@ function filter(event, helpers) {
           id: 'c4',
           type: 'function',
           function: {
-            name: 'event_filter_script_assist',
+            name: 'platform_call',
             arguments: JSON.stringify({
-              action: 'propose_script_update',
-              filter_script: refinedScript,
-              summary: '二次刷屏提案应被拒绝',
+              action: 'call',
+              endpoint: 'feishu/script_assist',
+              arguments: {
+                action: 'propose_script_update',
+                filter_script: refinedScript,
+                summary: '二次刷屏提案应被拒绝',
+              },
             }),
           },
         }],

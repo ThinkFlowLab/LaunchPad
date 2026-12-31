@@ -294,11 +294,271 @@ export function validate(schema: Json, value: any): void {
     case 'number': if(typeof value!=='number'||!Number.isFinite(value)||value<Number(schema.minimum??-Infinity)||value>Number(schema.maximum??Infinity))fail(400,'invalid_management_arguments');break;
     case 'boolean': if(typeof value!=='boolean')fail(400,'invalid_management_arguments');break;
     case 'null': if(value!==null)fail(400,'invalid_management_arguments');break;
-    case 'array': if(!Array.isArray(value)||value.length<Number(schema.minItems??0)||value.length>Number(schema.maxItems??100))fail(400,'invalid_management_arguments');else for(const item of value)validate(schema.items as Json,item);break;
+    case 'array': if(!Array.isArray(value)||value.length<Number(schema.minItems??0)||value.length>Number(schema.maxItems??100))fail(400,'invalid_management_arguments');else if(schema.items)for(const item of value)validate(schema.items as Json,item);break;
   }
 }
-const toolCommandSchema={...obj({operation:(commandSchema.properties as Json).operation,target:targetSchema,arguments:{type:'object'},expected_revision:str},['operation','target','arguments','expected_revision']),anyOf:Object.entries(commands).map(([operation,entry])=>obj({operation:{type:'string',enum:[operation]},target:targetSchema,arguments:entry.arguments,expected_revision:str},['operation','target','arguments','expected_revision']))};
+const toolCommandBaseSchema = obj({
+  operation: (commandSchema.properties as Json).operation,
+  target: targetSchema,
+  arguments: { type: 'object', description: 'Operation-specific arguments object. Call platform_call with action="describe" and endpoint="management/<operation>" to inspect exact fields and examples.' },
+  expected_revision: str,
+}, ['operation', 'target', 'arguments', 'expected_revision']);
+
+export const toolQueryEnvelopeSchema = obj({
+  operation: { type: 'string', enum: queries },
+  target: obj({ project_id: str, task_id: str }),
+  arguments: { type: 'object', description: 'Operation-specific query arguments object (pass {} when none are needed). Call platform_call with action="describe" and endpoint="query/<operation>" to inspect exact fields.' },
+}, ['operation', 'target', 'arguments']);
+
+export const toolCommandEnvelopeSchema = toolCommandBaseSchema;
+
+/** Validates a management query against the full closed querySchema (shared by direct API, management_query, and platform_call). */
+export function validateManagementQuery(value: unknown): void {
+  validate(querySchema, value);
+}
+
+/**
+ * Validates a management command envelope and its per-operation arguments schema in O(1) without shipping an
+ * inline anyOf across all 70+ commands in every model request. Enforces the exact same closed-schema rules.
+ */
+export function validateManagementCommand(value: unknown): void {
+  validate(toolCommandEnvelopeSchema, value);
+  const record = value as Record<string, unknown>;
+  const entry = commands[String(record.operation)];
+  if (!entry) return fail(400, 'invalid_management_arguments');
+  validate(entry.arguments, record.arguments);
+}
+
+interface ManagementQueryMeta {
+  summary: string;
+  targetRequired?: boolean;
+  taskTarget?: boolean;
+  argKeys?: readonly string[];
+  requiredArgs?: readonly string[];
+  argOverrides?: Record<string, Json>;
+  exampleArgs?: Json;
+}
+
+const queryArgProperties = ((querySchema.properties as Json).arguments as Json).properties as Record<string, Json>;
+const automationRuleStatusSchema: Json = { type: 'string', enum: ['active', 'paused', 'all'] };
+const automationRunStatusSchema: Json = {
+  type: 'string',
+  enum: [
+    'all', 'created', 'continued', 'script_done', 'script_skipped', 'script_escalated',
+    'script_failed_fallback', 'dispatched_ai', 'ignored', 'skipped_script', 'skipped_cooldown',
+    'skipped_budget', 'skipped_overlap', 'skipped_bot_dispatched', 'skipped_disabled',
+    'skipped_auth', 'skipped_dev_active', 'skipped_no_pr', 'failed', 'filtered',
+  ],
+};
+const caretakingGoalStatusSchema: Json = { type: 'string', enum: [...CARETAKING_GOAL_STATUSES] };
+const ruleSuggestionStatusSchema: Json = { type: 'string', enum: [...RULE_SUGGESTION_STATUSES] };
+
+const managementQueryMeta: Record<string, ManagementQueryMeta> = {
+  list_projects: { summary: 'List authorized projects (and unstarted repositories administered by the user).', targetRequired: false, argKeys: ['offset', 'limit'] },
+  list_tasks: { summary: 'List tasks for a project (or all authorized projects on management assistant) with status and revisions.', targetRequired: false, argKeys: ['offset', 'limit'] },
+  get_task: { summary: 'Read one project task (detail, logs, runs, events, roles, or source).', targetRequired: true, taskTarget: true, argKeys: ['section', 'source', 'offset', 'limit'] },
+  get_effective_config: { summary: 'Read effective project configuration, policies, labels, roles, and revision.', targetRequired: true, argKeys: [] },
+  list_skills: { summary: 'List built-in, repository, and console skills available to a project.', targetRequired: true, argKeys: ['origin', 'query', 'include_builtin', 'offset', 'limit'] },
+  get_skill: { summary: 'Read one skill and optionally its file contents.', targetRequired: true, argKeys: ['id', 'version', 'include_content'], requiredArgs: ['id'] },
+  list_skill_versions: { summary: 'List immutable version history of one project skill.', targetRequired: true, argKeys: ['id', 'offset', 'limit'], requiredArgs: ['id'] },
+  get_usage: { summary: 'Read model token and cost usage metrics for a project or authorized scope.', targetRequired: false, argKeys: ['offset', 'limit'] },
+  list_audit: { summary: 'List management audit events for a project or authorized scope.', targetRequired: false, argKeys: ['offset', 'limit'] },
+  get_capabilities: { summary: 'Inspect current actor capabilities and effective access.', targetRequired: false, argKeys: [] },
+  search_knowledge: { summary: 'Search LaunchPad Project Knowledge notes for a project.', targetRequired: true, argKeys: ['query', 'offset', 'limit'] },
+  read_knowledge: { summary: 'Read a LaunchPad Project Knowledge note by id.', targetRequired: true, argKeys: ['id', 'revision', 'baseline'], requiredArgs: ['id'] },
+  knowledge_versions: { summary: 'List revision history of a LaunchPad Project Knowledge note by id.', targetRequired: true, argKeys: ['id', 'revision', 'baseline'], requiredArgs: ['id'] },
+  get_computer_defaults: { summary: 'Read global virtual computer defaults (super_admin).', targetRequired: false, argKeys: [] },
+  get_environment: { summary: 'Read a project virtual computer overlay configuration and status.', targetRequired: true, argKeys: [] },
+  list_precompiled_images: { summary: 'List cached precompiled computer images and build status (super_admin).', targetRequired: false, argKeys: [] },
+  list_project_secrets: { summary: 'List project secret environment metadata (never values).', targetRequired: true, argKeys: ['environment'] },
+  get_board_config: { summary: 'Read public board visibility, origin, settings, and revision.', targetRequired: true, argKeys: [] },
+  list_board_scripts: { summary: 'List scripts in the project independent board scripts directory.', targetRequired: true, argKeys: [] },
+  read_board_script: { summary: 'Read one project board script file by path.', targetRequired: true, argKeys: ['path'], requiredArgs: ['path'] },
+  list_board_data: { summary: 'List data files in the project public board data directory.', targetRequired: true, argKeys: ['prefix', 'offset', 'limit'] },
+  read_board_data: { summary: 'Read one project board data file by path.', targetRequired: true, argKeys: ['path'], requiredArgs: ['path'] },
+  list_board_oidc_rules: { summary: 'List GitHub Actions OIDC board data upload rules.', targetRequired: true, argKeys: [] },
+  list_board_oidc_uploads: { summary: 'List recent OIDC board data uploads.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  list_board_task_data_rules: { summary: 'List task-scoped board data write rules.', targetRequired: true, argKeys: [] },
+  list_board_task_data_writes: { summary: 'List recent task-scoped board data writes.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  list_board_extensions: { summary: 'List custom static-site public board extension tabs.', targetRequired: true, argKeys: [] },
+  get_board_extension: { summary: 'Read configuration and status of one board extension tab.', targetRequired: true, argKeys: ['slug'], requiredArgs: ['slug'] },
+  list_board_extension_runs: { summary: 'List recent dry-run and publish runs of a board extension.', targetRequired: true, argKeys: ['slug', 'offset', 'limit'], requiredArgs: ['slug'] },
+  preview_board_extension_change: { summary: 'Preview board script/extension edits with live dry-run and diff.', targetRequired: true, argKeys: ['slug', 'expected_revision', 'expected_scripts_revision', 'summary', 'script_changes', 'extension_patch', 'run_dry_run'], requiredArgs: ['slug'] },
+  get_board_report: { summary: 'Read public board Management tab roadmap and periodic reports.', targetRequired: true, argKeys: ['period_key'] },
+  get_repo_overview: { summary: 'Read repository health overview, dimensions, and latest findings.', targetRequired: true, argKeys: [] },
+  list_repo_goals: { summary: 'List repository internal roadmap milestones and improvement goals.', targetRequired: true, argKeys: ['status', 'kind'], argOverrides: { status: caretakingGoalStatusSchema } },
+  get_repo_goal: { summary: 'Read one repository goal with evidence and linked objects (pass goal_id or id).', targetRequired: true, argKeys: ['goal_id', 'id'], exampleArgs: { goal_id: '<goal_id>' } },
+  get_caretaking_run: { summary: 'Read details of one repository caretaking evaluation run (pass run_id or id).', targetRequired: true, argKeys: ['run_id', 'id'], exampleArgs: { run_id: '<run_id>' } },
+  get_pr_metrics: { summary: 'Read PR delivery efficiency, merge P90, conflict ratio, and nightly health.', targetRequired: true, argKeys: ['window', 'include_timeseries'] },
+  get_cross_repo_delivery_snapshot: { summary: 'Read cross-repository PR delivery metrics snapshot.', targetRequired: false, argKeys: ['window', 'only_breached'] },
+  list_event_triggers: { summary: 'List project event triggers and webhook preflight warnings.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  list_event_trigger_runs: { summary: 'List recent execution runs of project event triggers.', targetRequired: true, argKeys: ['trigger_id', 'offset', 'limit'] },
+  describe_event_schemas: { summary: 'Return exact Event JSON Schemas for automation or subscription scripts.', targetRequired: false, argKeys: ['surface', 'events', 'include_examples'] },
+  describe_automation_script_sdk: { summary: 'Return deterministic QuickJS automation script SDK contract and templates.', targetRequired: false, argKeys: ['include_templates'] },
+  preview_event_trigger_script: { summary: 'Dry-run a trigger filter or automation script over the last 7 days of historical events.', targetRequired: true, argKeys: ['event', 'action_mode', 'filters', 'permissions', 'filter_script', 'script'], requiredArgs: ['event'] },
+  list_event_trigger_script_revisions: { summary: 'List script version history and self-heal proposals for an event trigger.', targetRequired: true, argKeys: ['trigger_id', 'offset', 'limit'], requiredArgs: ['trigger_id'] },
+  list_automation_rules: { summary: 'List unified project automation rules ordered by priority.', targetRequired: true, argKeys: ['event_type', 'rule_origin', 'action_mode', 'status', 'include_deleted', 'offset', 'limit'], argOverrides: { status: automationRuleStatusSchema } },
+  list_automation_runs: { summary: 'List unified project automation audit runs.', targetRequired: true, argKeys: ['rule_id', 'trigger_id', 'event_type', 'source_kind', 'outcome_category', 'status', 'from_ms', 'until_ms', 'offset', 'limit'], argOverrides: { status: automationRunStatusSchema } },
+  list_rule_suggestions: { summary: 'List 0-LLM offline automation rule suggestions mined from dispatch history.', targetRequired: true, argKeys: ['status', 'event_type', 'refresh', 'offset', 'limit'], argOverrides: { status: ruleSuggestionStatusSchema } },
+  get_rule_suggestion: { summary: 'Read detailed statistics, sample events, and candidate rule for one suggestion (pass id or suggestion_id).', targetRequired: true, argKeys: ['id', 'suggestion_id'], exampleArgs: { suggestion_id: '<suggestion_id>' } },
+  get_actions_schedule_guard: { summary: 'Read Actions Schedule Guard settings, discovered workflows, and readiness.', targetRequired: true, argKeys: ['limit'] },
+  list_actions_schedule_guard_dispatches: { summary: 'List recent Actions Schedule Guard fallback dispatches and late cancels.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  get_delivery_weekly_report: { summary: 'Read project Feishu delivery weekly report settings and recent runs.', targetRequired: true, argKeys: ['limit'] },
+  list_schedules: { summary: 'List project-level scheduled tasks.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  list_subscriptions: { summary: 'List project-level event notification subscriptions.', targetRequired: true, argKeys: ['id', 'offset', 'limit'] },
+  list_occurrences: { summary: 'List upcoming and recent occurrences of project schedules.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  list_notification_deliveries: { summary: 'List recent project notification delivery records.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  list_schedule_audit: { summary: 'List audit entries for project schedules and notifications.', targetRequired: true, argKeys: ['offset', 'limit'] },
+  list_schedule_destinations: { summary: 'List authorized Feishu chat destinations with names and chat_ids.', targetRequired: true, argKeys: [] },
+  preview_schedule: { summary: 'Preview next run times and validation for a project schedule plan.', targetRequired: true, argKeys: ['plan', 'schedule_id'], requiredArgs: ['plan'] },
+  preview_subscription: { summary: 'Preview matching behavior for a project notification subscription.', targetRequired: true, argKeys: ['subscription', 'include_dry_run'], requiredArgs: ['subscription'] },
+  list_schedule_migrations: { summary: 'List notification subscription migration records for a project.', targetRequired: true, argKeys: ['offset', 'limit'] },
+};
+
+/**
+ * Recursively synthesizes a schema-valid example value for `describe` output so every published
+ * query/command example strictly satisfies `validate()` on the first attempt.
+ */
+export function synthesizeSchemaExample(schema: Json, fieldName = 'value'): unknown {
+  if (!schema || typeof schema !== 'object') return `<${fieldName}>`;
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    const branches = schema.anyOf as Json[];
+    const preferred = branches.find(branch => branch?.type !== 'null') ?? branches[0]!;
+    return synthesizeSchemaExample(preferred, fieldName);
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    return schema.enum[0];
+  }
+  switch (schema.type) {
+    case 'object': {
+      const properties = (schema.properties ?? {}) as Record<string, Json>;
+      const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+      const out: Json = {};
+      for (const key of required) {
+        out[key] = Object.hasOwn(properties, key)
+          ? synthesizeSchemaExample(properties[key]!, key)
+          : `<${key}>`;
+      }
+      return out;
+    }
+    case 'array': {
+      const minItems = Number(schema.minItems ?? 0);
+      if (minItems <= 0) return [];
+      const itemSchema = (schema.items ?? str) as Json;
+      return Array.from({ length: minItems }, () => synthesizeSchemaExample(itemSchema, fieldName));
+    }
+    case 'integer': {
+      const min = typeof schema.minimum === 'number' ? Math.ceil(schema.minimum) : 0;
+      const max = typeof schema.maximum === 'number' ? Math.floor(schema.maximum) : Number.MAX_SAFE_INTEGER;
+      if (min > 0) return Math.min(min, max);
+      return Math.min(1, max);
+    }
+    case 'number': {
+      const min = typeof schema.minimum === 'number' ? schema.minimum : 0;
+      const max = typeof schema.maximum === 'number' ? schema.maximum : Number.MAX_SAFE_INTEGER;
+      if (min > 0) return Math.min(min, max);
+      return Math.min(1, max);
+    }
+    case 'boolean':
+      return true;
+    case 'null':
+      return null;
+    case 'string': {
+      const minLen = typeof schema.minLength === 'number' ? schema.minLength : 0;
+      const maxLen = typeof schema.maxLength === 'number' ? schema.maxLength : 200;
+      const namedSamples: Record<string, string> = {
+        send_time: '09:00',
+        timezone: 'Asia/Shanghai',
+        slug: 'example-tab',
+        period_key: '2026-W01',
+        cron: '0 9 * * 1',
+        path: 'index.js',
+      };
+      let sample = namedSamples[fieldName] ?? `<${fieldName}>`;
+      if (sample.length > maxLen) sample = sample.slice(0, maxLen);
+      if (sample.length < minLen) sample = sample.padEnd(minLen, 'x');
+      return sample;
+    }
+    default:
+      return `<${fieldName}>`;
+  }
+}
+
+export function managementQuerySummary(operation: string): string {
+  return managementQueryMeta[operation]?.summary ?? `Run management query "${operation}".`;
+}
+
+/** Focused JSON Schema and example for one management query (`platform_call` action="describe" endpoint="query/<op>"). */
+export function describeManagementQuery(
+  operation: string,
+  options: { requireProjectTarget?: boolean } = {},
+): { summary: string; schema: Json; example: Json } | null {
+  if (!(queries as readonly string[]).includes(operation)) return null;
+  const meta = managementQueryMeta[operation];
+  const argProps: Record<string, Json> = meta?.argKeys
+    ? Object.fromEntries(meta.argKeys.filter(k => Object.hasOwn(queryArgProperties, k)).map(k => [k, meta.argOverrides?.[k] ?? queryArgProperties[k]!]))
+    : queryArgProperties;
+  const requiredArgs = [...(meta?.requiredArgs ?? [])];
+  const targetRequired = options.requireProjectTarget === true || meta?.targetRequired !== false;
+  const targetObj = meta?.taskTarget
+    ? obj({ project_id: str, task_id: str }, ['project_id', 'task_id'])
+    : targetRequired
+      ? obj({ project_id: str }, ['project_id'])
+      : obj({ project_id: str, task_id: str });
+  const argsSchema = obj(argProps, requiredArgs);
+  const topRequired: string[] = [];
+  if (targetRequired) topRequired.push('target');
+  if (requiredArgs.length > 0) topRequired.push('arguments');
+  const schema = obj({
+    target: targetObj,
+    arguments: argsSchema,
+  }, topRequired);
+  const exampleTarget = meta?.taskTarget
+    ? { project_id: '<project_id_or_owner/repo>', task_id: '<task_id>' }
+    : targetRequired
+      ? { project_id: '<project_id_or_owner/repo>' }
+      : {};
+  const exampleArgs: Json = meta?.exampleArgs
+    ? { ...meta.exampleArgs }
+    : (synthesizeSchemaExample(argsSchema, 'arguments') as Json);
+  return {
+    summary: managementQuerySummary(operation),
+    schema,
+    example: { target: exampleTarget, arguments: exampleArgs },
+  };
+}
+
+/** Focused JSON Schema and example for one management command (`platform_call` action="describe" endpoint="management/<op>"). */
+export function describeManagementCommand(operation: string): { summary: string; description: string; capability: string; schema: Json; example: Json } | null {
+  const entry = commands[operation];
+  if (!entry) return null;
+  const isTaskOp = operation.startsWith('task.') && operation !== 'task.create';
+  const isPlatformOp = operation === 'computer.update_defaults' || operation === 'computer.cancel_build';
+  const cmdTarget = isTaskOp ? obj({ project_id: str, task_id: str }, ['project_id', 'task_id']) : targetSchema;
+  const schema = obj({
+    target: cmdTarget,
+    arguments: entry.arguments,
+    expected_revision: str,
+  }, ['target', 'arguments', 'expected_revision']);
+  const sampleArgs = synthesizeSchemaExample(entry.arguments, 'arguments') as Json;
+  return {
+    summary: entry.description.split(/[。；;]/)[0]?.trim() || entry.description,
+    description: entry.description,
+    capability: entry.capability,
+    schema,
+    example: {
+      target: isPlatformOp
+        ? { project_id: 'platform' }
+        : isTaskOp
+          ? { project_id: '<project_id_or_owner/repo>', task_id: '<task_id>' }
+          : { project_id: '<project_id_or_owner/repo>' },
+      arguments: sampleArgs,
+      expected_revision: '<current_revision>',
+    },
+  };
+}
+
 export const managementTools = [
-  { type:'function',function:{name:'management_query',description:'Read scoped persisted management facts. Never invent status, logs, costs or configuration. list_schedule_destinations gives each Feishu chat its chat_id and name (the group name, or the Feishu name of the person in a private chat; null when none is known yet). Chat names and chat_ids are not secrets: show them as returned, never shorten or mask them, and refer to chats by name. When a name is null, say it is not known yet instead of guessing one.',parameters:querySchema} },
-  { type:'function',function:{name:'management_command',description:'Execute an authorized business command. Read its current revision first. Authorized commands execute directly without an approval step. A management_revision_conflict refusal means the configuration changed after your read; its detail.current_revision is the current revision: check that your command still fits the current configuration, then retry once with that revision.',parameters:toolCommandSchema} },
+  { type:'function',function:{name:'management_query',description:'Read scoped persisted management facts. Never invent status, logs, costs or configuration. Call platform_call with action="describe" and endpoint="query/<operation>" for exact argument fields when needed. list_schedule_destinations gives each Feishu chat its chat_id and name (the group name, or the Feishu name of the person in a private chat; null when none is known yet). Chat names and chat_ids are not secrets: show them as returned, never shorten or mask them, and refer to chats by name. When a name is null, say it is not known yet instead of guessing one.',parameters:toolQueryEnvelopeSchema} },
+  { type:'function',function:{name:'management_command',description:'Execute an authorized business command. Read its current revision first. Call platform_call with action="describe" and endpoint="management/<operation>" to inspect exact per-operation arguments before unfamiliar writes. Authorized commands execute directly without an approval step. A management_revision_conflict refusal means the configuration changed after your read; its detail.current_revision is the current revision: check that your command still fits the current configuration, then retry once with that revision.',parameters:toolCommandEnvelopeSchema} },
 ];

@@ -328,17 +328,22 @@ export function detectedMime(data: Buffer, claimed = '', name = ''): string {
 
 const fn = (name: string, description: string, properties: Json, required: string[] = []) => ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
 const resource_id = { type: 'string', description: 'Opaque resource_id from list_message_resources; never a Feishu key, URL or host path.' };
-export const mediaTools = [
+/** Lightweight read/view media tools kept direct so first-turn attachment inspection and image viewing stay zero-indirection. */
+export const mediaViewTools = [
   fn('list_message_resources', 'List image/file attachments of a visible local message (the current message by default). This does not download bytes.', { message_id: { type: 'string' } }),
   fn('read_message_text', 'Read the full text of a visible local message in chunks (the current message by default). Use this for long or quoted messages.', { message_id: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } }),
-  fn('read_message_resource', 'Read an attachment as UTF-8 text in chunks. Binary formats need import_message_resource and your computer.', { resource_id, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } }, ['resource_id']),
-  fn('view_message_image', 'Send a PNG/JPEG/GIF/WebP attachment image directly to this turn’s model. Requires a model that supports image input; never claim to see it if the model does not support images or the request is rejected. If an image is too large, too high-resolution, or in another format, import it with import_message_resource, process it on your computer (Python Pillow or ImageMagick), and inspect the result with view_workspace_image.', { resource_id }, ['resource_id']),
+  fn('read_message_resource', 'Read an attachment as UTF-8 text in chunks. Binary formats must be imported onto your computer first before processing.', { resource_id, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } }, ['resource_id']),
+  fn('view_message_image', 'Send a PNG/JPEG/GIF/WebP attachment image directly to this turn’s model. Requires a model that supports image input; never claim to see it if the model does not support images or the request is rejected. If an image is too large, too high-resolution, or in another format, import it onto your computer, process it (Python Pillow or ImageMagick), and inspect the result with view_workspace_image.', { resource_id }, ['resource_id']),
   fn('view_workspace_image', 'Send a PNG/JPEG/GIF/WebP image file from your assistant computer (~/..., /tmp/..., /workspace/..., or relative to your session working directory under /workspace) to this turn’s model, for example after resizing, compressing, cropping or converting an image with Python Pillow or ImageMagick. Never accepts host paths or URLs. Requires a model that supports image input and computer read permission.', { path: { type: 'string', description: 'Image path on your assistant computer (~/..., /tmp/..., /workspace/..., or relative to your session working directory under /workspace). Never a host path or URL.' } }, ['path']),
+];
+/** Media import and reply-attachment tools (routed via platform_call `media/*` in group assistants). */
+export const mediaWriteTools = [
   fn('import_message_resource', 'Copy an authorized attachment into your computer for actual processing: /tmp/... for temporary work, ~/... only to keep it in HOME for later turns. Computer write permission is required.', { resource_id, path: { type: 'string' } }, ['resource_id', 'path']),
   fn('attach_message_resource', 'Select an authorized attachment for the final reply as a real Feishu image/file. Selection is not a delivery receipt. Up to 20 attachments per reply.', { resource_id }, ['resource_id']),
   fn('attach_workspace_file', 'Snapshot a regular file of your computer (~/..., /tmp/... or relative to the working directory) and select it for the final Feishu reply (up to 30 MiB). Never accepts host paths or URLs. Computer read permission is required.', { path: { type: 'string' } }, ['path']),
   fn('create_reply_file', 'Create a UTF-8 text attachment for the final reply, up to 48,000 characters. Selection is not a delivery receipt.', { name: { type: 'string' }, content: { type: 'string' } }, ['name', 'content']),
 ];
+export const mediaTools = [...mediaViewTools, ...mediaWriteTools];
 export const computerMediaTools = new Set(['import_message_resource', 'attach_workspace_file', 'view_workspace_image']);
 export const mediaPermission = (name: string) => name === 'import_message_resource' ? 'write_file' : (name === 'attach_workspace_file' || name === 'view_workspace_image') ? 'read_file' : undefined;
 
@@ -357,7 +362,7 @@ export class MediaTurn {
   private readonly images: PendingImage[] = [];
   constructor(readonly media: ChannelMedia, readonly chat: string, readonly source: string, readonly guard: () => void | Promise<void>,
     readonly computers: MediaComputer | undefined, readonly project: (id: string) => void, readonly scopes?: string[], readonly fence = '',
-    readonly imageInput: boolean | (() => boolean) = true) {}
+    readonly imageInput: boolean | (() => boolean) = true, readonly importToolRef = 'import_message_resource') {}
   /** The guard's synchronous part, for slots that cannot wait (a download between requests); the next awaited guard reruns all of it. */
   private readonly syncGuard = (): void => { const pending = this.guard(); if (pending) pending.catch(() => {}); };
   private supportsImageInput(): boolean { return typeof this.imageInput === 'function' ? this.imageInput() : this.imageInput; }
@@ -366,7 +371,7 @@ export class MediaTurn {
       return 'No assistant computer is available in this conversation to resize or convert images. Tell the user clearly that the image could not be sent to the model (never claim to have inspected it) and ask for a smaller image or for an administrator to enable an image-capable model or assistant computer.';
     }
     if (image.source === 'resource') {
-      return `Use import_message_resource with resource_id="${image.resource}" (e.g., to /tmp/image-input), process it on your assistant computer using Python Pillow (PIL.Image) or ImageMagick (convert/identify) to resize, compress, crop or convert it to PNG/JPEG/WebP, and then call view_workspace_image on the processed file. If the provider error says this model does not accept image input at all, do not retry sending images; explain this clearly to the user instead.`;
+      return `Use ${this.importToolRef} with resource_id="${image.resource}" (e.g., to /tmp/image-input), process it on your assistant computer using Python Pillow (PIL.Image) or ImageMagick (convert/identify) to resize, compress, crop or convert it to PNG/JPEG/WebP, and then call view_workspace_image on the processed file. If the provider error says this model does not accept image input at all, do not retry sending images; explain this clearly to the user instead.`;
     }
     return `Process "${image.path}" on your assistant computer using Python Pillow (PIL.Image) or ImageMagick (convert/identify) to further reduce dimensions, lower quality, crop a target region or convert format, and then call view_workspace_image on the processed file. If the provider error says this model does not accept image input at all, do not retry sending images; explain this clearly to the user instead.`;
   }
@@ -380,9 +385,9 @@ export class MediaTurn {
       ...(ref.mime ? { mime: ref.mime } : {}),
       ...(typeof ref.size === 'number' ? { size: ref.size } : {}),
       detail: hasComputer
-        ? 'The configured model is marked as not supporting image input (image_input=false). Do not claim to have inspected this image. Tell the user that the current model cannot view images directly (an administrator can switch to an image-capable model or update image_input in model capabilities), or use your assistant computer (import_message_resource + Python Pillow / ImageMagick) to inspect non-visual metadata.'
+        ? `The configured model is marked as not supporting image input (image_input=false). Do not claim to have inspected this image. Tell the user that the current model cannot view images directly (an administrator can switch to an image-capable model or update image_input in model capabilities), or use your assistant computer (${this.importToolRef} + Python Pillow / ImageMagick) to inspect non-visual metadata.`
         : 'The configured model is marked as not supporting image input (image_input=false). Do not claim to have inspected this image. Tell the user that the current model cannot view images directly and an administrator can switch to an image-capable model or update image_input in model capabilities.',
-      ...(hasComputer && ref.resource_id ? { next_step: 'import_message_resource' } : {}),
+      ...(hasComputer && ref.resource_id ? { next_step: this.importToolRef } : {}),
     };
   }
   private queueImage(input: { source: 'resource' | 'workspace'; resource?: string; path?: string; name: string; mime: string; data: Buffer }): Json {
@@ -529,7 +534,7 @@ export class MediaTurn {
       if (!/^image\/(png|jpeg|gif|webp)$/.test(file.mime)) fail(415, 'channel_image_format_unsupported');
       return this.queueImage({ source: 'resource', resource: id, name: file.name, mime: file.mime, data: file.data });
     }
-    if (file.mime !== 'text/plain') return { error: 'channel_binary_requires_computer', mime: file.mime, next_step: 'import_message_resource' };
+    if (file.mime !== 'text/plain') return { error: 'channel_binary_requires_computer', mime: file.mime, next_step: this.importToolRef };
     return this.chunk(file.data.toString('utf8'),args,{resource_id:id,name:file.name,mime:file.mime});
   }
   private chunk(value:string,args:Json,metadata:Json):Json{

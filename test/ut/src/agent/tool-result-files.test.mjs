@@ -48,6 +48,7 @@ test('revocation while a result streams leaves no readable file or metadata',asy
 import { ResultSession, commandResult, resultOwner } from '../../../../dist/agent/tool-results.js';
 import { boundedResult, serviceToolResultInlineBytes } from '../../../../dist/agent/tool-context.js';
 import { GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS } from '../../../../dist/channels/service-session.js';
+import { isPlatformCallMetadataCall } from '../../../../dist/service-roles/platform-call.js';
 
 for (const running of [false,true]) test(`${running?'background startup snapshots':'command files'} survive context folding, replay without source reads, and retain a bounded head and tail`,async t=>{
   const store=await openStore(':memory:',Buffer.alloc(32,1));t.after(()=>store.close());
@@ -140,7 +141,11 @@ test('service ResultSession enforces the 8 KiB inline cap while preserving short
     () => {},
     [],
     () => false,
-    { inlineBytes: serviceToolResultInlineBytes, passthroughTools: GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS },
+    {
+      inlineBytes: serviceToolResultInlineBytes,
+      passthroughTools: GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS,
+      shouldPassthrough: isPlatformCallMetadataCall,
+    },
   );
 
   // 1. Ordinary short tool result stays completely whole.
@@ -193,6 +198,20 @@ test('service ResultSession enforces the 8 KiB inline cap while preserving short
     const out = await session.execute(toolName, {}, async () => payload, false);
     assert.deepEqual(out, payload, `${toolName} must pass through intact without spilling under the 8 KiB group cap`);
   }
+
+  // 5. platform_call metadata discovery (`list`/`describe`) passes through intact above 8 KiB, while `call` data payloads still spill.
+  const largeCatalog = {
+    domains: ['query', 'management'],
+    endpoints: Array.from({ length: 120 }, (_, i) => ({ endpoint: `query/op_${i}`, domain: 'query', summary: 'x'.repeat(80) })),
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(largeCatalog)) > serviceToolResultInlineBytes);
+  assert.deepEqual(await session.execute('platform_call', { action: 'list' }, async () => largeCatalog, false), largeCatalog);
+  const largeSchema = { endpoint: 'feishu/subscriptions', arguments_schema: { description: 'schema '.repeat(1600) } };
+  assert.ok(Buffer.byteLength(JSON.stringify(largeSchema)) > serviceToolResultInlineBytes);
+  assert.deepEqual(await session.execute('platform_call', { action: 'describe', endpoint: 'feishu/subscriptions' }, async () => largeSchema, false), largeSchema);
+  const spilledCall = await session.execute('platform_call', { action: 'call', endpoint: 'query/get_effective_config', arguments: {} }, async () => bigPayload, false);
+  assert.equal(spilledCall.truncated, true, 'platform_call action=call data payload > 8 KiB must still spill to tool_result_files');
+  assert.match(String(spilledCall.file), /^result:/);
 });
 
 

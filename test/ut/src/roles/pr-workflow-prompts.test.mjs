@@ -697,7 +697,7 @@ test('PR review prompts, reviewer role, continuation context, and task request n
 test('multi-issue cohesive PR batching guidance is shared across management/group assistants, tool catalogs, and dev/review/dispatch prompts (#536)', async t => {
   const flat = text => text.replace(/\s+/g, ' ');
   const { commands } = await import('../../../../dist/management/catalog.js');
-  const { serviceTools } = await import('../../../../dist/channels/service-tool-catalog.js');
+  const { createProjectTaskTool } = await import('../../../../dist/channels/service-tool-catalog.js');
   const { AGENT_TOOL_CATALOG } = await import('../../../../dist/agent-api/catalog.js');
   const { multiIssueBatchingGuidance } = await import('../../../../dist/tasks/guidance.js');
 
@@ -728,7 +728,7 @@ test('multi-issue cohesive PR batching guidance is shared across management/grou
 
   for (const [label, content, expectedTool] of [
     ['managementSystemPrompt', managementPrompt, 'management_command task.create'],
-    ['feishu-github-and-media/SKILL.md', feishuGithubMediaSkill, 'create_project_task'],
+    ['feishu-github-and-media/SKILL.md', feishuGithubMediaSkill, 'platform_call (tasks/create)'],
   ]) {
     const normalized = flat(content);
     assert.match(normalized, /Multi-Issue PR batching/i, `${label}: must include multi-Issue PR batching section`);
@@ -741,16 +741,15 @@ test('multi-issue cohesive PR batching guidance is shared across management/grou
     assert.match(normalized, /omit the single-Issue `?target`?.*request`?, `?contract\.goal`?, `?contract\.scope`?, and `?contract\.criteria/i, `${label}: must instruct omitting single-Issue target and listing all Issue details in request/contract`);
     assert.ok(normalized.includes(expectedTool), `${label}: must name ${expectedTool}`);
   }
-  assert.match(flat(delegatingGroupPrompt), /batching closely related multi-Issue PRs via create_project_task.*feishu-github-and-media\/SKILL\.md/i);
+  assert.match(flat(delegatingGroupPrompt), /batching closely related multi-Issue PRs via platform_call \(tasks\/create\).*feishu-github-and-media\/SKILL\.md/i);
   assert.doesNotMatch(readOnlyMgmtPrompt, /Multi-Issue PR batching/i, 'read-only management event subscription must omit task batching instructions');
   assert.doesNotMatch(nonDelegatingReadOnlyGroup, /feishu-github-and-media\/SKILL\.md|Multi-Issue PR batching/i, 'non-delegating read-only group assistant must omit write/batching routing');
   assert.doesNotMatch(readOnlyGroupPrompt, /feishu-github-and-media\/SKILL\.md|Multi-Issue PR batching/i, 'read-only group event subscription must omit task batching instructions');
 
   // 3. Task creation tool catalogs all document omitting target for cohesive multi-Issue PRs.
   assert.match(commands['task.create'].description, /多个相关 Issue.*省略 target.*Closes #<N>/);
-  const groupCreateTaskTool = serviceTools.find(tool => tool.function.name === 'create_project_task');
-  assert.ok(groupCreateTaskTool, 'create_project_task must exist in group service tool catalog');
-  assert.match(flat(groupCreateTaskTool.function.description), /multiple closely related Issues into one cohesive PR, omit target.*Closes #<N>/i);
+  assert.ok(createProjectTaskTool, 'createProjectTaskTool must exist in group service tool catalog');
+  assert.match(flat(createProjectTaskTool.function.description), /multiple closely related Issues into one cohesive PR, omit target.*Closes #<N>/i);
   const agentCreateTaskTool = AGENT_TOOL_CATALOG.find(tool => tool.name === 'task_create');
   assert.ok(agentCreateTaskTool, 'task_create must exist in Agent API tool catalog');
   assert.match(flat(agentCreateTaskTool.description), /omit target.*multiple closely related Issues.*Closes #<N>/i);

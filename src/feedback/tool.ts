@@ -19,7 +19,7 @@ import {
 } from './storage.js';
 import { buildEnvironmentSnapshot, type FeedbackSnapshotInput } from './snapshot.js';
 
-export { compactFeedbackGuidance, feedbackGuidance } from './guidance.js';
+export { compactFeedbackGuidance, feedbackGuidance, makeCompactFeedbackGuidance, makeFeedbackGuidance } from './guidance.js';
 
 export const SUBMIT_FEEDBACK_TOOL_NAME = 'submit_feedback';
 

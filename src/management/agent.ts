@@ -13,7 +13,25 @@ import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { traceClean } from '../tasks/trace.js';
 import { boundedResult, batchBytes } from '../agent/tool-context.js';
 import { managementSystemPrompt } from './agent-prompt.js';
-import { managementTools, obj, str, validate } from './catalog.js';
+import {
+  describeManagementCommand,
+  describeManagementQuery,
+  managementTools,
+  obj,
+  querySchema,
+  str,
+  toolCommandEnvelopeSchema,
+  validate,
+  validateManagementCommand,
+  validateManagementQuery,
+} from './catalog.js';
+import {
+  buildManagementPlatformEndpoints,
+  buildValidationErrorPayload,
+  makePlatformCallTool,
+  PLATFORM_CALL_TOOL_NAME,
+  PlatformCallDispatcher,
+} from '../service-roles/platform-call.js';
 import { ManagementService, parameterHash, selectRepository, type UnstartedRepository } from './service.js';
 import { configurationPrRemoved } from './configuration-pr.js';
 import { managementAssistant, readServiceRole, serviceRole, serviceRoleModel } from '../service-roles/roles.js';
@@ -91,6 +109,7 @@ type ScheduleTool=(args:Json)=>Json|Promise<Json>;
 export const READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS:ReadonlySet<string>=new Set([
   'read_tool_result',
   'management_query',
+  PLATFORM_CALL_TOOL_NAME,
   'github_read',
   'github_search',
   'read_job_log',
@@ -521,8 +540,9 @@ export class ManagementAgent {
       },['selector','tag'])]},
     },['project_id','scripts_revision']);
     // The images a console message binds are named by id only; their limits are checked where they are bound.
-    validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000,minLength:0},board_context:boardContextSchema,query:managementTools[0]!.function.parameters,command:managementTools[1]!.function.parameters,
+    validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000,minLength:0},board_context:boardContextSchema,query:querySchema,command:toolCommandEnvelopeSchema,
       attachments:{type:'array',items:{type:'string',minLength:1,maxLength:120}}},['source_message']),input);
+    if(input.command!==undefined)validateManagementCommand(input.command);
     if([input.content,input.query,input.command].filter(v=>v!==undefined).length!==1)fail(400,'one_management_input_required');
     // A message carries words, a query or a command; only a message that binds console attachments may carry no words
     // at all, and a voice-only one of those still needs a ready transcript (checked where the attachments are bound).
@@ -933,7 +953,21 @@ export class ManagementAgent {
     // and only to a message typed in the console, judged by where the message came from (#46, #1360): a chat never decides them,
     // and the actor of a chat conversation can carry the web channel.
     const approvalProposalTurn=messageSourceKind(input.source_message)==='web_console'&&typeof row?.scope==='string'&&row.scope.startsWith('project:')&&!readOnly&&!backgroundTurn&&!timer;
-    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(approvalProposalTurn?[approvalProposalTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...(readOnly&&eventScriptAssist?[eventFilterScriptAssistTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(artifactOffered?[attachmentArtifactTool]:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
+    const platformCall=new PlatformCallDispatcher(buildManagementPlatformEndpoints({
+      allowQuery:op=>permitsManagement(permissions(),op,false),
+      allowCommand:op=>!readOnly&&permitsManagement(permissions(),op,true),
+      executeQuery:async(op,target,innerArgs)=>{
+        if(!permitsManagement(permissions(),op))fail(403,'operation_not_allowed');
+        return await this.service.query(actor,{operation:op,target,arguments:innerArgs});
+      },
+      executeCommand:async(op,target,innerArgs,expectedRevision,ctx)=>{
+        if(ctx.key!=='direct-command'&&op==='configuration.pr')throw Object.assign(new HttpError(400,'configuration_pr_removed'),{detail:configurationPrRemoved});
+        if(!permitsManagement(permissions(),op,true))fail(403,'operation_not_allowed');
+        const command={operation:op,target,arguments:innerArgs,expected_revision:expectedRevision,idempotency_key:digest(conversation+':'+input.source_message+':'+ctx.key),source_conversation:conversation,source_message:String(input.source_message)};
+        return await this.service.submit(actor,command);
+      },
+    }));
+    const rawTools=[readToolResult,...managementTools,makePlatformCallTool('management'),...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(approvalProposalTurn?[approvalProposalTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...(readOnly&&eventScriptAssist?[eventFilterScriptAssistTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(artifactOffered?[attachmentArtifactTool]:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
     const tools=readOnly?rawTools.filter(t=>READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(t.function.name)):rawTools;
     // Only a timer or event subscription turn may end silently, and only through stay_silent (#489); own tasks never get the tool.
     const turnTools=backgroundTurn?[...tools,staySilentTool]:tools;let silence:string|undefined;
@@ -1093,17 +1127,40 @@ export class ManagementAgent {
           if(!approvalProposalTurn||ownTaskId)fail(403,'tool_not_allowed');
           // The text the administrator wrote decides an application; `source_message` only names the message.
           result=await invokeApprovalProposalTool(this.store,actor,args,String(input.content??''));
+        }else if(name===PLATFORM_CALL_TOOL_NAME){
+          result=await platformCall.execute(args,{key:callId,ownTaskId});
         }else if(name==='management_query'){
-          if(!permitsManagement(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions),String(args?.operation)))fail(403,'operation_not_allowed');
-          result=await this.service.query(actor,args);
+          let invalid:Json|undefined;
+          try{validateManagementQuery(args);}catch(error){
+            if(callId!=='direct-query'&&error instanceof HttpError&&error.status===400&&args&&typeof args==='object'&&typeof args.operation==='string'){
+              const described=describeManagementQuery(args.operation);
+              if(described)invalid=buildValidationErrorPayload(error.code,`query/${args.operation}`,described.schema,described.example,error.detail);
+              else throw error;
+            }else throw error;
+          }
+          if(invalid)result=invalid;
+          else{
+            if(!permitsManagement(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions),String(args?.operation)))fail(403,'operation_not_allowed');
+            result=await this.service.query(actor,args);
+          }
         }
         else if(name==='management_command'){
           if(callId!=='direct-command'&&args?.operation==='configuration.pr')throw Object.assign(new HttpError(400,'configuration_pr_removed'),{detail:configurationPrRemoved});
-          validate(managementTools[1]!.function.parameters,args);
-          if(!permitsManagement(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions),String(args.operation),true))fail(403,'operation_not_allowed');
-          const sourceConversation=callId==='direct-command'&&actor.channel==='web'&&!timer?'console:conversation:'+conversation:conversation;
-          const command={...args,idempotency_key:digest(conversation+':'+input.source_message+':'+callId),source_conversation:sourceConversation,source_message:String(input.source_message)};
-          result=await this.service.submit(actor,command);
+          let invalid:Json|undefined;
+          try{validateManagementCommand(args);}catch(error){
+            if(callId!=='direct-command'&&error instanceof HttpError&&error.status===400&&args&&typeof args==='object'&&typeof args.operation==='string'){
+              const described=describeManagementCommand(args.operation);
+              if(described)invalid=buildValidationErrorPayload(error.code,`management/${args.operation}`,described.schema,described.example,error.detail);
+              else throw error;
+            }else throw error;
+          }
+          if(invalid)result=invalid;
+          else{
+            if(!permitsManagement(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions),String(args.operation),true))fail(403,'operation_not_allowed');
+            const sourceConversation=callId==='direct-command'&&actor.channel==='web'&&!timer?'console:conversation:'+conversation:conversation;
+            const command={...args,idempotency_key:digest(conversation+':'+input.source_message+':'+callId),source_conversation:sourceConversation,source_message:String(input.source_message)};
+            result=await this.service.submit(actor,command);
+          }
         }else fail(403,'tool_not_allowed');
         await guard();result=await boundedResult(redactor.clean(result),batchBytes,value=>resultFiles.preserve(value,name));
         const errCode=result&&typeof result==='object'&&'error' in result&&typeof result.error==='string'?result.error:null;

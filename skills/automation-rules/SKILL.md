@@ -1,38 +1,38 @@
 ---
 name: automation-rules
-description: Inspect, create, adopt, roll back, and audit project unified automation rules (23 events), offline 0-LLM rule suggestions, deterministic script self-healing, built-in zero-AI Actions Schedule Guard, and late scheduled workflow run recommendations.
+description: Inspect, create, adopt, roll back, and audit project unified automation rules (23 events), offline 0-LLM rule suggestions, deterministic script self-healing, built-in zero-AI Actions Schedule Guard, and late scheduled workflow run recommendations via platform_call.
 ---
 
 # Project Automation Rules, 0-LLM Rule Suggestions & Actions Schedule Guard
 
-Use this skill whenever a group member asks to inspect, create, reorder, adopt, dismiss, pause, resume, or roll back project automation rules, offline rule suggestions, deterministic automation scripts, built-in Actions Schedule Guard, or delayed GitHub Actions `on.schedule` workflows.
+Use this skill whenever a group member asks to inspect, create, reorder, adopt, dismiss, pause, resume, or roll back project automation rules, offline rule suggestions, deterministic automation scripts, built-in Actions Schedule Guard, or delayed GitHub Actions `on.schedule` workflows. All project automation queries and commands run via `platform_call` (`query/<op>` and `management/<op>`); use `action: "describe"` whenever you need exact field schemas.
 
 ## 1. Unified Project Automation Rules (23 Events)
 
 All 23 unified project automation event types (`workflow_run`, `workflow_job`, `status`, `check_run`, `board_data.uploaded`, plus Issue, PR, and Actions dispatch events) evaluate in explicit priority order with single-match deduplication (lower priority number matches first) across four `action_mode` options: `script`, `task`, `dispatch_ai`, and `ignore`.
 
-- **Read queries** (`management_query`):
-  - `list_automation_rules`, `list_automation_runs`
-  - `list_event_triggers`, `list_event_trigger_script_revisions`
-  - `describe_event_schemas` (use surface `"project_trigger"`)
-  - `describe_automation_script_sdk`
-  - `preview_event_trigger_script` (dry-run over the last 7 days with zero writes)
-- **Write commands** (`management_command`, requires `project_configuration` write permission):
-  - `automation_rule.save`, `automation_rule.reorder`
-  - `event_trigger.save`, `event_trigger.resume`, `event_trigger.rollback_script`, `event_trigger.apply_script_proposal`
+- **Read queries** (`platform_call` `query/*`):
+  - `query/list_automation_rules`, `query/list_automation_runs`
+  - `query/list_event_triggers`, `query/list_event_trigger_script_revisions`
+  - `query/describe_event_schemas` (use surface `"project_trigger"`)
+  - `query/describe_automation_script_sdk`
+  - `query/preview_event_trigger_script` (dry-run over the last 7 days with zero writes)
+- **Write commands** (`platform_call` `management/*`, requires `project_configuration` write permission and `expected_revision`):
+  - `management/automation_rule.save`, `management/automation_rule.reorder`
+  - `management/event_trigger.save`, `management/event_trigger.resume`, `management/event_trigger.rollback_script`, `management/event_trigger.apply_script_proposal`
 - **Script authoring discipline**:
-  - Always call `describe_event_schemas` (surface `"project_trigger"`) and `describe_automation_script_sdk` **before** authoring or editing any deterministic script or filter script so you use exact Event JSON Schema fields and SDK methods.
-  - Always validate customized filters or scripts with `preview_event_trigger_script` over the last 7 days before saving.
+  - Always call `query/describe_event_schemas` (surface `"project_trigger"`) and `query/describe_automation_script_sdk` **before** authoring or editing any deterministic script or filter script so you use exact Event JSON Schema fields and SDK methods.
+  - Always validate customized filters or scripts with `query/preview_event_trigger_script` over the last 7 days before saving.
 
 ## 2. Offline 0-LLM Rule Suggestions & Adoption
 
 External event dispatch no longer exposes real-time `register_rule`; all rule creation and permission grants happen strictly through authorized management entrypoints.
 
-1. When group members ask about solidifying routine AI dispatch patterns into deterministic rules (or provide a `suggestion_id`), call `list_rule_suggestions` and `get_rule_suggestion`.
+1. When group members ask about solidifying routine AI dispatch patterns into deterministic rules (or provide a `suggestion_id`), call `platform_call` (`query/list_rule_suggestions`) and `platform_call` (`query/get_rule_suggestion`).
 2. Present exact statistics from the suggestion: `window_days`, `consistency_ratio`, `estimated_ai_calls_saved`, `double_cap` status, and real historical `sample_events` links.
-3. Discuss and refine filters, scripts, permissions, or priority as needed, previewing any customized filter or script with `preview_event_trigger_script` over 7 days.
-4. **Always finalize adoption via `rule_suggestion.adopt`** (passing `overrides`): this enforces double-cap permission checks, mandatory 7-day dry-run verification, and anti-duplicate locking rather than creating a detached duplicate rule via `automation_rule.save`.
-5. To reject a suggestion, call `rule_suggestion.dismiss` (applies a 7-day cooldown).
+3. Discuss and refine filters, scripts, permissions, or priority as needed, previewing any customized filter or script with `query/preview_event_trigger_script` over 7 days.
+4. **Always finalize adoption via `platform_call` (`management/rule_suggestion.adopt`)** (passing `overrides`): this enforces double-cap permission checks, mandatory 7-day dry-run verification, and anti-duplicate locking rather than creating a detached duplicate rule via `management/automation_rule.save`.
+5. To reject a suggestion, call `platform_call` (`management/rule_suggestion.dismiss`) (applies a 7-day cooldown).
 
 ## 3. Double-Cap Permissions, Mandatory Permission Checklist & Self-Heal Reporting
 
@@ -48,7 +48,7 @@ External event dispatch no longer exposes real-time `register_rule`; all rule cr
   - Change summary
   - Explicit confirmation that `GithubPermissionGrant` permissions did not widen
   - Console review / one-click rollback path `#/projects/<id>/automation`
-- **Webhook preflight warnings**: always inspect `preflight.warnings` returned by `list_event_triggers`, `event_trigger.save`, and `event_trigger.resume`. If `workflow_job_webhook_missing`, `workflow_run_webhook_missing`, `status_webhook_missing`, or `check_run_webhook_missing` is present, explicitly warn the user to enable that webhook event on the GitHub App and re-sync the installation archive.
+- **Webhook preflight warnings**: always inspect `preflight.warnings` returned by `query/list_event_triggers`, `management/event_trigger.save`, and `management/event_trigger.resume`. If `workflow_job_webhook_missing`, `workflow_run_webhook_missing`, `status_webhook_missing`, or `check_run_webhook_missing` is present, explicitly warn the user to enable that webhook event on the GitHub App and re-sync the installation archive.
 
 ## 4. Built-In Zero-AI Actions Schedule Guard
 
@@ -60,9 +60,9 @@ LaunchPad includes a built-in, default-enabled, zero-AI **Actions Schedule Guard
   - `missing_workflow_dispatch` (missing `on.workflow_dispatch`)
   - `required_inputs_missing_default` (required inputs without defaults)
   - `event_branch_mismatch` (job-level `if` conditions cause `schedule` and empty-input `workflow_dispatch` to run different jobs—never mis-triggering wrong jobs or cancelling native `schedule` runs; step-only script divergence still requires explicit `exclude_workflow`)
-- **Management tools**:
-  - Read: `management_query` `get_actions_schedule_guard` / `list_actions_schedule_guard_dispatches`
-  - Write (when schedule writes are granted): `management_command` `actions_schedule_guard.update` / `actions_schedule_guard.scan`
+- **Management endpoints (`platform_call`)**:
+  - Read: `query/get_actions_schedule_guard` / `query/list_actions_schedule_guard_dispatches`
+  - Write (when schedule writes are granted): `management/actions_schedule_guard.update` / `management/actions_schedule_guard.scan`
 - When a workflow is skipped for `event_branch_mismatch`, report the exact conflicting jobs from `event_branch_mismatch_jobs`.
 - Always remind users of this built-in zero-AI feature before creating redundant scheduled workflow-dispatch tasks or group timers; only create a manual timer/task if they explicitly confirm they need non-scheduled workflows, custom inputs, or a non-default branch.
 

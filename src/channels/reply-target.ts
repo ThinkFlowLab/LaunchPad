@@ -55,32 +55,49 @@ export const replyTargetProperties: Json = {
   },
 };
 
-export const replyTargetTool = {
-  type: 'function',
-  function: {
-    name: replyTargetToolName,
-    description: 'Choose (or clear) which Feishu message or thread your final reply (plain Markdown, attachments, or staged Feishu card) will reply to. The platform NEVER auto-attaches a reply target or thread: if you do not call this tool (and do not pass reply target fields on set_feishu_card), your final reply posts directly to the main chat stream. Pass reply_to_message_id to quote-reply a specific message (add reply_in_thread: true to reply inside its thread), pass thread_id to reply inside an existing Feishu thread, or pass { clear: true } to revert to the main chat stream. Validated immediately against this chat\'s local visible history. When you already know the target message or thread (such as current_message.message_id or current_message.thread_id), call this tool in parallel with your first batch of read-only tool calls rather than spending a separate turn on set_reply_target after lookups finish.',
-    parameters: {
-      type: 'object',
-      properties: {
-        ...replyTargetProperties,
-        clear: {
-          type: 'boolean',
-          description: 'Set true to clear any previously selected reply target so the final reply posts directly to the main chat stream.',
+export function makeReplyTargetTool(surface: 'direct' | 'platform_call' = 'direct') {
+  const cardRef = surface === 'platform_call' ? 'platform_call (feishu/card)' : 'set_feishu_card';
+  const replyRef = surface === 'platform_call' ? 'platform_call (feishu/reply_target)' : replyTargetToolName;
+  return {
+    type: 'function',
+    function: {
+      name: replyTargetToolName,
+      description: `Choose (or clear) which Feishu message or thread your final reply (plain Markdown, attachments, or staged Feishu card) will reply to. The platform NEVER auto-attaches a reply target or thread: if you do not call this tool (and do not pass reply target fields on ${cardRef}), your final reply posts directly to the main chat stream. Pass reply_to_message_id to quote-reply a specific message (add reply_in_thread: true to reply inside its thread), pass thread_id to reply inside an existing Feishu thread, or pass { clear: true } to revert to the main chat stream. Validated immediately against this chat's local visible history. When you already know the target message or thread (such as current_message.message_id or current_message.thread_id), call this tool in parallel with your first batch of read-only tool calls rather than spending a separate turn on ${replyRef} after lookups finish.`,
+      parameters: {
+        type: 'object',
+        properties: {
+          ...replyTargetProperties,
+          clear: {
+            type: 'boolean',
+            description: 'Set true to clear any previously selected reply target so the final reply posts directly to the main chat stream.',
+          },
         },
+        additionalProperties: false,
       },
-      additionalProperties: false,
     },
-  },
-};
+  };
+}
 
-export const replyTargetInstructions =
-  ' Feishu reply targeting: the platform never automatically attaches your replies—without a target, send_message and your final reply post to the main stream.'
-  + ` Reply in-thread for threaded messages (thread_id or reply_to_message_id + reply_in_thread: true), quote-reply via reply_to_message_id in busy chats, or leave unset for general replies. Use ${replyTargetToolName} (or target fields on set_feishu_card/send_message); call ${replyTargetToolName} in parallel with your first batch of read-only tool calls when targeting current_message. Target only real, non-recalled visible messages (never card-act-*).`;
+export const replyTargetTool = makeReplyTargetTool('direct');
 
-export const callbackReplyTargetInstructions =
-  ' Feishu reply targeting: the platform never automatically attaches your reply—without a target, your final reply posts to the main stream.'
-  + ` Call ${replyTargetToolName} (or pass target fields on set_feishu_card) for a real, non-recalled visible source_message_ref when helpful; call it in parallel with any first-turn read-only calls.`;
+export function makeReplyTargetInstructions(surface: 'direct' | 'platform_call' = 'direct'): string {
+  const replyRef = surface === 'platform_call' ? 'platform_call (feishu/reply_target)' : replyTargetToolName;
+  const cardRef = surface === 'platform_call' ? 'platform_call (feishu/card)' : 'set_feishu_card';
+  const sendRef = surface === 'platform_call' ? 'platform_call (feishu/send_message)' : 'send_message';
+  return ` Feishu reply targeting: the platform never automatically attaches your replies—without a target, ${sendRef} and your final reply post to the main stream.`
+    + ` Reply in-thread for threaded messages (thread_id or reply_to_message_id + reply_in_thread: true), quote-reply via reply_to_message_id in busy chats, or leave unset for general replies. Use ${replyRef} (or target fields on ${cardRef}/${sendRef}); call ${replyRef} in parallel with your first batch of read-only tool calls when targeting current_message. Target only real, non-recalled visible messages (never card-act-*).`;
+}
+
+export function makeCallbackReplyTargetInstructions(surface: 'direct' | 'platform_call' = 'direct'): string {
+  const replyRef = surface === 'platform_call' ? 'platform_call (feishu/reply_target)' : replyTargetToolName;
+  const cardRef = surface === 'platform_call' ? 'platform_call (feishu/card)' : 'set_feishu_card';
+  return ' Feishu reply targeting: the platform never automatically attaches your reply—without a target, your final reply posts to the main stream.'
+    + ` Call ${replyRef} (or pass target fields on ${cardRef}) for a real, non-recalled visible source_message_ref when helpful; call it in parallel with any first-turn read-only calls.`;
+}
+
+export const replyTargetInstructions = makeReplyTargetInstructions('direct');
+
+export const callbackReplyTargetInstructions = makeCallbackReplyTargetInstructions('direct');
 
 const isUsableRow = (row?: Row): row is Row =>
   !!row && !row.deleted && !row.sensitive && !String(row.message_id).startsWith('card-act-');
@@ -244,6 +261,7 @@ export class ReplyTargetTurn {
     private readonly store: Store,
     private readonly chatId: string,
     private readonly visibility: () => ReplyTargetVisibility = () => ({}),
+    private readonly toolRef = replyTargetToolName,
   ) {}
   get current(): ResolvedReplyTarget | null { return this.target; }
   reset(): void { this.target = null; }
@@ -253,12 +271,12 @@ export class ReplyTargetTurn {
   apply(target: ResolvedReplyTarget): void { this.target = target; }
   async execute(args: unknown): Promise<Json> {
     if (!args || typeof args !== 'object' || Array.isArray(args)) {
-      return { error: 'invalid_arguments', detail: `${replyTargetToolName} takes a JSON object.` };
+      return { error: 'invalid_arguments', detail: `${this.toolRef} takes a JSON object.` };
     }
     const input = args as Json;
     const allowedKeys = new Set(['reply_to_message_id', 'thread_id', 'reply_in_thread', 'clear']);
     if (Object.keys(input).some(key => !allowedKeys.has(key))) {
-      return { error: 'invalid_arguments', detail: `${replyTargetToolName} accepts only reply_to_message_id, thread_id, reply_in_thread, and clear.` };
+      return { error: 'invalid_arguments', detail: `${this.toolRef} accepts only reply_to_message_id, thread_id, reply_in_thread, and clear.` };
     }
     if (input.clear !== undefined && typeof input.clear !== 'boolean') {
       return { error: 'invalid_arguments', detail: 'clear must be a boolean.' };

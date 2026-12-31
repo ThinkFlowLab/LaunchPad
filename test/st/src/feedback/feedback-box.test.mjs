@@ -275,19 +275,19 @@ test('Entry 5 (group_assistant): Feishu group chat assistant and start_own_task 
   let ownStep = 0;
   f.modelState.respond = async (body, res) => {
     const names = assertNoReadFeedbackTools(body.tools);
-    assert.ok(names.includes(SUBMIT_FEEDBACK_TOOL_NAME));
+    assert.ok(names.includes('platform_call'));
     const userMsg = body.messages.find(m => m.role === 'user')?.content || '';
     const isOwn = typeof userMsg === 'string' && userMsg.includes('Group own subtask');
     let message;
     if (isOwn) {
       ownStep++;
       message = ownStep === 1
-        ? mkCall(SUBMIT_FEEDBACK_TOOL_NAME, fbArgs('Group own-task feedback', { category: 'other' }))
+        ? mkCall('platform_call', { action: 'call', endpoint: 'feedback/submit', arguments: fbArgs('Group own-task feedback', { category: 'other' }) })
         : { role: 'assistant', content: 'Group own task done.' };
     } else {
       mainStep++;
-      if (mainStep === 1) message = mkCall(SUBMIT_FEEDBACK_TOOL_NAME, fbArgs('Group assistant direct feedback', { category: 'workflow' }));
-      else if (mainStep === 2) message = mkCall('start_own_task', { title: 'Group own subtask', instruction: 'Group own subtask: submit feedback' });
+      if (mainStep === 1) message = mkCall('platform_call', { action: 'call', endpoint: 'feedback/submit', arguments: fbArgs('Group assistant direct feedback', { category: 'workflow' }) });
+      else if (mainStep === 2) message = mkCall('platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: { title: 'Group own subtask', instruction: 'Group own subtask: submit feedback' } });
       else message = { role: 'assistant', content: '群内已处理完毕。' };
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });

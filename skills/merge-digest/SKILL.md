@@ -27,8 +27,8 @@ Group returned open PRs based on live GitHub fields (`checks.rollup_state`, `mer
 
 ## 4. Presentation & Interactive Personal Merge in Feishu
 
-- In Feishu chats, render the digest concisely using Feishu Card JSON 2.0 (when `send_feishu_card` is available): include PR `#number` link, title, author, approvers, key check results, and short `head_sha`.
+- In Feishu chats, render the digest concisely using Feishu Card JSON 2.0 (via `set_feishu_card`, or in group assistants via `platform_call` `endpoint: "feishu/card"`): include PR `#number` link, title, author, approvers, key check results, and short `head_sha`.
 - When a human user replies asking to merge or enqueue a PR (for example "merge #123" or "合入 #123"):
-  - Call `prepare_personal_pr_merge` to verify live PR state and send a Feishu confirmation card bound to that PR's exact `head_sha` and the requesting user.
+  - Call `prepare_personal_pr_merge` (in group assistants, via `platform_call` `endpoint: "feishu/personal_pr_merge"`) to verify live PR state and send a Feishu confirmation card bound to that PR's exact `head_sha` and the requesting user.
   - Never merge silently without user confirmation; personal merge runs strictly under the clicking user's own GitHub permissions and channel-agnostic `personal_github_permissions` (`pr.merge` in `interactive` mode), independent of the project Bot's `capability_ceiling`.
   - If the user has not completed working-App delegation or enabled `pr.merge` in personal permissions, share the actionable authorization/settings card link returned by `prepare_personal_pr_merge`.

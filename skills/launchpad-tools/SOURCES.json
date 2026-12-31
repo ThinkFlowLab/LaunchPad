@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "d7e6ab146e70a61e09c0155f8d7475ab637a20f7",
+  "license": "Apache-2.0",
+  "references": [
+    "src/service-roles/platform-call.ts",
+    "src/management/catalog.ts",
+    "src/channels/service-tool-catalog.ts",
+    "src/channels/service-session.ts",
+    "src/management/agent.ts"
+  ],
+  "adaptation": "Original built-in skill authored for LaunchPad's unified platform_call tool surface and progressive-disclosure schema discovery."
+}

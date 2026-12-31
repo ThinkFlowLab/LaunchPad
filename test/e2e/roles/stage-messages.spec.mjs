@@ -8,6 +8,7 @@ import { TaskEngine } from '../../../dist/agent/engine.js';
 // Progress messages of service roles (#435) in the console. Model and Feishu traffic go to local protocol fixtures.
 const answer = (res, message) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
 const progress = (res, text) => answer(res, { role: 'assistant', content: null, tool_calls: [{ id: 'progress-1', type: 'function', function: { name: 'send_message', arguments: JSON.stringify({ text }) } }] });
+const groupProgress = (res, text) => answer(res, { role: 'assistant', content: null, tool_calls: [{ id: 'progress-1', type: 'function', function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/send_message', arguments: { text } }) } }] });
 const answered = body => body.messages.some(m => m.role === 'tool');
 async function login(page, f, path) {
   await page.goto(f.h.admin + path);
@@ -56,7 +57,7 @@ test('a running group answer shows its progress in the console, and its manager 
   try {
     await repositoryAssistant(f); await boundGroup(f);
     f.modelState.respond = async (body, res) => {
-      if (!answered(body)) return progress(res, '正在查阅 admin-fixture-101 的未关闭 PR。');
+      if (!answered(body)) return groupProgress(res, '正在查阅 admin-fixture-101 的未关闭 PR。');
       await new Promise(() => {}); // Never answers: only the stop ends this turn.
     };
     await post(f.h, f.id, inGroup('帮我看看未关闭的 PR', 'ou_bob'));

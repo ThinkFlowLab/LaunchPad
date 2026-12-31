@@ -128,7 +128,7 @@ async function channelBindingOverview(data) {
 const channelStepLabels = { running: '开始执行', model_start: '请求模型', model_done: '模型已返回', model_request: '模型请求已记录', model_retry: '模型请求失败，等待后重试', tool_call: '调用工具', tool_result: '工具已返回', tool_error: '工具调用失败', done: '本轮完成', error: '本轮失败', stopped: '已停止' };
 const channelToolLabels = { list_projects: '查看项目范围', list_project_tasks: '查询项目任务', read_project_task: '读取任务', create_project_task: '创建项目任务', manage_project_task: '管理项目任务',
   start_own_task: '开始独立任务', continue_own_task: '继续独立任务', list_own_tasks: '查看独立任务', management_query: '查询管理信息', management_command: '执行管理操作', github_read: '读取 GitHub', github_write: '写入 GitHub', send_message: '发布进展消息',
-  conversation_schedules: '管理定时任务', conversation_subscriptions: '管理事件订阅', set_feishu_card: '发送飞书卡片', stay_silent: '保持静默',
+  conversation_schedules: '管理定时任务', conversation_subscriptions: '管理事件订阅', set_feishu_card: '发送飞书卡片', stay_silent: '保持静默', platform_call: '调用平台能力',
   // Pi's own tools on the assistant's computer (#1296).
   bash: '在电脑上执行命令', manage_background: '管理后台命令', read: '读取电脑文件', write: '写入电脑文件', edit: '修改电脑文件', grep: '在电脑上搜索', find: '在电脑上查找文件', ls: '查看电脑目录' };
 const channelTime = value => timestamp(typeof value === 'number' ? value : Date.parse(value));
@@ -140,9 +140,14 @@ const stepDuration = event => {
   return event.duration_ms < 1 ? ' · 耗时不足 1 毫秒' : event.duration_ms < 1000 ? ` · 耗时 ${event.duration_ms} 毫秒` : ` · 耗时 ${(event.duration_ms / 1000).toFixed(1)} 秒`;
 };
 const normalizeChannelNotice = value => String(value || '').replace(/\s+/g, ' ').trim();
+const formatChannelToolLabel = name => {
+  if (name === 'platform_call:list') return '调用平台能力 · 列出可用端点';
+  if (typeof name === 'string' && name.startsWith('platform_call:')) return `调用平台能力 · ${name.slice('platform_call:'.length)}`;
+  return channelToolLabels[name] || name;
+};
 const channelStepSummary = event => {
   const parts = [channelTime(event.created_at), channelStepLabels[event.type] || event.type];
-  if (event.name) parts.push(channelToolLabels[event.name] || event.name);
+  if (event.name) parts.push(formatChannelToolLabel(event.name));
   if (event.type === 'model_retry' && Number.isSafeInteger(event.retry) && Number.isSafeInteger(event.retries)) {
     parts.push(`第 ${event.retry}/${event.retries} 次`);
   }

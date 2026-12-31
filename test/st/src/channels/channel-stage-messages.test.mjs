@@ -77,6 +77,7 @@ const sent = f => f.wire.sent.map(s => JSON.stringify(s.content));
 const position = (f, text) => sent(f).findIndex(s => s.includes(text));
 const inbox = (f, receipt) => until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id)), r => r && ['completed', 'failed'].includes(r.state));
 const progress = text => ['send_message', { text }];
+const groupProgress = text => ['platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text } }];
 async function group(t) {
   const f = await channelFixture(t); await repositoryAssistant(f);
   return { ...f, chat: await boundGroup(f) };
@@ -100,8 +101,9 @@ test('a group assistant sends progress messages while it works, before its final
   let release, first; const gate = new Promise(r => { release = r; });
   f.modelState.respond = async (body, res) => {
     const seen = observations(body);
-    if (!seen.length) { first = body; return call(res, 'send_message', { text: '正在查询仓库，请稍等。' }); }
-    if (seen.length === 1) { await gate; return call(res, 'send_message', { text: '找到 2 个相关 PR，正在整理。' }, 'call-second'); }
+    if (!seen.length) { first = body; return call(res, 'platform_call', { action: 'describe', endpoint: 'feishu/send_message' }, 'call-describe'); }
+    if (seen.length === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '正在查询仓库，请稍等。' } }, 'call-first');
+    if (seen.length === 2) { await gate; return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '找到 2 个相关 PR，正在整理。' } }, 'call-second'); }
     return say(res, '结论：有 2 个相关 PR。');
   };
   const receipt = await post(h, f.id, inGroup('帮我看看相关 PR', 'ou_bob'));
@@ -109,21 +111,23 @@ test('a group assistant sends progress messages while it works, before its final
   await until(() => position(f, '正在查询仓库') >= 0);
   assert.equal((await channelGet(h.store, 'SELECT state FROM channel_service_turns')).state, 'running');
   assert.match(first.messages[0].content, /send_message/); assert.match(first.messages[0].content, /At most 10 per turn, plus one for each new message merged into the turn/);
-  // #453: announce long work first, then only substance; nothing in a turn that may stay silent. The same rules reach the tool.
-  for (const text of [first.messages[0].content, first.tools.find(tool => tool.function.name === 'send_message').function.description]) {
+  release();
+  assert.equal((await inbox(f, receipt)).state, 'completed');
+  await until(() => position(f, '结论：有 2 个相关 PR') >= 0);
+  assert.ok(position(f, '正在查询仓库') < position(f, '找到 2 个相关 PR') && position(f, '找到 2 个相关 PR') < position(f, '结论：有 2 个相关 PR'));
+  // The model learns how many remain; the final answer is still the reply without tool calls.
+  const allObs = observations(f.requests.at(-1));
+  const described = allObs[0];
+  // #453: announce long work first, then only substance; nothing in a turn that may stay silent. The same rules reach the tool via platform_call describe.
+  for (const text of [first.messages[0].content, described.description]) {
     assert.match(text, /before work that will take a while.*saying what you are about to do/i);
     assert.match(text, /key finding, new evidence or an intermediate conclusion/);
     assert.match(text, /"still working", "仍在执行" or "请稍候"/);
     assert.match(text, /a group message without an @ to you\), send nothing until you know you will answer/);
     assert.doesNotMatch(text, /timer with nothing to report/);
   }
-  assert.match(first.tools.find(tool => tool.function.name === 'send_message').function.description, /At most 10 per turn.*attachments are sent only with your final answer/);
-  release();
-  assert.equal((await inbox(f, receipt)).state, 'completed');
-  await until(() => position(f, '结论：有 2 个相关 PR') >= 0);
-  assert.ok(position(f, '正在查询仓库') < position(f, '找到 2 个相关 PR') && position(f, '找到 2 个相关 PR') < position(f, '结论：有 2 个相关 PR'));
-  // The model learns how many remain; the final answer is still the reply without tool calls.
-  const results = observations(f.requests.at(-1));
+  assert.match(described.description, /At most 10 per turn.*attachments are sent only with your final answer/);
+  const results = allObs.slice(1);
   assert.deepEqual(results.map(r => [r.sent, r.sequence, r.remaining]), [[true, 1, 9], [true, 2, 8]]);
   assert.match(results[0].notice, /final answer is still sent automatically/);
   // The console shows them with the turn, in order; they enter the group's local history in the binding's scope.
@@ -138,7 +142,7 @@ test('a group assistant sends progress messages while it works, before its final
 
 test('a turn sends at most ten progress messages: the eleventh is refused with remaining 0 and the turn still completes (#435)', async t => {
   const f = await group(t), { h } = f;
-  scriptedModel(f, [...Array.from({ length: 11 }, (_, i) => progress('进展 ' + (i + 1) + ' 号')), done => '全部完成，第 11 条：' + done[10].error]);
+  scriptedModel(f, [...Array.from({ length: 11 }, (_, i) => groupProgress('进展 ' + (i + 1) + ' 号')), done => '全部完成，第 11 条：' + done[10].error]);
   assert.equal((await inbox(f, await post(h, f.id, inGroup('做一件很长的事', 'ou_bob')))).state, 'completed');
   await until(() => position(f, '全部完成') >= 0);
   const results = observations(f.requests.at(-1));
@@ -156,7 +160,7 @@ test('a queued progress message is not sent once its source message is recalled;
   const f = await group(t), { h } = f;
   let release, started; const gate = new Promise(r => { release = r; }), waiting = new Promise(r => { started = r; });
   f.modelState.respond = async (body, res) => {
-    if (!observations(body).length) return call(res, 'send_message', { text: 'Progress that must stay unsent' });
+    if (!observations(body).length) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: 'Progress that must stay unsent' } });
     started(); await gate; say(res, 'An answer that must stay unsent');
   };
   // The first delivery attempt fails transiently, so the progress message waits in the outbox for its retry.
@@ -179,7 +183,7 @@ test('whoever manages the binding stops a running group answer in the console; s
   const f = await group(t), { h, chat } = f;
   let started; const waiting = new Promise(r => { started = r; });
   f.modelState.respond = async (body, res) => {
-    if (!observations(body).length) return call(res, 'send_message', { text: '已开始处理。' });
+    if (!observations(body).length) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '已开始处理。' } });
     started(); await new Promise(() => {}); // Never answers: only the stop ends this turn.
   };
   const receipt = await post(h, f.id, inGroup('一件要停下来的事', 'ou_bob'));
@@ -295,13 +299,16 @@ test('private timers stay single-output without send_message (#1367), while grou
     assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_outbox WHERE idempotency_key LIKE '%:stage:%'")).n, 0);
   }
 
-  // 2. Group timer offers send_message for independent completed results while still forbidding empty progress chatter and reply targeting (#379).
+  // 2. Group timer offers feishu/send_message via platform_call for independent completed results while still forbidding empty progress chatter and reply targeting (#379).
   {
     const bodies = [];
     f.modelState.respond = async (body, res) => {
       bodies.push(body);
       const seen = observations(body);
-      if (!seen.length) return call(res, 'send_message', { text: '定时任务「巡检」— 项目 A：CI 全部通过。' });
+      if (!seen.length) return call(res, 'platform_call', { action: 'list', domain: 'feishu' }, 'call-list');
+      if (seen.length === 1) return call(res, 'platform_call', { action: 'describe', endpoint: 'feishu/send_message' }, 'call-desc-send');
+      if (seen.length === 2) return call(res, 'platform_call', { action: 'describe', endpoint: 'feishu/card' }, 'call-desc-card');
+      if (seen.length === 3) return call(res, 'platform_call', { action: 'call', endpoint: 'feishu/send_message', arguments: { text: '定时任务「巡检」— 项目 A：CI 全部通过。' } }, 'call-send');
       return say(res, '定时任务「巡检」— 项目 B：1 个 PR 待检视。');
     };
     const schedule = await timer(chat);
@@ -313,24 +320,26 @@ test('private timers stay single-output without send_message (#1367), while grou
     await f.service.tick();
     const first = bodies[0], offered = first.tools.map(tool => tool.function.name), system = first.messages[0].content;
     const request = JSON.parse(first.messages[1].content).request;
-    assert.ok(offered.includes('send_message'), 'group timer must offer send_message for multi-message delivery');
-    assert.ok(!offered.includes('set_reply_target'), 'group timer must not offer set_reply_target');
+    const [feishuList, sendDesc, cardDesc, sentRes] = observations(bodies.at(-1));
+    const feishuEndpoints = feishuList.endpoints.map(entry => entry.endpoint);
+    assert.ok(offered.includes('platform_call'), 'group timer must offer platform_call');
+    assert.ok(feishuEndpoints.includes('feishu/send_message'), 'group timer must offer feishu/send_message for multi-message delivery');
+    assert.ok(!feishuEndpoints.includes('feishu/reply_target'), 'group timer must not offer feishu/reply_target');
     assert.ok(offered.includes('stay_silent'), 'group timer keeps stay_silent');
-    assert.ok(offered.includes('set_feishu_card'), 'group timer keeps set_feishu_card');
-    const sendTool = first.tools.find(tool => tool.function.name === 'send_message');
-    const sendProps = Object.keys(sendTool.function.parameters.properties);
-    assert.deepEqual(sendProps, ['text'], 'group timer send_message exposes only text (no reply target fields)');
-    assert.match(sendTool.function.description, /completed, independent result message/i);
-    assert.match(sendTool.function.description, /Never send opening announcements.*empty progress chatter/i);
-    const cardSchemaProps = Object.keys(first.tools.find(tool => tool.function.name === 'set_feishu_card').function.parameters.properties);
-    assert.ok(!cardSchemaProps.includes('reply_to_message_id') && !cardSchemaProps.includes('thread_id') && !cardSchemaProps.includes('reply_in_thread'), 'group timer set_feishu_card must not expose reply target fields');
+    assert.ok(feishuEndpoints.includes('feishu/card'), 'group timer keeps feishu/card');
+    const sendProps = Object.keys(sendDesc.arguments_schema.properties);
+    assert.deepEqual(sendProps, ['text'], 'group timer feishu/send_message exposes only text (no reply target fields)');
+    assert.match(sendDesc.description, /completed, independent result message/i);
+    assert.match(sendDesc.description, /Never send opening announcements.*empty progress chatter/i);
+    const cardSchemaProps = Object.keys(cardDesc.arguments_schema.properties);
+    assert.ok(!cardSchemaProps.includes('reply_to_message_id') && !cardSchemaProps.includes('thread_id') && !cardSchemaProps.includes('reply_in_thread'), 'group timer feishu/card must not expose reply target fields');
     assert.match(system, /Do not paste environment variables or real credentials into public comments, issues, pull requests or messages\./);
     assert.doesNotMatch(system, /Keep people informed with send_message|no progress-message channel in a timer turn/i);
     assert.match(system, /Never output opening announcements, status preambles, or empty progress chatter/i);
-    assert.match(system, /use send_message to deliver completed, independent result messages/i);
+    assert.match(system, /use platform_call \(feishu\/send_message\) to deliver completed, independent result messages/i);
     assert.match(request, /不要输出“开始整理 \/ 先拉取数据 \/ 正在执行 \/ 请稍候”等无实质内容的过程播报/);
     assert.match(request, /send_message/);
-    assert.equal(observations(bodies[1])[0].sent, true);
+    assert.equal(sentRes.sent, true);
     const newCards = f.wire.sent.filter(s => s.receive_id === chat.chat_id).slice(beforeSent).map(s => JSON.stringify(s.content));
     assert.equal(newCards.length, 2, 'group timer delivered both staged and final result messages');
     assert.match(newCards[0], /项目 A：CI 全部通过/);
@@ -448,7 +457,7 @@ test('concurrent send_message calls in one group turn step serialize without PK 
         tool_calls: Array.from({ length: totalCalls }, (_, i) => ({
           id: `parallel-group-${i + 1}`,
           type: 'function',
-          function: { name: 'send_message', arguments: JSON.stringify({ text: label(i) }) },
+          function: { name: 'platform_call', arguments: JSON.stringify({ action: 'call', endpoint: 'feishu/send_message', arguments: { text: label(i) } }) },
         })),
       });
     }

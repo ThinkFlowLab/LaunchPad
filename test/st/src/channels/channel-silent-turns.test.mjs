@@ -60,7 +60,7 @@ test('stay_silent is refused once a merged message mentions the assistant, and t
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '没有相关内容' }; };
   f.modelState.respond = async (body, res) => {
     bodies.push(body);
-    if (bodies.length === 1) return call(res, 'start_own_task', { request: '看看群里在聊什么' });
+    if (bodies.length === 1) return call(res, 'platform_call', { action: 'call', endpoint: 'own_tasks/start', arguments: { request: '看看群里在聊什么' } });
     if (bodies.length === 2) return call(res, 'stay_silent', {}, '（无需回复）');
     return say(res, '王成照：最近一次失败是 lint。');
   };
