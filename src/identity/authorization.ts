@@ -314,6 +314,38 @@ export interface EffectiveProjectRoleSummary {
   can_write: boolean;
 }
 
+export type ProjectRoleFilter = 'admin' | 'member' | 'reader';
+
+export function isProjectRoleFilter(value: string): value is ProjectRoleFilter {
+  return value === 'admin' || value === 'member' || value === 'reader';
+}
+
+export function matchesProjectRoleFilter(
+  summary: EffectiveProjectRoleSummary | undefined | null,
+  filter: ProjectRoleFilter,
+): boolean {
+  if (!summary) return false;
+  if (filter === 'admin') {
+    return summary.can_configure || ['super_admin', 'org_admin', 'project_admin'].includes(summary.role);
+  }
+  if (filter === 'member') {
+    return !summary.can_configure && (summary.can_write || summary.role === 'delegated');
+  }
+  return !summary.can_configure && !summary.can_write && summary.role !== 'delegated';
+}
+
+function effectiveGrantSource(view: IdentityView, grant: EffectiveScope): string {
+  if (grant.scope === 'platform' || grant.role === 'super_admin') return 'platform';
+  if (grant.source === 'github_derived') return 'github_derived';
+  if (grant.source === 'explicit_delegation') {
+    const raw = view.grant(grant.grant_id);
+    // Manual admin assignments (policy='legacy') and super-admin member grants (policy='independent')
+    // are administrator manual grants; only policy='project_delegation' is a project administrator's delegation.
+    return raw?.policy === 'project_delegation' ? 'explicit_delegation' : 'manual';
+  }
+  return grant.source;
+}
+
 function classifyProjectRole(
   readGrants: EffectiveScope[],
   writeGrants: EffectiveScope[],
@@ -336,15 +368,21 @@ function summarizeProjectRoleFromScopes(
   scopes: EffectiveScope[],
   tenantId: string | null,
   projectId: string,
+  options: { rawSources?: boolean } = {},
 ): EffectiveProjectRoleSummary | null {
   if (!tenantId) return null;
   const readGrants = matchingGrants(view, scopes, 'tasks.read', tenantId, projectId);
+  // Visibility strictly requires tasks.read (matching effectiveRepositories and /api/repositories).
+  if (!readGrants.length) return null;
   const writeGrants = matchingGrants(view, scopes, 'tasks.write', tenantId, projectId);
   const configGrants = matchingGrants(view, scopes, 'config.write', tenantId, projectId);
-  if (!readGrants.length && !writeGrants.length && !configGrants.length) return null;
   const role = classifyProjectRole(readGrants, writeGrants, configGrants);
-  const rawSources = [...new Set([...readGrants, ...writeGrants, ...configGrants].map(g => g.source))];
-  const sources = role === 'super_admin' ? ['platform'] : rawSources;
+  const allMatched = [...readGrants, ...writeGrants, ...configGrants];
+  const sources = options.rawSources
+    ? [...new Set(allMatched.map(g => g.source))]
+    : (role === 'super_admin'
+      ? ['platform']
+      : [...new Set(allMatched.map(g => effectiveGrantSource(view, g)))]);
   return {
     role,
     sources,
@@ -356,7 +394,7 @@ function summarizeProjectRoleFromScopes(
 export function listEffectiveProjectAccess(store: Store, principal: string): { id: string; full_name: string; role: EffectiveProjectRole; sources: string[]; can_configure: boolean; can_write: boolean }[] {
   const scopes = listEffectiveScopes(store, principal), view = store.directory;
   return view.projects().filter(project => project.tenant_id).flatMap(project => {
-    const summary = summarizeProjectRoleFromScopes(view, scopes, project.tenant_id, project.id);
+    const summary = summarizeProjectRoleFromScopes(view, scopes, project.tenant_id, project.id, { rawSources: true });
     // can_write: may ask and create tasks there (a GitHub Write collaborator, say, #847), whether or not they configure it.
     return summary ? [{ id: project.id, full_name: project.full_name, ...summary }] : [];
   });

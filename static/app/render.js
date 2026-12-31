@@ -110,20 +110,10 @@ async function render(quiet = false) {
   // never drawn or counted.
   const hasMore=received.length>50;
   const roleFilterVal = tab === 'projects' && !installedView && $('role-filter') ? $('role-filter').value : '';
-  const rawRows = received.slice(0,50);
-  const rows = roleFilterVal
-    ? rawRows.filter(row => {
-        const info = typeof effectiveRoleForRepo === 'function' ? effectiveRoleForRepo(row) : null;
-        if (!info) return false;
-        if (roleFilterVal === 'admin') return info.canConfigure || ['super_admin', 'org_admin', 'project_admin'].includes(info.role);
-        if (roleFilterVal === 'member') return !info.canConfigure && (info.canWrite || info.role === 'delegated');
-        if (roleFilterVal === 'reader') return !info.canConfigure && !info.canWrite && info.role !== 'delegated';
-        return true;
-      })
-    : rawRows;
+  const rows = received.slice(0,50);
   let pendingRepositories=[];
   let pendingRepositoriesError=null;
-  const projectListFiltered=!!(params.get('repository_id')||params.get('account_id')||params.get('owner_id')||roleFilterVal);
+  const projectListFiltered=!!(params.get('repository_id')||params.get('account_id')||params.get('owner_id')||params.get('role')||roleFilterVal);
   if(tab==='projects'&&!installedView&&!hiddenView&&!projectListFiltered){
     // Started repos come from /api/repositories. Installed-but-not-started names come from GET /api/identity;
     // the installations admin API stays closed to project users. A list filter hides the unfiltered pending group.
@@ -245,6 +235,9 @@ async function render(quiet = false) {
   } else if (tab === 'projects' && !installedView && !repositories.length && !rows.length && !pendingRepositories.length && !pendingRepositoriesError) {
     const empty = consoleState(t('projects.list.empty_projects_title'), t('projects.list.empty_projects_text'), { retry: () => start().catch(error) });
     empty.append(consoleLink('#/identity', t('projects.list.identity_link'))); $('rows').replaceChildren(empty);
+  } else if (tab === 'projects' && !installedView && !hiddenView && !rows.length && projectListFiltered) {
+    const empty = consoleState(t('projects.list.empty_filtered_title'), t('projects.list.empty_filtered_text'));
+    $('rows').replaceChildren(empty);
   } else if (tab === 'projects' && !rows.length && (hiddenView || installedView)) {
     // Installed / hidden warehouse lists only. Do not replace a pending-activation
     // group or a pending-read error that was just appended on the project list.

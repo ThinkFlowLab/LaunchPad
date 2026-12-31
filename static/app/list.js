@@ -7,6 +7,7 @@ function listParams() {
   const params = new URLSearchParams({ offset: String(offset), limit: '51' });
   if ($('account-filter').value && me.role === 'super_admin') params.set('account_id', $('account-filter').value);
   if ($('owner-filter').value) params.set('owner_id', $('owner-filter').value);
+  if (tab === 'projects' && me.role !== 'super_admin' && $('role-filter')?.value) params.set('role', $('role-filter').value);
   return params;
 }
 function projectListAddress(hidden = false, params = listParams()) {

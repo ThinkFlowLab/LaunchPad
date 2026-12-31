@@ -8,13 +8,13 @@ function textOf(node) {
   return [node.textContent || '', ...(node.children || []).map(textOf)].join(' ');
 }
 
-function makePage() {
+function makePage(handler = () => [200, {}]) {
   const page = loadConsole([
     'static/app.js',
     'static/views.js',
     'static/project.js',
     'static/scope-picker.js',
-  ], () => [200, {}]);
+  ], handler);
   page.run(`
     class ResizeObserver { observe() {} disconnect() {} }
     this.ResizeObserver = ResizeObserver;
@@ -75,7 +75,16 @@ describe('console per-project role display (Option A)', () => {
     assert.equal(p.run('currentRoleText()'), '管理员');
   });
 
-  test('scope picker trigger and dropdown options display per-project effective role badges', () => {
+  test('formatRoleSources distinguishes manual admin assignment and project-admin delegation in both locales', () => {
+    const p = makePage();
+    assert.equal(p.run(`formatRoleSources(['manual'], 'project_admin')`), '管理员手动授权');
+    assert.equal(p.run(`formatRoleSources(['explicit_delegation'], 'delegated')`), '项目管理员委派授权');
+    p.run(`setLocale('en');`);
+    assert.equal(p.run(`formatRoleSources(['manual'], 'project_admin')`), 'Assigned manually by administrator');
+    assert.equal(p.run(`formatRoleSources(['explicit_delegation'], 'delegated')`), 'Delegated by project administrator');
+  });
+
+  test('scope picker trigger and dropdown options display per-project effective role badges and accessible names', () => {
     const p = makePage();
     p.run(`
       me = { id: 'u1', role: 'project_admin', username: 'alice', csrf_token: 't' };
@@ -102,9 +111,12 @@ describe('console per-project role display (Option A)', () => {
     assert.equal(byId.get('10').querySelector('.console-scope-option-role')?.textContent, '成员');
     assert.equal(byId.get('11').querySelector('.console-scope-option-role')?.textContent, '管理员');
     assert.equal(byId.get('12').querySelector('.console-scope-option-role')?.textContent, '读者');
+    assert.equal(byId.get('10').getAttribute('aria-label'), '项目：openJiuwen-ai/sciencediscovery · 项目成员');
+    assert.equal(byId.get('11').getAttribute('aria-label'), '项目：openJiuwen-ai/bot-demo · 项目管理员');
+    assert.equal(byId.get('12').getAttribute('aria-label'), '项目：openJiuwen-ai/docs-site · 项目读者');
   });
 
-  test('bottom-left role popover and projectReadOnlyBanner state real role and source', () => {
+  test('bottom-left role popover updates aria-label on locale switch and projectReadOnlyBanner states real role and source', () => {
     const p = makePage();
     p.run(`
       me = { id: 'u1', role: 'project_admin', username: 'zhaozhaozz', github: { login: 'zhaozhaozz', avatar_url: '' }, csrf_token: 't' };
@@ -121,6 +133,9 @@ describe('console per-project role display (Option A)', () => {
     `);
     const popover = p.$('console-role-popover');
     assert.equal(popover.hidden, false);
+    assert.equal(popover.getAttribute('aria-label'), '我的角色与权限');
+    assert.equal(popover.getAttribute('data-i18n'), 'role.popover.title');
+    assert.equal(popover.getAttribute('data-i18n-attr'), 'aria-label');
     const popoverText = textOf(popover);
     assert.match(popoverText, /@zhaozhaozz/);
     assert.match(popoverText, /普通账号（按项目授权）/);
@@ -130,11 +145,74 @@ describe('console per-project role display (Option A)', () => {
     assert.match(popoverText, /管理员 1/);
     assert.match(popoverText, /成员 1/);
 
+    p.run(`setLocale('en'); syncRolePopover();`);
+    assert.equal(popover.getAttribute('aria-label'), 'My roles and access');
+
+    p.run(`setLocale('zh-CN');`);
     const banner = p.run(`projectReadOnlyBanner('公开看板配置与项目管理周报编辑', { testId: 'project-board-readonly' })`);
     assert.equal(banner.dataset.testid, 'project-board-readonly');
     const bannerText = textOf(banner);
     assert.match(bannerText, /你在 openJiuwen-ai\/sciencediscovery 的当前角色为「项目成员」（GitHub Write \/ Maintain 协作者）/);
     assert.match(bannerText, /公开看板配置与项目管理周报编辑为只读/);
     assert.equal(banner.querySelector('a.settings-readonly-link')?.href, '#/identity');
+  });
+
+  test('project list sends role filter to server ahead of pagination across > 50 projects and renders explicit no-match state', async () => {
+    const allRepos = Array.from({ length: 55 }, (_, i) => {
+      const num = i + 1;
+      const isAdmin = num >= 53;
+      return {
+        id: String(1000 + num),
+        full_name: `acme/repo-${String(num).padStart(2, '0')}`,
+        owner_id: '10',
+        enabled: 1,
+        my_role: isAdmin ? 'project_admin' : 'project_member',
+        my_role_sources: [isAdmin ? 'manual' : 'github_derived'],
+        can_configure: isAdmin,
+        can_write_tasks: true,
+      };
+    });
+    const requests = [];
+    const p = makePage((method, url) => {
+      requests.push(url);
+      const parsed = new URL(url, 'http://localhost');
+      if (parsed.pathname === '/api/repositories') {
+        const role = parsed.searchParams.get('role') || '';
+        const offset = Number(parsed.searchParams.get('offset') || 0);
+        const limit = Number(parsed.searchParams.get('limit') || 51);
+        const filtered = role === 'admin'
+          ? allRepos.filter(r => r.can_configure)
+          : role === 'member'
+            ? allRepos.filter(r => !r.can_configure && r.can_write_tasks)
+            : role === 'reader'
+              ? allRepos.filter(r => !r.can_configure && !r.can_write_tasks)
+              : allRepos;
+        return [200, { repositories: filtered.slice(offset, offset + limit) }];
+      }
+      if (parsed.pathname === '/api/identity') return [200, { github_connection: { pending_repositories: [] } }];
+      return [200, {}];
+    });
+    p.run(`
+      me = { id: 'u1', role: 'project_admin', username: 'alice', csrf_token: 't' };
+      tab = 'projects';
+      offset = 0;
+      repositories = ${JSON.stringify(allRepos)};
+      scopePickerRepositoriesOwner = 'u1';
+      $('role-filter').value = 'admin';
+    `);
+    await p.run(`render()`);
+    assert.ok(requests.some(u => u.includes('/api/repositories?') && u.includes('role=admin')), 'sends role=admin to /api/repositories');
+    assert.equal(p.$('rows').querySelectorAll('.project-list-row').length, 3);
+    assert.equal(p.$('count').textContent, '3 个项目');
+    assert.equal(p.$('next').disabled, true);
+    assert.match(textOf(p.$('rows')), /acme\/repo-55/);
+    assert.match(textOf(p.$('rows')), /管理员手动授权/);
+
+    // Role filter matching 0 projects renders explicit empty state instead of blank container.
+    p.run(`$('role-filter').value = 'reader'; offset = 0;`);
+    await p.run(`render()`);
+    assert.equal(p.$('rows').querySelectorAll('.project-list-row').length, 0);
+    assert.equal(p.$('next').disabled, true);
+    assert.match(textOf(p.$('rows')), /没有符合筛选条件的项目/);
   });
 });

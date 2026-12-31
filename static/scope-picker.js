@@ -95,7 +95,14 @@ function drawScopePicker() {
     const roleLabel = roleInfo && typeof projectRoleMeta === 'function' ? projectRoleMeta(roleInfo.role).label : '';
     const item = element('div', '', 'console-scope-option'); item.dataset.projectId = id;
     item.setAttribute('role', 'option'); item.setAttribute('aria-selected', String((selected || '') === id));
-    item.setAttribute('aria-label', row ? t('scope.project_option', { name: row.full_name }) + (!row.enabled ? ' · ' + t('scope.disabled') : '') : name);
+    item.setAttribute(
+      'aria-label',
+      row
+        ? t('scope.project_option', { name: row.full_name })
+          + (roleLabel ? ' · ' + roleLabel : '')
+          + (!row.enabled ? ' · ' + t('scope.disabled') : '')
+        : name,
+    );
     item.title = row ? (roleLabel ? `${row.full_name} · ${roleLabel}` : (row.full_name || name)) : name;
     item.append(element('span', name, 'console-scope-name'));
     const roleBadge = showPerProjectRole && row && roleInfo && typeof createProjectRoleBadge === 'function'

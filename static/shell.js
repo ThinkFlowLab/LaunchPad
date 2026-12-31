@@ -577,6 +577,7 @@ function setAccountMenu(open) {
 function syncRolePopover() {
   const popover = $('console-role-popover');
   if (!popover || !me) return;
+  popover.setAttribute('aria-label', t('role.popover.title'));
   const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
   if (expired) {
     setRolePopover(false);
@@ -1039,6 +1040,8 @@ function initConsoleShell() {
   rolePopover.dataset.testid = 'console-role-popover';
   rolePopover.setAttribute('role', 'dialog');
   rolePopover.setAttribute('aria-label', t('role.popover.title'));
+  rolePopover.setAttribute('data-i18n', 'role.popover.title');
+  rolePopover.setAttribute('data-i18n-attr', 'aria-label');
   rolePopover.hidden = true;
   identity.append(account, accountMenu, rolePopover);
   const whoEl = $('who');

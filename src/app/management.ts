@@ -25,7 +25,7 @@ import { setDeliveryGates } from '../tasks/grants.js';
 import { policyView, roleBoard, roleConcurrency, roleConcurrencyValue } from '../roles/board.js';
 import { activateActions, actionsScanView } from '../actions/storage.js';
 import { requestScheduleGuardScan } from '../actions/schedule-guard-storage.js';
-import { authorize, listActorProjectRoles, listEffectiveProjectAccess, listEffectiveScopes, resolveActorProjectRole } from '../identity/authorization.js';
+import { authorize, isProjectRoleFilter, listActorProjectRoles, listEffectiveProjectAccess, listEffectiveScopes, matchesProjectRoleFilter, resolveActorProjectRole } from '../identity/authorization.js';
 import { isCeiling, legacySwitchCeiling, projectCeiling, setCeiling, type Ceiling } from '../projects/ceiling.js';
 import { autoMergePolicy, directBranchWrites, isAutoMergePolicy } from '../github/merge-policy.js';
 import { checkedLabels, saveLabels, type Labels } from '../rules/service.js';
@@ -396,6 +396,10 @@ export async function management(store: Store, user: Actor, method: string, url:
   }
   if (path === '/api/repositories') {
     if (method === 'GET') {
+      const roleFilterRaw = url.searchParams.get('role')?.trim() || '';
+      const roleFilter = !roleFilterRaw
+        ? null
+        : (isProjectRoleFilter(roleFilterRaw) ? roleFilterRaw : fail(400, 'invalid_role_filter', 'role'));
       // The projects with their policy and their running and queued task counts: two reads, pipelined.
       const sql = store.pg.sql, everyone = user.role === 'super_admin' && !user.context?.tenant_id;
       const [rows, activity] = await Promise.all([
@@ -404,8 +408,9 @@ export async function management(store: Store, user: Actor, method: string, url:
         projectActivity(sql, everyone ? undefined : user.repositories),
       ]);
       const roleMap = listActorProjectRoles(store, user.context?.principal_id ?? user.id, { actor: user.context, accountRole: user.role });
-      return {
-        repositories: projectListPage(rows.map(row => {
+      const enriched = rows
+        .filter(row => !roleFilter || matchesProjectRoleFilter(roleMap.get(String(row.id)), roleFilter))
+        .map(row => {
           const roleInfo = roleMap.get(String(row.id));
           return {
             ...row,
@@ -417,7 +422,9 @@ export async function management(store: Store, user: Actor, method: string, url:
               can_write_tasks: roleInfo.can_write,
             } : {}),
           };
-        }), url),
+        });
+      return {
+        repositories: projectListPage(enriched, url),
       };
     }
   }

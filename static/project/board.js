@@ -491,8 +491,6 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
     const formActions = element('div', '', 'actions form-actions');
     if (canConfigure) {
       formActions.append(submitBtn, resetBtn);
-    } else {
-      configCard.append(note('当前账号仅有只读权限，无法修改项目看板配置。'));
     }
 
     form.append(fieldset, formStatus, formError, formActions);

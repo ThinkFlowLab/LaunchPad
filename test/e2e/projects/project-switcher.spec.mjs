@@ -363,9 +363,10 @@ test('非超管用户在项目切换器、全部项目列表、左下角浮层�
     // Bottom-left account chip displays honest cross-project summary instead of blanket 项目管理员.
     await expect(page.locator('#who .current-user-role')).toHaveText('管理 1 / 共 3 项');
 
-    // Project list shows per-project role badges and filters by role.
+    // Project list shows per-project role badges, accurate manual source, and filters by role server-side.
     await expect(page.locator('#rows .project-list-row')).toHaveCount(3);
     await expect(page.locator('#rows .role-pill[data-role="project_admin"]')).toHaveText('项目管理员');
+    await expect(page.locator('#rows .project-list-row[data-repository-id="101"] .project-role-source')).toHaveText('管理员手动授权');
     await expect(page.locator('#rows .role-pill[data-role="project_member"]')).toHaveText('项目成员');
     await expect(page.locator('#rows .role-pill[data-role="project_reader"]')).toHaveText('项目读者');
     const filtersFold = page.getByTestId('project-filters-fold');
@@ -376,14 +377,16 @@ test('非超管用户在项目切换器、全部项目列表、左下角浮层�
     await page.locator('#role-filter').selectOption('');
     await expect(page.locator('#rows .project-list-row')).toHaveCount(3);
 
-    // Top-left scope picker dropdown shows per-project short role pills.
+    // Top-left scope picker dropdown shows per-project short role pills and accessible names.
     await trigger(page).click();
+    const memberOption = page.locator('#console-scope-list [data-project-id="102"]').first();
     await expect(page.locator('#console-scope-list [data-project-id="101"] .console-scope-option-role')).toHaveText('管理员');
     await expect(page.locator('#console-scope-list [data-project-id="102"] .console-scope-option-role')).toHaveText('成员');
     await expect(page.locator('#console-scope-list [data-project-id="103"] .console-scope-option-role')).toHaveText('读者');
-    await page.locator('#console-scope-list [data-project-id="102"]').first().click();
+    await expect(memberOption).toHaveAttribute('aria-label', /项目成员/);
+    await memberOption.click();
 
-    // Navigating to project board settings as project_member displays role pill, contextual read-only banner, and bottom-left role popover.
+    // Navigating to project board settings as project_member displays role pill, single contextual read-only banner, and bottom-left role popover.
     await page.goto(h.admin + '/#/projects/102/integrations?tab=board');
     const triggerRolePill = page.locator('#console-project .console-scope-role');
     await expect(triggerRolePill).toHaveText('成员');
@@ -394,6 +397,7 @@ test('非超管用户在项目切换器、全部项目列表、左下角浮层�
     await expect(roBanner).toContainText('你在 acme/member-repo 的当前角色为「项目成员」（GitHub Write / Maintain 协作者）');
     await expect(roBanner).toContainText('公开看板配置与项目管理周报编辑为只读');
     await expect(roBanner.locator('a[href="#/identity"]')).toBeVisible();
+    await expect(page.getByText('当前账号仅有只读权限，无法修改项目看板配置。')).toHaveCount(0);
 
     await page.locator('#who').click();
     const popover = page.getByTestId('console-role-popover');
