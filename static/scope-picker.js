@@ -103,7 +103,7 @@ function drawScopePicker() {
           + (!row.enabled ? ' · ' + t('scope.disabled') : '')
         : name,
     );
-    item.title = row ? (roleLabel ? `${row.full_name} · ${roleLabel}` : (row.full_name || name)) : name;
+    item.title = row ? (row.full_name || name) : name;
     item.append(element('span', name, 'console-scope-name'));
     const roleBadge = showPerProjectRole && row && roleInfo && typeof createProjectRoleBadge === 'function'
       ? createProjectRoleBadge(roleInfo, { short: true })

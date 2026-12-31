@@ -222,16 +222,20 @@ test('project board UI exposes visibility toggle to project_admin and super_admi
   assert.ok(findBtn(interactiveRoot, '开启公开看板'), 'reloaded view flips button to 开启公开看板');
   assert.equal(findBtn(interactiveRoot, '立即重新采集'), null, 'reloaded view hides collect button while off');
 
-  // 4. Read-only viewer sees disabled form and no visibility/save/collect buttons or global settings link.
+  // 4. Read-only viewer sees contextual role read-only banner, disabled form, and no visibility/save/collect buttons or global settings link.
   const { root: roRoot } = await renderFor('project_member', {
     can_configure: false,
     can_toggle_visibility: false,
+    my_role: 'project_member',
+    my_role_sources: ['github_derived'],
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
   }, 'project');
   const roText = textOf(roRoot);
   assert.doesNotMatch(roText, /关闭公开看板|开启公开看板|立即重新采集|保存看板配置/);
   assert.equal(findLink(roRoot, '#/settings/access'), null);
-  assert.match(roText, /仅有只读权限/);
+  assert.match(roText, /项目成员/);
+  assert.match(roText, /编辑为只读/);
+  assert.doesNotMatch(roText, /当前账号仅有只读权限/);
   assert.equal(roRoot.querySelector('fieldset').disabled, true);
 });
 
