@@ -14,10 +14,11 @@ import hashlib
 import re
 import statistics
 
+from .ci_capacity import build_ci_capacity
 from .ci_lanes import ZONE, WINDOW
 from .collectors import parse_ts
 from .lines import PR_EVENTS
-from .project import duration_seconds
+from .project import duration_seconds, normalize_runner_labels
 
 FAILURE_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
 # Cancelled runs were mostly replaced by a newer commit; skipped runs did not meet a condition. Counted apart (#238).
@@ -39,7 +40,7 @@ MAINTENANCE_WORKFLOW_RE = re.compile(
     r"(?:(?:^|[\s\-_/.(])(?:cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor)(?:$|[\s\-_/.):]))|清理|维护",
     re.IGNORECASE,
 )
-ALERT_TIER_ORDER = {"gate": 0, "scheduled": 1, "other": 2, "maintenance": 3}
+ALERT_TIER_ORDER = {"gate": 0, "scheduled": 1, "capacity": 2, "other": 3, "maintenance": 4}
 MAX_CALENDAR_CELL_RUNS = 24
 
 # Fixed rules behind the health overview and the problem list (#238, design 3.3/3.4). No model is involved:
@@ -57,7 +58,7 @@ SLOW_MIN_SAMPLES = 3
 PR_WAIT_EVENTS = ("pull_request", "pull_request_target")
 PR_WAVE_SECONDS = 30 * 60
 SEVERITY_ORDER = {"critical": 0, "warn": 1, "info": 2}
-PROBLEM_TYPE_ORDER = {"stuck": 0, "failure_streak": 1, "schedule_missed": 2, "low_success": 3, "slow": 4}
+PROBLEM_TYPE_ORDER = {"stuck": 0, "failure_streak": 1, "schedule_missed": 2, "queue_degraded": 3, "low_success": 4, "slow": 5}
 WAITING_STATUS_TEXT = {"queued": "排队等 runner", "pending": "在并发组里等前一次", "waiting": "等待审批", "requested": "刚请求", "in_progress": "运行中"}
 PR_DEFAULT_TYPES = frozenset(("opened", "synchronize", "reopened"))
 PR_TYPE_TEXT = {
@@ -1218,14 +1219,34 @@ def build_ci_panorama_and_shards(
                 jname = j.get("name")
                 if jname:
                     observed_job_names.add(jname)
-                slim_jobs.append({
+                j_created = j.get("created_at")
+                j_started = j.get("started_at")
+                j_completed = j.get("completed_at")
+                j_labels = normalize_runner_labels(j.get("labels"))
+                j_queue_s = (
+                    duration_seconds(j_created, j_started)
+                    if j_created and j_started and j.get("conclusion") != "skipped"
+                    else None
+                )
+                slim_job = {
                     "name": jname,
                     "status": j.get("status"),
                     "conclusion": j.get("conclusion"),
                     "duration_s": j.get("duration_s"),
                     "url": j.get("url"),
                     "failed_steps": j.get("failed_steps") or [],
-                })
+                }
+                if j_created:
+                    slim_job["created_at"] = j_created
+                if j_started:
+                    slim_job["started_at"] = j_started
+                if j_completed:
+                    slim_job["completed_at"] = j_completed
+                if j_labels:
+                    slim_job["labels"] = j_labels
+                if j_queue_s is not None:
+                    slim_job["queue_s"] = j_queue_s
+                slim_jobs.append(slim_job)
             if r.get("status") == "completed" and jobs_inspected < MAX_JOB_HEALTH_RUNS and (rec.get("jobs_status") == "available" or slim_jobs):
                 jobs_inspected += 1
                 for j in slim_jobs:
@@ -1683,11 +1704,47 @@ def build_ci_panorama_and_shards(
         problems.extend(found)
         shards_by_relpath[shard_paths[w["key"]]]["workflow"].update(
             {k: w[k] for k in ("scenario", "tier", "trigger_text", "job_summary", "source", "has_yaml")})
+
+    # Compute job-level concurrency & queue monitoring (sweep-line), per-workflow shard queue breakdowns,
+    # and deterministic `queue_degraded` problems.
+    capacity_payload, workflow_capacity, capacity_problems = build_ci_capacity(
+        merged_workflows=merged,
+        catalog_entries=catalog_entries,
+        history=history,
+        first_day=first_day,
+        since_date=since_date,
+        now=now,
+        generated_at=generated_at,
+    )
+    for wf_key, wf_cap in workflow_capacity.items():
+        shard_rel = shard_paths.get(wf_key)
+        if not shard_rel or shard_rel not in shards_by_relpath:
+            continue
+        shard_doc = shards_by_relpath[shard_rel]
+        shard_doc["peak_concurrency"] = wf_cap["peak_concurrency"]
+        shard_doc["job_queue_p50_s"] = wf_cap["job_queue_p50_s"]
+        shard_doc["job_queue_p90_s"] = wf_cap["job_queue_p90_s"]
+        per_job = wf_cap["jobs"] or {}
+        for jh in shard_doc.get("job_health") or []:
+            jinfo = per_job.get(jh["name"])
+            if jinfo:
+                jh["runner_pool"] = jinfo["runner_pool"]
+                jh["queue_p50_s"] = jinfo["queue_p50_s"]
+                jh["queue_p90_s"] = jinfo["queue_p90_s"]
+                jh["queue_share_pct"] = jinfo["queue_share_pct"]
+
+    for cp in capacity_problems:
+        wk = cp.get("workflow_key")
+        if wk and wk in by_key_item:
+            by_key_item[wk]["problem_count"] = (by_key_item[wk].get("problem_count") or 0) + 1
+    problems.extend(capacity_problems)
+
     problems.sort(key=lambda p: (
         ALERT_TIER_ORDER.get(p["tier"], 9),
         SEVERITY_ORDER.get(p["severity"], 9),
         PROBLEM_TYPE_ORDER.get(p["type"], 9),
         -((p.get("evidence") or {}).get("streak") or 0),
+        -((p.get("evidence") or {}).get("queue_p90_7d_s") or 0),
         p["workflow_name"].lower(),
     ))
     overview = _overview(catalog_entries, item_ctx, problems, first_day, since_date, now)
@@ -1777,6 +1834,7 @@ def build_ci_panorama_and_shards(
         # Health overview and problem list computed by fixed rules (#238); `alerts` stays for older pages.
         "overview": overview,
         "problems": problems,
+        "capacity": capacity_payload,
         "workflow_shards": workflow_shards_index,
     }
     return panorama, shards_by_relpath

@@ -346,14 +346,15 @@
     const hints = [];
     if (Array.isArray(ci?.problems)) {
       // Problems computed by the collector's fixed rules (#238); maintenance reminders go to the hints.
-      const typeLabel = { stuck: '卡住', failure_streak: '连续失败', schedule_missed: '定时没跑', low_success: '成功率低', slow: '变慢' };
+      const typeLabel = { stuck: '卡住', failure_streak: '连续失败', schedule_missed: '定时没跑', queue_degraded: '排队恶化', low_success: '成功率低', slow: '变慢' };
+      const problemHref = (p) => (p.workflow_key ? `#ci/${encodeURIComponent(p.workflow_key)}` : '#ci');
       const urgent = ci.problems.filter((p) => p.severity !== 'info');
       urgent.slice(0, 6).forEach((p) => {
-        items.push([p.severity === 'critical' ? 'critical' : 'warn', `${esc(typeLabel[p.type] || p.type)}：${esc(p.workflow_name)}${p.context ? `（${esc(p.context)}）` : ''}，${esc(p.text)}`, `#ci/${encodeURIComponent(p.workflow_key)}`]);
+        items.push([p.severity === 'critical' ? 'critical' : 'warn', `${esc(typeLabel[p.type] || p.type)}：${esc(p.workflow_name)}${p.context ? `（${esc(p.context)}）` : ''}，${esc(p.text)}`, problemHref(p)]);
       });
       if (urgent.length > 6) items.push(['warn', `另有 ${urgent.length - 6} 项 CI 问题`, '#ci']);
       ci.problems.filter((p) => p.severity === 'info').slice(0, 3).forEach((p) => {
-        hints.push(['info', `${esc(typeLabel[p.type] || p.type)}：${esc(p.workflow_name)}，${esc(p.text)}`, `#ci/${encodeURIComponent(p.workflow_key)}`]);
+        hints.push(['info', `${esc(typeLabel[p.type] || p.type)}：${esc(p.workflow_name)}，${esc(p.text)}`, problemHref(p)]);
       });
     } else if (Array.isArray(ci?.alerts)) {
       ci.alerts.slice(0, 6).forEach((a) => {

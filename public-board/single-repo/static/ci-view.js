@@ -258,6 +258,9 @@
     detailMetrics: {},
     expandedRuns: {},
     overviewWindow: '30d',
+    capacityPool: 'all',
+    capacityQueuedOpen: false,
+    capacityTopSort: 'queue',
     listQuery: '',
     listProblemsOnly: false,
     listView: 'list',
@@ -286,6 +289,8 @@
       CI_STATE.topoFilter = 'all';
       CI_STATE.sidebarRemovedOpen = false;
       CI_STATE.alertOtherExpanded = false;
+      CI_STATE.capacityPool = 'all';
+      CI_STATE.capacityQueuedOpen = false;
     }
     if (CI_STATE.expandMode === 'alerts') {
       CI_STATE.expandedKeys = new Set(catalog.filter(hasEffectiveAlert).map((w) => w.key));
@@ -666,15 +671,74 @@
   const MAIN_SCENARIOS = ['pr_all', 'pr_path', 'pr_event', 'downstream', 'push', 'schedule', 'manual', 'other'];
   const FOLDED_SCENARIOS = ['branch_only', 'dynamic', 'idle', 'disabled', 'removed', 'reusable'];
   const PROBLEM_TYPE_LABEL = {
-    stuck: '卡住', failure_streak: '连续失败', schedule_missed: '定时没跑', low_success: '成功率低', slow: '变慢',
+    stuck: '卡住', failure_streak: '连续失败', schedule_missed: '定时没跑', queue_degraded: '排队恶化', low_success: '成功率低', slow: '变慢',
   };
   const SEVERITY_META = {
     critical: { label: '严重', tone: 'bad' },
     warn: { label: '关注', tone: 'warn' },
     info: { label: '提醒', tone: 'slate' },
   };
-  const TIER_LABEL = { gate: '主干门禁', scheduled: '核心定时回归', other: '其他 CI', maintenance: '维护任务' };
+  const TIER_LABEL = { gate: '主干门禁', scheduled: '核心定时回归', capacity: '容量排队', other: '其他 CI', maintenance: '维护任务' };
   const LIST_DAYS = 14;
+  const SH_OFFSET_MS = 8 * 3600_000;
+  const SH_WD_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const HM_ROW_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+  function poolTone(poolKey) {
+    const lower = String(poolKey || '').toLowerCase();
+    if (!lower || lower === 'unknown' || lower === '__other__') return 'neutral';
+    if (/(?:gpu|cuda|npu|tpu|rocm)/.test(lower)) return 'purple';
+    if (lower.includes('self-hosted')) return 'blue';
+    return 'neutral';
+  }
+
+  function renderPoolPill(poolKey, label) {
+    const text = label || (poolKey === '__other__' ? '其他标签池' : poolKey === 'unknown' ? '未标注' : poolKey || '未标注');
+    return `<span class="ci-pool-pill tone-${poolTone(poolKey)}">${esc(text)}</span>`;
+  }
+
+  function fmtHours(hours) {
+    if (hours == null || !Number.isFinite(Number(hours))) return '—';
+    const v = Number(hours);
+    return `${v.toFixed(1)} h`;
+  }
+
+  function fmtQueueDur(seconds) {
+    if (seconds == null || !Number.isFinite(Number(seconds))) return '—';
+    const s = Math.max(0, Math.round(Number(seconds)));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) {
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return rem > 0 ? `${m}m ${String(rem).padStart(2, '0')}s` : `${m}m`;
+    }
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${h}h`;
+  }
+
+  function shParts(ms) {
+    const d = new Date(ms + SH_OFFSET_MS);
+    return {
+      month: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+      hour: d.getUTCHours(),
+      wd: SH_WD_LABELS[d.getUTCDay()],
+      mmdd: `${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')}`,
+      hhmm: `${String(d.getUTCHours()).padStart(2, '0')}:00`,
+    };
+  }
+
+  function heatmapLevel(cell) {
+    if (!cell) return 0;
+    const p90 = cell[0];
+    const maxQ = cell[1] || 0;
+    if ((p90 != null && p90 >= 300) || maxQ >= 8) return 4;
+    if ((p90 != null && p90 >= 120) || maxQ >= 4) return 3;
+    if ((p90 != null && p90 >= 30) || maxQ >= 2) return 2;
+    if ((p90 != null && p90 > 0) || maxQ >= 1 || (cell[3] || 0) > 0) return 1;
+    return 0;
+  }
 
   function hasHealthModel(ciData) {
     return Boolean(ciData?.overview && Array.isArray(ciData.problems));
@@ -706,6 +770,8 @@
     const noResult = cur.total ? Math.round(((cur.cancelled || 0) + (cur.skipped || 0)) * 1000 / cur.total) / 10 : null;
     const prevNoResult = prev.total ? Math.round(((prev.cancelled || 0) + (prev.skipped || 0)) * 1000 / prev.total) / 10 : null;
     const urgent = (counts.critical || 0) + (counts.warn || 0);
+    const queueDegradedCount = (ciData.problems || []).filter((p) => p.type === 'queue_degraded').length;
+    const queueProbSuffix = queueDegradedCount ? `（含 ${n(queueDegradedCount)} 项排队恶化）` : '';
     const tiles = [
       {
         label: '运行次数', value: n(cur.total), tone: '',
@@ -734,11 +800,11 @@
       },
       {
         label: '需要处理的问题', value: n(urgent), tone: counts.critical ? 'bad' : urgent ? 'warn' : 'good',
-        foot: `严重 ${n(counts.critical || 0)} · 关注 ${n(counts.warn || 0)}${counts.info ? ` · 维护提醒 ${n(counts.info)}` : ''}`,
+        footHtml: `${esc(`严重 ${n(counts.critical || 0)} · 关注 ${n(counts.warn || 0)}`)}${queueProbSuffix ? `<span class="nowrap">${esc(queueProbSuffix)}</span>` : ''}${counts.info ? esc(` · 维护提醒 ${n(counts.info)}`) : ''}`,
         delta: '',
       },
     ];
-    const tileHtml = tiles.map((t) => `<div class="tile ${t.tone}"><div class="label">${esc(t.label)}</div><div class="value num">${t.value}${t.delta}</div><div class="foot">${esc(t.foot)}</div></div>`).join('');
+    const tileHtml = tiles.map((t) => `<div class="tile ${t.tone}"><div class="label">${esc(t.label)}</div><div class="value num">${t.value}${t.delta}</div><div class="foot">${t.footHtml ?? esc(t.foot)}</div></div>`).join('');
     const prevNote = prevOk ? `变化与前 ${days} 天比较` : `前 ${days} 天的记录不完整，不显示变化`;
     // YAML files that fail to parse belong to no CI row, so they are named here.
     const sum = ciData.summary || {};
@@ -764,27 +830,491 @@
     if (!problems.length) {
       return `<section class="card ci-problem-card" aria-label="需要关注" data-testid="ci-problem-list">
         <div class="ci-card-head"><div class="ci-card-title-wrap"><h3>需要关注</h3></div></div>
-        <div class="ci-problem-empty"><span class="ci-dot good" aria-hidden="true"></span>没有卡住、连续失败、定时没跑、成功率低或变慢的 CI。</div>
+        <div class="ci-problem-empty"><span class="ci-dot good" aria-hidden="true"></span>没有卡住、连续失败、定时没跑、排队恶化、成功率低或变慢的 CI。</div>
       </section>`;
     }
     const rows = problems.map((p) => {
       const sev = SEVERITY_META[p.severity] || SEVERITY_META.warn;
-      const link = safeHttps(p.url) ? extLink(p.url, '最近运行 ↗', ' class="ci-problem-link"') : '';
+      const isPoolProblem = p.type === 'queue_degraded' && !p.workflow_key && p.runner_pool;
+      const titleHtml = isPoolProblem
+        ? `<span class="ci-problem-pool-head"><strong>Runner 池</strong>${renderPoolPill(p.runner_pool, p.runner_pool_label || p.runner_pool)}</span>`
+        : `<button type="button" class="ci-inline-link" data-ci-select="${esc(p.workflow_key)}">${esc(p.workflow_name)}</button>${p.context ? `<span class="muted">${esc(p.context)}</span>` : ''}`;
+      let actionHtml = '';
+      if (p.runner_pool && p.type === 'queue_degraded') {
+        actionHtml = `<button type="button" class="ci-problem-link ci-locate-btn" data-ci-locate-pool="${esc(p.runner_pool)}">定位资源池 ↓</button>`;
+      } else if (safeHttps(p.url)) {
+        actionHtml = extLink(p.url, '最近运行 ↗', ' class="ci-problem-link"');
+      } else if (p.workflow_key) {
+        actionHtml = `<button type="button" class="ci-problem-link ci-locate-btn" data-ci-select="${esc(p.workflow_key)}">查看详情 →</button>`;
+      }
       return `<li class="ci-problem sev-${esc(p.severity)}" data-problem-type="${esc(p.type)}">
         <span class="ci-mini-tag ${sev.tone}">${esc(sev.label)}</span>
         <span class="ci-problem-type">${esc(PROBLEM_TYPE_LABEL[p.type] || p.type)}</span>
         <span class="ci-problem-main">
-          <span class="ci-problem-title"><button type="button" class="ci-inline-link" data-ci-select="${esc(p.workflow_key)}">${esc(p.workflow_name)}</button>${p.context ? `<span class="muted">${esc(p.context)}</span>` : ''}<span class="ci-problem-tier">${esc(TIER_LABEL[p.tier] || '')}</span></span>
+          <span class="ci-problem-title">${titleHtml}<span class="ci-problem-tier">${esc(TIER_LABEL[p.tier] || '')}</span></span>
           <span class="ci-problem-text">${esc(p.text)}</span>
         </span>
-        ${link}
+        ${actionHtml}
       </li>`;
     }).join('');
     return `<section class="card ci-problem-card" aria-label="需要关注" data-testid="ci-problem-list">
       <div class="ci-card-head">
-        <div class="ci-card-title-wrap"><h3>需要关注（${problems.length}）</h3><span class="sub">按主干门禁、核心定时回归、其他 CI、维护任务排序；每条写出依据</span></div>
+        <div class="ci-card-title-wrap"><h3>需要关注（${problems.length}）</h3><span class="sub">按主干门禁、核心定时回归、容量排队与其他任务排序；每条写出依据</span></div>
       </div>
       <ul class="ci-problem-list">${rows}</ul>
+    </section>`;
+  }
+
+  // -------------------------------------- concurrency & queue monitoring (#ci)
+  function renderCapacityTimelineSvg(winDoc, view, poolLabel) {
+    const timeline = Array.isArray(view?.timeline) ? view.timeline : [];
+    const axisStartMs = Date.parse(winDoc?.axis_start || '');
+    const stepS = Number(winDoc?.step_s) || 3600;
+    const stepMs = stepS * 1000;
+    if (!timeline.length || !Number.isFinite(axisStartMs)) {
+      return '<div class="empty small">当前窗口内没有扫描线采样点</div>';
+    }
+
+    const W = 680, H = 224, left = 36, right = 14, top = 16, bottom = 28;
+    const plotW = W - left - right;
+    const plotH = H - top - bottom;
+    const count = timeline.length;
+
+    let maxVal = 0;
+    let peakIdx = -1;
+    let peakScore = -1;
+    for (let i = 0; i < count; i += 1) {
+      const [c = 0, q = 0] = timeline[i] || [];
+      if (c > maxVal) maxVal = c;
+      if (q > maxVal) maxVal = q;
+      const score = c * 1000 + q;
+      if ((c > 0 || q > 0) && score > peakScore) {
+        peakScore = score;
+        peakIdx = i;
+      }
+    }
+
+    if (maxVal === 0) {
+      return '<div class="empty small">所选时间窗与资源池内暂无并发运行或排队记录</div>';
+    }
+
+    const rawStep = maxVal / 3;
+    const pow10 = 10 ** Math.floor(Math.log10(Math.max(1, rawStep)));
+    const yStep = [1, 2, 5, 10].map((m) => m * pow10).find((v) => v >= rawStep) || Math.ceil(rawStep);
+    const yMax = Math.max(yStep * 3, Math.ceil(maxVal / yStep) * yStep);
+    const yAt = (v) => top + (1 - v / yMax) * plotH;
+    const colW = plotW / count;
+    const cx = (i) => (count > 1 ? left + (i + 0.5) * colW : left + plotW / 2);
+    const barW = Math.max(2, Math.min(8, colW * 0.62));
+
+    // Horizontal gridlines & Y ticks
+    const gridLines = [];
+    for (let v = 0; v <= yMax; v += yStep) {
+      const y = yAt(v).toFixed(1);
+      gridLines.push(
+        `<line class="${v === 0 ? 'ci-cap-axis-base' : 'ci-cap-axis-grid'}" x1="${left}" x2="${W - right}" y1="${y}" y2="${y}"></line>`
+        + `<text class="trend-tick" x="${left - 6}" y="${(yAt(v) + 3.5).toFixed(1)}" text-anchor="end">${esc(n(v))}</text>`
+      );
+    }
+
+    // X-axis ticks aligned to Asia/Shanghai days
+    const xTicks = [];
+    const seenDays = new Map();
+    const lastDayStr = shParts(axisStartMs + (count - 1) * stepMs).mmdd;
+    for (let i = 0; i < count; i += 1) {
+      const info = shParts(axisStartMs + i * stepMs);
+      if (!seenDays.has(info.mmdd)) seenDays.set(info.mmdd, { first: i, last: i, info });
+      else seenDays.get(info.mmdd).last = i;
+    }
+    const dayEntries = [...seenDays.values()];
+    const dayEvery = Math.max(1, Math.ceil(dayEntries.length / 7));
+    let shownTickPos = 0;
+    dayEntries.forEach((entry, idx) => {
+      if (idx % dayEvery !== 0 && idx !== dayEntries.length - 1) return;
+      const midIdx = (entry.first + entry.last) / 2;
+      const tx = left + (midIdx + 0.5) * colW;
+      const label = winDoc.days <= 7
+        ? `${entry.info.mmdd} ${entry.info.mmdd === lastDayStr ? '今天' : entry.info.wd}`
+        : entry.info.mmdd;
+      const isLast = idx === dayEntries.length - 1;
+      const altCls = !isLast && shownTickPos % 2 === 1 ? ' ci-cap-xtick-alt' : '';
+      shownTickPos += 1;
+      xTicks.push(`<text class="trend-tick${altCls}" x="${tx.toFixed(1)}" y="${H - 6}" text-anchor="middle">${esc(label)}</text>`);
+    });
+
+    // Concurrency area + polyline & Queue bars
+    const linePts = timeline.map((pt, i) => `${cx(i).toFixed(1)},${yAt(pt?.[0] || 0).toFixed(1)}`);
+    const baseY = yAt(0).toFixed(1);
+    const areaPts = `${cx(0).toFixed(1)},${baseY} ${linePts.join(' ')} ${cx(count - 1).toFixed(1)},${baseY}`;
+    const areaSvg = count > 1
+      ? `<polygon class="ci-cap-area" points="${areaPts}"></polygon><polyline class="ci-cap-line" points="${linePts.join(' ')}"></polyline>`
+      : `<circle class="ci-cap-peak-dot" cx="${cx(0).toFixed(1)}" cy="${yAt(timeline[0]?.[0] || 0).toFixed(1)}" r="4"></circle>`;
+
+    const bars = [];
+    const hits = [];
+    for (let i = 0; i < count; i += 1) {
+      const [c = 0, q = 0, p90 = null] = timeline[i] || [];
+      if (q > 0) {
+        const y = yAt(q);
+        const h = Math.max(2, yAt(0) - y);
+        bars.push(`<rect class="ci-cap-qbar" x="${(cx(i) - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1.5"></rect>`);
+      }
+      const startInfo = shParts(axisStartMs + i * stepMs);
+      const endInfo = shParts(axisStartMs + (i + 1) * stepMs);
+      const span = `${startInfo.mmdd} ${startInfo.wd} ${startInfo.hhmm}–${endInfo.hhmm}（Asia/Shanghai）`;
+      const tipText = [
+        span,
+        `并发运行峰值：${n(c)} Job`,
+        `排队积压峰值：${n(q)} Job`,
+        p90 != null ? `该时段排队 P90：${fmtQueueDur(p90)}` : '该时段无排队样本',
+      ].join('\n');
+      hits.push(`<rect class="sched-hit" x="${(left + i * colW).toFixed(1)}" y="${top}" width="${Math.max(2, colW).toFixed(1)}" height="${plotH}" tabindex="0" aria-label="${esc(tipText.replace(/\n/g, '，'))}"${tip(tipText)}></rect>`);
+    }
+
+    // Peak callout badge positioned safely inside the SVG bounds
+    let peakSvg = '';
+    if (peakIdx >= 0) {
+      const [pc = 0, pq = 0, pp90 = null] = timeline[peakIdx] || [];
+      const px = cx(peakIdx);
+      const py = yAt(Math.max(pc, pq));
+      const pInfo = shParts(axisStartMs + peakIdx * stepMs);
+      const callW = 186, callH = 38;
+      let bx = px > left + plotW * 0.55 ? px - callW - 10 : px + 10;
+      bx = Math.max(left + 4, Math.min(W - right - callW - 2, bx));
+      let by = Math.max(top + 2, Math.min(top + plotH - callH - 6, py - 14));
+      const line2 = `并发 ${n(pc)} · 排队 ${n(pq)}${pp90 != null ? ` · P90 ${fmtQueueDur(pp90)}` : ''}`;
+      peakSvg = `<circle class="ci-cap-peak-dot" cx="${px.toFixed(1)}" cy="${yAt(pc).toFixed(1)}" r="3.8"></circle>
+        <g class="ci-cap-callout" pointer-events="none">
+          <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${callW}" height="${callH}" rx="6"></rect>
+          <text class="ci-cap-callout-t1" x="${(bx + 8).toFixed(1)}" y="${(by + 14).toFixed(1)}">${esc(`${pInfo.mmdd} ${pInfo.hhmm} 高峰`)}</text>
+          <text class="ci-cap-callout-t2" x="${(bx + 8).toFixed(1)}" y="${(by + 28).toFixed(1)}">${esc(line2)}</text>
+        </g>`;
+    }
+
+    return `<svg class="trend-svg ci-cap-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(`${poolLabel} 并发峰值与排队积压趋势`)}">
+      ${gridLines.join('')}
+      ${areaSvg}
+      <g class="ci-cap-qbars">${bars.join('')}</g>
+      ${peakSvg}
+      ${xTicks.join('')}
+      <g class="ci-cap-hits">${hits.join('')}</g>
+    </svg>`;
+  }
+
+  function renderCapacityHeatmap(view) {
+    const hm = Array.isArray(view?.heatmap) ? view.heatmap : [];
+    const rowsHtml = HM_ROW_LABELS.map((wdLabel, wd) => {
+      const row = Array.isArray(hm[wd]) ? hm[wd] : [];
+      const cells = Array.from({ length: 24 }, (_, hr) => {
+        const cell = row[hr] || null;
+        const lvl = heatmapLevel(cell);
+        const hStart = String(hr).padStart(2, '0');
+        const hEnd = String((hr + 1) % 24).padStart(2, '0');
+        const tipLines = [`${wdLabel} ${hStart}:00–${hEnd}:00（Asia/Shanghai）`];
+        if (cell) {
+          tipLines.push(`排队 P90：${cell[0] != null ? dur(cell[0]) : '—'}`);
+          tipLines.push(`最高同时排队：${n(cell[1] || 0)} · 并发峰值：${n(cell[2] || 0)}`);
+          tipLines.push(`排队样本：${n(cell[3] || 0)} 个 Job`);
+        } else {
+          tipLines.push('该时段暂无运行/排队记录');
+        }
+        return `<span class="ci-hm-cell hm-${lvl}" tabindex="0" role="img" aria-label="${esc(tipLines.join('，'))}"${tip(tipLines.join('\n'))}></span>`;
+      }).join('');
+      return `<div class="ci-hm-row"><span class="ci-hm-wd">${wdLabel}</span><div class="ci-hm-cells">${cells}</div></div>`;
+    }).join('');
+
+    const hourTicks = [0, 3, 6, 9, 12, 15, 18, 21, 23].map((h) => {
+      if (h === 0) return '<span class="ci-hm-tick is-start">0</span>';
+      if (h === 23) return '<span class="ci-hm-tick is-end">23</span>';
+      return `<span class="ci-hm-tick" style="grid-column:${h + 1}">${h}</span>`;
+    }).join('');
+
+    return `<div class="ci-hm-wrap">
+      <div class="ci-hm-matrix">${rowsHtml}</div>
+      <div class="ci-hm-axis"><span class="ci-hm-wd"></span><div class="ci-hm-ticks">${hourTicks}</div></div>
+      <div class="ci-hm-foot">
+        <span class="ci-hm-peak-summary">高发时段：<strong>${esc(view?.peak_summary || '暂未发现明显集中拥堵时段')}</strong></span>
+        <span class="ci-hm-legend">无 <i class="ci-hm-sw hm-0"></i><i class="ci-hm-sw hm-1"></i><i class="ci-hm-sw hm-2"></i><i class="ci-hm-sw hm-3"></i><i class="ci-hm-sw hm-4"></i> &gt;5m</span>
+      </div>
+    </div>`;
+  }
+
+  function renderCapacityMonitor(ciData) {
+    const cap = ciData?.capacity;
+    if (!cap || typeof cap !== 'object' || !cap.windows) return '';
+
+    const winKey = CI_STATE.overviewWindow === '7d' ? '7d' : '30d';
+    const winDoc = cap.windows[winKey] || cap.windows['30d'] || cap.windows['7d'];
+    if (!winDoc || !winDoc.all) return '';
+    const days = winDoc.days || (winKey === '7d' ? 7 : 30);
+    const backfilling = winKey === '7d' ? (cap.backfilling_runs_7d || 0) : (cap.backfilling_runs_30d || 0);
+
+    // Graceful degradation when historical runs predate DETAILS_VERSION = 6 and no job timestamps are backfilled yet.
+    if (!cap.has_job_timestamps && backfilling > 0 && !(cap.queued_now_total > 0)) {
+      return `<section class="card ci-cap-card" id="ci-capacity-monitor" aria-label="并发与排队监控" data-testid="ci-capacity-monitor">
+        <div class="ci-card-head">
+          <div class="ci-card-title-wrap">
+            <h3>并发与排队监控</h3>
+            <span class="sub">基于 Job 精确时间戳扫描线还原 · 仅按 Runner 标签池聚合</span>
+          </div>
+        </div>
+        <div class="ci-cap-backfill" data-testid="ci-capacity-backfilling">
+          <span class="ci-dot warn" aria-hidden="true"></span>
+          <div>
+            <strong>历史 Job 排队时间戳与 Runner 标签正在平滑增量回填中</strong>
+            <div class="muted small">近 ${days} 天尚有 ${n(backfilling)} 次历史运行待回填（每轮采集按配额自动补齐）；回填完成后将自动展示并发峰值曲线、7×24 拥堵热力图与 Runner 标签池拆解。</div>
+          </div>
+        </div>
+      </section>`;
+    }
+
+    const pools = Array.isArray(cap.pools) ? cap.pools : [];
+    let selectedPool = CI_STATE.capacityPool || 'all';
+    if (selectedPool !== 'all' && !winDoc.by_pool?.[selectedPool]) {
+      selectedPool = 'all';
+      CI_STATE.capacityPool = 'all';
+    }
+    const view = selectedPool === 'all' ? winDoc.all : (winDoc.by_pool?.[selectedPool] || winDoc.all);
+    const summary = view.summary || {};
+    const prevOk = Boolean(winDoc.prev_complete);
+    const activePoolMeta = selectedPool === 'all' ? null : pools.find((p) => p.key === selectedPool);
+    const activePoolLabel = activePoolMeta?.label || (selectedPool === 'all' ? '全部资源池' : selectedPool);
+
+    // Runner pool segmented filter
+    const poolButtons = [
+      `<button type="button" class="${selectedPool === 'all' ? 'on' : ''}" data-ci-cap-pool="all" aria-pressed="${selectedPool === 'all'}">全部资源池${pools.length ? ` (${pools.length})` : ''}</button>`,
+      ...pools.map((p) => `<button type="button" class="${selectedPool === p.key ? 'on' : ''}" data-ci-cap-pool="${esc(p.key)}" aria-pressed="${selectedPool === p.key}">${esc(p.label)}</button>`),
+    ].join('');
+
+    // 5 KPI tiles
+    const p90Delta = deltaHtml(summary.queue_p90_s, summary.prev_queue_p90_s, {
+      complete: prevOk && (summary.queue_samples || 0) > 0 && (summary.prev_queue_samples || 0) > 0,
+      ratio: true,
+      lowerIsBetter: true,
+    });
+    const longQDelta = deltaHtml(summary.long_queue_pct, summary.prev_long_queue_pct, {
+      unit: ' 点',
+      digits: 1,
+      complete: prevOk && (summary.queue_samples || 0) > 0 && (summary.prev_queue_samples || 0) > 0,
+      lowerIsBetter: true,
+    });
+    const longQTone = summary.long_queue_pct == null ? '' : summary.long_queue_pct >= 25 ? 'bad' : summary.long_queue_pct >= 12 ? 'warn' : '';
+    const snapAgo = cap.generated_at ? ago(cap.generated_at) : '最近快照';
+    const curWaitFoot = (summary.current_queued || 0) > 0 && summary.current_max_wait_s != null
+      ? `截至 ${snapAgo} · 最长已排 ${fmtQueueDur(summary.current_max_wait_s)}`
+      : `截至 ${snapAgo} · 当前无排队`;
+    const logicalParts = [
+      `concurrency 抢占取消 ${n(summary.concurrency_cancelled || 0)}`,
+      `审批等待 ${n(summary.approval_waiting || 0)}`,
+    ];
+    if (summary.concurrency_pending) logicalParts.push(`并发组排队 ${n(summary.concurrency_pending)}`);
+
+    const kpiTilesHtml = `<div class="tiles ci-cap-tiles">
+      <div class="tile${(summary.current_queued || 0) > 0 ? ' ci-cap-tile-queued' : ''}">
+        <div class="label"><span>当前快照负载</span>${(summary.current_queued || 0) > 0 ? '<span class="ci-mini-tag warn">有排队</span>' : ''}</div>
+        <div class="value num">${n(summary.current_running || 0)}<small class="ci-cap-unit">运行</small><span class="ci-cap-dot-sep">·</span><span class="${(summary.current_queued || 0) > 0 ? 'ci-cap-q-num' : ''}">${n(summary.current_queued || 0)}</span><small class="ci-cap-unit">排队</small></div>
+        <div class="foot">${esc(curWaitFoot)}</div>
+      </div>
+      <div class="tile">
+        <div class="label"><span>Job 排队 P50 / P90</span></div>
+        <div class="value num">${summary.queue_p50_s != null ? `${esc(fmtQueueDur(summary.queue_p50_s))} <small>/ ${esc(fmtQueueDur(summary.queue_p90_s))}</small>` : '—'}${p90Delta}</div>
+        <div class="foot">从 Job 入队到 Runner 接单（不含跳过）</div>
+      </div>
+      <div class="tile ${longQTone}">
+        <div class="label"><span>长排队占比（&gt; 2m）</span></div>
+        <div class="value num">${pct(summary.long_queue_pct)}${longQDelta}</div>
+        <div class="foot">${n(summary.long_queue_count || 0)} 个 Job 等待超过 2 分钟</div>
+      </div>
+      <div class="tile">
+        <div class="label"><span>Job 并发峰值</span></div>
+        <div class="value num">${n(summary.peak_concurrency || 0)} <small>P95 ${n(summary.p95_concurrency || 0)}</small></div>
+        <div class="foot">最高同时排队积压 ${n(summary.peak_queued || 0)} 个 Job</div>
+      </div>
+      <div class="tile">
+        <div class="label"><span>并发组等待 / 取消</span></div>
+        <div class="value num">${n(summary.logical_wait_total || 0)} <small>次</small></div>
+        <div class="foot">${esc(logicalParts.join(' · '))}</div>
+      </div>
+    </div>`;
+
+    // Queued-now strip
+    const allQueuedNow = Array.isArray(cap.queued_now) ? cap.queued_now : [];
+    const visibleQueued = selectedPool === 'all'
+      ? allQueuedNow
+      : allQueuedNow.filter((item) => item.pool === selectedPool);
+    const queuedTotal = selectedPool === 'all' ? (cap.queued_now_total || visibleQueued.length) : (summary.current_queued || visibleQueued.length);
+    let queuedStripHtml = '';
+    if (visibleQueued.length > 0) {
+      const previewItems = visibleQueued.slice(0, 3).map((item) => {
+        const nameText = `${item.workflow_name} / ${item.job_name}`;
+        const linkInner = `${renderPoolPill(item.pool, item.pool_label)} <span class="ci-qnow-name">${esc(nameText)}</span> <strong class="ci-qnow-wait num">${esc(fmtQueueDur(item.wait_s))}</strong>`;
+        return `<span class="ci-qnow-chip">${extLink(item.url, linkInner, ' class="ci-qnow-link"')}</span>`;
+      }).join('');
+      const canExpand = visibleQueued.length > 3;
+      const expanded = Boolean(CI_STATE.capacityQueuedOpen && canExpand);
+      const toggleBtn = canExpand
+        ? `<button type="button" class="ci-qnow-toggle" data-ci-cap-queued-toggle aria-expanded="${expanded}">${expanded ? '收起 ▴' : `展开全部 ${n(queuedTotal)} 项 ▾`}</button>`
+        : '';
+      const detailTable = expanded
+        ? `<div class="table-wrap ci-qnow-detail-wrap"><table class="ci-qnow-table"><thead><tr><th>Workflow / Job</th><th>Runner 标签池</th><th class="num">已排队时长</th><th>入队时间</th></tr></thead><tbody>${visibleQueued.map((item) => `<tr>
+            <td class="ci-m-head"><button type="button" class="ci-inline-link" data-ci-select="${esc(item.workflow_key)}">${esc(item.workflow_name)}</button> <span class="muted">·</span> ${extLink(item.url, esc(item.job_name))}</td>
+            <td data-label="Runner 池">${renderPoolPill(item.pool, item.pool_label)}</td>
+            <td class="num nowrap" data-label="已排队时长"><strong class="ci-qnow-wait">${esc(fmtQueueDur(item.wait_s))}</strong></td>
+            <td class="nowrap muted" data-label="入队时间"${tip(fmtDate(item.created_at))}>${ago(item.created_at)}</td>
+          </tr>`).join('')}</tbody></table>${queuedTotal > visibleQueued.length ? `<div class="muted small ci-qnow-cap-note">当前仅展示等待最久的前 ${n(visibleQueued.length)} / ${n(queuedTotal)} 项</div>` : ''}</div>`
+        : '';
+      queuedStripHtml = `<div class="ci-cap-queued-strip" data-testid="ci-capacity-queued-now">
+        <div class="ci-qnow-bar">
+          <span class="ci-qnow-label">当前排队中（${n(queuedTotal)} 个 Job）：</span>
+          <div class="ci-qnow-list">${previewItems}</div>
+          ${toggleBtn}
+        </div>
+        ${detailTable}
+      </div>`;
+    }
+
+    // Middle two-column charts
+    const stepLabel = winDoc.step_s === 3600 ? '按小时扫描线' : `按 ${Math.round((winDoc.step_s || 21600) / 3600)} 小时扫描线`;
+    const filterPill = selectedPool !== 'all'
+      ? ` ${renderPoolPill(selectedPool, activePoolLabel)} <button type="button" class="ci-cap-clear-pool" data-ci-cap-pool="all">恢复全部</button>`
+      : '';
+    const chartsHtml = `<div class="ci-cap-charts">
+      <div class="ci-cap-subcard">
+        <div class="ci-cap-subhead">
+          <div class="ci-cap-subtitle-wrap">
+            <h4>并发峰值与排队积压趋势（${esc(stepLabel)}）${filterPill}</h4>
+            <span class="sub">同一时间轴共享纵轴（Job 个数）：蓝线为同时运行峰值，橙柱为同时排队峰值</span>
+          </div>
+          <div class="ci-cap-legend">
+            <span><i class="ci-cap-lg-line"></i>并发运行峰值</span>
+            <span><i class="ci-cap-lg-bar"></i>排队积压峰值</span>
+          </div>
+        </div>
+        <div class="ci-cap-chart-scroll">${renderCapacityTimelineSvg(winDoc, view, activePoolLabel)}</div>
+      </div>
+      <div class="ci-cap-subcard">
+        <div class="ci-cap-subhead">
+          <div class="ci-cap-subtitle-wrap">
+            <h4>24 小时排队拥堵分布（${esc(cap.zone || 'Asia/Shanghai')}）</h4>
+            <span class="sub">按「星期 × 小时」着色，快速定位 Cron 撞车与 PR 高峰</span>
+          </div>
+        </div>
+        ${renderCapacityHeatmap(view)}
+      </div>
+    </div>`;
+
+    // Bottom left: Runner pool breakdown table
+    const poolRows = Array.isArray(winDoc.pool_rows) ? winDoc.pool_rows : [];
+    const poolTableBody = poolRows.length
+      ? poolRows.map((r) => {
+          const isSel = selectedPool === r.pool;
+          const loadTone = r.current_queued > 0 ? (r.current_queued >= 3 || (r.queue_p90_s || 0) >= 300 ? 'bad' : 'warn') : r.current_running > 0 ? 'good' : 'neutral';
+          const p90Cls = (r.queue_p90_s || 0) >= 300 ? 'bad-text' : (r.queue_p90_s || 0) >= 120 ? 'ci-warn-ink-text' : '';
+          const longCls = (r.long_queue_pct || 0) >= 30 ? 'bad-text' : (r.long_queue_pct || 0) >= 15 ? 'ci-warn-ink-text' : '';
+          return `<tr class="ci-cap-pool-row${isSel ? ' is-selected' : ''}" data-ci-cap-pool-row="${esc(r.pool)}" role="button" tabindex="0" aria-pressed="${isSel}">
+            <td class="ci-m-head">${renderPoolPill(r.pool, r.label)}</td>
+            <td class="nowrap" data-label="当前负载"><span class="ci-load-pill tone-${loadTone}">${n(r.current_running || 0)} 跑 / ${n(r.current_queued || 0)} 排</span></td>
+            <td class="num" data-label="并发峰值"><strong>${n(r.peak_concurrency || 0)}</strong></td>
+            <td class="num nowrap" data-label="排队 P50 / P90">${r.queue_p50_s != null ? `${esc(fmtQueueDur(r.queue_p50_s))} / <strong class="${p90Cls}">${esc(fmtQueueDur(r.queue_p90_s))}</strong>` : '<span class="muted">—</span>'}</td>
+            <td class="num nowrap" data-label="&gt;2m 占比"><span class="${longCls}">${pct(r.long_queue_pct)}</span></td>
+            <td class="num nowrap" data-label="总机时">${esc(fmtHours(r.runner_hours))}</td>
+          </tr>`;
+        }).join('')
+      : '<tr><td colspan="6" class="empty small">暂无 Runner 标签池样本</td></tr>';
+
+    // Bottom right: Top Workflow/Job leaderboard
+    const topSort = CI_STATE.capacityTopSort === 'hours' ? 'hours' : 'queue';
+    const topItems = topSort === 'hours'
+      ? (Array.isArray(winDoc.top_by_hours) ? winDoc.top_by_hours : [])
+      : (Array.isArray(winDoc.top_by_queue) ? winDoc.top_by_queue : []);
+    const maxTopMetric = Math.max(
+      1,
+      ...topItems.map((item) => (topSort === 'hours' ? (item.runner_hours || 0) : (item.queue_p90_s || 0))),
+    );
+    const topRowsHtml = topItems.length
+      ? topItems.map((item) => {
+          const val = topSort === 'hours' ? (item.runner_hours || 0) : (item.queue_p90_s || 0);
+          const ratioPct = Math.max(4, Math.min(100, Math.round((val / maxTopMetric) * 100)));
+          const barTone = topSort === 'hours'
+            ? 'blue'
+            : (item.queue_p90_s || 0) >= 300 ? 'bad' : (item.queue_p90_s || 0) >= 120 ? 'warn' : 'good';
+          const barEl = `<span class="ci-top-bar"><i class="tone-${barTone}" style="width:${ratioPct}%"></i></span>`;
+          const queueCell = topSort === 'queue'
+            ? `<span class="ci-top-metric">${barEl}<strong>${esc(fmtQueueDur(item.queue_p90_s))}</strong></span>`
+            : `<span>${esc(fmtQueueDur(item.queue_p90_s))}</span>`;
+          const hoursCell = topSort === 'hours'
+            ? `<span class="ci-top-metric">${barEl}<strong>${esc(fmtHours(item.runner_hours))}</strong></span>`
+            : `<span>${esc(fmtHours(item.runner_hours))}</span>`;
+          return `<tr class="ci-cap-top-row">
+            <td class="ci-m-head"><button type="button" class="ci-top-wf-btn" data-ci-select="${esc(item.workflow_key)}"><strong>${esc(item.workflow_name)}</strong> <span class="muted">·</span> <span class="ci-top-job">${esc(item.job_name)}</span></button></td>
+            <td data-label="Runner 池">${renderPoolPill(item.pool, item.pool_label)}</td>
+            <td class="num nowrap" data-label="排队 P90">${queueCell}</td>
+            <td class="num nowrap" data-label="总机时">${hoursCell}</td>
+          </tr>`;
+        }).join('')
+      : '<tr><td colspan="4" class="empty small">暂无可排序的 Job 样本</td></tr>';
+
+    const topSortBtns = [['queue', '按排队 P90'], ['hours', '按总机时']].map(([id, label]) =>
+      `<button type="button" class="${topSort === id ? 'on' : ''}" data-ci-cap-top-sort="${id}" aria-pressed="${topSort === id}">${label}</button>`
+    ).join('');
+
+    const tablesHtml = `<div class="ci-cap-tables">
+      <div class="ci-cap-subcard">
+        <div class="ci-cap-subhead">
+          <div class="ci-cap-subtitle-wrap">
+            <h4>按 Runner 标签池拆解</h4>
+            <span class="sub">点击任意池子可联动过滤上方曲线与热力图</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="ci-cap-table ci-cap-pools-table" data-testid="ci-capacity-pools-table">
+            <thead><tr>
+              <th>Runner 标签池</th>
+              <th>当前负载</th>
+              <th class="num">并发峰值</th>
+              <th class="num">排队 P50 / P90</th>
+              <th class="num">&gt;2m 占比</th>
+              <th class="num">总机时</th>
+            </tr></thead>
+            <tbody>${poolTableBody}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="ci-cap-subcard">
+        <div class="ci-cap-subhead">
+          <div class="ci-cap-subtitle-wrap">
+            <h4>排队与机时消耗 Top 榜</h4>
+            <span class="sub">点击直达单 Workflow 详情</span>
+          </div>
+          <div class="seg small-seg" role="group" aria-label="Top 榜排序">${topSortBtns}</div>
+        </div>
+        <div class="table-wrap">
+          <table class="ci-cap-table ci-cap-top-table" data-testid="ci-capacity-top-table">
+            <thead><tr>
+              <th>Workflow / Job</th>
+              <th>Runner 池</th>
+              <th class="num">排队 P90</th>
+              <th class="num">总机时</th>
+            </tr></thead>
+            <tbody>${topRowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>`;
+
+    const backfillNote = backfilling > 0 ? `，另有 ${n(backfilling)} 次历史运行回填中` : '';
+    return `<section class="card ci-cap-card" id="ci-capacity-monitor" aria-label="并发与排队监控" data-testid="ci-capacity-monitor">
+      <div class="ci-card-head">
+        <div class="ci-card-title-wrap">
+          <h3>并发与排队监控</h3>
+          <span class="sub">基于 Job 精确时间戳扫描线还原（近 ${days} 天 · 覆盖 ${n(summary.jobs_total || 0)} 个 Job${backfillNote}）· 仅按 Runner 标签池聚合</span>
+        </div>
+        ${pools.length ? `<div class="seg small-seg ci-cap-pool-seg" role="group" aria-label="按 Runner 标签池筛选">${poolButtons}</div>` : ''}
+      </div>
+      ${kpiTilesHtml}
+      ${queuedStripHtml}
+      ${chartsHtml}
+      ${tablesHtml}
     </section>`;
   }
 
@@ -2131,7 +2661,13 @@
         const jTone = runOutcome(j);
         const icon = jTone === 'success' ? '✓' : jTone === 'failure' ? '✗' : jTone === 'cancelled' || jTone === 'skipped' ? '⊘' : '•';
         const failSteps = j.failed_steps?.length ? `（失败步骤：${esc(j.failed_steps.join('、'))}）` : '';
-        return `<span class="ci-job-pill ${jTone}">${icon} ${extLink(j.url, esc(j.name))} <span class="muted">${dur(j.duration_s)}</span>${failSteps ? `<span class="bad-text">${failSteps}</span>` : ''}</span>`;
+        const qHint = j.queue_s != null && j.queue_s >= 30 ? ` <span class="ci-job-qhint">排 ${esc(compactDur(j.queue_s))}</span>` : '';
+        const jTipParts = [];
+        if (j.labels?.length) jTipParts.push(`Runner 池：${j.labels.join(', ')}`);
+        if (j.queue_s != null) jTipParts.push(`排队：${dur(j.queue_s)}`);
+        if (j.duration_s != null) jTipParts.push(`执行：${dur(j.duration_s)}`);
+        const jTipAttr = jTipParts.length ? tip(jTipParts.join('\n')) : '';
+        return `<span class="ci-job-pill ${jTone}"${jTipAttr}>${icon} ${extLink(j.url, esc(j.name))} <span class="muted">${dur(j.duration_s)}</span>${qHint}${failSteps ? `<span class="bad-text">${failSteps}</span>` : ''}</span>`;
       }).join('');
 
       return `${mainRow}<tr class="ci-run-detail-row"><td colspan="6"><div class="ci-run-jobs-box">${jobsPills}</div></td></tr>`;
@@ -2147,8 +2683,71 @@
         : '<div class="empty">当前筛选范围内没有运行记录</div>'}
     </section>`;
 
-    // Design 3.2 order: when / what, how it runs, where failures concentrate, recent runs.
-    return `${headerHtml}${renderWhenWhat(shard, catalogItem)}${kpiHtml}${renderDailyCharts(shard, catalogItem)}${renderHotspots(shard)}${calHtml}${analyticsHtml}${runsCard}`;
+    // Design 3.2 order: when / what, job-level queue & runner pool breakdown, KPIs, daily charts, hotspots, calendar, analytics, recent runs.
+    return `${headerHtml}${renderWhenWhat(shard, catalogItem)}${renderWorkflowQueueDetails(shard, catalogItem)}${kpiHtml}${renderDailyCharts(shard, catalogItem)}${renderHotspots(shard)}${calHtml}${analyticsHtml}${runsCard}`;
+  }
+
+  function hasWorkflowQueueDetails(shard) {
+    if (!shard || typeof shard !== 'object') return false;
+    if (shard.peak_concurrency != null || shard.job_queue_p50_s != null || shard.job_queue_p90_s != null) return true;
+    return Array.isArray(shard.job_health) && shard.job_health.some(
+      (j) => j.queue_p50_s != null || j.queue_p90_s != null || j.runner_pool != null || j.queue_share_pct != null
+    );
+  }
+
+  function renderWorkflowQueueDetails(shard, catalogItem) {
+    if (!hasWorkflowQueueDetails(shard)) return '';
+    const wfName = shard?.workflow?.name || catalogItem?.name || '';
+    const jobs = Array.isArray(shard?.job_health) ? shard.job_health.slice() : [];
+    const queueRows = jobs
+      .filter((j) => j.queue_p50_s != null || j.queue_p90_s != null || j.runner_pool != null || j.runs > 0)
+      .sort((a, b) => (b.queue_p90_s ?? -1) - (a.queue_p90_s ?? -1) || (b.queue_share_pct ?? -1) - (a.queue_share_pct ?? -1) || String(a.name).localeCompare(String(b.name)));
+
+    const badges = [];
+    if (shard.peak_concurrency != null) {
+      badges.push(`<span class="ci-wf-qbadge blue">本 Workflow 并发峰值 ${n(shard.peak_concurrency)} Job</span>`);
+    }
+    if (shard.job_queue_p50_s != null || shard.job_queue_p90_s != null) {
+      const qTone = (shard.job_queue_p90_s || 0) >= 120 ? 'warn' : 'neutral';
+      badges.push(`<span class="ci-wf-qbadge ${qTone}">Job 排队 P50 ${esc(fmtQueueDur(shard.job_queue_p50_s))} / P90 ${esc(fmtQueueDur(shard.job_queue_p90_s))}</span>`);
+    }
+
+    const bodyHtml = queueRows.length
+      ? `<div class="table-wrap"><table class="ci-wf-queue-table">
+          <thead><tr>
+            <th>Job 名称</th>
+            <th>Runner 标签池</th>
+            <th class="num">30 天成功率</th>
+            <th class="num">排队 P50 / P90</th>
+            <th class="num">执行耗时 P50</th>
+            <th class="num">排队占比（等待 ÷ 总时长）</th>
+          </tr></thead>
+          <tbody>${queueRows.map((j) => {
+            const p90Cls = (j.queue_p90_s || 0) >= 300 ? 'bad-text' : (j.queue_p90_s || 0) >= 120 ? 'ci-warn-ink-text' : '';
+            const shareCls = (j.queue_share_pct || 0) >= 30 ? 'bad-text' : (j.queue_share_pct || 0) >= 15 ? 'ci-warn-ink-text' : '';
+            const execP50 = j.success_median_duration_s ?? j.median_duration_s;
+            return `<tr>
+              <td class="ci-m-head"><strong>${esc(j.name)}</strong></td>
+              <td data-label="Runner 池">${j.runner_pool ? renderPoolPill(j.runner_pool, j.runner_pool) : '<span class="muted">—</span>'}</td>
+              <td class="num nowrap" data-label="30 天成功率"><span class="ci-rate-pill tone-${rateTone(j.success_rate)}">${pct(j.success_rate)}</span></td>
+              <td class="num nowrap" data-label="排队 P50 / P90">${j.queue_p50_s != null ? `${esc(fmtQueueDur(j.queue_p50_s))} / <strong class="${p90Cls}">${esc(fmtQueueDur(j.queue_p90_s))}</strong>` : '<span class="muted">—</span>'}</td>
+              <td class="num nowrap" data-label="执行耗时 P50">${esc(fmtQueueDur(execP50))}</td>
+              <td class="num nowrap" data-label="排队占比">${j.queue_share_pct != null ? `<strong class="${shareCls}">${Math.round(j.queue_share_pct)}%</strong>` : '<span class="muted">—</span>'}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>`
+      : '<div class="empty small">暂无近 30 天 Job 级排队统计样本</div>';
+
+    return `<section class="card ci-wf-queue-card" aria-label="${esc(`${wfName} Job 排队与资源池明细`)}" data-testid="ci-wf-queue-details">
+      <div class="ci-card-head">
+        <div class="ci-card-title-wrap">
+          <h3>Job 排队与资源池明细</h3>
+          <span class="sub">定位同一流水线里到底是哪个 Job 在排队</span>
+        </div>
+        ${badges.length ? `<div class="ci-wf-qbadges">${badges.join('')}</div>` : ''}
+      </div>
+      ${bodyHtml}
+    </section>`;
   }
 
   // ------------------------------------------- single workflow: when / what / charts
@@ -2206,7 +2805,7 @@
       ...(wf.dispatches || []).map((d) => (d.key ? `派发 <button type="button" class="ci-inline-link" data-ci-select="${esc(d.key)}">${esc(d.name)}</button>` : `派发 ${esc(d.name)}`)),
       ...(wf.dispatched_by || []).map((d) => `由 <button type="button" class="ci-inline-link" data-ci-select="${esc(d.key)}">${esc(d.name)}</button> 派发`),
     ];
-    const queue = shard?.queue_p50_s;
+    const queue = hasWorkflowQueueDetails(shard) ? null : shard?.queue_p50_s;
     return `<div class="ci-wf-explain">
       <section class="card" aria-label="什么时候跑">
         <div class="ci-card-head"><div class="ci-card-title-wrap"><h3>什么时候跑</h3><span class="sub">按 YAML 的 on: 和 Job 的 if: 翻译</span></div></div>
@@ -2528,14 +3127,14 @@
         ? `<div class="ci-calendar-switch">${renderListTools(false)}</div>${renderPanoramaCalendar(d, line)}`
         : renderCiList(d);
       return `<div class="ci-shell" data-ci-mode="overview">
-        <div class="ci-main">${renderHealthOverview(d)}${renderProblemList(d)}${listHtml}${renderTopologyCard(d)}</div>
+        <div class="ci-main">${renderHealthOverview(d)}${renderProblemList(d)}${renderCapacityMonitor(d)}${listHtml}${renderTopologyCard(d)}</div>
       </div>`;
     }
 
     const sidebarHtml = renderSidebar(d, selectedKey);
     const mainHtml = selectedItem
       ? renderSingleWorkflow(d, line, selectedItem)
-      : `${renderAlertStrip(d)}${renderPanoramaCalendar(d, line)}${renderTopologyCard(d)}`;
+      : `${renderAlertStrip(d)}${renderCapacityMonitor(d)}${renderPanoramaCalendar(d, line)}${renderTopologyCard(d)}`;
 
     return `<div class="ci-shell" data-ci-mode="${selectedItem ? 'single' : 'panorama'}">
       ${sidebarHtml}
@@ -2588,6 +3187,49 @@
       if (owin) {
         CI_STATE.overviewWindow = owin.dataset.ciOwin === '7d' ? '7d' : '30d';
         triggerRerender();
+        return;
+      }
+
+      const capPoolBtn = ev.target.closest('[data-ci-cap-pool]');
+      if (capPoolBtn) {
+        CI_STATE.capacityPool = capPoolBtn.dataset.ciCapPool || 'all';
+        CI_STATE.capacityQueuedOpen = false;
+        triggerRerender();
+        return;
+      }
+
+      const capPoolRow = ev.target.closest('[data-ci-cap-pool-row]');
+      if (capPoolRow) {
+        const picked = capPoolRow.dataset.ciCapPoolRow || 'all';
+        CI_STATE.capacityPool = CI_STATE.capacityPool === picked ? 'all' : picked;
+        CI_STATE.capacityQueuedOpen = false;
+        triggerRerender();
+        return;
+      }
+
+      const capQueuedToggle = ev.target.closest('[data-ci-cap-queued-toggle]');
+      if (capQueuedToggle) {
+        CI_STATE.capacityQueuedOpen = !CI_STATE.capacityQueuedOpen;
+        triggerRerender();
+        return;
+      }
+
+      const capTopSort = ev.target.closest('[data-ci-cap-top-sort]');
+      if (capTopSort) {
+        CI_STATE.capacityTopSort = capTopSort.dataset.ciCapTopSort === 'hours' ? 'hours' : 'queue';
+        triggerRerender();
+        return;
+      }
+
+      const locatePool = ev.target.closest('[data-ci-locate-pool]');
+      if (locatePool) {
+        const targetPool = locatePool.dataset.ciLocatePool || 'all';
+        CI_STATE.capacityPool = targetPool;
+        CI_STATE.capacityQueuedOpen = false;
+        triggerRerender();
+        requestAnimationFrame(() => {
+          document.getElementById('ci-capacity-monitor')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
         return;
       }
 
@@ -2810,7 +3452,7 @@
         return;
       }
       if (ev.key !== 'Enter' && ev.key !== ' ') return;
-      const node = ev.target.closest?.('#tab-ci .topo-node[role="button"]');
+      const node = ev.target.closest?.('#tab-ci .topo-node[role="button"], #tab-ci [data-ci-cap-pool-row][role="button"]');
       if (!node) return;
       ev.preventDefault();
       node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -2829,6 +3471,8 @@
     renderSingleWorkflow,
     renderHealthOverview,
     renderProblemList,
+    renderCapacityMonitor,
+    renderWorkflowQueueDetails,
     renderCiList,
     triggerPillsForCatalog,
     dedupeWorkflowCalls,

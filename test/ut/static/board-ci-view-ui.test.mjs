@@ -1068,3 +1068,267 @@ test('app.js probes manifest.json, skips snapshot on extension tabs, pauses poll
   }
   assert.deepEqual(observedBackoffs, [5000, 15000, 30000, 60000, 60000]);
 });
+
+function makeCapacityPayload() {
+  const emptyHm = () => Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => null));
+  const armHm = emptyHm();
+  armHm[1][15] = [400, 14, 16, 18];
+  const gpuHm = emptyHm();
+  gpuHm[0][2] = [558, 4, 4, 6];
+  const makeWin = (days, stepS, jobsTotal, p90All, p90Arm) => ({
+    days,
+    step_s: stepS,
+    axis_start: '2026-12-24T16:00:00Z',
+    bucket_count: 4,
+    complete: true,
+    prev_complete: true,
+    all: {
+      summary: {
+        jobs_total: jobsTotal,
+        queue_samples: jobsTotal,
+        prev_queue_samples: jobsTotal,
+        current_running: 14,
+        current_queued: 5,
+        current_max_wait_s: 258,
+        queue_p50_s: 24,
+        queue_p90_s: p90All,
+        prev_queue_p50_s: 18,
+        prev_queue_p90_s: 180,
+        long_queue_count: 243,
+        long_queue_pct: 16.4,
+        prev_long_queue_pct: 11.2,
+        peak_concurrency: 28,
+        p95_concurrency: 19,
+        peak_queued: 16,
+        runner_hours: 276.9,
+        logical_wait_total: 31,
+        concurrency_cancelled: 27,
+        concurrency_pending: 0,
+        approval_waiting: 4,
+      },
+      timeline: [[12, 2, 40], [28, 16, 430], [18, 4, 90], [14, 5, 210]],
+      heatmap: armHm,
+      peak_summary: '工作日 15–17 时、每日 02–03 时',
+    },
+    by_pool: {
+      'self-hosted, arm64': {
+        summary: {
+          jobs_total: 385,
+          queue_samples: 385,
+          prev_queue_samples: 340,
+          current_running: 8,
+          current_queued: 3,
+          current_max_wait_s: 258,
+          queue_p50_s: 72,
+          queue_p90_s: p90Arm,
+          prev_queue_p50_s: 40,
+          prev_queue_p90_s: 163,
+          long_queue_count: 120,
+          long_queue_pct: 31.2,
+          prev_long_queue_pct: 15.0,
+          peak_concurrency: 16,
+          p95_concurrency: 13,
+          peak_queued: 14,
+          runner_hours: 142.5,
+          logical_wait_total: 12,
+          concurrency_cancelled: 12,
+          concurrency_pending: 0,
+          approval_waiting: 0,
+        },
+        timeline: [[6, 1, 30], [16, 14, 400], [10, 2, 85], [8, 3, 180]],
+        heatmap: armHm,
+        peak_summary: '周二 15–16 时',
+      },
+      'self-hosted, gpu': {
+        summary: {
+          jobs_total: 80,
+          queue_samples: 80,
+          prev_queue_samples: 75,
+          current_running: 2,
+          current_queued: 2,
+          current_max_wait_s: 232,
+          queue_p50_s: 125,
+          queue_p90_s: 558,
+          prev_queue_p50_s: 110,
+          prev_queue_p90_s: 500,
+          long_queue_count: 35,
+          long_queue_pct: 44.0,
+          prev_long_queue_pct: 40.0,
+          peak_concurrency: 4,
+          p95_concurrency: 4,
+          peak_queued: 4,
+          runner_hours: 58.2,
+          logical_wait_total: 2,
+          concurrency_cancelled: 0,
+          concurrency_pending: 0,
+          approval_waiting: 2,
+        },
+        timeline: [[2, 0, 10], [4, 4, 558], [3, 1, 120], [2, 2, 232]],
+        heatmap: gpuHm,
+        peak_summary: '周一 02–03 时',
+      },
+    },
+    pool_rows: [
+      { pool: 'self-hosted, arm64', label: 'self-hosted, arm64', is_other: false, current_running: 8, current_queued: 3, peak_concurrency: 16, peak_queued: 14, queue_p50_s: 72, queue_p90_s: p90Arm, prev_queue_p90_s: 163, long_queue_pct: 31.2, long_queue_count: 120, jobs_total: 385, runner_hours: 142.5 },
+      { pool: 'self-hosted, gpu', label: 'self-hosted, gpu', is_other: false, current_running: 2, current_queued: 2, peak_concurrency: 4, peak_queued: 4, queue_p50_s: 125, queue_p90_s: 558, prev_queue_p90_s: 500, long_queue_pct: 44.0, long_queue_count: 35, jobs_total: 80, runner_hours: 58.2 },
+    ],
+    top_by_queue: [
+      { workflow_key: '40', workflow_name: 'Nightly E2E', job_name: 'cuda-bench', pool: 'self-hosted, gpu', pool_label: 'self-hosted, gpu', queue_p50_s: 125, queue_p90_s: 558, runner_hours: 34.6, jobs_total: 42 },
+      { workflow_key: '41', workflow_name: 'Publish Report', job_name: 'e2e-shard <script>', pool: 'self-hosted, arm64', pool_label: 'self-hosted, arm64', queue_p50_s: 80, queue_p90_s: 425, runner_hours: 61.2, jobs_total: 120 },
+    ],
+    top_by_hours: [
+      { workflow_key: '41', workflow_name: 'Publish Report', job_name: 'e2e-shard <script>', pool: 'self-hosted, arm64', pool_label: 'self-hosted, arm64', queue_p50_s: 80, queue_p90_s: 425, runner_hours: 61.2, jobs_total: 120 },
+      { workflow_key: '40', workflow_name: 'Nightly E2E', job_name: 'cuda-bench', pool: 'self-hosted, gpu', pool_label: 'self-hosted, gpu', queue_p50_s: 125, queue_p90_s: 558, runner_hours: 34.6, jobs_total: 42 },
+    ],
+  });
+
+  return {
+    version: 1,
+    zone: 'Asia/Shanghai',
+    generated_at: '2026-12-31T11:04:00Z',
+    has_job_timestamps: true,
+    backfilling_runs_7d: 0,
+    backfilling_runs_30d: 0,
+    long_queue_threshold_s: 120,
+    pools: [
+      { key: 'self-hosted, arm64', label: 'self-hosted, arm64', labels: ['self-hosted', 'arm64'], is_other: false, current_running: 8, current_queued: 3, current_max_wait_s: 258 },
+      { key: 'self-hosted, gpu', label: 'self-hosted, gpu', labels: ['self-hosted', 'gpu'], is_other: false, current_running: 2, current_queued: 2, current_max_wait_s: 232 },
+    ],
+    queued_now_total: 5,
+    queued_now: [
+      { workflow_key: '40', workflow_name: 'Nightly E2E', job_name: 'unit-shard-4', pool: 'self-hosted, arm64', pool_label: 'self-hosted, arm64', wait_s: 258, created_at: '2026-12-31T10:59:42Z', run_id: 1, url: 'https://github.com/octo/hello/actions/runs/1/job/1' },
+      { workflow_key: '40', workflow_name: 'Nightly E2E', job_name: 'cuda-bench', pool: 'self-hosted, gpu', pool_label: 'self-hosted, gpu', wait_s: 232, created_at: '2026-12-31T11:00:08Z', run_id: 2, url: 'https://github.com/octo/hello/actions/runs/2/job/2' },
+      { workflow_key: '41', workflow_name: 'Publish Report', job_name: 'e2e-shard-2', pool: 'self-hosted, arm64', pool_label: 'self-hosted, arm64', wait_s: 125, created_at: '2026-12-31T11:01:55Z', run_id: 3, url: 'https://github.com/octo/hello/actions/runs/3/job/3' },
+      { workflow_key: '41', workflow_name: 'Publish Report', job_name: 'e2e-shard-3', pool: 'self-hosted, arm64', pool_label: 'self-hosted, arm64', wait_s: 95, created_at: '2026-12-31T11:02:25Z', run_id: 4, url: 'https://github.com/octo/hello/actions/runs/4/job/4' },
+    ],
+    windows: {
+      '7d': makeWin(7, 3600, 1482, 252, 400),
+      '30d': makeWin(30, 21600, 5210, 220, 350),
+    },
+  };
+}
+
+test('GSBCiView renders concurrency & queue monitor, runner pool filter linkage, queued-now expand, top sort, queue_degraded problem locate, and backfilling fallback', () => {
+  const V = loadCiView();
+  const ciData = withHealthModel(makeSampleCiData());
+  ciData.capacity = makeCapacityPayload();
+  ciData.problems.push({
+    type: 'queue_degraded',
+    severity: 'warn',
+    tier: 'capacity',
+    workflow_key: null,
+    workflow_id: null,
+    workflow_name: 'Runner 池 self-hosted, arm64',
+    runner_pool: 'self-hosted, arm64',
+    runner_pool_label: 'self-hosted, arm64',
+    context: 'Runner 池 · self-hosted, arm64',
+    text: '近 7 天排队 P90 升至 6m 40s（前 7 天 2m 43s，+145%），高峰同时积压达 14 个 Job',
+    url: null,
+    evidence: { runner_pool: 'self-hosted, arm64', queue_p90_7d_s: 400 },
+  });
+  ciData.overview.problems = { critical: 1, warn: 1, info: 0, total: 2 };
+
+  const line = { key: 'main', ref: 'main', default: true };
+  const render = () => V.render({ status: 'ok', data: ciData }, line, { generated_at: '2026-12-31T11:04:00Z' }, { fetchShard: false });
+
+  // Section order: overview -> problems -> capacity monitor -> CI list -> topology.
+  const html30 = render();
+  const order = ['ci-health-overview', 'ci-problem-list', 'ci-capacity-monitor', 'ci-list', 'ci-topo-card'].map((m) => html30.indexOf(m));
+  assert.ok(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1])), `unexpected section order: ${order}`);
+  assert.match(html30, /含 1 项排队恶化/);
+  assert.match(html30, /data-problem-type="queue_degraded"/);
+  assert.match(html30, /data-ci-locate-pool="self-hosted, arm64">定位资源池 ↓</);
+  assert.match(html30, /按 6 小时扫描线/);
+  assert.match(html30, /展开全部 5 项 ▾/);
+  assert.doesNotMatch(html30, /class="ci-qnow-table"/, 'queued-now detail table starts collapsed');
+  assert.doesNotMatch(html30, /<script>/, 'untrusted job names must be HTML-escaped');
+  assert.match(html30, /e2e-shard &lt;script&gt;/);
+
+  // Switching top overview window to 7d updates capacity monitor to 7d hourly sweep-line.
+  V.state.overviewWindow = '7d';
+  const html7 = render();
+  assert.match(html7, /近 7 天 · 覆盖 1,482 个 Job/);
+  assert.match(html7, /按小时扫描线/);
+  assert.match(html7, /concurrency 抢占取消 27 · 审批等待 4/);
+
+  // Selecting a runner pool filters KPIs, trend chart, heatmap, queued-now strip, and highlights pool row.
+  V.state.capacityPool = 'self-hosted, arm64';
+  const poolHtml = render();
+  assert.match(poolHtml, /近 7 天 · 覆盖 385 个 Job/);
+  assert.match(poolHtml, /data-ci-cap-pool-row="self-hosted, arm64"[^>]*aria-pressed="true"/);
+  assert.match(poolHtml, /周二 15–16 时/);
+  const queuedNowBlock = poolHtml.slice(
+    poolHtml.indexOf('data-testid="ci-capacity-queued-now"'),
+    poolHtml.indexOf('class="ci-cap-charts"'),
+  );
+  assert.ok(queuedNowBlock.includes('unit-shard-4'));
+  assert.ok(!queuedNowBlock.includes('cuda-bench'), 'gpu queued job filtered out when arm64 pool is active');
+  V.state.capacityPool = 'all';
+
+  // Expanding queued-now list shows full detail table; toggling top sort switches order.
+  V.state.capacityQueuedOpen = true;
+  V.state.capacityTopSort = 'hours';
+  const expandedHtml = render();
+  assert.match(expandedHtml, /class="ci-qnow-table"/);
+  assert.match(expandedHtml, /e2e-shard-3/);
+  const topSection = expandedHtml.slice(expandedHtml.indexOf('data-testid="ci-capacity-top-table"'));
+  assert.ok(topSection.indexOf('Publish Report') < topSection.indexOf('Nightly E2E'), 'hours sort puts 61.2 h above 34.6 h');
+  assert.match(topSection, /data-label="总机时"><span class="ci-top-metric"><span class="ci-top-bar">/, 'hours sort places bar in runner-hours column');
+
+  // Legacy data without job timestamps shows honest backfilling message instead of fake zeros.
+  ciData.capacity = {
+    ...makeCapacityPayload(),
+    has_job_timestamps: false,
+    backfilling_runs_7d: 18,
+    backfilling_runs_30d: 94,
+    queued_now_total: 0,
+    queued_now: [],
+  };
+  const backfillHtml = render();
+  assert.match(backfillHtml, /data-testid="ci-capacity-backfilling"/);
+  assert.match(backfillHtml, /尚有 18 次历史运行待回填/);
+});
+
+test('GSBCiView single-workflow detail upgrades queue_p50_s to job-level queue & runner pool table and falls back cleanly on legacy shards', () => {
+  const V = loadCiView();
+  const ciData = withHealthModel(makeSampleCiData());
+  const nightly = ciData.catalog[0];
+  const upgradedShard = {
+    schema_version: 6, line: 'main', default_branch: 'main', calendar_zone: 'Asia/Shanghai', calendar_days: ciData.calendar_days,
+    workflow: { ...nightly, jobs_detail: [] },
+    branches: nightly.active_branches, events: ['schedule'], metrics: [], runs: [],
+    stats_30d: nightly.stats_30d,
+    daily_30d: nightly.daily_30d,
+    peak_concurrency: 12,
+    job_queue_p50_s: 48,
+    job_queue_p90_s: 372,
+    queue_p50_s: 3,
+    job_health: [
+      { name: 'e2e-shard', runs: 20, success: 19, failure: 1, success_rate: 95.0, median_duration_s: 290, success_median_duration_s: 290, runner_pool: 'self-hosted, arm64', queue_p50_s: 85, queue_p90_s: 425, queue_share_pct: 34.2, top_failed_steps: [] },
+      { name: 'lint-and-typecheck', runs: 20, success: 20, failure: 0, success_rate: 100.0, median_duration_s: 78, success_median_duration_s: 78, runner_pool: 'ubuntu-latest', queue_p50_s: 7, queue_p90_s: 21, queue_share_pct: 9.0, top_failed_steps: [] },
+    ],
+    failure_hotspots: [],
+    failed_runs_inspected: 0,
+  };
+  V.state.shards.set('main:40', { status: 'ok', key: '40', generatedAt: '2026-12-31T11:04:00Z', data: upgradedShard });
+  const html = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-31T11:04:00Z' }, { hashSection: '40', fetchShard: false });
+  assert.match(html, /data-testid="ci-wf-queue-details"/);
+  assert.match(html, /本 Workflow 并发峰值 12 Job/);
+  assert.match(html, /Job 排队 P50 48s \/ P90 6m 12s/);
+  assert.match(html, /self-hosted, arm64/);
+  assert.match(html, /34%/);
+  assert.doesNotMatch(html, /成功运行排队等 runner 的中位时间/, 'upgraded detail card replaces legacy single-line queue note');
+
+  // Legacy shard without job-level queue fields preserves legacy single-line fallback cleanly.
+  const legacyShard = {
+    ...upgradedShard,
+    peak_concurrency: undefined,
+    job_queue_p50_s: undefined,
+    job_queue_p90_s: undefined,
+    job_health: [{ name: 'e2e-shard', runs: 20, success: 19, failure: 1, success_rate: 95.0, median_duration_s: 290, top_failed_steps: [] }],
+  };
+  V.state.shards.set('main:40', { status: 'ok', key: '40', generatedAt: '2026-12-31T11:04:00Z', data: legacyShard });
+  const legacyHtml = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-31T11:04:00Z' }, { hashSection: '40', fetchShard: false });
+  assert.doesNotMatch(legacyHtml, /data-testid="ci-wf-queue-details"/);
+  assert.match(legacyHtml, /成功运行排队等 runner 的中位时间：3s/);
+});

@@ -13,7 +13,10 @@ from .project import slim_run, run_details
 from .results import RESULTS_VERSION, extract
 
 # 5: jobs with durations; test reports, coverage, gate reports and tagged catalogs are no longer read (#938).
-DETAILS_VERSION = 5
+# 6: jobs also retain created_at, started_at, completed_at and normalized runner labels (never runner_name/runner_id).
+DETAILS_VERSION = 6
+DETAILS_BACKFILL_WINDOW = timedelta(days=31)
+DETAILS_BACKFILL_LIMIT = 25
 # Fields of run records that only the removed gate, coverage and E2E views used (#938).
 RETIRED_RUN_FIELDS = ("tests", "coverage", "coverage_summaries", "gates", "tagged", "reports_status", "inspected", "inspected_at")
 
@@ -240,8 +243,8 @@ class Sync:
                     row[field] = old[field]
         self.history.put("runs", row)
         job = self.state["pending"].get("run:" + key)
-        if job and old and old.get("status") != "completed" and row["status"] == "completed":
-            # Jobs that finished after the last inspection are read again.
+        if job and old and old.get("status") != row["status"]:
+            # Runs transitioning between queued/in_progress/completed refresh their jobs immediately.
             job["due"] = stamp(self.now)
         self.queue("run:" + key)
 
@@ -469,7 +472,19 @@ class Sync:
         urgent_keys = {key for key, _ in urgent}
         remaining = count - len(urgent)
         rest = [item for item in ready if item[0] not in urgent_keys]
-        latest = sorted(rest, key=lambda item: (not item[0].startswith("pr:"), -int(item[0].split(":")[1].split("-")[0])))[:(remaining + 1) // 2]
+        def _is_active_run(key):
+            if not key.startswith("run:"):
+                return False
+            row = self.history.get("runs", key.split(":", 1)[1])
+            return bool(row and row.get("status") != "completed")
+        latest = sorted(
+            rest,
+            key=lambda item: (
+                not item[0].startswith("pr:"),
+                not _is_active_run(item[0]),
+                -int(item[0].split(":")[1].split("-")[0]),
+            ),
+        )[:(remaining + 1) // 2]
         selected = urgent_keys | {key for key, _ in latest}
         # Keep half the remaining slots for old backlog after the bounded hints.
         due = urgent + latest + sorted((item for item in ready if item[0] not in selected), key=lambda item: (item[1]["due"], item[0]))[:remaining-len(latest)]
@@ -614,6 +629,32 @@ class Sync:
                 self.queue("run:" + key)
                 queued += 1
 
+    def queue_details_backfill(self, limit=DETAILS_BACKFILL_LIMIT):
+        """Smoothly backfill recent 30-day completed runs whose job details predate DETAILS_VERSION."""
+        cutoff = stamp(self.now - DETAILS_BACKFILL_WINDOW)
+        rows = sorted(
+            (
+                row for row in self.latest_runs().values()
+                if row.get("status") == "completed"
+                and not row.get("deleted")
+                and (row.get("created_at") or "") >= cutoff
+            ),
+            key=lambda row: (row.get("created_at") or "", row.get("id") or 0),
+            reverse=True,
+        )
+        queued = 0
+        for row in rows:
+            if queued >= limit:
+                break
+            key = f"{row['id']}-{row['attempt']}"
+            if "run:" + key in self.state["pending"]:
+                continue
+            record = self.history.get("runs", key) or {}
+            version = record.get("metrics_version")
+            if not isinstance(version, int) or version < DETAILS_VERSION:
+                self.queue("run:" + key)
+                queued += 1
+
     def collect(self, changed_runs=()):
         self.changed_jobs = []
         self._scheduled = None
@@ -643,6 +684,7 @@ class Sync:
             self.guarded("reconcile:runs", lambda: self.runs("reconcile", pages=1))
             self.guarded("reconcile:releases", lambda: self.releases("reconcile", pages=1))
         self.guarded("results", lambda: self.queue_results())
+        self.guarded("details_backfill", lambda: self.queue_details_backfill())
         # Before the detail queue: an unfinished run must not wait for its turn there (#235).
         self.guarded("stale_runs", self.refresh_stale_runs)
         self.guarded("details", lambda: self.pending(priority={"run:" + key for _, key in self.changed_jobs}))

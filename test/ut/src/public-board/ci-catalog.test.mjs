@@ -1228,3 +1228,335 @@ print(json.dumps(_pr_wait(p["runs"], parse_ts(p["since"]), parse_ts(p["until"]))
   });
   assert.deepEqual(out, { pr_wait_p50_s: 600, pr_wait_p90_s: 840, pr_wait_samples: 2 });
 });
+
+test('run_details retains job timestamps & normalized labels while redacting runner_name/runner_id, and sync backfills DETAILS_VERSION=6 smoothly', () => {
+  const out = runPython(`
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+from gsb.config import Config
+from gsb.project import run_details, normalize_runner_labels
+from gsb.sync import Sync, DETAILS_VERSION, DETAILS_BACKFILL_LIMIT
+
+class FakeGH:
+    token = "fake"
+    def __init__(self, jobs_by_run):
+        self.jobs_by_run = jobs_by_run
+        self.calls = []
+    def get(self, path, params=None):
+        self.calls.append(path)
+        if path.endswith("/jobs"):
+            run_id = int(path.split("/runs/")[1].split("/")[0])
+            return {"jobs": self.jobs_by_run.get(run_id, [])}
+        raise AssertionError(f"unexpected GET {path}")
+    def paginate(self, path, params=None, *, key=None, max_pages=None):
+        data = self.get(path, params)
+        return data[key] if key else data
+
+sensitive_jobs = [
+    {
+        "name": "e2e-shard-1",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/octo/hello/actions/runs/5001/job/1",
+        "created_at": "2026-12-20T07:00:00Z",
+        "started_at": "2026-12-20T07:03:00Z",
+        "completed_at": "2026-12-20T07:10:00Z",
+        "labels": ["ARM64", "Self-Hosted", "Linux", "arm64", "  "],
+        "runner_name": "internal-prod-host-10-9-8-7",
+        "runner_id": 998877,
+        "runner_group_name": "corp-private-runners",
+        "runner_group_id": 42,
+        "steps": [{"name": "Run e2e", "conclusion": "success"}],
+    }
+]
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    cfg = Config(repo="octo/hello", data_dir=root / ".data", cache_dir=root / ".cache")
+    gh = FakeGH({5001: sensitive_jobs, 5002: sensitive_jobs})
+    run = {"id": 5001, "attempt": 1}
+    run_details(gh, cfg, run)
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    sync = Sync(gh, root, "octo/hello", now=now)
+    # Seed 1 recent legacy completed run (metrics_version=5), 1 old run (>31d), 1 deleted run, and 1 already upgraded run.
+    sync.history.put("runs", {
+        "id": 5002, "attempt": 1, "workflow_id": 10, "name": "CI", "title": "CI #5002", "channel": "ci",
+        "event": "push", "branch": "main", "sha": "a" * 40, "status": "completed", "conclusion": "success",
+        "created_at": "2026-12-20T10:00:00Z", "started_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-20T10:05:00Z",
+        "duration_s": 300, "url": "https://github.com/octo/hello/actions/runs/5002", "pull_requests": [],
+        "jobs": [{"name": "old", "status": "completed", "conclusion": "success", "duration_s": 200}],
+        "jobs_status": "available", "metrics_version": 5,
+    })
+    sync.history.put("runs", {
+        "id": 5003, "attempt": 1, "workflow_id": 10, "name": "CI", "title": "CI #5003", "channel": "ci",
+        "event": "push", "branch": "main", "sha": "b" * 40, "status": "completed", "conclusion": "success",
+        "created_at": "2026-10-01T10:00:00Z", "started_at": "2026-10-01T10:00:00Z", "updated_at": "2026-10-01T10:05:00Z",
+        "duration_s": 300, "url": "https://github.com/octo/hello/actions/runs/5003", "pull_requests": [],
+        "jobs": [], "jobs_status": "available", "metrics_version": 5,
+    })
+    sync.history.put("runs", {
+        "id": 5004, "attempt": 1, "workflow_id": 10, "name": "CI", "title": "CI #5004", "channel": "ci",
+        "event": "push", "branch": "main", "sha": "c" * 40, "status": "completed", "conclusion": "success",
+        "created_at": "2026-12-20T11:00:00Z", "started_at": "2026-12-20T11:00:00Z", "updated_at": "2026-12-20T11:05:00Z",
+        "duration_s": 300, "url": "https://github.com/octo/hello/actions/runs/5004", "pull_requests": [],
+        "jobs": [], "jobs_status": "available", "metrics_version": 5, "deleted": True,
+    })
+    sync.history.put("runs", {
+        "id": 5005, "attempt": 1, "workflow_id": 10, "name": "CI", "title": "CI #5005", "channel": "ci",
+        "event": "push", "branch": "main", "sha": "d" * 40, "status": "completed", "conclusion": "success",
+        "created_at": "2026-12-20T11:30:00Z", "started_at": "2026-12-20T11:30:00Z", "updated_at": "2026-12-20T11:35:00Z",
+        "duration_s": 300, "url": "https://github.com/octo/hello/actions/runs/5005", "pull_requests": [],
+        "jobs": [], "jobs_status": "available", "metrics_version": DETAILS_VERSION,
+    })
+    sync.queue_details_backfill()
+    queued_keys = sorted(sync.state["pending"].keys())
+    sync.pending(count=10)
+    refreshed = sync.history.get("runs", "5002-1")
+
+    # Active run transitioning queued -> in_progress accelerates pending due immediately.
+    sync.save_run({
+        "id": 6001, "name": "CI", "workflow_id": 10, "event": "pull_request", "status": "queued", "conclusion": None,
+        "head_branch": "feat/x", "head_sha": "e" * 40, "run_attempt": 1, "created_at": "2026-12-21T11:55:00Z",
+        "run_started_at": None, "updated_at": "2026-12-21T11:55:00Z", "html_url": "https://github.com/octo/hello/actions/runs/6001",
+        "pull_requests": [],
+    })
+    sync.state["pending"]["run:6001-1"]["due"] = "2026-12-21T12:10:00Z"
+    sync.save_run({
+        "id": 6001, "name": "CI", "workflow_id": 10, "event": "pull_request", "status": "in_progress", "conclusion": None,
+        "head_branch": "feat/x", "head_sha": "e" * 40, "run_attempt": 1, "created_at": "2026-12-21T11:55:00Z",
+        "run_started_at": "2026-12-21T11:58:00Z", "updated_at": "2026-12-21T11:59:00Z", "html_url": "https://github.com/octo/hello/actions/runs/6001",
+        "pull_requests": [],
+    })
+    accelerated_due = sync.state["pending"]["run:6001-1"]["due"]
+
+    print(json.dumps({
+        "details_version": DETAILS_VERSION,
+        "backfill_limit": DETAILS_BACKFILL_LIMIT,
+        "norm_labels": normalize_runner_labels(["ARM64", "Self-Hosted", "Linux"]),
+        "run_job": run["jobs"][0],
+        "queued_keys": queued_keys,
+        "refreshed": refreshed,
+        "accelerated_due": accelerated_due,
+    }))
+`, {});
+
+  assert.equal(out.details_version, 6);
+  assert.ok(out.backfill_limit > 0 && out.backfill_limit <= 50);
+  assert.deepEqual(out.norm_labels, ['self-hosted', 'arm64', 'linux']);
+  assert.equal(out.run_job.created_at, '2026-12-20T07:00:00Z');
+  assert.equal(out.run_job.started_at, '2026-12-20T07:03:00Z');
+  assert.equal(out.run_job.completed_at, '2026-12-20T07:10:00Z');
+  assert.deepEqual(out.run_job.labels, ['self-hosted', 'arm64', 'linux']);
+  assert.equal(out.run_job.duration_s, 420);
+  const serialized = JSON.stringify(out);
+  for (const forbidden of ['runner_name', 'runner_id', 'runner_group_name', 'runner_group_id', 'internal-prod-host-10-9-8-7', 'corp-private-runners', '998877']) {
+    assert.ok(!serialized.includes(forbidden), `must never store or expose ${forbidden}`);
+  }
+  assert.deepEqual(out.queued_keys, ['run:5002-1'], 'only recent non-deleted legacy completed run enters backfill queue');
+  assert.equal(out.refreshed.metrics_version, 6);
+  assert.equal(out.refreshed.jobs[0].created_at, '2026-12-20T07:00:00Z');
+  assert.equal(out.accelerated_due, '2026-12-21T12:00:00Z');
+});
+
+test('ci_capacity sweep-line computes exact peaks, active-weighted P95, 7x24 heatmap, pool caps, logical wait separation, queue_degraded problems, and workflow shard details', () => {
+  const wf = (id, name, file) => ({
+    id, name, path: `.github/workflows/${file}`, state: 'active', created_at: '2025-01-01T00:00:00Z',
+    html_url: `https://github.com/octo/hello/actions/workflows/${file}`,
+  });
+
+  // 1. Direct sweep_line unit assertions: half-open boundary [0,10)+[10,20) -> peak 1; multi-bucket span; overlap -> peak 2.
+  const sweepOut = runPython(`
+from gsb.ci_capacity import sweep_line, _summarize_heatmap_peaks
+p1, p95_1, b1 = sweep_line([(0, 3600), (3600, 7200)], 0, 7200, 3600, 2)
+p2, p95_2, b2 = sweep_line([(0, 10800), (3600, 4200)], 0, 10800, 3600, 3)
+hm = [[None] * 24 for _ in range(7)]
+for wd in range(6):
+    hm[wd][2] = [360, 6, 4, 10]   # hot daily 02-03
+    hm[wd][10] = [130, 2, 2, 5]   # mild daily 10-11
+    hm[wd][15] = [540, 12, 8, 20] # hottest daily 15-16
+    hm[wd][16] = [480, 10, 8, 18] # hottest daily 16-17
+peak_str = _summarize_heatmap_peaks(hm)
+print(json.dumps({"adj": [p1, p95_1, b1], "span": [p2, p95_2, b2], "peak_str": peak_str}))
+`, {});
+  assert.deepEqual(sweepOut.adj, [1, 1, [1, 1]]);
+  assert.deepEqual(sweepOut.span, [2, 2, [1, 2, 1]]);
+  assert.equal(sweepOut.peak_str, '每日 15–17 时、02–03 时');
+
+  // 2. Full panorama + shard capacity scenario:
+  // now = 2026-12-21T10:00:00Z (18:00 Asia/Shanghai Monday).
+  const runs = [];
+  const makeJob = (name, created, started, completed, labels, extra = {}) => ({
+    name,
+    status: completed ? 'completed' : (started ? 'in_progress' : 'queued'),
+    conclusion: completed ? 'success' : null,
+    url: `https://github.com/octo/hello/actions/jobs/${name}`,
+    created_at: created,
+    started_at: started,
+    completed_at: completed,
+    labels,
+    duration_s: started && completed ? Math.max(0, Math.round((Date.parse(completed) - Date.parse(started)) / 1000)) : null,
+    failed_steps: [],
+    ...extra,
+  });
+
+  // Previous 7d (Dec 08-14): 6 fast-queue runs on self-hosted, arm64 (queue = 80s).
+  for (let i = 0; i < 6; i += 1) {
+    const day = 9 + i;
+    const c = `2026-12-${String(day).padStart(2, '0')}T07:00:00Z`;
+    const s = `2026-12-${String(day).padStart(2, '0')}T07:01:20Z`; // 80s queue
+    const e = `2026-12-${String(day).padStart(2, '0')}T07:06:20Z`; // 300s exec
+    runs.push(ciRun(100 + i, 10, 'pull_request', 'feat/old', 'success', c, 380, {
+      started_at: s, updated_at: e,
+      jobs: [makeJob('e2e-shard', c, s, e, ['self-hosted', 'arm64'])],
+    }));
+  }
+
+  // Current 7d (Dec 15-21): 6 slow-queue runs on self-hosted, arm64 at 15:00 Asia/Shanghai (07:00 UTC) -> queue = 360s (+350% -> triggers queue_degraded!).
+  // Add 2 overlapping jobs in one run to verify peak concurrency >= 2 and peak queued >= 2.
+  for (let i = 0; i < 6; i += 1) {
+    const day = 15 + i;
+    const c = `2026-12-${String(day).padStart(2, '0')}T07:00:00Z`; // 15:00 Asia/Shanghai
+    const s = `2026-12-${String(day).padStart(2, '0')}T07:06:00Z`; // 360s queue
+    const e = `2026-12-${String(day).padStart(2, '0')}T07:16:00Z`; // 600s exec
+    runs.push(ciRun(200 + i, 10, 'pull_request', 'feat/new', 'success', c, 960, {
+      started_at: s, updated_at: e,
+      jobs: [
+        makeJob('e2e-shard', c, s, e, ['self-hosted', 'arm64']),
+        makeJob('unit-shard', c, s, e, ['self-hosted', 'arm64']),
+        // Skipped job must be excluded from queue/concurrency stats!
+        makeJob('optional-skip', c, null, null, ['self-hosted', 'arm64'], { status: 'completed', conclusion: 'skipped' }),
+      ],
+    }));
+  }
+
+  // Clock skew job (started_at < created_at -> queue_s clamped to 0, no crash) on ubuntu-latest.
+  runs.push(ciRun(301, 10, 'push', 'main', 'success', '2026-12-20T09:00:05Z', 60, {
+    started_at: '2026-12-20T09:00:00Z', updated_at: '2026-12-20T09:01:00Z',
+    jobs: [makeJob('lint', '2026-12-20T09:00:05Z', '2026-12-20T09:00:00Z', '2026-12-20T09:01:00Z', ['ubuntu-latest'])],
+  }));
+
+  // Logical waits: 1 concurrency cancelled run, 1 pending run, 1 waiting (approval) run.
+  runs.push(ciRun(401, 10, 'pull_request', 'feat/new', 'cancelled', '2026-12-20T08:00:00Z', 5, {
+    jobs: [makeJob('e2e-shard', '2026-12-20T08:00:00Z', null, '2026-12-20T08:00:05Z', ['self-hosted', 'arm64'], { status: 'completed', conclusion: 'cancelled' })],
+  }));
+  runs.push(ciRun(402, 10, 'pull_request', 'feat/wait', null, '2026-12-21T09:50:00Z', null, {
+    status: 'pending', jobs: [],
+  }));
+  runs.push(ciRun(403, 20, 'workflow_dispatch', 'main', null, '2026-12-21T09:45:00Z', null, {
+    status: 'waiting', jobs: [],
+  }));
+
+  // Live active run at now = 2026-12-21T10:00:00Z: 1 running job + 1 queued job (waiting 240s).
+  runs.push(ciRun(501, 10, 'pull_request', 'feat/live', null, '2026-12-21T09:55:00Z', null, {
+    status: 'in_progress',
+    started_at: '2026-12-21T09:56:00Z',
+    jobs: [
+      makeJob('live-runner', '2026-12-21T09:55:00Z', '2026-12-21T09:56:00Z', null, ['self-hosted', 'arm64']),
+      makeJob('live-queued', '2026-12-21T09:56:00Z', null, null, ['self-hosted', 'arm64']),
+    ],
+  }));
+
+  // Add 9 extra tiny runner pools to verify MAX_RUNNER_POOLS=8 caps long-tail pools into __other__.
+  for (let p = 0; p < 9; p += 1) {
+    const c = `2026-12-19T03:0${p}:00Z`;
+    const s = `2026-12-19T03:0${p}:10Z`;
+    const e = `2026-12-19T03:0${p}:40Z`;
+    runs.push(ciRun(600 + p, 20, 'workflow_dispatch', 'main', 'success', c, 40, {
+      started_at: s, updated_at: e,
+      jobs: [makeJob(`extra-${p}`, c, s, e, [`custom-pool-${p}`])],
+    }));
+  }
+
+  const { panorama, shards } = runPython(BUILD_SCRIPT, {
+    now: '2026-12-21T10:00:00Z',
+    collected_since: '2026-11-01T00:00:00Z',
+    required_checks: ['e2e-shard'],
+    workflow_catalog: { schema: 1, repository: 'octo/hello', fetched: true, workflows: [wf(10, 'CI', 'ci.yml'), wf(20, 'Deploy', 'deploy.yml')] },
+    workflow_defs: {
+      schema: 1,
+      default_branch: 'main',
+      files: { '.github/workflows/ci.yml': { path: '.github/workflows/ci.yml', sha: 's1' } },
+      blobs: {
+        s1: {
+          name: 'CI',
+          triggers: [{ event: 'pull_request' }],
+          concurrency: { group: 'ci-${{ github.ref }}', cancel_in_progress: true },
+          jobs: [{ id: 'e2e-shard', name: 'e2e-shard', runs_on: 'self-hosted, arm64' }],
+        },
+      },
+    },
+    runs,
+  });
+
+  const cap = panorama.capacity;
+  assert.equal(cap.has_job_timestamps, true);
+  assert.equal(cap.pools.length, 8, 'long-tail pools capped at 8 (7 primary + __other__)');
+  const otherPool = cap.pools.find((p) => p.key === '__other__');
+  assert.ok(otherPool && otherPool.is_other && otherPool.merged_pool_count === 4);
+
+  // Live snapshot load includes active running and queued jobs.
+  const s7 = cap.windows['7d'].all.summary;
+  assert.equal(s7.current_running, 1);
+  assert.equal(s7.current_queued, 1);
+  assert.equal(s7.current_max_wait_s, 240);
+  assert.equal(cap.queued_now_total, 1);
+  assert.equal(cap.queued_now[0].job_name, 'live-queued');
+  assert.equal(cap.queued_now[0].pool, 'self-hosted, arm64');
+
+  // Logical waits separated cleanly from runner queuing.
+  assert.equal(s7.concurrency_cancelled, 1);
+  assert.equal(s7.concurrency_pending, 1);
+  assert.equal(s7.approval_waiting, 1);
+  assert.equal(s7.logical_wait_total, 3);
+
+  // Arm64 pool stats & 7x24 heatmap check (07:00 UTC == 15:00 Asia/Shanghai).
+  const arm7 = cap.windows['7d'].by_pool['self-hosted, arm64'];
+  assert.equal(arm7.summary.peak_concurrency, 2);
+  assert.equal(arm7.summary.peak_queued, 2);
+  assert.equal(arm7.summary.queue_p90_s, 360);
+  assert.equal(arm7.summary.prev_queue_p90_s, 80);
+  // Check hour 15 in Asia/Shanghai has P90 == 360 on workdays (Dec 15 Tue .. Dec 18 Fri -> wd 1..4).
+  assert.equal(arm7.heatmap[1][15][0], 360);
+  assert.match(arm7.peak_summary, /15–16 时/);
+
+  // queue_degraded problem emitted for degraded self-hosted, arm64 pool (and NOT for 0s ubuntu-latest).
+  const qProb = panorama.problems.find((p) => p.type === 'queue_degraded' && p.runner_pool === 'self-hosted, arm64');
+  assert.ok(qProb, 'expected queue_degraded problem for self-hosted, arm64');
+  assert.equal(qProb.tier, 'capacity');
+  assert.equal(qProb.evidence.queue_p90_7d_s, 360);
+  assert.equal(qProb.evidence.queue_p90_prev_7d_s, 80);
+  assert.equal(qProb.evidence.increase_pct, 350);
+  assert.ok(!panorama.problems.some((p) => p.runner_pool === 'ubuntu-latest'));
+
+  // Per-workflow shard wf-10.json carries workflow peak_concurrency & job-level queue breakdown.
+  const ciShard = shards['data/ci/wf-10.json'];
+  assert.equal(ciShard.peak_concurrency, 2);
+  assert.ok(ciShard.job_queue_p50_s > 0 && ciShard.job_queue_p90_s === 360);
+  const e2eJob = ciShard.job_health.find((j) => j.name === 'e2e-shard');
+  assert.equal(e2eJob.runner_pool, 'self-hosted, arm64');
+  assert.equal(e2eJob.queue_p90_s, 360);
+  assert.ok(e2eJob.queue_share_pct > 25 && e2eJob.queue_share_pct < 50);
+  const lintJob = ciShard.job_health.find((j) => j.name === 'lint');
+  assert.equal(lintJob.runner_pool, 'ubuntu-latest');
+  assert.equal(lintJob.queue_p50_s, 0, 'clock-skewed job clamps queue_s to 0');
+
+  // 3. Legacy snapshot without any job timestamps degrades cleanly to backfilling state with zero false alerts.
+  const legacyRes = runPython(BUILD_SCRIPT, {
+    now: '2026-12-21T10:00:00Z',
+    collected_since: '2026-11-01T00:00:00Z',
+    required_checks: [],
+    workflow_catalog: { schema: 1, repository: 'octo/hello', fetched: true, workflows: [wf(10, 'CI', 'ci.yml')] },
+    workflow_defs: { schema: 1, default_branch: 'main', files: {}, blobs: {} },
+    runs: [
+      ciRun(901, 10, 'push', 'main', 'success', '2026-12-20T10:00:00Z', 120, {
+        jobs: [{ name: 'unit', status: 'completed', conclusion: 'success', duration_s: 110, failed_steps: [] }],
+      }),
+    ],
+  });
+  assert.equal(legacyRes.panorama.capacity.has_job_timestamps, false);
+  assert.equal(legacyRes.panorama.capacity.backfilling_runs_7d, 1);
+  assert.equal(legacyRes.panorama.capacity.backfilling_runs_30d, 1);
+  assert.ok(!legacyRes.panorama.problems.some((p) => p.type === 'queue_degraded'));
+});

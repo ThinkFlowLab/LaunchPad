@@ -41,6 +41,31 @@ def slim_run(run, rules):
             "check_suite_id": run.get("check_suite_id")}
 
 
+MAX_RUNNER_LABELS = 8
+MAX_RUNNER_LABEL_LEN = 64
+
+
+def normalize_runner_labels(labels):
+    """Normalize runner labels into a deterministic, redacted list (never runner_name / runner_id)."""
+    if not isinstance(labels, list):
+        return []
+    seen = set()
+    for item in labels:
+        if not isinstance(item, str):
+            continue
+        clean = item.strip().lower()[:MAX_RUNNER_LABEL_LEN]
+        if clean:
+            seen.add(clean)
+    ordered = sorted(seen, key=lambda label: (label != "self-hosted", label))
+    return ordered[:MAX_RUNNER_LABELS]
+
+
+def runner_pool_key(labels):
+    """Stable string key for a job's runner label pool, or None if no labels exist."""
+    norm = normalize_runner_labels(labels)
+    return ", ".join(norm) if norm else None
+
+
 def duration_seconds(start, end):
     try:
         return max(0, int((datetime.fromisoformat(end.replace("Z", "+00:00")) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()))
@@ -49,12 +74,16 @@ def duration_seconds(start, end):
 
 
 def run_details(gh, cfg, run):
-    """The run's jobs with their conclusions, durations and failed steps; nothing is downloaded."""
+    """The run's jobs with timestamps, normalized runner labels, durations and failed steps; never runner_name/runner_id."""
     base = f"/repos/{cfg.repo}/actions/runs/{run['id']}"
     try:
         jobs = gh.paginate(base + f"/attempts/{run['attempt']}/jobs", key="jobs", max_pages=2)
         run["jobs"] = [{"name": j.get("name"), "status": j.get("status"), "conclusion": j.get("conclusion"),
-                        "url": j.get("html_url"), "duration_s": duration_seconds(j.get("started_at"), j.get("completed_at")),
+                        "url": j.get("html_url"),
+                        "created_at": j.get("created_at"), "started_at": j.get("started_at"),
+                        "completed_at": j.get("completed_at"),
+                        "labels": normalize_runner_labels(j.get("labels")),
+                        "duration_s": duration_seconds(j.get("started_at"), j.get("completed_at")),
                         "failed_steps": [s["name"] for s in j.get("steps", []) if s.get("conclusion") == "failure"]}
                        for j in jobs]
         run["jobs_status"] = "available"

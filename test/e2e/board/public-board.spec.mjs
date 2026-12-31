@@ -303,6 +303,29 @@ test('CI tab leads from health overview and problems to the CI list, calendar, t
     await expect(problems).toContainText('Nightly E2E');
     await expect(problems).toContainText('main 上连续失败 2 次');
 
+    // Concurrency & Queue Monitor sits directly below Problems and above CI List; runner_name/runner_id never leak.
+    const rawSnapStr = JSON.stringify(liveSnap);
+    expect(rawSnapStr).not.toContain('secret-host-10-0-0-99');
+    expect(rawSnapStr).not.toContain('runner_name');
+    expect(rawSnapStr).not.toContain('runner_id');
+    const capacity = page.getByTestId('ci-capacity-monitor');
+    await expect(capacity).toBeVisible();
+    await expect(capacity).toContainText('并发与排队监控');
+    await expect(capacity).toContainText('当前快照负载');
+    await expect(capacity.getByTestId('ci-capacity-queued-now')).toContainText('CodeQL');
+    await expect(capacity.locator('.ci-cap-svg')).toBeVisible();
+    await expect(capacity.locator('.ci-hm-cell')).toHaveCount(168);
+    // Clicking a Runner pool row filters trend + heatmap and toggles active state; clicking Top sort switches ranking.
+    const armPoolRow = capacity.locator('[data-ci-cap-pool-row="self-hosted, arm64"]');
+    await armPoolRow.click();
+    await expect(armPoolRow).toHaveAttribute('aria-pressed', 'true');
+    await expect(capacity).toContainText('恢复全部');
+    await armPoolRow.click();
+    await expect(armPoolRow).toHaveAttribute('aria-pressed', 'false');
+    await capacity.locator('[data-ci-cap-top-sort="hours"]').click();
+    await expect(capacity.locator('[data-ci-cap-top-sort="hours"]')).toHaveAttribute('aria-pressed', 'true');
+    await capacity.locator('[data-ci-cap-top-sort="queue"]').click();
+
     // CI list grouped by trigger scenario; disabled, idle and reusable-only CI fold under the table.
     const list = page.getByTestId('ci-list');
     const nightlyRow = list.locator('.ci-list-row[data-wf-key="102"]');
@@ -370,6 +393,14 @@ test('CI tab leads from health overview and problems to the CI list, calendar, t
     await expect(explain).toContainText('每日 02:00');
     await expect(explain.locator('.ci-def-jobs')).toContainText('e2e-real-scenarios');
     await expect(explain.locator('.ci-def-jobs')).toContainText('ubuntu-latest');
+    const wfQueueCard = page.getByTestId('ci-wf-queue-details');
+    await expect(wfQueueCard).toBeVisible();
+    await expect(wfQueueCard).toContainText('本 Workflow 并发峰值');
+    await expect(wfQueueCard).toContainText('self-hosted, arm64');
+    await expect(wfQueueCard).toContainText('e2e-real-scenarios');
+    const shard102Str = JSON.stringify((await f.get('/boards/octo/hello/data/ci/wf-102.json')).data);
+    expect(shard102Str).not.toContain('secret-host-10-0-0-99');
+    expect(shard102Str).not.toContain('runner_name');
     await expect(page.locator('#tab-ci .ci-wf-kpis')).toContainText('2次');
     await expect(page.locator('#tab-ci .ci-daily-svg')).toHaveCount(2);
     await expect(page.locator('#tab-ci .ci-hotspot-table')).toContainText('Run scenario suite');

@@ -64,6 +64,12 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
       const found = latestRuns().find(r => String(r.id) === singleRun);
       return found ? send(200, found) : send(404, { message: 'Not Found' });
     }
+    const runAttempt = /\/actions\/runs\/(\d+)\/attempts\/(\d+)$/.exec(path);
+    if (runAttempt) {
+      const [, runId, attemptNo] = runAttempt;
+      const found = allRuns().find(r => String(r.id) === runId && String(r.run_attempt || 1) === attemptNo);
+      return found ? send(200, found) : send(404, { message: 'Not Found' });
+    }
     const workflowRuns = /\/actions\/workflows\/(\d+)\/runs$/.exec(path)?.[1];
     if (workflowRuns) {
       const params = new URL(req.url, 'http://fake').searchParams;
@@ -339,10 +345,21 @@ jobs:
     const id = 9100 + d;
     state.extraRuns.push(makeRun(id, 101, 'CI Checks', d % 2 === 0 ? 'pull_request' : 'push', 'main', 'success', d, 480));
     state.jobs[id] = [
-      { name: 'unit', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 260), steps: [] },
-      { name: 'CodeQL', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 480), steps: [] },
+      { name: 'unit', status: 'completed', conclusion: 'success', created_at: iso(d, 0, -45), started_at: iso(d, 0, 0), completed_at: iso(d, 0, 260), labels: ['self-hosted', 'arm64'], runner_name: 'secret-host-10-0-0-99', runner_id: 99999, steps: [] },
+      { name: 'CodeQL', status: 'completed', conclusion: 'success', created_at: iso(d, 0, -12), started_at: iso(d, 0, 0), completed_at: iso(d, 0, 480), labels: ['ubuntu-latest'], runner_name: 'gh-hosted-secret-01', runner_id: 88888, steps: [] },
     ];
   }
+  // One active in-progress run on CI Checks with 1 running job + 1 queued job to exercise live snapshot load & queued-now strip.
+  state.extraRuns.push({
+    id: 9199, workflow_id: 101, name: 'CI Checks', event: 'pull_request', head_branch: 'feat/live-queue', head_sha: `9199${'a'.repeat(36)}`,
+    run_attempt: 1, status: 'in_progress', conclusion: null,
+    created_at: iso(0, 0, -180), run_started_at: iso(0, 0, -120), updated_at: iso(0, 0, -30),
+    html_url: 'https://github.com/octo/hello/actions/runs/9199', actor: { login: 'octocat' }, pull_requests: [],
+  });
+  state.jobs[9199] = [
+    { name: 'unit', status: 'in_progress', conclusion: null, created_at: iso(0, 0, -180), started_at: iso(0, 0, -120), completed_at: null, labels: ['self-hosted', 'arm64'], runner_name: 'secret-host-10-0-0-99', runner_id: 99999, html_url: 'https://github.com/octo/hello/actions/runs/9199/job/1', steps: [] },
+    { name: 'CodeQL', status: 'queued', conclusion: null, created_at: iso(0, 0, -95), started_at: null, completed_at: null, labels: ['ubuntu-latest'], html_url: 'https://github.com/octo/hello/actions/runs/9199/job/2', steps: [] },
+  ];
 
   // Nightly E2E: 4 passing days then 2 consecutive failures on main + 1 passing manual run on release/2.0
   for (let d = 5; d >= 0; d -= 1) {
@@ -357,20 +374,20 @@ jobs:
       output: { summary: `| pass rate | tests | fail |\n|---|---|---|\n| ${passRate}% | 1200 | ${failed ? 24 : 0} |` },
     }];
     state.jobs[id] = [
-      { name: 'unit-regression', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 240), steps: [] },
-      { name: 'e2e-real-scenarios', status: 'completed', conclusion: failed ? 'failure' : 'success', started_at: iso(d, 0, 240), completed_at: iso(d, 0, 2100), steps: failed ? [{ name: 'Run scenario suite', conclusion: 'failure' }] : [] },
+      { name: 'unit-regression', status: 'completed', conclusion: 'success', created_at: iso(d, 0, -30), started_at: iso(d, 0, 0), completed_at: iso(d, 0, 240), labels: ['self-hosted', 'arm64'], runner_name: 'secret-host-10-0-0-99', runner_id: 99999, steps: [] },
+      { name: 'e2e-real-scenarios', status: 'completed', conclusion: failed ? 'failure' : 'success', created_at: iso(d, 0, 150), started_at: iso(d, 0, 240), completed_at: iso(d, 0, 2100), labels: ['self-hosted', 'arm64'], runner_name: 'secret-host-10-0-0-99', runner_id: 99999, steps: failed ? [{ name: 'Run scenario suite', conclusion: 'failure' }] : [] },
     ];
   }
   state.extraRuns.push(makeRun(9290, 102, 'Nightly E2E', 'workflow_dispatch', 'release/2.0', 'success', 2, 2100, { actorLogin: 'maintainer' }));
   state.jobs[9290] = [
-    { name: 'unit-regression', status: 'completed', conclusion: 'success', started_at: iso(2, 0, 0), completed_at: iso(2, 0, 220), steps: [] },
-    { name: 'e2e-real-scenarios', status: 'completed', conclusion: 'success', started_at: iso(2, 0, 220), completed_at: iso(2, 0, 2100), steps: [] },
+    { name: 'unit-regression', status: 'completed', conclusion: 'success', created_at: iso(2, 0, -25), started_at: iso(2, 0, 0), completed_at: iso(2, 0, 220), labels: ['self-hosted', 'arm64'], steps: [] },
+    { name: 'e2e-real-scenarios', status: 'completed', conclusion: 'success', created_at: iso(2, 0, 170), started_at: iso(2, 0, 220), completed_at: iso(2, 0, 2100), labels: ['self-hosted', 'arm64'], steps: [] },
   ];
 
   // Publish Report: downstream workflow_run aligned on same days
   for (let d = 5; d >= 0; d -= 1) {
     const id = 9300 + (5 - d);
     state.extraRuns.push(makeRun(id, 103, 'Publish Report', 'workflow_run', 'main', 'success', d, 65));
-    state.jobs[id] = [{ name: 'publish', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 65), steps: [] }];
+    state.jobs[id] = [{ name: 'publish', status: 'completed', conclusion: 'success', created_at: iso(d, 0, -10), started_at: iso(d, 0, 0), completed_at: iso(d, 0, 65), labels: ['ubuntu-latest'], steps: [] }];
   }
 }

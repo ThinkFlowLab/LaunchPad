@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 from .config import Config
 from .github import GitHub, GitHubError
+from .project import normalize_runner_labels
 
 
 def _try(fn, *args):
@@ -439,7 +440,10 @@ def collect_ci(ctx: Context) -> dict:
             dur = round((e - s).total_seconds()) if s and e else j.get("duration_s")
             failed_steps = [st.get("name") for st in j.get("steps", []) if st.get("conclusion") == "failure"]
             slim_jobs.append({"name": j.get("name"), "conclusion": j.get("conclusion"), "status": j.get("status"),
-                              "url": j.get("html_url"), "duration_s": dur, "failed_steps": failed_steps})
+                              "url": j.get("html_url"), "created_at": j.get("created_at"),
+                              "started_at": j.get("started_at"), "completed_at": j.get("completed_at"),
+                              "labels": normalize_runner_labels(j.get("labels")),
+                              "duration_s": dur, "failed_steps": failed_steps})
             entry = jobs_by_name.setdefault(j.get("name"), {"name": j.get("name"), "runs": 0, "success": 0, "failure": 0,
                                                             "cancelled": 0, "skipped": 0, "durations": [], "last": None,
                                                             "failed_steps": Counter()})
