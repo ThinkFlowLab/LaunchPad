@@ -11,8 +11,11 @@ ALTER TABLE issue_lifecycle_metrics
 UPDATE pr_metrics_backfill_jobs j
    SET status = 'pending',
        cursor = NULL,
+       scanned_prs = 0,
+       attributed_outcomes = 0,
        last_error = NULL,
        next_run_at = 0,
+       started_at = NULL,
        finished_at = NULL,
        updated_at = now()
  WHERE j.status = 'completed'

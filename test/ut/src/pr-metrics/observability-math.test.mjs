@@ -428,8 +428,11 @@ test('pre-upgrade NULL issue labels report unknown (not 0), partial coverage is 
   assert.ok(updateIdx >= 0, '0121 migration must include completed backfill requeue UPDATE');
   await store.pg.sql.unsafe(migrationSql.slice(updateIdx));
 
-  const requeued = await sql.get('SELECT status, finished_at FROM pr_metrics_backfill_jobs WHERE repository_id=?', '101');
+  const requeued = await sql.get('SELECT status, scanned_prs, attributed_outcomes, started_at, finished_at FROM pr_metrics_backfill_jobs WHERE repository_id=?', '101');
   assert.equal(requeued.status, 'pending');
+  assert.equal(requeued.scanned_prs, 0);
+  assert.equal(requeued.attributed_outcomes, 0);
+  assert.equal(requeued.started_at, null);
   assert.equal(requeued.finished_at, null);
 
   const worker = new PrMetricsBackfillWorker(store, {
