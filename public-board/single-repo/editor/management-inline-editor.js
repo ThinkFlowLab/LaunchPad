@@ -3721,6 +3721,7 @@
       if (window.GSBManagementView?.render) {
         panel.innerHTML = window.GSBManagementView.render(ctx.snap, ctx.delivery, previewData, {
           window: ctx.window,
+          planView: ctx.planView === 'weekly' ? 'weekly' : 'milestone',
           enabledTabs: ctx.enabledTabs,
           independentOrigin: ctx.independentOrigin === true,
           reportLoading: ctx.reportLoading,

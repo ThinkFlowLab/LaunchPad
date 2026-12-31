@@ -532,8 +532,15 @@ function boardEditorSection() {
       state.mgmt.syncingInherited = false;
       await loadMgmtBundle(res.report?.period_key || key);
       if (!live()) return;
+      const trimmed = Array.isArray(res.trimmed_fields) && res.trimmed_fields.length > 0;
+      const trimHint = trimmed
+        ? '（部分上周新增内容因接近 256 KiB 上限已跳过，草稿原有手改内容完整保留）'
+        : '';
       if (res.created) {
-        setFlash(`已创建下周筹备草稿 ${key}（未公开，已自动沿用 ${res.added_count ?? 0} 项未完结事项）。`, 'success');
+        setFlash(
+          `已创建下周筹备草稿 ${key}（未公开，已自动沿用 ${res.added_count ?? 0} 项未完结事项）${trimHint}。`,
+          trimmed ? 'warn' : 'success',
+        );
       } else {
         const changes = [];
         if (res.added_count) changes.push(`新增 ${res.added_count} 项`);
@@ -541,10 +548,12 @@ function boardEditorSection() {
         if (res.graduated_count) changes.push(`移除已完结 ${res.graduated_count} 项`);
         if (res.deferred_count) changes.push(`顺延计划 ${res.deferred_count} 项`);
         setFlash(
-          changes.length
-            ? `已从 ${res.source_period_key || '上周'} 同步最新变动（${changes.join(' · ')}），手改内容已完整保留。`
-            : `已核对 ${res.source_period_key || '上周'} 变动，当前筹备草稿已是最新状态。`,
-          'success',
+          trimmed
+            ? `已同步 ${res.source_period_key || '上周'} 变动${changes.length ? `（${changes.join(' · ')}）` : ''}${trimHint}。`
+            : (changes.length
+                ? `已从 ${res.source_period_key || '上周'} 同步最新变动（${changes.join(' · ')}），手改内容已完整保留。`
+                : `已核对 ${res.source_period_key || '上周'} 变动，当前筹备草稿已是最新状态。`),
+          trimmed ? 'warn' : 'success',
         );
       }
     } catch (err) {
@@ -596,8 +605,9 @@ function boardEditorSection() {
   async function openMgmtRolloverModal() {
     if (!state.data?.can_configure || state.mgmt.rollingOver) return;
     const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
-    if (!periods.length) {
-      setFlash('尚未找到可用于结转的历史周期，请先保存至少一期周报。', 'warn');
+    const sourcePeriods = periods.filter(p => p.cycle_state !== 'draft');
+    if (!sourcePeriods.length) {
+      setFlash('尚未找到可用于结转的已公开周期，请先启动或保存至少一期非草稿周报。', 'warn');
       return;
     }
     if (!(await confirmDiscardMgmtDirty('从上周结转'))) return;
@@ -608,7 +618,7 @@ function boardEditorSection() {
       body.append(note('将来源周期的「下周计划」结转为新周期的「本周计划」（自动锁定为原定承诺，后续仅可增加进展或留痕调整/关闭），同时延续未完成的「遗留问题」「质量加固任务」与附加模块结构。'));
       const srcSel = document.createElement('select');
       srcSel.dataset.testid = 'board-mgmt-rollover-source';
-      for (const p of periods) {
+      for (const p of sourcePeriods) {
         const opt = document.createElement('option');
         opt.value = p.period_key;
         opt.textContent = p.period_label ? `${p.period_key}（${p.period_label}）` : p.period_key;

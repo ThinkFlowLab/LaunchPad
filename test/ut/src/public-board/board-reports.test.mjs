@@ -1950,3 +1950,180 @@ test('PR C: 3-state Cycle engine (draft isolation, atomic startBoardReportCycle,
   assert.equal(afterFallback.report?.cycle_state, 'active', 'prepared W12 draft auto-promoted at Tuesday 00:00 CST fallback');
   assert.equal(afterFallback.draft_period_key, null, 'background fallback promotion does not auto-provision an unrequested ghost W13 draft');
 });
+
+test('PR C review regressions: committed next_week_plan carried across drafts, rollover forbids draft source, sync preserves hand-written content on 256 KiB overflow, dismissed lineages stay deleted, and stale draft start is rejected', async t => {
+  const store = await setupRepoFixture(t);
+  const dir = mkdtempSync(join(tmpdir(), 'board-reports-prc-reg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const activeDir = join(dir, 'snap-live');
+  mkdirSync(join(activeDir, 'board/data'), { recursive: true });
+  writeFileSync(join(activeDir, 'board/data/snapshot.json'), JSON.stringify({
+    repo: 'acme/alpha',
+    generated_at: '2099-05-01T12:00:00Z',
+    sections: { prs: { data: { open_count: 2 } }, issues: { data: { open_count: 3 } } },
+  }));
+  await store.pg.sql`
+    INSERT INTO public_board_jobs (account_id, repository_id, generation, collected_generation, active_path, next_attempt, last_collected_at, dirty_scopes)
+    VALUES ('acc1', '101', 1, 1, ${activeDir}, 0, ${Date.now()}, 'all')
+    ON CONFLICT (account_id, repository_id) DO UPDATE SET active_path = excluded.active_path`;
+
+  // 1. Committed next_week_plan is preserved when a draft exists (sync + manual start, unsynced manual draft + start, AND Tuesday fallback)
+  const w10Before = isoWeekEndUtcMs('2099-W10', DEFAULT_BOARD_REPORT_SCHEDULE) - 12 * 3_600_000;
+  await saveBoardReportPeriod(store, '101', '2099-W10', {
+    expected_revision: 0,
+    period_label: '3/2 – 3/8',
+    legacy_issues: [
+      { id: 'leg_drop', title: '可丢弃的历史条目', status: 'in_progress', progress: 20, owner: '研发', note: '待评估' },
+      { id: 'leg_keep', title: '需保留的历史条目', status: 'in_progress', progress: 50, owner: '研发', note: '持续跟踪' },
+    ],
+    next_week_plan: [
+      { id: 'nw_commit_1', title: 'COMMITTED-NEXT-A', target: '周三验收', owner: '架构组' },
+    ],
+  }, 'u-admin', { nowMs: w10Before, activePath: activeDir });
+
+  // 1a. Sync creates W11 draft carrying COMMITTED-NEXT-A; repeated sync does NOT duplicate it
+  const syncedW11 = await syncBoardReportDraftInherited(store, '101', '2099-W11', {}, 'u-admin', { nowMs: w10Before + 60_000 });
+  assert.equal(syncedW11.report.weekly_plan.length, 1);
+  assert.equal(syncedW11.report.weekly_plan[0].title, 'COMMITTED-NEXT-A');
+  assert.equal(syncedW11.report.weekly_plan[0].origin_period_key, '2099-W10');
+  assert.equal(syncedW11.report.weekly_plan[0].origin_item_id, 'nw_commit_1');
+  const syncedW11Again = await syncBoardReportDraftInherited(store, '101', '2099-W11', {}, 'u-admin', { nowMs: w10Before + 90_000 });
+  assert.equal(syncedW11Again.report.weekly_plan.length, 1, 'repeated sync must deduplicate carried next_week_plan');
+
+  // 2. Legacy rollover MUST reject a draft source and keep the draft private!
+  await saveBoardReportPeriod(store, '101', '2099-W11', {
+    expected_revision: syncedW11Again.report.revision,
+    cycle_state: 'draft',
+    executive_summary: 'PRIVATE DRAFT TEXT',
+    // Also dismiss leg_drop from W11 draft to verify Fix 4 below!
+    legacy_issues: syncedW11Again.report.legacy_issues.filter(i => i.id !== 'leg_drop'),
+    weekly_plan: syncedW11Again.report.weekly_plan,
+  }, 'u-admin', { nowMs: w10Before + 120_000 });
+
+  await assert.rejects(
+    () => rolloverBoardReportPeriod(store, '101', '2099-W12', {
+      source_period_key: '2099-W11',
+      period_label: '3/16 – 3/22',
+    }, 'u-admin', { nowMs: w10Before + 150_000, activePath: activeDir }),
+    err => err.code === 'board_report_rollover_draft_forbidden',
+  );
+  const pubAfterRejectedRollover = await buildPublicBoardReportPayload(store, '101', 'acme/alpha', activeDir, undefined);
+  assert.equal(pubAfterRejectedRollover.periods.some(p => p.period_key === '2099-W11'), false, 'draft stays excluded from public periods');
+  assert.equal(JSON.stringify(pubAfterRejectedRollover).includes('PRIVATE DRAFT TEXT'), false, 'draft summary never leaks publicly');
+
+  // 4. Dismissed inherited legacy issue stays deleted across subsequent sync AND Tuesday fallback!
+  const syncedAfterDismiss = await syncBoardReportDraftInherited(store, '101', '2099-W11', {}, 'u-admin', { nowMs: w10Before + 180_000 });
+  assert.equal(syncedAfterDismiss.report.legacy_issues.some(i => i.id === 'leg_drop'), false, 'dismissed inherited legacy issue must not come back on sync');
+  assert.equal(syncedAfterDismiss.report.legacy_issues.some(i => i.id === 'leg_keep'), true);
+
+  // Start W11 -> locks COMMITTED-NEXT-A without duplicating it and keeps leg_drop absent!
+  const startedW11 = await startBoardReportCycle(store, '101', '2099-W11', { provision_next_draft: false }, 'u-admin', {
+    nowMs: w10Before + 210_000,
+    activePath: activeDir,
+  });
+  assert.equal(startedW11.report.weekly_plan.length, 1);
+  assert.equal(startedW11.report.weekly_plan[0].title, 'COMMITTED-NEXT-A');
+  assert.equal(startedW11.report.weekly_plan[0].locked_plan, true);
+  assert.equal(startedW11.report.legacy_issues.some(i => i.id === 'leg_drop'), false);
+
+  // 1b. Unsynced manual draft W12 + manual startBoardReportCycle carries W11's next_week_plan without prior sync!
+  const w11Cur = await readBoardReportBundle(store, '101', '2099-W11', { nowMs: w10Before + 240_000 });
+  await saveBoardReportPeriod(store, '101', '2099-W11', {
+    expected_revision: w11Cur.report.revision,
+    next_week_plan: [
+      { id: 'nw_commit_2', title: 'COMMITTED-NEXT-B', target: '下周交付', owner: '平台组' },
+    ],
+  }, 'u-admin', { partial: true, nowMs: w10Before + 250_000 });
+  // Manually create an unsynced draft W12 with empty weekly_plan and start it directly
+  await saveBoardReportPeriod(store, '101', '2099-W12', {
+    expected_revision: 0,
+    cycle_state: 'draft',
+    period_label: '3/16 – 3/22',
+    weekly_plan: [],
+  }, 'u-admin', { nowMs: w10Before + 260_000 });
+  const startedW12Direct = await startBoardReportCycle(store, '101', '2099-W12', { provision_next_draft: false }, 'u-admin', {
+    nowMs: w10Before + 270_000,
+    activePath: activeDir,
+  });
+  assert.equal(startedW12Direct.report.cycle_state, 'active');
+  assert.equal(startedW12Direct.report.weekly_plan.length, 1);
+  assert.equal(startedW12Direct.report.weekly_plan[0].title, 'COMMITTED-NEXT-B');
+  assert.equal(startedW12Direct.report.weekly_plan[0].locked_plan, true);
+
+  // 1c. Tuesday 00:00 fallback on an unsynced manual draft ALSO carries next_week_plan!
+  const w12PreFallback = await readBoardReportBundle(store, '101', '2099-W12', { nowMs: w10Before + 280_000 });
+  await saveBoardReportPeriod(store, '101', '2099-W12', {
+    expected_revision: w12PreFallback.report.revision,
+    next_week_plan: [
+      { id: 'nw_commit_3', title: 'COMMITTED-NEXT-C', target: '周二兜底验证', owner: '平台组' },
+    ],
+  }, 'u-admin', { partial: true, nowMs: w10Before + 290_000 });
+  await saveBoardReportPeriod(store, '101', '2099-W13', {
+    expected_revision: 0,
+    cycle_state: 'draft',
+    period_label: '3/23 – 3/29',
+    weekly_plan: [],
+  }, 'u-admin', { nowMs: w10Before + 300_000 });
+  const w12CutoffInit = isoWeekEndUtcMs('2099-W12', DEFAULT_BOARD_REPORT_SCHEDULE);
+  await reconcileDueBoardReportPeriods(store, { nowMs: w12CutoffInit + 60_000 });
+  const w13FallbackCarry = await readBoardReportBundle(store, '101', '2099-W13', { nowMs: w12CutoffInit + 60_000 });
+  assert.equal(w13FallbackCarry.report?.cycle_state, 'active');
+  assert.equal(w13FallbackCarry.report?.weekly_plan.some(w => w.title === 'COMMITTED-NEXT-C' && w.locked_plan === true), true);
+
+  // 5. Starting a stale draft older than an existing active cycle MUST be rejected with 409!
+  await saveBoardReportPeriod(store, '101', '2099-W09', {
+    expected_revision: 0,
+    cycle_state: 'draft',
+    period_label: '2/23 – 3/1',
+  }, 'u-admin', { nowMs: w12CutoffInit + 90_000 });
+  await assert.rejects(
+    () => startBoardReportCycle(store, '101', '2099-W09', {}, 'u-admin', { nowMs: w12CutoffInit + 120_000 }),
+    err => err.code === 'board_report_period_locked' && err.status === 409,
+  );
+  const staleW09 = await readBoardReportBundle(store, '101', '2099-W09', { nowMs: w12CutoffInit + 130_000 });
+  assert.equal(staleW09.report?.cycle_state, 'draft', 'rejected stale draft start leaves draft row untouched');
+
+  // 3. sync-inherited MUST NEVER erase hand-written draft content when merged payload exceeds 256 KiB!
+  const w13Cur = await readBoardReportBundle(store, '101', '2099-W13', { nowMs: w12CutoffInit + 140_000 });
+  const bigInheritedMd = 'S'.repeat(60_000);
+  await saveBoardReportPeriod(store, '101', '2099-W13', {
+    expected_revision: w13Cur.report.revision,
+    custom_sections: [
+      { id: 'sec_src_big', title: '上周大段继承板块', enabled: true, layout: 'markdown', carry_forward: true, markdown: bigInheritedMd },
+    ],
+  }, 'u-admin', { partial: true, nowMs: w12CutoffInit + 150_000 });
+
+  const makeManualSec = idx => ({
+    id: `sec_manual_${idx}`,
+    title: `手写板块 ${idx}`,
+    enabled: true,
+    layout: 'markdown',
+    carry_forward: true,
+    markdown: String(idx).repeat(60_000),
+  });
+  await saveBoardReportPeriod(store, '101', '2099-W14', {
+    expected_revision: 0,
+    cycle_state: 'draft',
+    period_label: '3/30 – 4/5',
+    custom_sections: [makeManualSec(1), makeManualSec(2), makeManualSec(3), makeManualSec(4)],
+  }, 'u-admin', { nowMs: w12CutoffInit + 160_000 });
+
+  const syncedOverflow = await syncBoardReportDraftInherited(store, '101', '2099-W14', {
+    source_period_key: '2099-W13',
+  }, 'u-admin', { nowMs: w12CutoffInit + 180_000 });
+  assert.ok(syncedOverflow.trimmed_fields?.includes('inherited_custom_sections_skipped'), 'reports skipped overflowing inherited section');
+  assert.equal(syncedOverflow.report.custom_sections.length, 4, 'only the 4 hand-written sections remain');
+  for (let i = 0; i < 4; i++) {
+    assert.equal(syncedOverflow.report.custom_sections[i].markdown.length, 60_000, `hand-written section ${i + 1} must remain 60,000 chars intact`);
+  }
+
+  // Tuesday fallback on the same near-limit draft promotes W14 with all 4 hand-written sections 100% preserved!
+  const w13Cutoff = isoWeekEndUtcMs('2099-W13', DEFAULT_BOARD_REPORT_SCHEDULE);
+  await reconcileDueBoardReportPeriods(store, { nowMs: w13Cutoff + 60_000 });
+  const w14Promoted = await readBoardReportBundle(store, '101', '2099-W14', { nowMs: w13Cutoff + 60_000 });
+  assert.equal(w14Promoted.report?.cycle_state, 'active');
+  assert.equal(w14Promoted.report?.custom_sections.length, 4);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(w14Promoted.report?.custom_sections[i].markdown.length, 60_000, `fallback-promoted hand-written section ${i + 1} stays 60,000 chars intact`);
+  }
+});

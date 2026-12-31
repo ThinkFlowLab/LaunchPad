@@ -737,7 +737,7 @@ export async function saveBoardReportSchedule(
 
 /**
  * Returns the exclusive UTC seal timestamp for an ISO week key (`YYYY-Www`) under the configured
- * global schedule (default: following Monday 00:00 Asia/Shanghai = Sunday 16:00:00Z), or `null`
+ * global schedule (default: following Tuesday 00:00 Asia/Shanghai = Monday 16:00:00Z), or `null`
  * when `periodKey` is not a valid ISO week.
  */
 export function isoWeekEndUtcMs(
@@ -1287,6 +1287,9 @@ export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan', nowIso
       } : {
         ...(origin_period_key ? { origin_period_key } : {}),
         ...(origin_item_id ? { origin_item_id } : {}),
+        ...(original_title ? { original_title } : {}),
+        ...(original_target ? { original_target } : {}),
+        ...(original_owner ? { original_owner } : {}),
       }),
       ...(progress_updates.length ? { progress_updates } : {}),
       ...(change_log.length ? { change_log } : {}),
@@ -1855,6 +1858,9 @@ function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
       } : {
         ...(origin_period_key ? { origin_period_key } : {}),
         ...(origin_item_id ? { origin_item_id } : {}),
+        ...(original_title ? { original_title } : {}),
+        ...(original_target ? { original_target } : {}),
+        ...(original_owner ? { original_owner } : {}),
       }),
       ...(progress_updates.length ? { progress_updates } : {}),
       ...(change_log.length ? { change_log } : {}),
@@ -2879,18 +2885,29 @@ export async function saveBoardReportPeriod(
     const sealedByOnInsert = initialLock?.locked ? actorId : null;
     const startedAtOnInsert = cycleStateOnInsert === 'active' ? now : null;
     const startedByOnInsert = cycleStateOnInsert === 'active' ? actorId : null;
+    const existingDismissed = current && effectiveCycleState === 'draft'
+      ? normalizeDismissedLineagesSafe(existingRow?.dismissed_lineages_json)
+      : [];
+    const nextDismissedLineages = current && effectiveCycleState === 'draft'
+      ? computeNextDraftDismissedLineages(existingDismissed, current, {
+          legacy_issues,
+          quality_tasks,
+          ecosystem_section,
+          custom_sections,
+        })
+      : [];
     const nextRevision = current ? current.revision + 1 : 1;
     const snapshotJson = roadmap_snapshot ? JSON.stringify(roadmap_snapshot) : null;
     const [written] = await sql`
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, cycle_state, started_at, started_by, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
-         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, sealed_at, sealed_by, revision, created_at, updated_at, updated_by)
+         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, dismissed_lineages_json, sealed_at, sealed_by, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${periodKey}, ${period_label}, ${health_status}, ${cycleStateOnInsert}, ${startedAtOnInsert}, ${startedByOnInsert}, ${executive_summary},
          ${JSON.stringify(highlights)}, ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)},
          ${JSON.stringify(next_week_plan)}, ${JSON.stringify(quality_tasks)},
-         ${JSON.stringify(ecosystem_section)}, ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${sealedAtOnInsert}, ${sealedByOnInsert}, ${nextRevision}, ${now}, ${now}, ${actorId})
+         ${JSON.stringify(ecosystem_section)}, ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${JSON.stringify(nextDismissedLineages)}, ${sealedAtOnInsert}, ${sealedByOnInsert}, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
@@ -2903,6 +2920,7 @@ export async function saveBoardReportPeriod(
         ecosystem_section_json = excluded.ecosystem_section_json,
         custom_sections_json = excluded.custom_sections_json,
         roadmap_snapshot_json = excluded.roadmap_snapshot_json,
+        dismissed_lineages_json = excluded.dismissed_lineages_json,
         revision = excluded.revision,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
@@ -3483,6 +3501,138 @@ function mergeArchiveSnapshots(
   return { merged, improved: true, newlyArchivedSlugs: widgetMerge.newlyArchivedSlugs };
 }
 
+const MAX_DISMISSED_LINEAGES = 200;
+
+function normalizeDismissedLineagesSafe(raw: unknown): string[] {
+  const list = Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue;
+    const clean = entry.trim();
+    if (!clean || clean.length > 80 || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= MAX_DISMISSED_LINEAGES) break;
+  }
+  return out;
+}
+
+function collectPresentLineages(content: {
+  legacy_issues: BoardReportTaskItem[];
+  quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
+  custom_sections: BoardReportCustomSection[];
+}): Set<string> {
+  const present = new Set<string>();
+  for (const it of content.legacy_issues) present.add(it.lineage_id || it.id);
+  for (const it of content.quality_tasks) present.add(it.lineage_id || it.id);
+  for (const it of content.ecosystem_section.items) present.add(it.lineage_id || it.id);
+  for (const sec of content.custom_sections) {
+    present.add(sec.lineage_id || sec.id);
+    for (const it of sec.items) present.add(it.lineage_id || it.id);
+  }
+  return present;
+}
+
+function computeNextDraftDismissedLineages(
+  existingDismissed: readonly string[],
+  previousDraft: BoardReportPeriodView,
+  nextContent: {
+    legacy_issues: BoardReportTaskItem[];
+    quality_tasks: BoardReportTaskItem[];
+    ecosystem_section: BoardReportEcosystemSection;
+    custom_sections: BoardReportCustomSection[];
+  },
+): string[] {
+  const nextPresent = collectPresentLineages(nextContent);
+  const dismissed = new Set<string>();
+  for (const lin of existingDismissed) {
+    if (!nextPresent.has(lin)) dismissed.add(lin);
+  }
+  const checkRemoved = (lin: string, wasInherited: boolean) => {
+    if (wasInherited && !nextPresent.has(lin)) dismissed.add(lin);
+  };
+  for (const it of previousDraft.legacy_issues) checkRemoved(it.lineage_id || it.id, Boolean(it.inherited_from));
+  for (const it of previousDraft.quality_tasks) checkRemoved(it.lineage_id || it.id, Boolean(it.inherited_from));
+  for (const it of previousDraft.ecosystem_section.items) checkRemoved(it.lineage_id || it.id, Boolean(it.inherited_from));
+  for (const sec of previousDraft.custom_sections) {
+    checkRemoved(sec.lineage_id || sec.id, Boolean(sec.inherited_from || sec.lineage_id));
+    for (const it of sec.items) checkRemoved(it.lineage_id || it.id, Boolean(it.inherited_from));
+  }
+  return Array.from(dismissed).slice(-MAX_DISMISSED_LINEAGES);
+}
+
+function measureReportPayloadBytes(payload: {
+  period_key: string;
+  period_label: string;
+  health_status: BoardReportHealthStatus;
+  executive_summary: string;
+  highlights: BoardReportHighlights;
+  legacy_issues: BoardReportTaskItem[];
+  weekly_plan: BoardReportWeeklyItem[];
+  next_week_plan: BoardReportNextWeekItem[];
+  quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
+  custom_sections: BoardReportCustomSection[];
+}): number {
+  return Buffer.byteLength(JSON.stringify(payload), 'utf8');
+}
+
+function mapNextWeekPlanToWeeklyItems(
+  source: BoardReportPeriodView,
+  options: { locked: boolean },
+): BoardReportWeeklyItem[] {
+  return source.next_week_plan.map(item => {
+    const noteParts: string[] = [];
+    if (item.target) noteParts.push(`目标：${item.target}`);
+    if (item.owner) noteParts.push(`负责：${item.owner}`);
+    return {
+      id: `wp_${randomId().slice(0, 12)}`,
+      title: item.title,
+      status: options.locked ? ('in_progress' as const) : ('not_started' as const),
+      progress: 0,
+      note: noteParts.join(' · ').slice(0, BOARD_REPORT_LIMITS.max_note_length),
+      refs: [],
+      ...(options.locked ? { locked_plan: true } : {}),
+      origin_period_key: source.period_key,
+      origin_item_id: item.id,
+      original_title: item.title,
+      original_target: item.target,
+      original_owner: item.owner,
+    };
+  });
+}
+
+function appendMissingNextWeekPlanItems(
+  existingWeekly: BoardReportWeeklyItem[],
+  source: BoardReportPeriodView | null,
+  options: { locked: boolean },
+): { weekly: BoardReportWeeklyItem[]; added: number } {
+  if (!source || !source.next_week_plan.length) {
+    return { weekly: existingWeekly, added: 0 };
+  }
+  const seenOrigin = new Set<string>();
+  for (const item of existingWeekly) {
+    if (item.origin_period_key && item.origin_item_id) {
+      seenOrigin.add(`${item.origin_period_key}\0${item.origin_item_id}`);
+    }
+  }
+  const mapped = mapNextWeekPlanToWeeklyItems(source, options);
+  const nextWeekly = [...existingWeekly];
+  let added = 0;
+  for (const item of mapped) {
+    if (nextWeekly.length >= BOARD_REPORT_LIMITS.max_weekly_plan_items) break;
+    const key = `${item.origin_period_key}\0${item.origin_item_id}`;
+    if (seenOrigin.has(key)) continue;
+    seenOrigin.add(key);
+    nextWeekly.push(item);
+    added++;
+  }
+  return { weekly: nextWeekly, added };
+}
+
 function fitRolloverPayloadWithinLimit(input: {
   period_key: string;
   period_label: string;
@@ -3794,11 +3944,12 @@ async function provisionNextDraftTx(
   }
   const nextLabel = isoWeekDateSpanLabel(nextKey);
   const inherited = buildInheritedDraftContent(source, { markUntouched: true });
+  const initialWeekly = mapNextWeekPlanToWeeklyItems(source, { locked: false });
   const fitted = fitRolloverPayloadWithinLimit({
     period_key: nextKey,
     period_label: nextLabel,
     legacy_issues: inherited.legacy_issues,
-    weekly_plan: [],
+    weekly_plan: initialWeekly,
     quality_tasks: inherited.quality_tasks,
     ecosystem_section: inherited.ecosystem_section,
     custom_sections: inherited.custom_sections,
@@ -3811,7 +3962,7 @@ async function provisionNextDraftTx(
       executive_summary: '',
       highlights: { prs: [], issues: [] },
       legacy_issues: fitted.legacy_issues,
-      weekly_plan: [],
+      weekly_plan: fitted.weekly_plan,
       next_week_plan: [],
       quality_tasks: fitted.quality_tasks,
       ecosystem_section: fitted.ecosystem_section,
@@ -3824,12 +3975,12 @@ async function provisionNextDraftTx(
     INSERT INTO public_board_reports
       (repository_id, period_key, period_label, health_status, cycle_state, executive_summary,
        highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
-       ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+       ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, dismissed_lineages_json, revision, created_at, updated_at, updated_by)
     VALUES
       (${repositoryId}, ${nextKey}, ${nextLabel}, 'on_track', 'draft', '',
-       '{"prs":[],"issues":[]}', ${JSON.stringify(fitted.legacy_issues)}, '[]', '[]',
+       '{"prs":[],"issues":[]}', ${JSON.stringify(fitted.legacy_issues)}, ${JSON.stringify(fitted.weekly_plan)}, '[]',
        ${JSON.stringify(fitted.quality_tasks)}, ${JSON.stringify(fitted.ecosystem_section)},
-       ${JSON.stringify(fitted.custom_sections)}, NULL, 1, ${now}, ${now}, ${actorId})
+       ${JSON.stringify(fitted.custom_sections)}, NULL, '[]', 1, ${now}, ${now}, ${actorId})
     ON CONFLICT (repository_id, period_key) DO NOTHING`;
   return { periodKey: nextKey, created: true };
 }
@@ -3939,6 +4090,10 @@ export async function rolloverBoardReportPeriod(
          WHERE repository_id=${repositoryId} AND period_key=${requestedSource}
          FOR UPDATE`) as Row[];
       if (!found) return fail(404, 'board_report_source_not_found', 'source_period_key');
+      const foundState = parseStoredCycleState(found.cycle_state, typeof found.sealed_at === 'string' ? found.sealed_at : null);
+      if (foundState === 'draft') {
+        return fail(400, 'board_report_rollover_draft_forbidden', 'source_period_key');
+      }
       sourceRow = found;
     } else {
       // Only pick a non-draft period strictly earlier than targetPeriodKey.
@@ -3976,25 +4131,7 @@ export async function rolloverBoardReportPeriod(
     }
 
     const rawWeeklyPlan: BoardReportWeeklyItem[] = source
-      ? source.next_week_plan.map(item => {
-          const noteParts: string[] = [];
-          if (item.target) noteParts.push(`目标：${item.target}`);
-          if (item.owner) noteParts.push(`负责：${item.owner}`);
-          return {
-            id: `wp_${randomId().slice(0, 12)}`,
-            title: item.title,
-            status: 'in_progress' as const,
-            progress: 0,
-            note: noteParts.join(' · ').slice(0, BOARD_REPORT_LIMITS.max_note_length),
-            refs: [],
-            locked_plan: true,
-            origin_period_key: source.period_key,
-            origin_item_id: item.id,
-            original_title: item.title,
-            original_target: item.target,
-            original_owner: item.owner,
-          };
-        })
+      ? mapNextWeekPlanToWeeklyItems(source, { locked: true })
       : [];
 
     const inherited = source
@@ -4152,6 +4289,12 @@ export async function startBoardReportCycle(
     const hasNewerNonDraft = Boolean(newerRow);
     const current = existingRow ? projectReportRow(existingRow, { hasNewerPeriod: hasNewerNonDraft, nowMs, schedule }) : null;
 
+    if (hasNewerNonDraft) {
+      return fail(409, 'board_report_period_locked', 'period_key', {
+        reason: 'superseded_by_newer_period',
+      });
+    }
+
     if (current) {
       if (current.period_locked || current.cycle_state === 'archived') {
         return fail(409, 'board_report_period_locked', 'period_key', {
@@ -4221,7 +4364,7 @@ export async function startBoardReportCycle(
       ecosystemSection = cleaned.ecosystem_section;
       customSections = cleaned.custom_sections;
       nextWeekPlan = current.next_week_plan;
-      weeklyPlan = current.weekly_plan.map(it => ({
+      const lockedDraftWeekly = current.weekly_plan.map(it => ({
         ...it,
         locked_plan: true,
         origin_period_key: it.origin_period_key ?? null,
@@ -4230,6 +4373,9 @@ export async function startBoardReportCycle(
         original_target: it.original_target || '',
         original_owner: it.original_owner || '',
       }));
+      // Fallback safeguard: ensure committed `prior.next_week_plan` items are never silently dropped
+      // when starting a draft that was created manually or before `next_week_plan` was edited.
+      weeklyPlan = appendMissingNextWeekPlanItems(lockedDraftWeekly, prior, { locked: true }).weekly;
     } else {
       periodLabel = explicitLabel !== undefined ? explicitLabel : isoWeekDateSpanLabel(periodKey);
       healthStatus = 'on_track';
@@ -4244,20 +4390,7 @@ export async function startBoardReportCycle(
             custom_sections: [],
           };
       const rawWeekly: BoardReportWeeklyItem[] = prior
-        ? prior.next_week_plan.map(item => ({
-            id: `wp_${randomId().slice(0, 12)}`,
-            title: item.title,
-            status: 'in_progress' as const,
-            progress: 0,
-            note: [item.target ? `目标：${item.target}` : '', item.owner ? `负责：${item.owner}` : ''].filter(Boolean).join(' · ').slice(0, BOARD_REPORT_LIMITS.max_note_length),
-            refs: [],
-            locked_plan: true,
-            origin_period_key: prior.period_key,
-            origin_item_id: item.id,
-            original_title: item.title,
-            original_target: item.target,
-            original_owner: item.owner,
-          }))
+        ? mapNextWeekPlanToWeeklyItems(prior, { locked: true })
         : [];
       const fitted = fitRolloverPayloadWithinLimit({
         period_key: periodKey,
@@ -4296,12 +4429,12 @@ export async function startBoardReportCycle(
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, cycle_state, started_at, started_by, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
-         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, dismissed_lineages_json, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${periodKey}, ${periodLabel}, ${healthStatus}, 'active', ${now}, ${actorId}, ${executiveSummary},
          ${JSON.stringify(highlights)}, ${JSON.stringify(legacyIssues)}, ${JSON.stringify(weeklyPlan)},
          ${JSON.stringify(nextWeekPlan)}, ${JSON.stringify(qualityTasks)}, ${JSON.stringify(ecosystemSection)},
-         ${JSON.stringify(customSections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
+         ${JSON.stringify(customSections)}, NULL, '[]', ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
@@ -4316,6 +4449,7 @@ export async function startBoardReportCycle(
         quality_tasks_json = excluded.quality_tasks_json,
         ecosystem_section_json = excluded.ecosystem_section_json,
         custom_sections_json = excluded.custom_sections_json,
+        dismissed_lineages_json = '[]',
         revision = excluded.revision,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
@@ -4363,7 +4497,7 @@ export async function syncBoardReportDraftInherited(
   rawPeriodKey: string,
   rawInput: unknown,
   actorId: string,
-  options: { nowMs?: number } = {},
+  options: { nowMs?: number; preserveExistingOnOverflow?: boolean } = {},
 ): Promise<{
   report: BoardReportPeriodView;
   created: boolean;
@@ -4372,6 +4506,7 @@ export async function syncBoardReportDraftInherited(
   updated_count: number;
   graduated_count: number;
   deferred_count: number;
+  trimmed_fields?: string[];
 }> {
   const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
   const input = object(rawInput ?? {});
@@ -4433,6 +4568,9 @@ export async function syncBoardReportDraftInherited(
     }
     const source = sourceRow ? projectReportRow(sourceRow, { hasNewerPeriod: false, nowMs, schedule }) : null;
     const now = new Date(nowMs);
+    const dismissedSet = new Set(
+      current ? normalizeDismissedLineagesSafe(existingRow?.dismissed_lineages_json) : [],
+    );
 
     let added_count = 0;
     let updated_count = 0;
@@ -4441,8 +4579,6 @@ export async function syncBoardReportDraftInherited(
 
     const mergeTaskList = (existingList: BoardReportTaskItem[], srcList: BoardReportTaskItem[], srcKey: string): BoardReportTaskItem[] => {
       const result = existingList.map(it => ({ ...it, refs: [...it.refs] }));
-      const idxByLineage = new Map<string, number>();
-      result.forEach((it, idx) => idxByLineage.set(it.lineage_id || it.id, idx));
       const srcByLineage = new Map<string, BoardReportTaskItem>();
       for (const s of srcList) srcByLineage.set(s.lineage_id || s.id, s);
 
@@ -4479,12 +4615,12 @@ export async function syncBoardReportDraftInherited(
         }
       }
 
-      // Append new unfinished items from source not yet in draft
+      // Append new unfinished items from source not yet in draft (skipping lineages explicitly dismissed in this draft)
       const present = new Set(result.map(it => it.lineage_id || it.id));
       for (const s of srcList) {
         if (s.status === 'done' || s.status === 'closed') continue;
         const lin = s.lineage_id || s.id;
-        if (present.has(lin)) continue;
+        if (present.has(lin) || dismissedSet.has(lin)) continue;
         if (result.length >= BOARD_REPORT_LIMITS.max_legacy_issues) break;
         result.push({
           id: s.id,
@@ -4545,7 +4681,7 @@ export async function syncBoardReportDraftInherited(
       for (const s of srcList) {
         if (isClosedCustomItem(s)) continue;
         const lin = s.lineage_id || s.id;
-        if (present.has(lin)) continue;
+        if (present.has(lin) || dismissedSet.has(lin)) continue;
         if (result.length >= BOARD_REPORT_LIMITS.max_custom_section_items) break;
         result.push({
           id: s.id,
@@ -4623,6 +4759,7 @@ export async function syncBoardReportDraftInherited(
       for (const srcSec of source.custom_sections) {
         if (srcSec.carry_forward === false) continue;
         const lin = srcSec.lineage_id || srcSec.id;
+        if (dismissedSet.has(lin)) continue;
         const hitIdx = secByLin.get(lin);
         if (hitIdx === undefined) {
           if (nextSecs.length >= BOARD_REPORT_LIMITS.max_custom_sections) continue;
@@ -4656,6 +4793,13 @@ export async function syncBoardReportDraftInherited(
       customSections = current.custom_sections;
     }
 
+    // Carry any committed `next_week_plan` items from source into draft (deduped by origin_period_key + origin_item_id)
+    if (source && source.next_week_plan.length) {
+      const carriedNext = appendMissingNextWeekPlanItems(weeklyPlan, source, { locked: false });
+      weeklyPlan = carriedNext.weekly;
+      added_count += carriedNext.added;
+    }
+
     // Optional 1-click deferring of unfinished weekly_plan items from source into draft
     if (source && deferIds.length) {
       const alreadyDeferred = new Set(
@@ -4684,15 +4828,126 @@ export async function syncBoardReportDraftInherited(
       }
     }
 
-    const fitted = fitRolloverPayloadWithinLimit({
-      period_key: periodKey,
-      period_label: periodLabel,
-      legacy_issues: legacyIssues,
-      weekly_plan: weeklyPlan,
-      quality_tasks: qualityTasks,
-      ecosystem_section: ecosystemSection,
-      custom_sections: customSections,
-    });
+    let trimmedFields: string[] = [];
+    if (!current) {
+      // Brand-new draft: everything is inherited, so tiered rollover trimming is safe.
+      const fitted = fitRolloverPayloadWithinLimit({
+        period_key: periodKey,
+        period_label: periodLabel,
+        legacy_issues: legacyIssues,
+        weekly_plan: weeklyPlan,
+        quality_tasks: qualityTasks,
+        ecosystem_section: ecosystemSection,
+        custom_sections: customSections,
+      });
+      legacyIssues = fitted.legacy_issues;
+      weeklyPlan = fitted.weekly_plan;
+      qualityTasks = fitted.quality_tasks;
+      ecosystemSection = fitted.ecosystem_section;
+      customSections = fitted.custom_sections;
+      trimmedFields = fitted.trimmed_fields;
+    } else {
+      // Existing draft: NEVER modify or erase hand-written content. Only revert/skip newly inherited additions
+      // or growing untouched updates when the merged payload exceeds the 256 KiB payload limit.
+      const currentFits = () => measureReportPayloadBytes({
+        period_key: periodKey,
+        period_label: periodLabel,
+        health_status: healthStatus,
+        executive_summary: executiveSummary,
+        highlights,
+        legacy_issues: legacyIssues,
+        weekly_plan: weeklyPlan,
+        next_week_plan: nextWeekPlan,
+        quality_tasks: qualityTasks,
+        ecosystem_section: ecosystemSection,
+        custom_sections: customSections,
+      }) <= BOARD_REPORT_LIMITS.max_payload_bytes;
+
+      if (!currentFits()) {
+        // Step A: skip newly added inherited custom sections & revert growing inherited custom/ecosystem content.
+        const baseCustomByLin = new Map(current.custom_sections.map(s => [s.lineage_id || s.id, s]));
+        let trimmedCustom = false;
+        const revertedCustom: BoardReportCustomSection[] = [];
+        for (const sec of customSections) {
+          const lin = sec.lineage_id || sec.id;
+          const baseSec = baseCustomByLin.get(lin);
+          if (!baseSec) {
+            trimmedCustom = true;
+            added_count = Math.max(0, added_count - Math.max(1, sec.items.length));
+            continue;
+          }
+          if (Buffer.byteLength(JSON.stringify(sec), 'utf8') > Buffer.byteLength(JSON.stringify(baseSec), 'utf8')) {
+            trimmedCustom = true;
+            revertedCustom.push(baseSec);
+          } else {
+            revertedCustom.push(sec);
+          }
+        }
+        if (Buffer.byteLength(JSON.stringify(ecosystemSection), 'utf8') > Buffer.byteLength(JSON.stringify(current.ecosystem_section), 'utf8')) {
+          ecosystemSection = current.ecosystem_section;
+          trimmedCustom = true;
+        }
+        if (trimmedCustom) {
+          customSections = revertedCustom;
+          trimmedFields.push('inherited_custom_sections_skipped');
+        }
+      }
+
+      if (!currentFits()) {
+        // Step B: revert growing/newly added inherited legacy_issues & quality_tasks while preserving graduations.
+        const revertGrowingTasks = (
+          mergedList: BoardReportTaskItem[],
+          baseList: BoardReportTaskItem[],
+        ): { list: BoardReportTaskItem[]; trimmed: boolean } => {
+          const baseByLin = new Map(baseList.map(it => [it.lineage_id || it.id, it]));
+          let trimmed = false;
+          const out: BoardReportTaskItem[] = [];
+          for (const it of mergedList) {
+            const lin = it.lineage_id || it.id;
+            const baseIt = baseByLin.get(lin);
+            if (!baseIt) {
+              trimmed = true;
+              added_count = Math.max(0, added_count - 1);
+              continue;
+            }
+            if (Buffer.byteLength(JSON.stringify(it), 'utf8') > Buffer.byteLength(JSON.stringify(baseIt), 'utf8')) {
+              trimmed = true;
+              updated_count = Math.max(0, updated_count - 1);
+              out.push(baseIt);
+            } else {
+              out.push(it);
+            }
+          }
+          return { list: out, trimmed };
+        };
+        const legRev = revertGrowingTasks(legacyIssues, current.legacy_issues);
+        const qtRev = revertGrowingTasks(qualityTasks, current.quality_tasks);
+        if (legRev.trimmed || qtRev.trimmed) {
+          legacyIssues = legRev.list;
+          qualityTasks = qtRev.list;
+          trimmedFields.push('inherited_tasks_skipped');
+        }
+      }
+
+      if (!currentFits()) {
+        if (options.preserveExistingOnOverflow) {
+          // Background Tuesday fallback: leave the hand-written draft completely intact so promotion succeeds.
+          return {
+            report: current,
+            created: false,
+            source_period_key: source?.period_key ?? null,
+            added_count: 0,
+            updated_count: 0,
+            graduated_count: 0,
+            deferred_count: 0,
+            trimmed_fields: ['sync_skipped_payload_limit'],
+          };
+        }
+        return fail(400, 'board_report_too_large', 'payload', {
+          limit_bytes: BOARD_REPORT_LIMITS.max_payload_bytes,
+        });
+      }
+    }
 
     assertCleanPayload(store, repositoryId, {
       period_key: periodKey,
@@ -4700,12 +4955,12 @@ export async function syncBoardReportDraftInherited(
       health_status: healthStatus,
       executive_summary: executiveSummary,
       highlights,
-      legacy_issues: fitted.legacy_issues,
-      weekly_plan: fitted.weekly_plan,
+      legacy_issues: legacyIssues,
+      weekly_plan: weeklyPlan,
       next_week_plan: nextWeekPlan,
-      quality_tasks: fitted.quality_tasks,
-      ecosystem_section: fitted.ecosystem_section,
-      custom_sections: fitted.custom_sections,
+      quality_tasks: qualityTasks,
+      ecosystem_section: ecosystemSection,
+      custom_sections: customSections,
     });
 
     const nextRevision = current ? current.revision + 1 : 1;
@@ -4713,12 +4968,12 @@ export async function syncBoardReportDraftInherited(
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, cycle_state, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
-         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, dismissed_lineages_json, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${periodKey}, ${periodLabel}, ${healthStatus}, 'draft', ${executiveSummary},
-         ${JSON.stringify(highlights)}, ${JSON.stringify(fitted.legacy_issues)}, ${JSON.stringify(fitted.weekly_plan)},
-         ${JSON.stringify(nextWeekPlan)}, ${JSON.stringify(fitted.quality_tasks)}, ${JSON.stringify(fitted.ecosystem_section)},
-         ${JSON.stringify(fitted.custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
+         ${JSON.stringify(highlights)}, ${JSON.stringify(legacyIssues)}, ${JSON.stringify(weeklyPlan)},
+         ${JSON.stringify(nextWeekPlan)}, ${JSON.stringify(qualityTasks)}, ${JSON.stringify(ecosystemSection)},
+         ${JSON.stringify(customSections)}, NULL, ${JSON.stringify(Array.from(dismissedSet))}, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         legacy_issues_json = excluded.legacy_issues_json,
@@ -4739,6 +4994,7 @@ export async function syncBoardReportDraftInherited(
       updated_count,
       graduated_count,
       deferred_count,
+      ...(trimmedFields.length ? { trimmed_fields: trimmedFields } : {}),
     };
   });
 
@@ -4883,7 +5139,7 @@ export async function reconcileDueBoardReportPeriods(
               currentPeriod.period_key,
               { source_period_key: periodKey },
               'system:auto-rollover',
-              { nowMs },
+              { nowMs, preserveExistingOnOverflow: true },
             );
             await startBoardReportCycle(
               store,

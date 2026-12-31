@@ -326,6 +326,12 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await expect(previewFrame.locator('#tab-management')).not.toContainText('自定义');
     await expect(previewFrame.locator('#tab-management')).not.toContainText('待确认');
 
+    // Read-only preview mode must support toggling between milestone decomposition & flat weekly list!
+    await previewFrame.locator('[data-mgmt-plan-view="weekly"]').click();
+    await expect(previewFrame.getByTestId('mgmt-weekly-flat-card')).toBeVisible({ timeout: 10000 });
+    await previewFrame.locator('[data-mgmt-plan-view="milestone"]').click();
+    await expect(previewFrame.getByTestId('mgmt-roadmap-strip')).toBeVisible({ timeout: 10000 });
+
     // On-demand AI assistant slide-over drawer opens and closes cleanly.
     await page.getByTestId('board-mgmt-ai-toggle').click();
     await expect(page.getByTestId('board-mgmt-drawer-close')).toBeVisible();

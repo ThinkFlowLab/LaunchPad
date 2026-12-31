@@ -1367,6 +1367,7 @@
           delivery: dh,
           report: STATE.report,
           window: win,
+          planView: STATE.mgmtPlanView === 'weekly' ? 'weekly' : 'milestone',
           enabledTabs: enabledSet,
           independentOrigin,
           reportLoading: STATE.reportLoading,

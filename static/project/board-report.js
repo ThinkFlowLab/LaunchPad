@@ -21,6 +21,7 @@ const BOARD_REPORT_ERROR_HINTS = {
   board_report_use_cycle_start: '请点击「封存上周并启动本周」来启动筹备中周期，确保上周自动封存且本周基线计划锁定。',
   board_report_cycle_already_active: '该周迭代已处于进行中状态，无需重复启动。',
   board_report_sync_draft_only: '仅「筹备中（未公开）」周期支持增量同步上周变动。',
+  board_report_rollover_draft_forbidden: '筹备中（未公开）草稿不能作为传统结转来源；请直接切换至该草稿并点击「封存上周并启动本周」。',
   board_report_not_found: '指定汇报周期不存在或已被删除。',
   board_report_source_not_found: '结转来源周期不存在，请刷新后重新选择。',
   board_report_next_week_plan_locked: '该周期时间已过或已结转至新周期，原本的下周计划已定稿不可静默编辑；如需增加进展、调整或关闭，请在对应下期的「本周计划」中操作并写明原因。',
