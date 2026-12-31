@@ -1241,8 +1241,10 @@ test('GSBCiView renders concurrency & queue monitor, runner pool filter linkage,
   assert.match(html30, /按 6 小时扫描线/);
   assert.match(html30, /展开全部 5 项 ▾/);
   assert.doesNotMatch(html30, /class="ci-qnow-table"/, 'queued-now detail table starts collapsed');
-  assert.doesNotMatch(html30, /<script>/, 'untrusted job names must be HTML-escaped');
+  assert.ok(!html30.toLowerCase().includes('<script>'), 'untrusted job names must be HTML-escaped');
   assert.match(html30, /e2e-shard &lt;script&gt;/);
+  assert.doesNotMatch(html30, /class="sched-hit"[^>]*tabindex="0"/, 'chart hit rects must not add hundreds of tab stops');
+  assert.doesNotMatch(html30, /class="ci-hm-cell[^"]*"[^>]*tabindex="0"/, 'heatmap cells must not add hundreds of tab stops');
 
   // Switching top overview window to 7d updates capacity monitor to 7d hourly sweep-line.
   V.state.overviewWindow = '7d';
@@ -1274,6 +1276,17 @@ test('GSBCiView renders concurrency & queue monitor, runner pool filter linkage,
   const topSection = expandedHtml.slice(expandedHtml.indexOf('data-testid="ci-capacity-top-table"'));
   assert.ok(topSection.indexOf('Publish Report') < topSection.indexOf('Nightly E2E'), 'hours sort puts 61.2 h above 34.6 h');
   assert.match(topSection, /data-label="总机时"><span class="ci-top-metric"><span class="ci-top-bar">/, 'hours sort places bar in runner-hours column');
+
+  // Mixed-state backfill (some timestamps exist while older runs are still backfilling) shows partial notice banner.
+  ciData.capacity = {
+    ...makeCapacityPayload(),
+    has_job_timestamps: true,
+    backfilling_runs_7d: 12,
+    backfilling_runs_30d: 45,
+  };
+  const partialHtml = render();
+  assert.match(partialHtml, /data-testid="ci-capacity-backfilling-partial"/);
+  assert.match(partialHtml, /阶段性统计/);
 
   // Legacy data without job timestamps shows honest backfilling message instead of fake zeros.
   ciData.capacity = {

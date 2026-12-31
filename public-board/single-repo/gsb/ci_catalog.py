@@ -14,7 +14,7 @@ import hashlib
 import re
 import statistics
 
-from .ci_capacity import build_ci_capacity
+from .ci_capacity import build_ci_capacity, compute_job_queue_s
 from .ci_lanes import ZONE, WINDOW
 from .collectors import parse_ts
 from .lines import PR_EVENTS
@@ -1223,11 +1223,7 @@ def build_ci_panorama_and_shards(
                 j_started = j.get("started_at")
                 j_completed = j.get("completed_at")
                 j_labels = normalize_runner_labels(j.get("labels"))
-                j_queue_s = (
-                    duration_seconds(j_created, j_started)
-                    if j_created and j_started and j.get("conclusion") != "skipped"
-                    else None
-                )
+                j_queue_s = compute_job_queue_s(j)
                 slim_job = {
                     "name": jname,
                     "status": j.get("status"),

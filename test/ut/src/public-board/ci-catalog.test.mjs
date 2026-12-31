@@ -1229,7 +1229,7 @@ print(json.dumps(_pr_wait(p["runs"], parse_ts(p["since"]), parse_ts(p["until"]))
   assert.deepEqual(out, { pr_wait_p50_s: 600, pr_wait_p90_s: 840, pr_wait_samples: 2 });
 });
 
-test('run_details retains job timestamps & normalized labels while redacting runner_name/runner_id, and sync backfills DETAILS_VERSION=6 smoothly', () => {
+test('run_details retains job timestamps, normalized labels & redacted runner_assigned while stripping runner_name/runner_id, and sync backfills DETAILS_VERSION=7 smoothly', () => {
   const out = runPython(`
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1268,7 +1268,20 @@ sensitive_jobs = [
         "runner_group_name": "corp-private-runners",
         "runner_group_id": 42,
         "steps": [{"name": "Run e2e", "conclusion": "success"}],
-    }
+    },
+    {
+        "name": "queued-cancelled-shard",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "html_url": "https://github.com/octo/hello/actions/runs/5001/job/2",
+        "created_at": "2026-12-20T08:16:31Z",
+        "started_at": "2026-12-20T08:16:31Z",
+        "completed_at": "2026-12-20T09:21:46Z",
+        "labels": ["self-hosted", "arm64"],
+        "runner_name": "",
+        "runner_id": 0,
+        "steps": [],
+    },
 ]
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -1335,27 +1348,30 @@ with tempfile.TemporaryDirectory() as tmp:
         "details_version": DETAILS_VERSION,
         "backfill_limit": DETAILS_BACKFILL_LIMIT,
         "norm_labels": normalize_runner_labels(["ARM64", "Self-Hosted", "Linux"]),
-        "run_job": run["jobs"][0],
+        "run_jobs": run["jobs"],
         "queued_keys": queued_keys,
         "refreshed": refreshed,
         "accelerated_due": accelerated_due,
     }))
 `, {});
 
-  assert.equal(out.details_version, 6);
+  assert.equal(out.details_version, 7);
   assert.ok(out.backfill_limit > 0 && out.backfill_limit <= 50);
   assert.deepEqual(out.norm_labels, ['self-hosted', 'arm64', 'linux']);
-  assert.equal(out.run_job.created_at, '2026-12-20T07:00:00Z');
-  assert.equal(out.run_job.started_at, '2026-12-20T07:03:00Z');
-  assert.equal(out.run_job.completed_at, '2026-12-20T07:10:00Z');
-  assert.deepEqual(out.run_job.labels, ['self-hosted', 'arm64', 'linux']);
-  assert.equal(out.run_job.duration_s, 420);
+  assert.equal(out.run_jobs[0].created_at, '2026-12-20T07:00:00Z');
+  assert.equal(out.run_jobs[0].started_at, '2026-12-20T07:03:00Z');
+  assert.equal(out.run_jobs[0].completed_at, '2026-12-20T07:10:00Z');
+  assert.deepEqual(out.run_jobs[0].labels, ['self-hosted', 'arm64', 'linux']);
+  assert.equal(out.run_jobs[0].runner_assigned, true);
+  assert.equal(out.run_jobs[0].duration_s, 420);
+  assert.equal(out.run_jobs[1].runner_assigned, false, 'cancelled-while-queued job must record runner_assigned=false');
+  assert.equal(out.run_jobs[1].duration_s, null, 'cancelled-while-queued job must not record fake running duration');
   const serialized = JSON.stringify(out);
   for (const forbidden of ['runner_name', 'runner_id', 'runner_group_name', 'runner_group_id', 'internal-prod-host-10-9-8-7', 'corp-private-runners', '998877']) {
     assert.ok(!serialized.includes(forbidden), `must never store or expose ${forbidden}`);
   }
   assert.deepEqual(out.queued_keys, ['run:5002-1'], 'only recent non-deleted legacy completed run enters backfill queue');
-  assert.equal(out.refreshed.metrics_version, 6);
+  assert.equal(out.refreshed.metrics_version, 7);
   assert.equal(out.refreshed.jobs[0].created_at, '2026-12-20T07:00:00Z');
   assert.equal(out.accelerated_due, '2026-12-21T12:00:00Z');
 });
@@ -1437,9 +1453,13 @@ print(json.dumps({"adj": [p1, p95_1, b1], "span": [p2, p95_2, b2], "peak_str": p
     jobs: [makeJob('lint', '2026-12-20T09:00:05Z', '2026-12-20T09:00:00Z', '2026-12-20T09:01:00Z', ['ubuntu-latest'])],
   }));
 
-  // Logical waits: 1 concurrency cancelled run, 1 pending run, 1 waiting (approval) run.
-  runs.push(ciRun(401, 10, 'pull_request', 'feat/new', 'cancelled', '2026-12-20T08:00:00Z', 5, {
-    jobs: [makeJob('e2e-shard', '2026-12-20T08:00:00Z', null, '2026-12-20T08:00:05Z', ['self-hosted', 'arm64'], { status: 'completed', conclusion: 'cancelled' })],
+  // Logical waits: 1 concurrency cancelled run (superseded by run 205 on feat/new at 07:00),
+  // 1 lone manual cancelled run (must NOT count as concurrency preemption), 1 pending run, 1 waiting (approval) run.
+  runs.push(ciRun(401, 10, 'pull_request', 'feat/new', 'cancelled', '2026-12-20T06:55:00Z', 0, {
+    jobs: [makeJob('e2e-shard', '2026-12-20T06:55:00Z', '2026-12-20T06:55:00Z', '2026-12-20T06:55:00Z', ['self-hosted', 'arm64'], { status: 'completed', conclusion: 'cancelled', runner_assigned: false, duration_s: null })],
+  }));
+  runs.push(ciRun(404, 10, 'pull_request', 'feat/manual-cancel', 'cancelled', '2026-12-20T12:00:00Z', 0, {
+    jobs: [makeJob('e2e-shard', '2026-12-20T12:00:00Z', '2026-12-20T12:00:00Z', '2026-12-20T12:00:00Z', ['self-hosted', 'arm64'], { status: 'completed', conclusion: 'cancelled', runner_assigned: false, duration_s: null })],
   }));
   runs.push(ciRun(402, 10, 'pull_request', 'feat/wait', null, '2026-12-21T09:50:00Z', null, {
     status: 'pending', jobs: [],
@@ -1448,13 +1468,13 @@ print(json.dumps({"adj": [p1, p95_1, b1], "span": [p2, p95_2, b2], "peak_str": p
     status: 'waiting', jobs: [],
   }));
 
-  // Live active run at now = 2026-12-21T10:00:00Z: 1 running job + 1 queued job (waiting 240s).
+  // Live active run at now = 2026-12-21T10:00:00Z: 1 running job + 1 queued job (real GitHub API sets started_at == created_at while queued).
   runs.push(ciRun(501, 10, 'pull_request', 'feat/live', null, '2026-12-21T09:55:00Z', null, {
     status: 'in_progress',
     started_at: '2026-12-21T09:56:00Z',
     jobs: [
-      makeJob('live-runner', '2026-12-21T09:55:00Z', '2026-12-21T09:56:00Z', null, ['self-hosted', 'arm64']),
-      makeJob('live-queued', '2026-12-21T09:56:00Z', null, null, ['self-hosted', 'arm64']),
+      makeJob('live-runner', '2026-12-21T09:55:00Z', '2026-12-21T09:56:00Z', null, ['self-hosted', 'arm64'], { runner_assigned: true }),
+      makeJob('live-queued', '2026-12-21T09:56:00Z', '2026-12-21T09:56:00Z', null, ['self-hosted', 'arm64'], { status: 'queued', conclusion: null, runner_assigned: false, duration_s: null }),
     ],
   }));
 
@@ -1559,4 +1579,174 @@ print(json.dumps({"adj": [p1, p95_1, b1], "span": [p2, p95_2, b2], "peak_str": p
   assert.equal(legacyRes.panorama.capacity.backfilling_runs_7d, 1);
   assert.equal(legacyRes.panorama.capacity.backfilling_runs_30d, 1);
   assert.ok(!legacyRes.panorama.problems.some((p) => p.type === 'queue_degraded'));
+});
+
+test('ci_capacity handles real GitHub API job timestamp shapes: queued with started_at==created_at, cancelled while queued, and rerun carried-over jobs', () => {
+  const wf = (id, name, file) => ({
+    id, name, path: `.github/workflows/${file}`, state: 'active', created_at: '2025-01-01T00:00:00Z',
+    html_url: `https://github.com/octo/hello/actions/workflows/${file}`,
+  });
+
+  // Scenario A: 12 live queued jobs waiting 30 minutes with real GitHub API shape started_at == created_at.
+  const queuedJobs = Array.from({ length: 12 }, (_, idx) => ({
+    name: `shard-${idx + 1}`,
+    status: 'queued',
+    conclusion: null,
+    url: `https://github.com/octo/hello/actions/runs/7001/job/${idx + 1}`,
+    created_at: '2026-12-21T09:30:00Z',
+    started_at: '2026-12-21T09:30:00Z',
+    completed_at: null,
+    labels: ['self-hosted', 'arm64'],
+    runner_assigned: false,
+    duration_s: null,
+    failed_steps: [],
+  }));
+  const resA = runPython(BUILD_SCRIPT, {
+    now: '2026-12-21T10:00:00Z',
+    collected_since: '2026-11-01T00:00:00Z',
+    required_checks: [],
+    workflow_catalog: { schema: 1, repository: 'octo/hello', fetched: true, workflows: [wf(10, 'CI', 'ci.yml')] },
+    workflow_defs: { schema: 1, default_branch: 'main', files: {}, blobs: {} },
+    runs: [
+      ciRun(7001, 10, 'pull_request', 'feat/backlog', null, '2026-12-21T09:30:00Z', null, {
+        status: 'queued',
+        started_at: '2026-12-21T09:30:00Z',
+        jobs: queuedJobs,
+      }),
+    ],
+  });
+  const sA = resA.panorama.capacity.windows['7d'].all.summary;
+  assert.equal(sA.current_queued, 12);
+  assert.equal(sA.current_running, 0);
+  assert.equal(sA.current_max_wait_s, 1800);
+  assert.equal(sA.queue_p90_s, 1800);
+  assert.equal(sA.peak_queued, 12);
+  assert.equal(sA.peak_concurrency, 0);
+  assert.equal(sA.runner_hours, 0);
+  assert.equal(resA.panorama.capacity.queued_now_total, 12);
+  assert.equal(resA.panorama.problems.filter((p) => p.type === 'queue_degraded').length, 1, 'backlog alert Rule B must trigger');
+  const shardQueuedJob = resA.shards['data/ci/wf-10.json'].runs[0].jobs[0];
+  assert.equal(shardQueuedJob.queue_s, undefined, 'queued job in shard must not emit fake 0s queue_s');
+
+  // Scenario B: 6 shards cancelled after 65m15s while still queued (real run 52479983172 shape via run_details()).
+  const cancelledRes = runPython(`
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+from gsb.config import Config
+from gsb.history import History
+from gsb.project import run_details
+from gsb.ci_catalog import build_ci_panorama_and_shards
+
+class FakeGH:
+    token = "fake"
+    def paginate(self, path, params=None, *, key=None, max_pages=None):
+        return [
+            {
+                "name": f"e2e-shard-{i}",
+                "status": "completed",
+                "conclusion": "cancelled",
+                "html_url": f"https://github.com/octo/hello/actions/runs/8001/job/{i}",
+                "created_at": "2026-12-20T08:16:31Z",
+                "started_at": "2026-12-20T08:16:31Z",
+                "completed_at": "2026-12-20T09:21:46Z",
+                "labels": ["self-hosted", "arm64"],
+                "runner_id": 0,
+                "runner_name": "",
+                "steps": [],
+            }
+            for i in range(1, 7)
+        ]
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    cfg = Config(repo="octo/hello", data_dir=root / ".data", cache_dir=root / ".cache")
+    run = {
+        "id": 8001, "attempt": 1, "workflow_id": 10, "name": "CI", "title": "CI #8001", "channel": "ci",
+        "event": "pull_request", "branch": "feat/stalled", "sha": "a" * 40, "status": "completed", "conclusion": "cancelled",
+        "created_at": "2026-12-20T08:16:31Z", "started_at": "2026-12-20T08:16:31Z", "updated_at": "2026-12-20T09:21:46Z",
+        "duration_s": 3915, "url": "https://github.com/octo/hello/actions/runs/8001", "pull_requests": [],
+    }
+    run_details(FakeGH(), cfg, run)
+    hist = History(root / ".hist")
+    hist.put("runs", run)
+    panorama, shards = build_ci_panorama_and_shards(
+        repo="octo/hello", repo_url="https://github.com/octo/hello", line_key="main", line_ref="main",
+        is_default_line=True, default_branch="main", history=hist, line_index={8001: run},
+        workflow_catalog_doc={"schema": 1, "repository": "octo/hello", "fetched": True, "workflows": [{"id": 10, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active", "created_at": "2025-01-01T00:00:00Z", "html_url": "https://github.com/octo/hello/actions/workflows/ci.yml"}]},
+        workflow_defs_doc={"schema": 1, "default_branch": "main", "files": {}, "blobs": {}},
+        required_checks=[], now=datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc),
+        collected_since="2026-11-01T00:00:00Z", backfill_runs_complete=True, generated_at="2026-12-21T10:00:00Z",
+    )
+    print(json.dumps({
+        "stored_job": run["jobs"][0],
+        "s7": panorama["capacity"]["windows"]["7d"]["all"]["summary"],
+        "shard_peak_c": shards["data/ci/wf-10.json"]["peak_concurrency"],
+        "shard_q90": shards["data/ci/wf-10.json"]["job_queue_p90_s"],
+        "shard_job_q": shards["data/ci/wf-10.json"]["runs"][0]["jobs"][0].get("queue_s"),
+    }))
+`, {});
+  assert.equal(cancelledRes.stored_job.runner_assigned, false);
+  assert.equal(cancelledRes.stored_job.duration_s, null);
+  assert.equal(cancelledRes.s7.peak_concurrency, 0, 'cancelled-while-queued jobs must not inflate peak concurrency');
+  assert.equal(cancelledRes.s7.runner_hours, 0, 'cancelled-while-queued jobs must not inflate runner hours');
+  assert.equal(cancelledRes.s7.peak_queued, 6, 'all 6 queued shards must count in backlog depth');
+  assert.equal(cancelledRes.s7.queue_p90_s, 3915, '65m15s queue wait before cancel must be preserved');
+  assert.equal(cancelledRes.shard_peak_c, 0);
+  assert.equal(cancelledRes.shard_q90, 3915);
+  assert.equal(cancelledRes.shard_job_q, 3915);
+
+  // Scenario C: Rerun attempt 3 (real run 52952330019 shape): 8 carried-over untouched jobs (created_at after original started_at)
+  // + 2 actually re-run jobs (queue 10s and 12s) -> must NOT inject 8 fake 0s queue samples.
+  const carriedOver = Array.from({ length: 8 }, (_, idx) => ({
+    name: `untouched-${idx + 1}`,
+    status: 'completed',
+    conclusion: 'success',
+    url: `https://github.com/octo/hello/actions/runs/9001/job/${idx + 1}`,
+    created_at: '2026-12-20T09:30:00Z',   // attempt 3 timestamp
+    started_at: '2026-12-20T09:05:00Z',   // original attempt 1 start (25m earlier!)
+    completed_at: '2026-12-20T09:10:00Z',
+    labels: ['self-hosted', 'arm64'],
+    runner_assigned: true,
+    duration_s: 300,
+    failed_steps: [],
+  }));
+  const rerunJobs = [
+    {
+      name: 'rerun-a', status: 'completed', conclusion: 'success',
+      url: 'https://github.com/octo/hello/actions/runs/9001/job/9',
+      created_at: '2026-12-20T09:30:00Z', started_at: '2026-12-20T09:30:10Z', completed_at: '2026-12-20T09:35:10Z',
+      labels: ['self-hosted', 'arm64'], runner_assigned: true, duration_s: 300, failed_steps: [],
+    },
+    {
+      name: 'rerun-b', status: 'completed', conclusion: 'success',
+      url: 'https://github.com/octo/hello/actions/runs/9001/job/10',
+      created_at: '2026-12-20T09:30:00Z', started_at: '2026-12-20T09:30:12Z', completed_at: '2026-12-20T09:35:12Z',
+      labels: ['self-hosted', 'arm64'], runner_assigned: true, duration_s: 300, failed_steps: [],
+    },
+  ];
+  const resC = runPython(BUILD_SCRIPT, {
+    now: '2026-12-21T10:00:00Z',
+    collected_since: '2026-11-01T00:00:00Z',
+    required_checks: [],
+    workflow_catalog: { schema: 1, repository: 'octo/hello', fetched: true, workflows: [wf(10, 'CI', 'ci.yml')] },
+    workflow_defs: { schema: 1, default_branch: 'main', files: {}, blobs: {} },
+    runs: [
+      ciRun(9001, 10, 'pull_request', 'feat/rerun', 'success', '2026-12-20T09:30:00Z', 312, {
+        attempt: 3,
+        started_at: '2026-12-20T09:30:10Z',
+        updated_at: '2026-12-20T09:35:12Z',
+        jobs: [...carriedOver, ...rerunJobs],
+      }),
+    ],
+  });
+  const sC = resC.panorama.capacity.windows['7d'].all.summary;
+  assert.equal(sC.queue_samples, 2, 'only the 2 actually re-run jobs should supply queue samples');
+  assert.equal(sC.queue_p50_s, 11, 'median of [10, 12] must not be dragged to 0 by carried-over jobs');
+  assert.equal(sC.queue_p90_s, 11, 'P90 must reflect real rerun queue waits');
+  assert.ok(sC.peak_concurrency >= 8, 'carried-over jobs still preserve their original run intervals');
+  const shardCJobs = resC.shards['data/ci/wf-10.json'].runs[0].jobs;
+  assert.equal(shardCJobs.find((j) => j.name === 'untouched-1').queue_s, undefined, 'carried-over shard job must omit fake 0s queue_s');
+  assert.equal(shardCJobs.find((j) => j.name === 'rerun-a').queue_s, 10);
+  assert.equal(shardCJobs.find((j) => j.name === 'rerun-b').queue_s, 12);
 });

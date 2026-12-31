@@ -66,6 +66,36 @@ def runner_pool_key(labels):
     return ", ".join(norm) if norm else None
 
 
+def job_runner_assigned(job):
+    """Redacted boolean indicating whether a runner actually picked up or executed this job.
+
+    Never stores runner_id, runner_name, or runner_group_* metadata.
+    """
+    if not isinstance(job, dict):
+        return False
+    explicit = job.get("runner_assigned")
+    if isinstance(explicit, bool):
+        return explicit
+    status = job.get("status") or ""
+    conclusion = job.get("conclusion") or ""
+    if status in ("queued", "requested", "waiting", "pending") or conclusion == "skipped":
+        return False
+    runner_id = job.get("runner_id")
+    if isinstance(runner_id, int) and not isinstance(runner_id, bool) and runner_id > 0:
+        return True
+    runner_name = job.get("runner_name")
+    if isinstance(runner_name, str) and runner_name.strip():
+        return True
+    steps = job.get("steps")
+    if isinstance(steps, list) and len(steps) > 0:
+        return True
+    # Real GitHub API payloads include runner_id / runner_name (null/0/"" when unassigned).
+    if "runner_id" in job or "runner_name" in job:
+        return False
+    # Minimal mock payloads without runner keys: completed non-cancelled or in_progress ran.
+    return status == "in_progress" or (status == "completed" and conclusion not in ("cancelled", "skipped"))
+
+
 def duration_seconds(start, end):
     try:
         return max(0, int((datetime.fromisoformat(end.replace("Z", "+00:00")) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()))
@@ -74,18 +104,27 @@ def duration_seconds(start, end):
 
 
 def run_details(gh, cfg, run):
-    """The run's jobs with timestamps, normalized runner labels, durations and failed steps; never runner_name/runner_id."""
+    """The run's jobs with timestamps, normalized runner labels, runner_assigned flag, durations and failed steps; never runner_name/runner_id."""
     base = f"/repos/{cfg.repo}/actions/runs/{run['id']}"
     try:
         jobs = gh.paginate(base + f"/attempts/{run['attempt']}/jobs", key="jobs", max_pages=2)
-        run["jobs"] = [{"name": j.get("name"), "status": j.get("status"), "conclusion": j.get("conclusion"),
-                        "url": j.get("html_url"),
-                        "created_at": j.get("created_at"), "started_at": j.get("started_at"),
-                        "completed_at": j.get("completed_at"),
-                        "labels": normalize_runner_labels(j.get("labels")),
-                        "duration_s": duration_seconds(j.get("started_at"), j.get("completed_at")),
-                        "failed_steps": [s["name"] for s in j.get("steps", []) if s.get("conclusion") == "failure"]}
-                       for j in jobs]
+        slim_jobs = []
+        for j in jobs:
+            assigned = job_runner_assigned(j)
+            slim_jobs.append({
+                "name": j.get("name"),
+                "status": j.get("status"),
+                "conclusion": j.get("conclusion"),
+                "url": j.get("html_url"),
+                "created_at": j.get("created_at"),
+                "started_at": j.get("started_at"),
+                "completed_at": j.get("completed_at"),
+                "labels": normalize_runner_labels(j.get("labels")),
+                "runner_assigned": assigned,
+                "duration_s": duration_seconds(j.get("started_at"), j.get("completed_at")) if assigned else None,
+                "failed_steps": [s["name"] for s in j.get("steps", []) if s.get("conclusion") == "failure"],
+            })
+        run["jobs"] = slim_jobs
         run["jobs_status"] = "available"
     except GitHubError:
         run["jobs_status"] = "unavailable"

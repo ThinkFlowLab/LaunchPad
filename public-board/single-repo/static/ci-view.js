@@ -968,7 +968,7 @@
         `排队积压峰值：${n(q)} Job`,
         p90 != null ? `该时段排队 P90：${fmtQueueDur(p90)}` : '该时段无排队样本',
       ].join('\n');
-      hits.push(`<rect class="sched-hit" x="${(left + i * colW).toFixed(1)}" y="${top}" width="${Math.max(2, colW).toFixed(1)}" height="${plotH}" tabindex="0" aria-label="${esc(tipText.replace(/\n/g, '，'))}"${tip(tipText)}></rect>`);
+      hits.push(`<rect class="sched-hit" x="${(left + i * colW).toFixed(1)}" y="${top}" width="${Math.max(2, colW).toFixed(1)}" height="${plotH}"${tip(tipText)}></rect>`);
     }
 
     // Peak callout badge positioned safely inside the SVG bounds
@@ -978,20 +978,23 @@
       const px = cx(peakIdx);
       const py = yAt(Math.max(pc, pq));
       const pInfo = shParts(axisStartMs + peakIdx * stepMs);
-      const callW = 186, callH = 38;
-      let bx = px > left + plotW * 0.55 ? px - callW - 10 : px + 10;
+      const callW = 204, callH = 42;
+      let bx = px > left + plotW * 0.52 ? px - callW - 10 : px + 10;
       bx = Math.max(left + 4, Math.min(W - right - callW - 2, bx));
-      let by = Math.max(top + 2, Math.min(top + plotH - callH - 6, py - 14));
+      let by = Math.max(top + 2, Math.min(top + plotH - callH - 6, py - 16));
       const line2 = `并发 ${n(pc)} · 排队 ${n(pq)}${pp90 != null ? ` · P90 ${fmtQueueDur(pp90)}` : ''}`;
       peakSvg = `<circle class="ci-cap-peak-dot" cx="${px.toFixed(1)}" cy="${yAt(pc).toFixed(1)}" r="3.8"></circle>
         <g class="ci-cap-callout" pointer-events="none">
           <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${callW}" height="${callH}" rx="6"></rect>
-          <text class="ci-cap-callout-t1" x="${(bx + 8).toFixed(1)}" y="${(by + 14).toFixed(1)}">${esc(`${pInfo.mmdd} ${pInfo.hhmm} 高峰`)}</text>
-          <text class="ci-cap-callout-t2" x="${(bx + 8).toFixed(1)}" y="${(by + 28).toFixed(1)}">${esc(line2)}</text>
+          <text class="ci-cap-callout-t1" x="${(bx + 9).toFixed(1)}" y="${(by + 16).toFixed(1)}">${esc(`${pInfo.mmdd} ${pInfo.hhmm} 高峰`)}</text>
+          <text class="ci-cap-callout-t2" x="${(bx + 9).toFixed(1)}" y="${(by + 33).toFixed(1)}">${esc(line2)}</text>
         </g>`;
     }
 
-    return `<svg class="trend-svg ci-cap-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(`${poolLabel} 并发峰值与排队积压趋势`)}">
+    const peakSummaryText = peakIdx >= 0
+      ? `，最高并发 ${n(timeline[peakIdx]?.[0] || 0)}、同时排队 ${n(timeline[peakIdx]?.[1] || 0)}`
+      : '';
+    return `<svg class="trend-svg ci-cap-svg" viewBox="0 0 ${W} ${H}" role="img" tabindex="0" aria-label="${esc(`${poolLabel} 并发峰值与排队积压趋势${peakSummaryText}`)}">
       ${gridLines.join('')}
       ${areaSvg}
       <g class="ci-cap-qbars">${bars.join('')}</g>
@@ -1018,7 +1021,7 @@
         } else {
           tipLines.push('该时段暂无运行/排队记录');
         }
-        return `<span class="ci-hm-cell hm-${lvl}" tabindex="0" role="img" aria-label="${esc(tipLines.join('，'))}"${tip(tipLines.join('\n'))}></span>`;
+        return `<span class="ci-hm-cell hm-${lvl}"${tip(tipLines.join('\n'))}></span>`;
       }).join('');
       return `<div class="ci-hm-row"><span class="ci-hm-wd">${wdLabel}</span><div class="ci-hm-cells">${cells}</div></div>`;
     }).join('');
@@ -1029,8 +1032,9 @@
       return `<span class="ci-hm-tick" style="grid-column:${h + 1}">${h}</span>`;
     }).join('');
 
+    const hmLabel = `24 小时排队拥堵分布热力图，高发时段：${view?.peak_summary || '暂未发现明显集中拥堵时段'}`;
     return `<div class="ci-hm-wrap">
-      <div class="ci-hm-matrix">${rowsHtml}</div>
+      <div class="ci-hm-matrix" role="img" tabindex="0" aria-label="${esc(hmLabel)}">${rowsHtml}</div>
       <div class="ci-hm-axis"><span class="ci-hm-wd"></span><div class="ci-hm-ticks">${hourTicks}</div></div>
       <div class="ci-hm-foot">
         <span class="ci-hm-peak-summary">高发时段：<strong>${esc(view?.peak_summary || '暂未发现明显集中拥堵时段')}</strong></span>
@@ -1303,6 +1307,12 @@
     </div>`;
 
     const backfillNote = backfilling > 0 ? `，另有 ${n(backfilling)} 次历史运行回填中` : '';
+    const partialBackfillBanner = backfilling > 0
+      ? `<div class="ci-cap-backfill is-partial" data-testid="ci-capacity-backfilling-partial">
+          <span class="ci-dot warn" aria-hidden="true"></span>
+          <span>近 ${days} 天尚有 <strong>${n(backfilling)}</strong> 次历史运行正在按配额平滑回填 Job 时间戳与 Runner 标签，当前下方指标为已回填样本的阶段性统计。</span>
+        </div>`
+      : '';
     return `<section class="card ci-cap-card" id="ci-capacity-monitor" aria-label="并发与排队监控" data-testid="ci-capacity-monitor">
       <div class="ci-card-head">
         <div class="ci-card-title-wrap">
@@ -1311,6 +1321,7 @@
         </div>
         ${pools.length ? `<div class="seg small-seg ci-cap-pool-seg" role="group" aria-label="按 Runner 标签池筛选">${poolButtons}</div>` : ''}
       </div>
+      ${partialBackfillBanner}
       ${kpiTilesHtml}
       ${queuedStripHtml}
       ${chartsHtml}

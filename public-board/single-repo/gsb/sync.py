@@ -14,7 +14,8 @@ from .results import RESULTS_VERSION, extract
 
 # 5: jobs with durations; test reports, coverage, gate reports and tagged catalogs are no longer read (#938).
 # 6: jobs also retain created_at, started_at, completed_at and normalized runner labels (never runner_name/runner_id).
-DETAILS_VERSION = 6
+# 7: jobs also record redacted boolean runner_assigned so jobs cancelled while queued never inflate runner hours.
+DETAILS_VERSION = 7
 DETAILS_BACKFILL_WINDOW = timedelta(days=31)
 DETAILS_BACKFILL_LIMIT = 25
 # Fields of run records that only the removed gate, coverage and E2E views used (#938).

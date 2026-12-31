@@ -25,9 +25,11 @@ UNKNOWN_POOL_LABEL = "未标注"
 MAX_QUEUED_NOW_ITEMS = 20
 MAX_TOP_JOBS = 10
 ACTIVE_JOB_MAX_AGE_S = 24 * 3600
+CLOCK_SKEW_TOLERANCE_S = 5
 
 ACTIVE_RUN_STATUSES = frozenset(("queued", "in_progress", "waiting", "pending", "requested"))
 ACTIVE_QUEUE_JOB_STATUSES = frozenset(("queued", "requested"))
+LOGICAL_WAIT_JOB_STATUSES = frozenset(("waiting", "pending"))
 LOGICAL_WAIT_PR_EVENTS = frozenset(("pull_request", "pull_request_target", "merge_group"))
 
 # Fixed rules for queue_degraded problems (deterministic, no model calls).
@@ -40,6 +42,65 @@ QUEUE_BACKLOG_ALERT_DEPTH = 10
 
 _WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _EXPR_RE = re.compile(r"\$\{\{.*?\}\}")
+
+
+def _job_was_never_assigned(
+    job: dict,
+    c_s: float | None,
+    s_s: float | None,
+    e_s: float | None,
+) -> bool:
+    """True when a completed cancelled job never acquired a runner."""
+    ra = job.get("runner_assigned")
+    if isinstance(ra, bool):
+        return not ra
+    # Legacy records (pre-DETAILS_VERSION 7, lacking runner_assigned):
+    if s_s is None:
+        return True
+    if e_s is not None and e_s <= s_s and not (job.get("duration_s") or 0):
+        return True
+    # GitHub returns started_at == created_at when a job is cancelled before runner assignment.
+    if c_s is not None and abs(s_s - c_s) <= 1 and not job.get("failed_steps"):
+        return True
+    return False
+
+
+def compute_job_queue_s(job: dict) -> int | None:
+    """Compute settled runner queue wait seconds for one job record, or None when not applicable.
+
+    Handles real GitHub REST API job timestamp shapes:
+    - Active/unstarted (`queued`, `requested`, `waiting`, `pending`) and `skipped` jobs return None
+      (GitHub reports `started_at == created_at` for queued jobs; live waits are computed vs `now`).
+    - Jobs cancelled while still queued (`runner_assigned is False`) report `completed_at - created_at`
+      when positive (bounded by `ACTIVE_JOB_MAX_AGE_S`), rather than 0s or running time.
+    - Jobs carried over into a rerun attempt (`started_at < created_at - CLOCK_SKEW_TOLERANCE_S`)
+      return None instead of clamping to a fake 0s sample.
+    - Minor negative clock jitter within `CLOCK_SKEW_TOLERANCE_S` clamps to 0.
+    """
+    if not isinstance(job, dict):
+        return None
+    status = job.get("status") or ""
+    concl = job.get("conclusion") or ""
+    if concl == "skipped" or status in ACTIVE_QUEUE_JOB_STATUSES or status in LOGICAL_WAIT_JOB_STATUSES:
+        return None
+    c_dt = parse_ts(job.get("created_at"))
+    s_dt = parse_ts(job.get("started_at"))
+    e_dt = parse_ts(job.get("completed_at"))
+    c_s = c_dt.timestamp() if c_dt else None
+    s_s = s_dt.timestamp() if s_dt else None
+    e_s = e_dt.timestamp() if e_dt else None
+
+    if concl == "cancelled" and _job_was_never_assigned(job, c_s, s_s, e_s):
+        if c_s is not None and e_s is not None and e_s > c_s:
+            return int(min(e_s - c_s, ACTIVE_JOB_MAX_AGE_S))
+        return None
+
+    if c_s is None or s_s is None:
+        return None
+    raw_diff = s_s - c_s
+    if raw_diff < -CLOCK_SKEW_TOLERANCE_S:
+        return None
+    return max(0, int(raw_diff))
 
 
 def _p50(values: list[int]) -> int | None:
@@ -558,15 +619,25 @@ def build_ci_capacity(
 
     # Map workflow YAML metadata for fallback runner labels and concurrency awareness.
     wf_has_concurrency: dict[str, bool] = {}
+    wf_has_global_concurrency: dict[str, bool] = {}
     yaml_job_labels: dict[tuple[str, str], list[str]] = {}
     for key, entry in merged_workflows.items():
         parsed = entry.get("parsed") or {}
-        has_conc = isinstance(parsed.get("concurrency"), dict) and bool(parsed["concurrency"].get("group"))
+        has_conc = False
+        has_global_conc = False
+        top_conc = parsed.get("concurrency")
+        if isinstance(top_conc, dict) and top_conc.get("group"):
+            has_conc = True
+            if "${{" not in str(top_conc.get("group")):
+                has_global_conc = True
         for jdef in parsed.get("jobs") or []:
             if not isinstance(jdef, dict):
                 continue
-            if isinstance(jdef.get("concurrency"), dict) and jdef["concurrency"].get("group"):
+            j_conc = jdef.get("concurrency")
+            if isinstance(j_conc, dict) and j_conc.get("group"):
                 has_conc = True
+                if "${{" not in str(j_conc.get("group")):
+                    has_global_conc = True
             flabels = _parse_yaml_runs_on(jdef.get("runs_on"))
             if flabels:
                 for field in ("name", "id"):
@@ -574,10 +645,13 @@ def build_ci_capacity(
                     if isinstance(val, str) and val.strip():
                         yaml_job_labels[(key, val.strip().lower())] = flabels
         wf_has_concurrency[key] = has_conc
+        wf_has_global_concurrency[key] = has_global_conc
 
     # Pre-scan runs within the 60-day span [prev_30d_lo_s, cur_hi_s] (plus active runs).
-    # Also index same (wf_key, branch) creation timestamps to recognize PR concurrency preemption even without YAML.
+    # Also index same (wf_key, branch) and per-workflow creation timestamps to distinguish
+    # concurrency preemption from lone manual cancellations.
     branch_run_times: dict[tuple[str, str], list[float]] = defaultdict(list)
+    wf_run_times: dict[str, list[float]] = defaultdict(list)
     candidate_runs: list[tuple[str, str, dict]] = []
     for key, entry in merged_workflows.items():
         wf_name = entry["name"]
@@ -592,15 +666,22 @@ def build_ci_capacity(
             if not is_active_run and c_s < prev_30d_lo_s - 86400:
                 continue
             candidate_runs.append((key, wf_name, r))
+            wf_run_times[key].append(c_s)
             if r.get("branch"):
                 branch_run_times[(key, r["branch"])].append(c_s)
     for ts_list in branch_run_times.values():
+        ts_list.sort()
+    for ts_list in wf_run_times.values():
         ts_list.sort()
 
     def _has_newer_branch_run(wf_key: str, branch: str | None, c_s: float) -> bool:
         if not branch:
             return False
         ts_list = branch_run_times.get((wf_key, branch))
+        return bool(ts_list and ts_list[-1] > c_s)
+
+    def _has_newer_wf_run(wf_key: str, c_s: float) -> bool:
+        ts_list = wf_run_times.get(wf_key)
         return bool(ts_list and ts_list[-1] > c_s)
 
     job_samples: list[dict] = []
@@ -674,21 +755,11 @@ def build_ci_capacity(
             s_s = s_dt.timestamp() if s_dt else None
             e_s = e_dt.timestamp() if e_dt else None
 
-            if s_s is not None and e_s is None and j_status == "completed":
-                dur_val = j.get("duration_s")
-                if isinstance(dur_val, (int, float)) and dur_val >= 0:
-                    e_s = s_s + float(dur_val)
-
-            # Cancelled before ever truly executing (GitHub sometimes sets started_at == completed_at on cancelled jobs).
-            cancelled_before_start = (
-                j_concl == "cancelled"
-                and (s_s is None or (e_s is not None and e_s <= s_s and not (j.get("duration_s") or 0)))
-            )
-            if cancelled_before_start:
-                continue
-
             # Case 1: Actively queued job waiting for a runner in the current snapshot.
-            if run_is_active and j_status in ACTIVE_QUEUE_JOB_STATUSES and s_s is None and c_s is not None:
+            # Classify strictly by status (GitHub returns started_at == created_at while queued).
+            if j_status in ACTIVE_QUEUE_JOB_STATUSES:
+                if not run_is_active or c_s is None:
+                    continue
                 wait_s = max(0, int(now_s - c_s))
                 capped_end = min(now_s, c_s + ACTIVE_JOB_MAX_AGE_S)
                 if wait_s <= ACTIVE_JOB_MAX_AGE_S:
@@ -721,12 +792,39 @@ def build_ci_capacity(
                 })
                 continue
 
-            # Case 2: Job that started running (either completed or actively in_progress).
+            if s_s is not None and e_s is None and j_status == "completed":
+                dur_val = j.get("duration_s")
+                if isinstance(dur_val, (int, float)) and dur_val >= 0:
+                    e_s = s_s + float(dur_val)
+
+            # Case 2: Cancelled while still queued (never assigned a runner).
+            # GitHub returns started_at == created_at and completed_at = cancel time; never count as running.
+            if j_concl == "cancelled" and _job_was_never_assigned(j, c_s, s_s, e_s):
+                if c_s is not None and e_s is not None and e_s > c_s:
+                    capped_end = min(e_s, c_s + ACTIVE_JOB_MAX_AGE_S)
+                    wait_s = max(0, int(capped_end - c_s))
+                    if wait_s > 0:
+                        job_samples.append({
+                            "wf_key": wf_key,
+                            "wf_name": wf_name,
+                            "job_name": j_name or "(unnamed job)",
+                            "raw_pool": raw_pool,
+                            "labels": j_labels,
+                            "anchor_s": c_s,
+                            "queue_s": wait_s,
+                            "run_s": 0,
+                            "queue_interval": (c_s, capped_end),
+                            "run_interval": (None, None),
+                            "is_live_active": False,
+                        })
+                continue
+
+            # Case 3: Job that started running on a runner (either completed or actively in_progress).
             if s_s is None:
                 continue
             run_any_started = True
-            queue_s = max(0, int(s_s - c_s)) if c_s is not None else None
-            q_interval = (c_s, s_s) if (c_s is not None and s_s > c_s) else (None, None)
+            queue_s = compute_job_queue_s(j)
+            q_interval = (c_s, s_s) if (queue_s is not None and c_s is not None and s_s > c_s) else (None, None)
 
             is_live_running = run_is_active and j_status == "in_progress" and e_s is None
             if is_live_running:
@@ -763,10 +861,11 @@ def build_ci_capacity(
         elif run_status == "pending":
             logical_events.append({"ts": run_created_s, "kind": "concurrency_pending", "pools": set(run_pools)})
         elif run_concl == "cancelled":
+            has_newer_branch = _has_newer_branch_run(wf_key, r.get("branch"), run_created_s)
+            has_newer_global = wf_has_global_concurrency.get(wf_key, False) and _has_newer_wf_run(wf_key, run_created_s)
             is_conc_cancel = (
-                wf_has_concurrency.get(wf_key, False)
-                or (r.get("event") in LOGICAL_WAIT_PR_EVENTS and _has_newer_branch_run(wf_key, r.get("branch"), run_created_s))
-                or (bool(raw_jobs) and not run_any_started)
+                (wf_has_concurrency.get(wf_key, False) and (has_newer_branch or has_newer_global))
+                or (r.get("event") in LOGICAL_WAIT_PR_EVENTS and has_newer_branch)
             )
             if is_conc_cancel:
                 logical_events.append({"ts": run_created_s, "kind": "concurrency_cancelled", "pools": set(run_pools)})
@@ -1061,7 +1160,7 @@ def build_ci_capacity(
             if s["queue_s"] is not None:
                 slot["waits"].append(s["queue_s"])
                 slot["sum_q"] += s["queue_s"]
-            slot["sum_r"] += s["run_s"]
+                slot["sum_r"] += s["run_s"]
         per_job_out: dict[str, dict] = {}
         for jname, slot in per_job_acc.items():
             raw_pool = slot["pools"].most_common(1)[0][0] if slot["pools"] else UNKNOWN_POOL_KEY

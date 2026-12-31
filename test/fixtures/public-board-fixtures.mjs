@@ -349,7 +349,7 @@ jobs:
       { name: 'CodeQL', status: 'completed', conclusion: 'success', created_at: iso(d, 0, -12), started_at: iso(d, 0, 0), completed_at: iso(d, 0, 480), labels: ['ubuntu-latest'], runner_name: 'gh-hosted-secret-01', runner_id: 88888, steps: [] },
     ];
   }
-  // One active in-progress run on CI Checks with 1 running job + 1 queued job to exercise live snapshot load & queued-now strip.
+  // One active in-progress run on CI Checks with 1 running job + 1 queued job (real GitHub API returns started_at == created_at while queued).
   state.extraRuns.push({
     id: 9199, workflow_id: 101, name: 'CI Checks', event: 'pull_request', head_branch: 'feat/live-queue', head_sha: `9199${'a'.repeat(36)}`,
     run_attempt: 1, status: 'in_progress', conclusion: null,
@@ -357,8 +357,8 @@ jobs:
     html_url: 'https://github.com/octo/hello/actions/runs/9199', actor: { login: 'octocat' }, pull_requests: [],
   });
   state.jobs[9199] = [
-    { name: 'unit', status: 'in_progress', conclusion: null, created_at: iso(0, 0, -180), started_at: iso(0, 0, -120), completed_at: null, labels: ['self-hosted', 'arm64'], runner_name: 'secret-host-10-0-0-99', runner_id: 99999, html_url: 'https://github.com/octo/hello/actions/runs/9199/job/1', steps: [] },
-    { name: 'CodeQL', status: 'queued', conclusion: null, created_at: iso(0, 0, -95), started_at: null, completed_at: null, labels: ['ubuntu-latest'], html_url: 'https://github.com/octo/hello/actions/runs/9199/job/2', steps: [] },
+    { name: 'unit', status: 'in_progress', conclusion: null, created_at: iso(0, 0, -180), started_at: iso(0, 0, -120), completed_at: null, labels: ['self-hosted', 'arm64'], runner_name: 'secret-host-10-0-0-99', runner_id: 99999, html_url: 'https://github.com/octo/hello/actions/runs/9199/job/1', steps: [{ name: 'Run unit', conclusion: null }] },
+    { name: 'CodeQL', status: 'queued', conclusion: null, created_at: iso(0, 0, -95), started_at: iso(0, 0, -95), completed_at: null, labels: ['ubuntu-latest'], runner_name: null, runner_id: null, html_url: 'https://github.com/octo/hello/actions/runs/9199/job/2', steps: [] },
   ];
 
   // Nightly E2E: 4 passing days then 2 consecutive failures on main + 1 passing manual run on release/2.0
