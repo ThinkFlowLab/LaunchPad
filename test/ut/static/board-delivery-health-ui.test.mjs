@@ -204,6 +204,9 @@ function sampleDeliveryHealth(overrides = {}) {
         waiting_human_avg_hours: 5.5,
         waiting_human_p90_hours: 18.0,
         by_type: {
+          available: true,
+          label_coverage_pct: 100,
+          uncollected_count: 0,
           feature: {
             opened: 6,
             closed: 5,
@@ -444,6 +447,28 @@ test('GSBDeliveryView renders integrated views across all 4 tabs, interactive SV
   const dhNoByType = sampleDeliveryHealth();
   delete dhNoByType.observability.issues.by_type;
   assert.ok(!api.renderIssues(dhNoByType, baseOpts).includes('public-board-observability-issues-by-type'));
+
+  // Pre-upgrade uncollected labels (by_type.available === false) must render '—' (never '0') and explain pending backfill.
+  const dhUncollected = sampleDeliveryHealth();
+  dhUncollected.observability.issues.by_type = {
+    available: false,
+    label_coverage_pct: 0,
+    uncollected_count: 22,
+    feature: { opened: null, closed: null, open_backlog: null, net_change: null, response_coverage_pct: null, ttfr: { samples: 0, p50_hours: null, p90_hours: null }, close_cycle: { samples: 0, p50_hours: null, p90_hours: null }, lead_time: { samples: 0, p50_hours: null, p90_hours: null }, waiting_human_avg_hours: null, waiting_human_p90_hours: null },
+    bug: { opened: null, closed: null, open_backlog: null, net_change: null, response_coverage_pct: null, ttfr: { samples: 0, p50_hours: null, p90_hours: null }, close_cycle: { samples: 0, p50_hours: null, p90_hours: null }, lead_time: { samples: 0, p50_hours: null, p90_hours: null }, waiting_human_avg_hours: null, waiting_human_p90_hours: null },
+  };
+  const uncollectedHtml = api.renderIssues(dhUncollected, baseOpts);
+  assert.ok(uncollectedHtml.includes('public-board-observability-issues-by-type-note'));
+  assert.ok(uncollectedHtml.includes('类型标签尚未完成回填采集（待回填 22 项）'));
+  assert.match(uncollectedHtml, /<td>Feature<\/td>\s*<td class="num">—<\/td>\s*<td class="num">—<\/td>\s*<td class="num">—<\/td>/);
+  assert.match(uncollectedHtml, /<td>Bug<\/td>\s*<td class="num">—<\/td>\s*<td class="num">—<\/td>\s*<td class="num">—<\/td>/);
+
+  // Partial label coverage explicitly discloses coverage percentage and remaining uncollected count.
+  const dhPartial = sampleDeliveryHealth();
+  dhPartial.observability.issues.by_type.label_coverage_pct = 75.0;
+  dhPartial.observability.issues.by_type.uncollected_count = 3;
+  const partialHtml = api.renderIssues(dhPartial, baseOpts);
+  assert.ok(partialHtml.includes('类型标签已覆盖 75.0%（另有 3 项历史 Issue 标签待回填'));
 
   // 3. PR (#prs)
   const prsHtml = api.renderPrs(dh, { ...baseOpts, prTrendMetric: 'merge_time' });

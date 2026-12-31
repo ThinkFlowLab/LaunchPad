@@ -716,30 +716,39 @@
     const fmtDwellPair = (d) => (finite(d?.p50_hours)
       ? `${hours(d.p50_hours)} / ${hours(d.p90_hours)}`
       : '—');
-    const byTypeRows = iss?.available && iss?.by_type
+    const byType = iss?.available && iss?.by_type && typeof iss.by_type === 'object' ? iss.by_type : null;
+    const byTypeCollected = Boolean(byType && byType.available !== false);
+    const byTypeUncollected = byType && finite(byType.uncollected_count) ? Number(byType.uncollected_count) : 0;
+    const byTypeRows = byType
       ? [
-          ['总计', iss],
-          ['Feature', iss.by_type.feature || {}],
-          ['Bug', iss.by_type.bug || {}],
-        ].map(([label, group]) => `<tr>
+          ['总计', iss, true],
+          ['Feature', byTypeCollected ? (byType.feature || {}) : {}, byTypeCollected],
+          ['Bug', byTypeCollected ? (byType.bug || {}) : {}, byTypeCollected],
+        ].map(([label, group, known]) => `<tr>
           <td>${esc(label)}</td>
-          <td class="num">${n(group.opened)}</td>
-          <td class="num">${n(group.closed)}</td>
-          <td class="num">${n(group.open_backlog)}</td>
-          <td class="num">${pct(group.response_coverage_pct)}</td>
-          <td class="num">${fmtDwellPair(group.ttfr)}</td>
-          <td class="num">${fmtDwellPair(group.close_cycle)}</td>
-          <td class="num">${fmtDwellPair(group.lead_time)}</td>
-          <td class="num">${hours(group.waiting_human_avg_hours)}</td>
+          <td class="num">${known ? n(group.opened) : '—'}</td>
+          <td class="num">${known ? n(group.closed) : '—'}</td>
+          <td class="num">${known ? n(group.open_backlog) : '—'}</td>
+          <td class="num">${known ? pct(group.response_coverage_pct) : '—'}</td>
+          <td class="num">${known ? fmtDwellPair(group.ttfr) : '—'}</td>
+          <td class="num">${known ? fmtDwellPair(group.close_cycle) : '—'}</td>
+          <td class="num">${known ? fmtDwellPair(group.lead_time) : '—'}</td>
+          <td class="num">${known ? hours(group.waiting_human_avg_hours) : '—'}</td>
         </tr>`).join('')
       : '';
+    let byTypeNote = '';
+    if (byType && !byTypeCollected) {
+      byTypeNote = `<p class="dv-card-note" data-testid="public-board-observability-issues-by-type-note">类型标签尚未完成回填采集${byTypeUncollected > 0 ? `（待回填 ${n(byTypeUncollected)} 项）` : ''}，Feature / Bug 暂以 — 表示未知而不按 0 统计。</p>`;
+    } else if (byType && byTypeUncollected > 0) {
+      byTypeNote = `<p class="dv-card-note" data-testid="public-board-observability-issues-by-type-note">类型标签已覆盖 ${pct(byType.label_coverage_pct)}（另有 ${n(byTypeUncollected)} 项历史 Issue 标签待回填，未计入 Feature / Bug 分项）。</p>`;
+    }
     const byTypeTable = byTypeRows
       ? `<div class="table-wrap" style="margin-top:10px">
         <table data-testid="public-board-observability-issues-by-type" style="min-width:660px">
           <thead><tr><th>类型</th><th class="num">窗口新建</th><th class="num">窗口关闭</th><th class="num">开放积压</th><th class="num">首响覆盖</th><th class="num">首次响应 P50 / P90</th><th class="num">关闭周期 P50 / P90</th><th class="num">Lead Time P50 / P90</th><th class="num">等待人工均值</th></tr></thead>
           <tbody>${byTypeRows}</tbody>
         </table>
-      </div>`
+      </div>${byTypeNote}`
       : '';
 
     const metricsCard = `<div class="card" data-testid="public-board-observability-issues">

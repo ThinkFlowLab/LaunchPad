@@ -19,6 +19,8 @@ import {
 import {
   recomputeIssueLifecycleFromEvents, recordIssueLifecycleEvent, upsertIssueLifecycleMetric,
 } from '../../../../dist/pr-metrics/collector.js';
+import { PrMetricsBackfillWorker } from '../../../../dist/pr-metrics/backfill.js';
+import { readFileSync } from 'node:fs';
 
 test('math helpers: rounding, percentile edges, ratios, hour deltas and CSV injection escaping', () => {
   assert.equal(round1(1.25), 1.3);
@@ -359,6 +361,134 @@ test('issue lifecycle persists labels and splits observability timing into Total
     toIso: '2026-12-10T12:00:00.000Z',
     nowMs,
   });
+  assert.equal(obsAfter.issues.by_type?.available, true);
+  assert.equal(obsAfter.issues.by_type?.label_coverage_pct, 100);
+  assert.equal(obsAfter.issues.by_type?.uncollected_count, 0);
   assert.equal(obsAfter.issues.by_type?.bug.opened, 0);
   assert.equal(obsAfter.issues.by_type?.feature.opened, 2);
+});
+
+test('pre-upgrade NULL issue labels report unknown (not 0), partial coverage is disclosed, and migration 0121 requeues completed backfill to populate labels', async (t) => {
+  const store = await createTempStore(t);
+  const sql = oldSql(store.pg);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const fromIso = '2026-12-03T12:00:00.000Z';
+  const toIso = '2026-12-10T12:00:00.000Z';
+
+  // Simulate pre-upgrade rows created before 0121 (labels IS NULL) and a previously completed backfill job.
+  await sql.run(
+    `INSERT INTO issue_lifecycle_metrics(repository_id, issue_number, title, state, created_at, first_effective_response_at, closed_at, updated_at)
+     VALUES ('101', 10, 'Legacy bug issue', 'closed', '2026-12-06T00:00:00.000Z', '2026-12-06T02:00:00.000Z', '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z'),
+            ('101', 11, 'Legacy feature issue', 'open', '2026-12-08T00:00:00.000Z', '2026-12-08T04:00:00.000Z', NULL, '2026-12-08T04:00:00.000Z')`,
+  );
+  await sql.run(
+    `INSERT INTO pr_metrics_backfill_jobs(repository_id, status, lookback_days, cursor, scanned_prs, attributed_outcomes, next_run_at, started_at, finished_at, updated_at)
+     VALUES ('101', 'completed', 180, NULL, 12, 0, ?, '2026-12-01T00:00:00.000Z', '2026-12-01T00:05:00.000Z', '2026-12-01T00:05:00.000Z')`,
+    nowMs,
+  );
+
+  // 1. Before backfill: Total has real numbers, while by_type is explicitly unavailable with null counts (never 0).
+  const beforeObs = await computeDeliveryObservability(store, '101', { fromIso, toIso, nowMs });
+  assert.equal(beforeObs.issues.available, true);
+  assert.equal(beforeObs.issues.opened, 2);
+  assert.equal(beforeObs.issues.closed, 1);
+  assert.equal(beforeObs.issues.open_backlog, 1);
+  assert.equal(beforeObs.issues.by_type?.available, false);
+  assert.equal(beforeObs.issues.by_type?.label_coverage_pct, 0);
+  assert.equal(beforeObs.issues.by_type?.uncollected_count, 2);
+  assert.equal(beforeObs.issues.by_type?.feature.opened, null);
+  assert.equal(beforeObs.issues.by_type?.feature.closed, null);
+  assert.equal(beforeObs.issues.by_type?.feature.open_backlog, null);
+  assert.equal(beforeObs.issues.by_type?.bug.opened, null);
+  assert.equal(beforeObs.issues.by_type?.bug.closed, null);
+  assert.equal(beforeObs.issues.by_type?.bug.open_backlog, null);
+
+  // 2. Partial coverage: once one issue gets collected labels (even empty []), by_type reports partial coverage cleanly.
+  await upsertIssueLifecycleMetric(store, {
+    repositoryId: '101',
+    issueNumber: 12,
+    title: 'Explicitly unlabeled issue',
+    state: 'open',
+    isBotIssue: false,
+    createdAt: '2026-12-09T00:00:00.000Z',
+    labels: [],
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  });
+  const partialObs = await computeDeliveryObservability(store, '101', { fromIso, toIso, nowMs });
+  assert.equal(partialObs.issues.by_type?.available, true);
+  assert.equal(partialObs.issues.by_type?.uncollected_count, 2);
+  assert.equal(partialObs.issues.by_type?.label_coverage_pct, 33.3);
+
+  // 3. Apply migration 0121's UPDATE statement against the completed backfill job and run PrMetricsBackfillWorker.tick().
+  const migrationSql = readFileSync(
+    new URL('../../../../db/migrations/control/0121_issue_lifecycle_labels.sql', import.meta.url),
+    'utf8',
+  );
+  const updateIdx = migrationSql.indexOf('UPDATE pr_metrics_backfill_jobs');
+  assert.ok(updateIdx >= 0, '0121 migration must include completed backfill requeue UPDATE');
+  await store.pg.sql.unsafe(migrationSql.slice(updateIdx));
+
+  const requeued = await sql.get('SELECT status, finished_at FROM pr_metrics_backfill_jobs WHERE repository_id=?', '101');
+  assert.equal(requeued.status, 'pending');
+  assert.equal(requeued.finished_at, null);
+
+  const worker = new PrMetricsBackfillWorker(store, {
+    now: () => nowMs + 60_000,
+    githubFactory: (_store, repo) => ({
+      defaultBranch: 'main',
+      fullName: String(repo.full_name || 'octo/hello'),
+      async connect() {},
+      async revokeTokens() {},
+      async request() { return []; },
+      path(suffix = '') { return `/repos/octo/hello${suffix}`; },
+      async graphql(query) {
+        if (query.includes('BackfillPrMetrics')) {
+          return { repository: { defaultBranchRef: { name: 'main' }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } };
+        }
+        if (query.includes('BackfillIssueMetrics')) {
+          return {
+            repository: {
+              issues: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    number: 10, title: 'Legacy bug issue', state: 'CLOSED',
+                    createdAt: '2026-12-06T00:00:00.000Z', closedAt: '2026-12-07T00:00:00.000Z', updatedAt: '2026-12-07T00:00:00.000Z',
+                    author: { __typename: 'User', login: 'alice', databaseId: 1 },
+                    labels: { nodes: [{ name: 'type/bug' }] },
+                    comments: { nodes: [] },
+                    timelineItems: { nodes: [] },
+                  },
+                  {
+                    number: 11, title: 'Legacy feature issue', state: 'OPEN',
+                    createdAt: '2026-12-08T00:00:00.000Z', closedAt: null, updatedAt: '2026-12-08T04:00:00.000Z',
+                    author: { __typename: 'User', login: 'alice', databaseId: 1 },
+                    labels: { nodes: [{ name: 'enhancement' }] },
+                    comments: { nodes: [] },
+                    timelineItems: { nodes: [] },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {};
+      },
+    }),
+  });
+  const ran = await worker.tick();
+  assert.equal(ran, true);
+  const doneJob = await sql.get('SELECT status FROM pr_metrics_backfill_jobs WHERE repository_id=?', '101');
+  assert.equal(doneJob.status, 'completed');
+
+  // 4. After backfill completes: full 100% label coverage and exact Feature/Bug breakdowns (with unlabeled #12 only in Total).
+  const afterObs = await computeDeliveryObservability(store, '101', { fromIso, toIso, nowMs });
+  assert.equal(afterObs.issues.by_type?.available, true);
+  assert.equal(afterObs.issues.by_type?.label_coverage_pct, 100);
+  assert.equal(afterObs.issues.by_type?.uncollected_count, 0);
+  assert.equal(afterObs.issues.by_type?.bug.opened, 1);
+  assert.equal(afterObs.issues.by_type?.bug.closed, 1);
+  assert.equal(afterObs.issues.by_type?.bug.close_cycle.p50_hours, 24);
+  assert.equal(afterObs.issues.by_type?.feature.opened, 1);
+  assert.equal(afterObs.issues.by_type?.feature.open_backlog, 1);
 });

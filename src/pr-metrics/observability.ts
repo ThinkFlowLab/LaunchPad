@@ -651,7 +651,21 @@ export async function computeDeliveryObservability(
   const issuesAvailable = issueRows.length > 0;
   const linkRows = await reads.settle(linkRowsPromise);
 
-  const summarizeIssueGroup = (rows: Row[]): IssueLifecycleBreakdown => {
+  const emptyIssueBreakdown = (): IssueLifecycleBreakdown => ({
+    opened: null,
+    closed: null,
+    open_backlog: null,
+    net_change: null,
+    response_coverage_pct: null,
+    ttfr: emptyTtfr(),
+    close_cycle: dwell([]),
+    lead_time: dwell([]),
+    waiting_human_avg_hours: null,
+    waiting_human_p90_hours: null,
+  });
+
+  const summarizeIssueGroup = (rows: Row[], groupAvailable = issuesAvailable): IssueLifecycleBreakdown => {
+    if (!groupAvailable) return emptyIssueBreakdown();
     const openedGroup = rows.filter(r => String(r.created_at) >= fromIso && String(r.created_at) <= toIso);
     const closedGroup = rows.filter(r => typeof r.closed_at === 'string' && r.closed_at >= fromIso && r.closed_at <= toIso);
     const openBacklog = rows.filter(r => String(r.state) === 'open').length;
@@ -687,14 +701,14 @@ export async function computeDeliveryObservability(
       if (ms > 0) waitingHoursGroup.push(ms / 3_600_000);
     }
     return {
-      opened: issuesAvailable ? openedGroup.length : null,
-      closed: issuesAvailable ? closedGroup.length : null,
-      open_backlog: issuesAvailable ? openBacklog : null,
-      net_change: issuesAvailable ? openedGroup.length - closedGroup.length : null,
-      response_coverage_pct: issuesAvailable ? pct(
+      opened: openedGroup.length,
+      closed: closedGroup.length,
+      open_backlog: openBacklog,
+      net_change: openedGroup.length - closedGroup.length,
+      response_coverage_pct: pct(
         openedGroup.filter(r => typeof r.first_effective_response_at === 'string' && r.first_effective_response_at).length,
         openedGroup.length,
-      ) : null,
+      ),
       ttfr: summarizeTtfr(ttfrSamplesGroup),
       close_cycle: dwell(closeHoursGroup),
       lead_time: dwell(leadHoursGroup),
@@ -705,17 +719,38 @@ export async function computeDeliveryObservability(
     };
   };
 
+  // Distinguish uncollected labels (SQL NULL on pre-upgrade rows) from explicitly empty labels ('[]').
+  const hasCollectedLabels = (r: Row): boolean => r.labels !== null && r.labels !== undefined;
+  const inScopeIssueRows = issueRows.filter(r =>
+    (String(r.created_at) >= fromIso && String(r.created_at) <= toIso)
+    || (typeof r.closed_at === 'string' && r.closed_at >= fromIso && r.closed_at <= toIso)
+    || String(r.state) === 'open'
+    || Number(r.waiting_human_ms || 0) > 0
+    || Boolean(r.waiting_human_since),
+  );
+  const coveragePool = inScopeIssueRows.length > 0 ? inScopeIssueRows : issueRows;
+  const labeledInPool = coveragePool.filter(hasCollectedLabels).length;
+  const uncollectedCount = coveragePool.length - labeledInPool;
+  const byTypeAvailable = issuesAvailable && (coveragePool.length === 0 || labeledInPool > 0);
+  const labelCoveragePct = issuesAvailable ? pct(labeledInPool, coveragePool.length) : null;
+
   const featureIssueRows: Row[] = [];
   const bugIssueRows: Row[] = [];
-  for (const r of issueRows) {
-    const { isFeature, isBug } = classifyIssueLabels(safeJsonArray(r.labels));
-    if (isFeature) featureIssueRows.push(r);
-    if (isBug) bugIssueRows.push(r);
+  if (byTypeAvailable) {
+    for (const r of issueRows) {
+      if (!hasCollectedLabels(r)) continue;
+      const { isFeature, isBug } = classifyIssueLabels(safeJsonArray(r.labels));
+      if (isFeature) featureIssueRows.push(r);
+      if (isBug) bugIssueRows.push(r);
+    }
   }
-  const issueTotalSummary = summarizeIssueGroup(issueRows);
+  const issueTotalSummary = summarizeIssueGroup(issueRows, issuesAvailable);
   const issueByType = {
-    feature: summarizeIssueGroup(featureIssueRows),
-    bug: summarizeIssueGroup(bugIssueRows),
+    available: byTypeAvailable,
+    label_coverage_pct: labelCoveragePct,
+    uncollected_count: uncollectedCount,
+    feature: summarizeIssueGroup(featureIssueRows, byTypeAvailable),
+    bug: summarizeIssueGroup(bugIssueRows, byTypeAvailable),
   };
 
   // ---- 8. PR gate CI ----

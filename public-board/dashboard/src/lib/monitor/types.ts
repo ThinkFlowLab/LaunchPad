@@ -445,6 +445,9 @@ export type PublicBoardObservability = {
     waiting_human_avg_hours: number | null
     waiting_human_p90_hours: number | null
     by_type?: {
+      available: boolean
+      label_coverage_pct: number | null
+      uncollected_count: number
       feature: {
         opened: number | null
         closed: number | null

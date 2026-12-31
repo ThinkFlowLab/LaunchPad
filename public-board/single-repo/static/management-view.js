@@ -607,24 +607,28 @@
       if (knownOpen > openItems.length && openItems.length > 0) sampled = true;
     }
 
-    const hasObsByType = Boolean(dhIss?.by_type && typeof dhIss.by_type === 'object');
+    const rawByType = dhIss?.by_type && typeof dhIss.by_type === 'object' ? dhIss.by_type : null;
+    const hasUsableObsByType = Boolean(rawByType && rawByType.available !== false);
+    const byTypeUncollected = rawByType && finite(rawByType.uncollected_count) ? Number(rawByType.uncollected_count) : 0;
+    const byTypeCoveragePct = rawByType && finite(rawByType.label_coverage_pct) ? Number(rawByType.label_coverage_pct) : null;
     const hasObsTotalClose = finite(dhIss?.close_cycle?.p50_hours) || Number(dhIss?.close_cycle?.samples || 0) > 0;
-    const closedFallback = (!hasObsByType && !hasObsTotalClose)
+    const closedFallback = (!hasUsableObsByType || !hasObsTotalClose)
       ? summarizeClosedRecentDwell(iss?.closed_recent, winDays, refMs)
       : { total: null, feature: null, bug: null };
 
     const defs = [
-      { key: 'total', label: '总计', tone: 'neutral', aging: agingTotal, obs: dhIss || null, fallbackClose: closedFallback.total },
-      { key: 'feature', label: 'Feature', tone: 'info', aging: agingFeature, obs: hasObsByType ? dhIss.by_type.feature : null, fallbackClose: closedFallback.feature },
-      { key: 'bug', label: 'Bug', tone: 'bad', aging: agingBug, obs: hasObsByType ? dhIss.by_type.bug : null, fallbackClose: closedFallback.bug },
+      { key: 'total', label: '总计', tone: 'neutral', aging: agingTotal, obs: dhIss || null, useFallbackClose: !hasObsTotalClose, fallbackClose: closedFallback.total },
+      { key: 'feature', label: 'Feature', tone: 'info', aging: agingFeature, obs: hasUsableObsByType ? rawByType.feature : null, useFallbackClose: !hasUsableObsByType, fallbackClose: closedFallback.feature },
+      { key: 'bug', label: 'Bug', tone: 'bad', aging: agingBug, obs: hasUsableObsByType ? rawByType.bug : null, useFallbackClose: !hasUsableObsByType, fallbackClose: closedFallback.bug },
     ];
 
     const groups = defs.map((d) => {
       const a = d.aging || { count: null, median_age_days: null, oldest_age_days: null, aging: ISSUE_AGING_BUCKETS.map((b) => ({ bucket: b.key, count: 0 })) };
       const openCount = pickFinite(a.count, d.obs?.open_backlog);
-      const closeCycle = d.obs?.close_cycle && (finite(d.obs.close_cycle.p50_hours) || Number(d.obs.close_cycle.samples || 0) > 0)
+      const obsClose = d.obs?.close_cycle && (finite(d.obs.close_cycle.p50_hours) || Number(d.obs.close_cycle.samples || 0) > 0)
         ? d.obs.close_cycle
-        : (d.fallbackClose || d.obs?.close_cycle || null);
+        : null;
+      const closeCycle = obsClose || (d.useFallbackClose ? d.fallbackClose : null) || d.obs?.close_cycle || null;
       const ttfr = d.obs?.ttfr || null;
       return {
         key: d.key,
@@ -641,7 +645,13 @@
       };
     });
 
-    return { groups, sampled };
+    return {
+      groups,
+      sampled,
+      byTypePending: Boolean(rawByType && rawByType.available === false),
+      byTypeUncollected,
+      byTypeCoveragePct,
+    };
   }
 
   function renderIssueTimeBreakdown(iss, dhIss, snap, opts = {}) {
@@ -668,7 +678,7 @@
     );
     if (!hasAgingSource && !hasLifecycleSource && !topLabelsHtml) return '';
 
-    const { groups, sampled } = resolveIssueTimeByType(iss, dhIss, snap, opts);
+    const { groups, sampled, byTypePending, byTypeUncollected, byTypeCoveragePct } = resolveIssueTimeByType(iss, dhIss, snap, opts);
     const cardsHtml = groups.map((g) => {
       const segments = ISSUE_AGING_BUCKETS.map((b) => {
         const hit = (g.aging || []).find((a) => a.bucket === b.key);
@@ -710,7 +720,11 @@
       </div>`;
     }).join('');
 
-    const rightNote = `按标签区分：Feature（feature / enhancement）· Bug（bug / defect）${sampled ? ' · 基于开放快照抽样' : ''}`;
+    const noteParts = ['按标签区分：Feature（feature / enhancement）· Bug（bug / defect）'];
+    if (sampled) noteParts.push('基于开放快照抽样');
+    if (byTypePending) noteParts.push('生命周期标签待回填');
+    else if (byTypeUncollected > 0 && finite(byTypeCoveragePct)) noteParts.push(`生命周期标签已覆盖 ${pct(byTypeCoveragePct)}`);
+    const rightNote = noteParts.join(' · ');
     return `<div class="mgmt-sub-block mgmt-issue-time-block" data-testid="mgmt-issue-time-breakdown">
       <div class="mgmt-sub-head">
         <span class="mgmt-sub-title">Issue 时间统计（总计 / Feature / Bug）</span>

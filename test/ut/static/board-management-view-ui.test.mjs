@@ -523,6 +523,62 @@ test('GSBManagementView classifies Feature/Bug labels, resolves PR aging fallbac
   assert.equal(byKey.feature.closeCycle.p50_hours, 72);
   assert.equal(byKey.bug.openCount, 3);
   assert.equal(byKey.bug.closeCycle.p50_hours, 24);
+
+  // Post-upgrade observability with by_type.available === false must NOT overwrite closed_recent fallback with fake zeros
+  // and must flag byTypePending so the UI discloses pending label backfill.
+  const pendingDhIss = {
+    available: true,
+    opened: 2,
+    closed: 2,
+    open_backlog: 10,
+    close_cycle: { samples: 2, p50_hours: 48, p90_hours: 72 },
+    ttfr: { samples: 2, p50_hours: 2.0, p90_hours: 4.0 },
+    by_type: {
+      available: false,
+      label_coverage_pct: 0,
+      uncollected_count: 12,
+      feature: { opened: null, closed: null, open_backlog: null, ttfr: { samples: 0, p50_hours: null, p90_hours: null }, close_cycle: { samples: 0, p50_hours: null, p90_hours: null } },
+      bug: { opened: null, closed: null, open_backlog: null, ttfr: { samples: 0, p50_hours: null, p90_hours: null }, close_cycle: { samples: 0, p50_hours: null, p90_hours: null } },
+    },
+  };
+  const resolvedPending = M.resolveIssueTimeByType(precomputedIss, pendingDhIss, archivedSnap, { window: '7d', archived: true });
+  assert.equal(resolvedPending.byTypePending, true);
+  const byKeyPending = Object.fromEntries(resolvedPending.groups.map((g) => [g.key, g]));
+  assert.equal(byKeyPending.total.closeCycle.p50_hours, 48);
+  assert.equal(byKeyPending.feature.closeCycle.p50_hours, 72);
+  assert.equal(byKeyPending.bug.closeCycle.p50_hours, 24);
+  assert.equal(byKeyPending.bug.closedCount, 1);
+
+  // Older archived delivery payload with total close_cycle but no by_type still falls back to closed_recent for Feature/Bug.
+  const legacyArchiveDhIss = {
+    available: true,
+    opened: 2,
+    closed: 2,
+    close_cycle: { samples: 2, p50_hours: 48, p90_hours: 72 },
+    ttfr: { samples: 2, p50_hours: 2.0, p90_hours: 4.0 },
+  };
+  const resolvedLegacy = M.resolveIssueTimeByType(precomputedIss, legacyArchiveDhIss, archivedSnap, { window: '7d', archived: true });
+  const byKeyLegacy = Object.fromEntries(resolvedLegacy.groups.map((g) => [g.key, g]));
+  assert.equal(byKeyLegacy.total.closeCycle.p50_hours, 48);
+  assert.equal(byKeyLegacy.feature.closeCycle.p50_hours, 72);
+  assert.equal(byKeyLegacy.bug.closeCycle.p50_hours, 24);
+
+  // Rendered HTML discloses pending label backfill and partial coverage notes cleanly.
+  const pendingHtml = M.renderIssueModule(
+    { sections: { issues: { data: precomputedIss } }, generated_at: archivedSnap.generated_at },
+    { observability: { issues: pendingDhIss } },
+    { report: {} },
+    { window: '7d' },
+  );
+  assert.match(pendingHtml, /生命周期标签待回填/);
+
+  const partialHtml = M.renderIssueModule(
+    { sections: { issues: { data: precomputedIss } }, generated_at: archivedSnap.generated_at },
+    { observability: { issues: { ...pendingDhIss, by_type: { ...pendingDhIss.by_type, available: true, label_coverage_pct: 60.0, uncollected_count: 4 } } } },
+    { report: {} },
+    { window: '7d' },
+  );
+  assert.match(partialHtml, /生命周期标签已覆盖 60\.0%/);
 });
 
 test('GSBManagementView renders committed plan origin tags, append-only progress updates, change logs, and frozen next-week badge without forbidden words', () => {

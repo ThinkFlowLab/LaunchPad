@@ -609,6 +609,9 @@ export interface DeliveryObservability {
   issues: IssueLifecycleBreakdown & {
     available: boolean;
     by_type?: {
+      available: boolean;
+      label_coverage_pct: number | null;
+      uncollected_count: number;
       feature: IssueLifecycleBreakdown;
       bug: IssueLifecycleBreakdown;
     };
