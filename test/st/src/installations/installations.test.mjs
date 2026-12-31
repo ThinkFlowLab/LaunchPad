@@ -313,9 +313,24 @@ test('runner commands stream output while running and can keep background proces
   const running = command('echo first; sleep 1; echo second', dir, 10000, { outputFile: out });
   await new Promise(r => setTimeout(r, 500)); assert.equal(readFileSync(out, 'utf8'), 'first\n');
   assert.deepEqual(await running, { exit_code: 0, signal: null, output: 'first\nsecond\n', timed_out: false, truncated: false });
-  const kept = await command('sleep 30 & echo $! > pid', dir, 5000, { keepBackground: true });
-  const pid = Number(readFileSync(join(dir, 'pid'), 'utf8')); assert.equal(kept.exit_code, 0);
-  assert.doesNotThrow(() => process.kill(pid, 0)); process.kill(pid, 'SIGKILL');
+  const backgrounds = [];
+  const kept = await command('sleep 30 & echo $! > pid', dir, 5000, { keepBackground: true, onBackground: event => backgrounds.push(event) });
+  // The 500 ms startup snapshot can resolve before the shell writes pid or reports its exit.
+  const marker = await command('until [ -s pid ]; do sleep 0.05; done', dir, 5000);
+  assert.equal(marker.exit_code, 0);
+  const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'));
+  assert.doesNotThrow(() => process.kill(pid, 0));
+  if (kept.running) {
+    assert.equal(kept.exit_code, null);
+    const deadline = Date.now() + 5000;
+    while (!backgrounds.some(event => event.reason === 'exit') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    const exited = backgrounds.find(event => event.reason === 'exit');
+    assert.ok(exited, `kept command did not report its exit: ${JSON.stringify({ kept, backgrounds })}`);
+    assert.equal(exited.exit_code, 0);
+  } else {
+    assert.equal(kept.exit_code, 0);
+  }
+  process.kill(pid, 'SIGKILL');
   await command('sleep 30 & echo $! > pid2', dir, 5000);
   // Without keep_background the process group ends with the command (a zombie awaiting its reaper counts as ended).
   const ended = Number(readFileSync(join(dir, 'pid2'), 'utf8')), state = () => { try { return readFileSync(`/proc/${ended}/stat`, 'utf8').split(') ')[1][0]; } catch { return 'gone'; } };

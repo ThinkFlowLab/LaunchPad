@@ -220,7 +220,12 @@ test('kept background service remains accessible to later task commands', async 
   const f = await fixture(t, 'scripted', 'task.request', () => call('submit_acceptance', pass));
   const start = await runCommand(f.workspace, 'start', { command: `node -e 'const fs=require("node:fs"),s=require("node:http").createServer((q,r)=>r.end("ready"));s.listen(0,"127.0.0.1",()=>fs.writeFileSync("port",String(s.address().port)))' > service.log 2>&1`, keep_background: true, timeout_seconds: 400 }, 120);
   assert.equal(start.running, true);
-  const read = await runCommand(f.workspace, 'read', { command: `node -e 'fetch("http://127.0.0.1:"+require("node:fs").readFileSync("port","utf8")).then(r=>r.text()).then(console.log)'` }, 120);
+  // The background snapshot can precede the listen callback that publishes the port.
+  const read = await runCommand(f.workspace, 'read', {
+    command: `until [ -s port ]; do sleep 0.05; done
+      node -e 'fetch("http://127.0.0.1:"+require("node:fs").readFileSync("port","utf8")).then(r=>r.text()).then(console.log)'`,
+    timeout_seconds: 10,
+  }, 120);
   assert.equal(read.exit_code, 0); assert.equal(read.output.trim(), 'ready');
 });
 

@@ -1296,8 +1296,11 @@ test('compose.node.yaml volume labels pass real Projects/AssistantComputers trus
   const createdOffline = await admin('/api/nodes', 'POST', { id: 'node-flaky', name: 'Flaky Node' });
   assert.equal(createdOffline.status, 201);
   const nodeFlaky = await h.spawnNode(createdOffline.value.pairing_token);
+  // Join any reconcile triggered by repository activation/policy changes before rebinding, so it cannot leave a
+  // pending environment operation on repository 102 while the rebind is checked.
+  await h.projects.reconcile();
   const rebind102 = await admin('/api/repositories/102/node', 'PUT', { node_id: 'node-flaky' });
-  assert.equal(rebind102.status, 200);
+  assert.equal(rebind102.status, 200, JSON.stringify(rebind102.value));
   // Join the rebind's background reconcile before disconnecting. Otherwise it can dispatch a
   // request after the transport closes but before the center knows the node is offline.
   await h.projects.reconcile();
