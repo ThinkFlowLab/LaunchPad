@@ -124,6 +124,38 @@ def _slim_issue(item: dict, now: datetime) -> dict:
     }
 
 
+ISSUE_FEATURE_LABEL_RE = re.compile(
+    r"^(?:(?:type|kind|category)\s*[:/]\s*)?(?:feat(?:ure)?(?:[- ]request)?|new[- ]feature|enhancement|需求|新功能|功能)$",
+    re.IGNORECASE,
+)
+ISSUE_BUG_LABEL_RE = re.compile(
+    r"^(?:(?:type|kind|category)\s*[:/]\s*)?(?:bug(?:fix|-fix|[- ]report)?|defect|缺陷|故障)$",
+    re.IGNORECASE,
+)
+
+
+def _issue_has_label(issue: dict, pattern: re.Pattern[str]) -> bool:
+    for label in issue.get("labels") or []:
+        name = (label.get("name") if isinstance(label, dict) else str(label or "")).strip()
+        if name and pattern.match(name):
+            return True
+    return False
+
+
+def _summarize_aging_group(group: list[dict], buckets: list[tuple[str, int, int | None]]) -> dict:
+    aging = []
+    for label, lo, hi in buckets:
+        n = sum(1 for i in group if i["age_days"] is not None and i["age_days"] >= lo and (hi is None or i["age_days"] < hi))
+        aging.append({"bucket": label, "count": n})
+    ages = [i["age_days"] for i in group if i["age_days"] is not None]
+    return {
+        "count": len(group),
+        "median_age_days": round(statistics.median(ages), 1) if ages else None,
+        "oldest_age_days": max(ages) if ages else None,
+        "aging": aging,
+    }
+
+
 def summarize_issues(issues, closed_recent, catalog, counts, cfg, notes=None, truncated=False):
     label_counts: Counter = Counter()
     for issue in issues:
@@ -134,10 +166,14 @@ def summarize_issues(issues, closed_recent, catalog, counts, cfg, notes=None, tr
     unused_labels = sorted(set(color_of) - set(label_counts))
 
     buckets = [("<7d", 0, 7), ("7-30d", 7, 30), ("30-90d", 30, 90), (">90d", 90, None)]
-    aging = []
-    for label, lo, hi in buckets:
-        n = sum(1 for i in issues if i["age_days"] is not None and i["age_days"] >= lo and (hi is None or i["age_days"] < hi))
-        aging.append({"bucket": label, "count": n})
+    total_aging = _summarize_aging_group(issues, buckets)
+    feature_issues = [i for i in issues if _issue_has_label(i, ISSUE_FEATURE_LABEL_RE)]
+    bug_issues = [i for i in issues if _issue_has_label(i, ISSUE_BUG_LABEL_RE)]
+    aging_by_type = {
+        "total": total_aging,
+        "feature": _summarize_aging_group(feature_issues, buckets),
+        "bug": _summarize_aging_group(bug_issues, buckets),
+    }
 
     stale = [i for i in issues if (i["idle_days"] or 0) >= cfg.stale_days]
     unassigned = [i for i in issues if not i["assignees"]]
@@ -145,15 +181,14 @@ def summarize_issues(issues, closed_recent, catalog, counts, cfg, notes=None, tr
     no_response = [i for i in issues if i["comments"] == 0]
     assignee_load = Counter(a for i in issues for a in i["assignees"])
     milestone_load = Counter(i["milestone"] or "(无里程碑)" for i in issues)
-    ages = [i["age_days"] for i in issues if i["age_days"] is not None]
 
     return {
         "notes": notes,
         "open_count": len(issues),
         "truncated": truncated,
         "counts": counts,
-        "median_age_days": round(statistics.median(ages), 1) if ages else None,
-        "oldest_age_days": max(ages) if ages else None,
+        "median_age_days": total_aging["median_age_days"],
+        "oldest_age_days": total_aging["oldest_age_days"],
         "stale_days_threshold": cfg.stale_days,
         "stale_count": len(stale),
         "unassigned_count": len(unassigned),
@@ -163,7 +198,8 @@ def summarize_issues(issues, closed_recent, catalog, counts, cfg, notes=None, tr
         "unused_labels": unused_labels,
         "label_catalog": sorted(name for name in color_of if name),
         "label_colors": {name: color for name, color in color_of.items() if name and color},
-        "aging": aging,
+        "aging": total_aging["aging"],
+        "aging_by_type": aging_by_type,
         "assignee_load": [{"login": k, "count": v} for k, v in assignee_load.most_common()],
         "milestones": [{"name": k, "count": v} for k, v in milestone_load.most_common()],
         "recent": sorted(issues, key=lambda i: i["updated_at"] or "", reverse=True)[:15],

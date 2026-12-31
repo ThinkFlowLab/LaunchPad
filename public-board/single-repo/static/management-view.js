@@ -385,7 +385,9 @@
       ? `<div class="mgmt-stack-legend">${visibleLegend.map((s) => `<span><i style="background:${s.color}"></i>${esc(s.label)} <b class="num">${n(s.count)}</b></span>`).join('')}</div>`
       : `<div class="mgmt-sub-note">${esc(opts.emptyText || '暂无分布样本')}</div>`;
     const extraHtml = opts.extraHtml || '';
-    return `<div class="mgmt-sub-block">
+    const testidAttr = opts.testid ? ` data-testid="${esc(opts.testid)}"` : '';
+    const extraCls = opts.className ? ` ${esc(opts.className)}` : '';
+    return `<div class="mgmt-sub-block${extraCls}"${testidAttr}>
       <div class="mgmt-sub-head">
         <span class="mgmt-sub-title">${esc(title)}</span>
         ${opts.rightNote ? `<span class="mgmt-sub-note num">${esc(opts.rightNote)}</span>` : ''}
@@ -393,6 +395,329 @@
       ${barHtml}
       ${legendHtml}
       ${extraHtml}
+    </div>`;
+  }
+
+  // Canonical Issue label classifiers aligned with `src/pr-metrics/definitions.ts` and `collectors.py`.
+  const ISSUE_FEATURE_LABEL_RE = /^(?:(?:type|kind|category)\s*[:/]\s*)?(?:feat(?:ure)?(?:[- ]request)?|new[- ]feature|enhancement|需求|新功能|功能)$/i;
+  const ISSUE_BUG_LABEL_RE = /^(?:(?:type|kind|category)\s*[:/]\s*)?(?:bug(?:fix|-fix|[- ]report)?|defect|缺陷|故障)$/i;
+  const ISSUE_AGING_BUCKETS = [
+    { key: '<7d', label: '<7 天', lo: 0, hi: 7, color: 'var(--s3)' },
+    { key: '7-30d', label: '7-30 天', lo: 7, hi: 30, color: 'var(--s1)' },
+    { key: '30-90d', label: '30-90 天', lo: 30, hi: 90, color: 'var(--s4)' },
+    { key: '>90d', label: '>90 天', lo: 90, hi: null, color: 'var(--s8)' },
+  ];
+
+  function classifyIssueType(labels) {
+    let isFeature = false;
+    let isBug = false;
+    if (!Array.isArray(labels)) return { isFeature, isBug };
+    for (const raw of labels) {
+      const name = String(typeof raw === 'string' ? raw : raw?.name ?? '').trim();
+      if (!name) continue;
+      if (!isFeature && ISSUE_FEATURE_LABEL_RE.test(name)) isFeature = true;
+      if (!isBug && ISSUE_BUG_LABEL_RE.test(name)) isBug = true;
+      if (isFeature && isBug) break;
+    }
+    return { isFeature, isBug };
+  }
+
+  function parseIsoMs(iso) {
+    if (typeof iso !== 'string' || !iso.trim()) return null;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function resolveAgeDays(item, refMs) {
+    if (finite(item?.age_days)) return Math.max(0, Number(item.age_days));
+    if (refMs == null) return null;
+    const createdMs = parseIsoMs(item?.created_at);
+    if (createdMs == null) return null;
+    return Math.max(0, (refMs - createdMs) / 86_400_000);
+  }
+
+  function percentileAsc(sorted, q) {
+    if (!sorted.length) return null;
+    if (sorted.length === 1) return sorted[0];
+    const pos = (q / 100) * (sorted.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    if (lo === hi) return sorted[lo];
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+  }
+
+  function summarizeIssueAgingItems(items, refMs) {
+    const counts = { '<7d': 0, '7-30d': 0, '30-90d': 0, '>90d': 0 };
+    const ages = [];
+    for (const item of (items || [])) {
+      const age = resolveAgeDays(item, refMs);
+      if (age == null) continue;
+      ages.push(age);
+      if (age < 7) counts['<7d']++;
+      else if (age < 30) counts['7-30d']++;
+      else if (age < 90) counts['30-90d']++;
+      else counts['>90d']++;
+    }
+    ages.sort((a, b) => a - b);
+    const med = percentileAsc(ages, 50);
+    return {
+      count: Array.isArray(items) ? items.length : 0,
+      median_age_days: med == null ? null : Math.round(med * 10) / 10,
+      oldest_age_days: ages.length ? Math.round(ages[ages.length - 1] * 10) / 10 : null,
+      aging: ISSUE_AGING_BUCKETS.map((b) => ({ bucket: b.key, count: counts[b.key] })),
+    };
+  }
+
+  function normalizeAgingGroup(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const byKey = new Map();
+    if (Array.isArray(raw.aging)) {
+      for (const entry of raw.aging) {
+        if (entry && typeof entry.bucket === 'string' && finite(entry.count)) {
+          byKey.set(entry.bucket, Math.max(0, Number(entry.count)));
+        }
+      }
+    }
+    const aging = ISSUE_AGING_BUCKETS.map((b) => ({ bucket: b.key, count: byKey.get(b.key) ?? 0 }));
+    const bucketSum = aging.reduce((acc, a) => acc + a.count, 0);
+    const count = finite(raw.count) ? Math.max(0, Number(raw.count)) : bucketSum;
+    return {
+      count,
+      median_age_days: finite(raw.median_age_days) ? Number(raw.median_age_days) : null,
+      oldest_age_days: finite(raw.oldest_age_days) ? Number(raw.oldest_age_days) : null,
+      aging,
+    };
+  }
+
+  function resolveOpenPrAging(dhWip, prs, snap, opts = {}) {
+    const b = dhWip?.aging_buckets;
+    if (b && typeof b === 'object' && ['lt_24h', 'd1_3', 'd3_7', 'gt_7d'].some((k) => finite(b[k]))) {
+      const lt24 = finite(b.lt_24h) ? Math.max(0, Number(b.lt_24h)) : 0;
+      const d13 = finite(b.d1_3) ? Math.max(0, Number(b.d1_3)) : 0;
+      const d37 = finite(b.d3_7) ? Math.max(0, Number(b.d3_7)) : 0;
+      const gt7 = finite(b.gt_7d) ? Math.max(0, Number(b.gt_7d)) : 0;
+      return {
+        lt_24h: lt24,
+        d1_3: d13,
+        d3_7: d37,
+        gt_7d: gt7,
+        total: lt24 + d13 + d37 + gt7,
+        scopeLabel: '非草稿',
+      };
+    }
+    const rawItems = Array.isArray(prs?.items) ? prs.items : [];
+    if (!rawItems.length) return null;
+    const nonDraft = rawItems.filter((p) => !p?.draft);
+    const pool = nonDraft.length ? nonDraft : rawItems;
+    const refMs = parseIsoMs(snap?.generated_at) ?? (opts.archived ? null : Date.now());
+    let lt24 = 0, d13 = 0, d37 = 0, gt7 = 0, counted = 0;
+    for (const p of pool) {
+      const age = resolveAgeDays(p, refMs);
+      if (age == null) continue;
+      counted++;
+      if (age < 1) lt24++;
+      else if (age < 3) d13++;
+      else if (age < 7) d37++;
+      else gt7++;
+    }
+    if (!counted) return null;
+    return {
+      lt_24h: lt24,
+      d1_3: d13,
+      d3_7: d37,
+      gt_7d: gt7,
+      total: counted,
+      scopeLabel: nonDraft.length ? '非草稿' : '含草稿',
+    };
+  }
+
+  function summarizeClosedRecentDwell(closedItems, winDays, refMs) {
+    if (!Array.isArray(closedItems) || !closedItems.length) {
+      return { total: null, feature: null, bug: null };
+    }
+    const cutoffMs = refMs != null ? refMs - winDays * 86_400_000 : null;
+    const buckets = { total: [], feature: [], bug: [] };
+    for (const item of closedItems) {
+      const createdMs = parseIsoMs(item?.created_at);
+      const closedMs = parseIsoMs(item?.closed_at);
+      if (createdMs == null || closedMs == null || closedMs < createdMs) continue;
+      if (cutoffMs != null && closedMs < cutoffMs) continue;
+      const h = (closedMs - createdMs) / 3_600_000;
+      buckets.total.push(h);
+      const { isFeature, isBug } = classifyIssueType(item?.labels);
+      if (isFeature) buckets.feature.push(h);
+      if (isBug) buckets.bug.push(h);
+    }
+    const make = (arr) => {
+      if (!arr.length) return { samples: 0, p50_hours: null, p90_hours: null };
+      const sorted = arr.slice().sort((a, b) => a - b);
+      return {
+        samples: sorted.length,
+        p50_hours: Math.round(percentileAsc(sorted, 50) * 100) / 100,
+        p90_hours: Math.round(percentileAsc(sorted, 90) * 100) / 100,
+      };
+    };
+    if (!buckets.total.length) return { total: null, feature: null, bug: null };
+    return {
+      total: make(buckets.total),
+      feature: make(buckets.feature),
+      bug: make(buckets.bug),
+    };
+  }
+
+  function resolveIssueTimeByType(iss, dhIss, snap, opts = {}) {
+    const winDays = opts.window === '30d' ? 30 : 7;
+    const refMs = parseIsoMs(snap?.generated_at) ?? (opts.archived ? null : Date.now());
+    const hasPrecomputed = Boolean(iss?.aging_by_type && typeof iss.aging_by_type === 'object' && iss.aging_by_type.total);
+
+    let agingTotal = null;
+    let agingFeature = null;
+    let agingBug = null;
+    let sampled = false;
+
+    if (hasPrecomputed) {
+      agingTotal = normalizeAgingGroup(iss.aging_by_type.total);
+      agingFeature = normalizeAgingGroup(iss.aging_by_type.feature);
+      agingBug = normalizeAgingGroup(iss.aging_by_type.bug);
+    } else if (iss) {
+      const openItems = Array.isArray(iss.items) ? iss.items : [];
+      const fromItemsTotal = summarizeIssueAgingItems(openItems, refMs);
+      const featureItems = [];
+      const bugItems = [];
+      for (const item of openItems) {
+        const { isFeature, isBug } = classifyIssueType(item?.labels);
+        if (isFeature) featureItems.push(item);
+        if (isBug) bugItems.push(item);
+      }
+      agingFeature = summarizeIssueAgingItems(featureItems, refMs);
+      agingBug = summarizeIssueAgingItems(bugItems, refMs);
+
+      if (Array.isArray(iss.aging) && iss.aging.length) {
+        agingTotal = normalizeAgingGroup({
+          count: pickFinite(iss.open_count, fromItemsTotal.count),
+          median_age_days: pickFinite(iss.median_age_days, fromItemsTotal.median_age_days),
+          oldest_age_days: pickFinite(iss.oldest_age_days, fromItemsTotal.oldest_age_days),
+          aging: iss.aging,
+        });
+      } else {
+        agingTotal = fromItemsTotal;
+      }
+
+      const knownOpen = Math.max(Number(iss.preview_total || 0), Number(iss.open_count || 0));
+      if (knownOpen > openItems.length && openItems.length > 0) sampled = true;
+    }
+
+    const hasObsByType = Boolean(dhIss?.by_type && typeof dhIss.by_type === 'object');
+    const hasObsTotalClose = finite(dhIss?.close_cycle?.p50_hours) || Number(dhIss?.close_cycle?.samples || 0) > 0;
+    const closedFallback = (!hasObsByType && !hasObsTotalClose)
+      ? summarizeClosedRecentDwell(iss?.closed_recent, winDays, refMs)
+      : { total: null, feature: null, bug: null };
+
+    const defs = [
+      { key: 'total', label: '总计', tone: 'neutral', aging: agingTotal, obs: dhIss || null, fallbackClose: closedFallback.total },
+      { key: 'feature', label: 'Feature', tone: 'info', aging: agingFeature, obs: hasObsByType ? dhIss.by_type.feature : null, fallbackClose: closedFallback.feature },
+      { key: 'bug', label: 'Bug', tone: 'bad', aging: agingBug, obs: hasObsByType ? dhIss.by_type.bug : null, fallbackClose: closedFallback.bug },
+    ];
+
+    const groups = defs.map((d) => {
+      const a = d.aging || { count: null, median_age_days: null, oldest_age_days: null, aging: ISSUE_AGING_BUCKETS.map((b) => ({ bucket: b.key, count: 0 })) };
+      const openCount = pickFinite(a.count, d.obs?.open_backlog);
+      const closeCycle = d.obs?.close_cycle && (finite(d.obs.close_cycle.p50_hours) || Number(d.obs.close_cycle.samples || 0) > 0)
+        ? d.obs.close_cycle
+        : (d.fallbackClose || d.obs?.close_cycle || null);
+      const ttfr = d.obs?.ttfr || null;
+      return {
+        key: d.key,
+        label: d.label,
+        tone: d.tone,
+        openCount,
+        medianAge: a.median_age_days,
+        oldestAge: a.oldest_age_days,
+        aging: a.aging,
+        ttfr,
+        closeCycle,
+        leadTime: d.obs?.lead_time || null,
+        closedCount: pickFinite(d.obs?.closed, closeCycle?.samples),
+      };
+    });
+
+    return { groups, sampled };
+  }
+
+  function renderIssueTimeBreakdown(iss, dhIss, snap, opts = {}) {
+    const topLabels = Array.isArray(iss?.labels)
+      ? iss.labels.filter((l) => l && l.name && Number(l.count) > 0).slice(0, 8)
+      : [];
+    const topLabelsHtml = topLabels.length
+      ? `<div class="mgmt-label-row"><span class="mgmt-label-row-title">高频标签</span>${topLabels.map((l) => `<span class="mgmt-label-tag"><i style="background:${safeHex(l.color)}"></i>${esc(l.name)} <b class="num">${n(l.count)}</b></span>`).join('')}</div>`
+      : '';
+
+    const hasAgingSource = Boolean(
+      iss && (
+        (iss.aging_by_type && iss.aging_by_type.total)
+        || (Array.isArray(iss.aging) && iss.aging.length)
+        || (Array.isArray(iss.items) && iss.items.length)
+        || finite(iss.open_count)
+      ),
+    );
+    const hasLifecycleSource = Boolean(
+      dhIss?.available
+      || finite(dhIss?.close_cycle?.p50_hours)
+      || finite(dhIss?.ttfr?.p50_hours)
+      || (Array.isArray(iss?.closed_recent) && iss.closed_recent.length),
+    );
+    if (!hasAgingSource && !hasLifecycleSource && !topLabelsHtml) return '';
+
+    const { groups, sampled } = resolveIssueTimeByType(iss, dhIss, snap, opts);
+    const cardsHtml = groups.map((g) => {
+      const segments = ISSUE_AGING_BUCKETS.map((b) => {
+        const hit = (g.aging || []).find((a) => a.bucket === b.key);
+        return { label: b.label, count: Number(hit?.count || 0), color: b.color };
+      });
+      const bucketTotal = segments.reduce((acc, s) => acc + s.count, 0);
+      const barHtml = bucketTotal > 0
+        ? `<div class="mgmt-stack-bar" role="img" aria-label="${esc(`${g.label} 存量年龄分布`)}">${segments.filter((s) => s.count > 0).map((s) => {
+            const share = (s.count / bucketTotal) * 100;
+            return `<span style="width:${share.toFixed(1)}%;background:${s.color}" title="${esc(`${g.label} ${s.label}: ${n(s.count)} 项`)}"></span>`;
+          }).join('')}</div>`
+        : '';
+      const legendHtml = bucketTotal > 0
+        ? `<div class="mgmt-stack-legend">${segments.map((s) => `<span><i style="background:${s.color}"></i>${esc(s.label)} <b class="num">${n(s.count)}</b></span>`).join('')}</div>`
+        : `<div class="mgmt-issue-type-empty">当前无开放${g.key === 'total' ? '' : ` ${esc(g.label)}`} Issue</div>`;
+
+      const ttfrTip = g.ttfr && (finite(g.ttfr.p90_hours) || Number(g.ttfr.samples || 0) > 0)
+        ? `P50 ${hours(g.ttfr.p50_hours)} · P90 ${hours(g.ttfr.p90_hours)} · 样本 ${n(g.ttfr.samples)}`
+        : '';
+      const closeTip = g.closeCycle && (finite(g.closeCycle.p90_hours) || Number(g.closeCycle.samples || 0) > 0)
+        ? `P50 ${hours(g.closeCycle.p50_hours)} · P90 ${hours(g.closeCycle.p90_hours)} · 样本 ${n(g.closeCycle.samples)}`
+        : '';
+
+      const kpis = [
+        { label: '存量中位龄', val: finite(g.medianAge) ? `${Number(g.medianAge).toFixed(1)} 天` : '—', tipText: '' },
+        { label: '最久滞留', val: finite(g.oldestAge) ? `${Math.round(Number(g.oldestAge))} 天` : '—', tipText: '' },
+        { label: '首次响应 P50', val: hours(g.ttfr?.p50_hours), tipText: ttfrTip },
+        { label: '闭环周期 P50', val: hours(g.closeCycle?.p50_hours), tipText: closeTip },
+      ];
+      const openBadge = finite(g.openCount) ? `开放 ${n(g.openCount)} 项` : '开放 —';
+      return `<div class="mgmt-issue-type-card is-${g.key}" data-testid="mgmt-issue-time-${g.key}">
+        <div class="mgmt-issue-type-head">
+          ${pill(g.label, g.tone)}
+          <span class="mgmt-issue-type-count num">${esc(openBadge)}</span>
+        </div>
+        <div class="mgmt-issue-time-kpis">${kpis.map((k) => `<div class="mgmt-issue-time-kpi"${k.tipText ? ` title="${esc(k.tipText)}"` : ''}><span class="mgmt-issue-time-kpi-lbl">${esc(k.label)}</span><span class="mgmt-issue-time-kpi-val num">${esc(k.val)}</span></div>`).join('')}</div>
+        ${barHtml}
+        ${legendHtml}
+      </div>`;
+    }).join('');
+
+    const rightNote = `按标签区分：Feature（feature / enhancement）· Bug（bug / defect）${sampled ? ' · 基于开放快照抽样' : ''}`;
+    return `<div class="mgmt-sub-block mgmt-issue-time-block" data-testid="mgmt-issue-time-breakdown">
+      <div class="mgmt-sub-head">
+        <span class="mgmt-sub-title">Issue 时间统计（总计 / Feature / Bug）</span>
+        <span class="mgmt-sub-note">${esc(rightNote)}</span>
+      </div>
+      <div class="mgmt-issue-time-grid">${cardsHtml}</div>
+      ${topLabelsHtml}
     </div>`;
   }
 
@@ -889,13 +1214,12 @@
           },
     ];
 
-    let prBreakdownHtml = '';
+    let prWaitingHtml = '';
     const wipTracked = dhWip ? (Number(dhWip.waiting_review || 0) + Number(dhWip.waiting_author || 0) + Number(dhWip.waiting_ci || 0) + Number(dhWip.conflicted || 0) + Number(dhWip.draft || 0)) : 0;
-    if (dhWip && wipTracked > 0) {
+    if (dhWip && (wipTracked > 0 || Number(dhWip.open_total || 0) > 0)) {
       const wipTotal = Number(dhWip.open_total || wipTracked);
       const wipOther = Math.max(0, wipTotal - wipTracked);
-      const staleGt7 = dhWip.aging_buckets?.gt_7d;
-      prBreakdownHtml = renderStackBreakdown('开放 PR 等待与阻塞分布', [
+      prWaitingHtml = renderStackBreakdown('开放 PR 等待与阻塞分布', [
         { label: '待评审', count: Number(dhWip.waiting_review || 0), color: 'var(--s4)' },
         { label: '存在冲突', count: Number(dhWip.conflicted || 0), color: 'var(--s8)' },
         { label: '等待 CI', count: Number(dhWip.waiting_ci || 0), color: 'var(--s1)' },
@@ -903,18 +1227,46 @@
         { label: '草稿', count: Number(dhWip.draft || 0), color: 'var(--axis)' },
         { label: '可合入/其他', count: wipOther, color: 'var(--s3)' },
       ], {
-        rightNote: finite(staleGt7) ? `>7 天老化 ${n(staleGt7)} 个` : `共 ${n(wipTotal)} 个开放 PR`,
+        testid: 'mgmt-pr-waiting-breakdown',
+        rightNote: `共 ${n(wipTotal)} 个开放 PR`,
       });
     } else if (prCiTotal > 0) {
-      prBreakdownHtml = renderStackBreakdown('开放 PR 门禁状态分布', [
+      prWaitingHtml = renderStackBreakdown('开放 PR 门禁状态分布', [
         { label: 'CI 通过', count: prCiSuccess, color: 'var(--good)' },
         { label: '运行中', count: prCiPending, color: 'var(--s1)' },
         { label: 'CI 失败', count: prCiFail, color: 'var(--critical)' },
         { label: '未触发', count: prCiNone, color: 'var(--axis)' },
       ], {
+        testid: 'mgmt-pr-waiting-breakdown',
         rightNote: `共 ${n(prCiTotal)} 个开放 PR`,
       });
     }
+
+    let prAgingHtml = '';
+    const prAging = resolveOpenPrAging(dhWip, prs, snap, { archived: isArchived });
+    if (prAging && (prAging.total > 0 || Number(dhWip?.open_total || 0) > 0 || Number(prs?.open_count || 0) > 0)) {
+      const agingNote = prAging.total === 0
+        ? '当前无开放非草稿 PR'
+        : prAging.gt_7d > 0
+          ? `>7 天老化 ${n(prAging.gt_7d)} 个 · ${prAging.scopeLabel} ${n(prAging.total)} 个`
+          : `无 >7 天老化 · ${prAging.scopeLabel} ${n(prAging.total)} 个`;
+      prAgingHtml = renderStackBreakdown('开放 PR 滞留时间分布', [
+        { label: '< 24 小时', count: prAging.lt_24h, color: 'var(--s3)' },
+        { label: '1 ~ 3 天', count: prAging.d1_3, color: 'var(--s1)' },
+        { label: '3 ~ 7 天', count: prAging.d3_7, color: 'var(--s4)' },
+        { label: '> 7 天', count: prAging.gt_7d, color: 'var(--s8)' },
+      ], {
+        testid: 'mgmt-pr-aging-breakdown',
+        showZero: true,
+        rightNote: agingNote,
+        emptyText: '当前无开放非草稿 PR',
+      });
+    }
+
+    const prBreakdownBlocks = [prWaitingHtml, prAgingHtml].filter(Boolean);
+    const prBreakdownHtml = prBreakdownBlocks.length
+      ? `<div class="mgmt-breakdown-grid${prBreakdownBlocks.length === 1 ? ' is-single' : ''}" data-testid="mgmt-pr-breakdowns">${prBreakdownBlocks.join('')}</div>`
+      : '';
 
     const prArchiveNoticeHtml = isArchived && !prs
       ? '<div class="mgmt-archive-partial-note">封存时未采集到 PR 看板快照，开放 PR 门禁、历史每日趋势与标签筛选清单显示为未采集（未混入当前实时数据）。</div>'
@@ -1050,26 +1402,7 @@
       <div class="trend-body" data-trend-body="mgmt-issues">${isArchived && !iss?.trend?.open?.length ? '<div class="empty">该历史周期封存时未采集到每日趋势快照（未混入当前实时数据）。</div>' : ''}</div>
     </div>`;
 
-    const agingList = Array.isArray(iss?.aging) ? iss.aging : [];
-    const agingPalette = { '<7d': 'var(--s3)', '7-30d': 'var(--s1)', '30-90d': 'var(--s4)', '>90d': 'var(--s8)' };
-    const agingLabels = { '<7d': '<7 天', '7-30d': '7-30 天', '30-90d': '30-90 天', '>90d': '>90 天' };
-    const topLabels = Array.isArray(iss?.labels)
-      ? iss.labels.filter((l) => l && l.name && Number(l.count) > 0).slice(0, 8)
-      : [];
-    const topLabelsHtml = topLabels.length
-      ? `<div class="mgmt-label-row">${topLabels.map((l) => `<span class="mgmt-label-tag"><i style="background:${safeHex(l.color)}"></i>${esc(l.name)} <b class="num">${n(l.count)}</b></span>`).join('')}</div>`
-      : '';
-    const issBreakdownHtml = agingList.length || topLabelsHtml
-      ? renderStackBreakdown('存量年龄分布与高频标签', agingList.map((a) => ({
-          label: agingLabels[a.bucket] || String(a.bucket || ''),
-          count: Number(a.count || 0),
-          color: agingPalette[a.bucket] || 'var(--s1)',
-        })), {
-          showZero: agingList.length > 0,
-          rightNote: finite(issOpen) ? `开放 ${n(issOpen)} 项` : '',
-          extraHtml: topLabelsHtml,
-        })
-      : '';
+    const issBreakdownHtml = renderIssueTimeBreakdown(iss, dhIss, snap, { window: win, archived: isArchived });
 
     const sortedIssues = Array.isArray(iss?.items)
       ? iss.items.slice().sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
@@ -1957,6 +2290,9 @@
     renderPulseCards,
     renderPrModule,
     renderIssueModule,
+    classifyIssueType,
+    resolveOpenPrAging,
+    resolveIssueTimeByType,
     renderCiModule,
     renderScheduledTestsModule,
     renderPrStageTiming,

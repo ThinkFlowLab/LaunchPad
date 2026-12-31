@@ -943,11 +943,19 @@ export async function upsertIssueLifecycleMetric(store: Store, input: UpsertIssu
     });
   }
 
+  const normalizedLabels = Array.from(
+    new Set(
+      (Array.isArray(input.labels) ? input.labels : [])
+        .map(label => String(label || '').trim())
+        .filter(Boolean),
+    ),
+  ).slice(0, 50);
+
   await metrics.run(store,
     `INSERT INTO issue_lifecycle_metrics(
        repository_id, issue_number, title, state, is_bot_issue, author_github_id, author_login,
-       created_at, closed_at, updated_at
-     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       created_at, closed_at, labels, updated_at
+     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?)
      ON CONFLICT(repository_id, issue_number) DO UPDATE SET
        title=excluded.title,
        state=excluded.state,
@@ -956,6 +964,7 @@ export async function upsertIssueLifecycleMetric(store: Store, input: UpsertIssu
        author_login=COALESCE(excluded.author_login, issue_lifecycle_metrics.author_login),
        created_at=excluded.created_at,
        closed_at=excluded.closed_at,
+       labels=excluded.labels,
        updated_at=excluded.updated_at`,
     input.repositoryId,
     input.issueNumber,
@@ -966,6 +975,7 @@ export async function upsertIssueLifecycleMetric(store: Store, input: UpsertIssu
     input.authorLogin ?? null,
     input.createdAt,
     closedAt,
+    JSON.stringify(normalizedLabels),
     input.updatedAt,
   );
 

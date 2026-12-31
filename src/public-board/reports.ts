@@ -2319,6 +2319,7 @@ function slimBoardItems(raw: unknown, maxItems: number): Record<string, unknown>
     updated_at: typeof it.updated_at === 'string' ? it.updated_at : undefined,
     merged_at: typeof it.merged_at === 'string' ? it.merged_at : undefined,
     closed_at: typeof it.closed_at === 'string' ? it.closed_at : undefined,
+    age_days: typeof it.age_days === 'number' && Number.isFinite(it.age_days) ? it.age_days : undefined,
     labels: Array.isArray(it.labels) ? it.labels.slice(0, 30) : [],
   }));
 }
@@ -2470,6 +2471,7 @@ function extractArchiveSnapshotSlice(
                 oldest_age_days: issData.oldest_age_days,
                 counts: issData.counts,
                 aging: issData.aging,
+                aging_by_type: issData.aging_by_type && typeof issData.aging_by_type === 'object' ? issData.aging_by_type : undefined,
                 labels: Array.isArray(issData.labels) ? issData.labels.slice(0, 20) : [],
                 label_catalog: Array.isArray(issData.label_catalog) ? issData.label_catalog.slice(0, 200) : [],
                 label_colors: issData.label_colors && typeof issData.label_colors === 'object' ? issData.label_colors : undefined,

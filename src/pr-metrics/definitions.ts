@@ -77,6 +77,26 @@ export function agingBucket(ageHours: number): AgingBucketKey {
   return 'gt_7d';
 }
 
+/**
+ * Canonical Issue label matchers for splitting Issue time statistics into Total / Feature / Bug.
+ * Kept aligned with `public-board/single-repo/gsb/collectors.py` and `management-view.js`.
+ */
+export const ISSUE_FEATURE_LABEL_RE = /^(?:(?:type|kind|category)\s*[:/]\s*)?(?:feat(?:ure)?(?:[- ]request)?|new[- ]feature|enhancement|需求|新功能|功能)$/i;
+export const ISSUE_BUG_LABEL_RE = /^(?:(?:type|kind|category)\s*[:/]\s*)?(?:bug(?:fix|-fix|[- ]report)?|defect|缺陷|故障)$/i;
+
+export function classifyIssueLabels(labels: readonly string[]): { isFeature: boolean; isBug: boolean } {
+  let isFeature = false;
+  let isBug = false;
+  for (const raw of labels) {
+    const name = String(raw || '').trim();
+    if (!name) continue;
+    if (!isFeature && ISSUE_FEATURE_LABEL_RE.test(name)) isFeature = true;
+    if (!isBug && ISSUE_BUG_LABEL_RE.test(name)) isBug = true;
+    if (isFeature && isBug) break;
+  }
+  return { isFeature, isBug };
+}
+
 export interface MetricDefinition {
   id: string;
   label: string;

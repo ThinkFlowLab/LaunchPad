@@ -444,6 +444,32 @@ export type PublicBoardObservability = {
     lead_time: DeliveryDwellSummary
     waiting_human_avg_hours: number | null
     waiting_human_p90_hours: number | null
+    by_type?: {
+      feature: {
+        opened: number | null
+        closed: number | null
+        open_backlog: number | null
+        net_change: number | null
+        response_coverage_pct: number | null
+        ttfr: DeliveryTtfrSummary
+        close_cycle: DeliveryDwellSummary
+        lead_time: DeliveryDwellSummary
+        waiting_human_avg_hours: number | null
+        waiting_human_p90_hours: number | null
+      }
+      bug: {
+        opened: number | null
+        closed: number | null
+        open_backlog: number | null
+        net_change: number | null
+        response_coverage_pct: number | null
+        ttfr: DeliveryTtfrSummary
+        close_cycle: DeliveryDwellSummary
+        lead_time: DeliveryDwellSummary
+        waiting_human_avg_hours: number | null
+        waiting_human_p90_hours: number | null
+      }
+    }
   }
   ci_gate: {
     available: boolean

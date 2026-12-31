@@ -203,6 +203,32 @@ function sampleDeliveryHealth(overrides = {}) {
         lead_time: { samples: 10, p50_hours: 42.0, p90_hours: 168.0 },
         waiting_human_avg_hours: 5.5,
         waiting_human_p90_hours: 18.0,
+        by_type: {
+          feature: {
+            opened: 6,
+            closed: 5,
+            open_backlog: 10,
+            net_change: 1,
+            response_coverage_pct: 83.3,
+            ttfr: { samples: 5, p50_hours: 2.0, p90_hours: 10.0, within_30m_pct: 20, within_1h_pct: 40, working_hours: { samples: 3, p50_hours: 1.5, p90_hours: 6.0 }, non_working_hours: { samples: 2, p50_hours: 3.0, p90_hours: 10.0 } },
+            close_cycle: { samples: 5, p50_hours: 48.0, p90_hours: 144.0 },
+            lead_time: { samples: 4, p50_hours: 54.0, p90_hours: 168.0 },
+            waiting_human_avg_hours: 6.0,
+            waiting_human_p90_hours: 18.0,
+          },
+          bug: {
+            opened: 5,
+            closed: 5,
+            open_backlog: 7,
+            net_change: 0,
+            response_coverage_pct: 100.0,
+            ttfr: { samples: 5, p50_hours: 0.8, p90_hours: 3.5, within_30m_pct: 60, within_1h_pct: 80, working_hours: { samples: 4, p50_hours: 0.6, p90_hours: 2.5 }, non_working_hours: { samples: 1, p50_hours: 1.4, p90_hours: 3.5 } },
+            close_cycle: { samples: 5, p50_hours: 18.0, p90_hours: 48.0 },
+            lead_time: { samples: 4, p50_hours: 22.0, p90_hours: 60.0 },
+            waiting_human_avg_hours: 3.5,
+            waiting_human_p90_hours: 8.0,
+          },
+        },
       },
       ci_gate: {
         available: true,
@@ -401,6 +427,10 @@ test('GSBDeliveryView renders integrated views across all 4 tabs, interactive SV
   for (const marker of [
     'public-board-delivery-issues',
     'public-board-observability-issues',
+    'public-board-observability-issues-by-type',
+    '总计',
+    'Feature',
+    'Bug',
     'public-board-issues-delivery-trend',
     'public-board-issues-trend-svg',
     '首次响应覆盖率',
@@ -411,6 +441,9 @@ test('GSBDeliveryView renders integrated views across all 4 tabs, interactive SV
   ]) {
     assert.ok(issHtml.includes(marker), `issues html should include ${marker}`);
   }
+  const dhNoByType = sampleDeliveryHealth();
+  delete dhNoByType.observability.issues.by_type;
+  assert.ok(!api.renderIssues(dhNoByType, baseOpts).includes('public-board-observability-issues-by-type'));
 
   // 3. PR (#prs)
   const prsHtml = api.renderPrs(dh, { ...baseOpts, prTrendMetric: 'merge_time' });

@@ -1019,6 +1019,54 @@ test('public board Management (#management) tab renders one-page report, extensi
     const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
     expect(activated.status).toBe(201);
     scheduledNightly(f.state);
+    const nowMs = Date.now();
+    f.state.extraIssues.push(
+      {
+        number: 41,
+        title: 'Support streaming export',
+        html_url: 'https://github.com/octo/hello/issues/41',
+        state: 'open',
+        user: { login: 'alice', type: 'User' },
+        labels: [{ name: 'type/feature', color: '1d76db' }],
+        assignees: [],
+        milestone: null,
+        comments: 1,
+        created_at: new Date(nowMs - 4 * 86_400_000).toISOString(),
+        updated_at: new Date(nowMs - 86_400_000).toISOString(),
+        closed_at: null,
+        body: 'Feature spec',
+        reactions: { total_count: 0 },
+      },
+      {
+        number: 42,
+        title: 'Fix retry loop under timeout',
+        html_url: 'https://github.com/octo/hello/issues/42',
+        state: 'open',
+        user: { login: 'bob', type: 'User' },
+        labels: [{ name: 'type/bug', color: 'd73a4a' }],
+        assignees: [],
+        milestone: null,
+        comments: 0,
+        created_at: new Date(nowMs - 18 * 86_400_000).toISOString(),
+        updated_at: new Date(nowMs - 2 * 86_400_000).toISOString(),
+        closed_at: null,
+        body: 'Bug report',
+        reactions: { total_count: 0 },
+      },
+    );
+    await f.h.store.pg.sql`
+      INSERT INTO pr_lifecycle_metrics(repository_id, pr_number, title, state, is_draft, target_is_default_branch, mergeable_state, created_at, ready_for_review_at, updated_at)
+      VALUES
+        ('101', 101, 'Open PR waiting review', 'open', 0, 1, 'clean', ${new Date(nowMs - 2 * 86_400_000).toISOString()}, ${new Date(nowMs - 2 * 86_400_000).toISOString()}, ${new Date(nowMs).toISOString()}),
+        ('101', 102, 'Open PR with conflict', 'open', 0, 1, 'dirty', ${new Date(nowMs - 10 * 86_400_000).toISOString()}, ${new Date(nowMs - 10 * 86_400_000).toISOString()}, ${new Date(nowMs).toISOString()})
+      ON CONFLICT (repository_id, pr_number) DO NOTHING`;
+    await f.h.store.pg.sql`
+      INSERT INTO issue_lifecycle_metrics(repository_id, issue_number, title, state, created_at, first_effective_response_at, first_response_kind, closed_at, labels, updated_at)
+      VALUES
+        ('101', 41, 'Support streaming export', 'open', ${new Date(nowMs - 4 * 86_400_000).toISOString()}, ${new Date(nowMs - 4 * 86_400_000 + 3 * 3_600_000).toISOString()}, 'human', NULL, '["type/feature"]'::jsonb, ${new Date(nowMs).toISOString()}),
+        ('101', 42, 'Fix retry loop under timeout', 'open', ${new Date(nowMs - 18 * 86_400_000).toISOString()}, NULL, NULL, NULL, '["type/bug"]'::jsonb, ${new Date(nowMs).toISOString()}),
+        ('101', 43, 'Closed bug sample', 'closed', ${new Date(nowMs - 3 * 86_400_000).toISOString()}, ${new Date(nowMs - 3 * 86_400_000 + 3_600_000).toISOString()}, 'human', ${new Date(nowMs - 2 * 86_400_000).toISOString()}, '["bug"]'::jsonb, ${new Date(nowMs).toISOString()})
+      ON CONFLICT (repository_id, issue_number) DO NOTHING`;
     await f.hook('mgmt-tab-init');
     await f.boards.drain();
 
@@ -1143,6 +1191,14 @@ test('public board Management (#management) tab renders one-page report, extensi
     await expect(mgmtPanel.getByTestId('mgmt-sec-legacy')).toContainText('跨机房心跳偶发超时遗留追踪');
     await expect(mgmtPanel.getByTestId('mgmt-sec-quality')).toContainText('补齐 72h 内存泄漏与混沌压测门禁');
     await expect(mgmtPanel.getByTestId('mgmt-pr-stage-timing')).toContainText('PR 各阶段处理时间统计');
+    await expect(mgmtPanel.getByTestId('mgmt-pr-waiting-breakdown')).toContainText('开放 PR 等待与阻塞分布');
+    await expect(mgmtPanel.getByTestId('mgmt-pr-waiting-breakdown')).not.toContainText('>7 天');
+    await expect(mgmtPanel.getByTestId('mgmt-pr-aging-breakdown')).toContainText('开放 PR 滞留时间分布');
+    await expect(mgmtPanel.getByTestId('mgmt-pr-aging-breakdown')).toContainText('> 7 天');
+    await expect(mgmtPanel.getByTestId('mgmt-issue-time-breakdown')).toContainText('Issue 时间统计（总计 / Feature / Bug）');
+    await expect(mgmtPanel.getByTestId('mgmt-issue-time-total')).toContainText('总计');
+    await expect(mgmtPanel.getByTestId('mgmt-issue-time-feature')).toContainText('Feature');
+    await expect(mgmtPanel.getByTestId('mgmt-issue-time-bug')).toContainText('Bug');
     await expect(mgmtPanel.getByTestId('mgmt-pr-trend')).toBeVisible();
     await expect(mgmtPanel.getByTestId('mgmt-issue-trend')).toBeVisible();
     await expect(mgmtPanel.getByTestId('mgmt-filter-group-prs-0')).toContainText('重点跟踪 PR 组');

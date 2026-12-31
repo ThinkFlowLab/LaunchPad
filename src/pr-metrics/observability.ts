@@ -5,6 +5,7 @@ import {
   PR_METRICS_DEFINITIONS,
   PR_METRICS_DEFINITIONS_VERSION,
   agingBucket,
+  classifyIssueLabels,
   isNoiseBot,
   isWorkingHours,
 } from './definitions.js';
@@ -23,6 +24,7 @@ import type {
   DeliveryObservability,
   DeliveryWindowRange,
   DwellMetricSummary,
+  IssueLifecycleBreakdown,
   IssueLifecycleItem,
   TtfrSummary,
 } from './types.js';
@@ -317,7 +319,7 @@ export async function computeDeliveryObservability(
   ));
   const issuePromise = reads.start(fastAll(store,
     `SELECT issue_number, state, created_at, closed_at, first_effective_response_at,
-            waiting_human_ms, waiting_human_since
+            waiting_human_ms, waiting_human_since, labels
      FROM issue_lifecycle_metrics WHERE repository_id=?`,
     repositoryId,
   ));
@@ -647,42 +649,74 @@ export async function computeDeliveryObservability(
   // ---- 7. Issue lifecycle ----
   const issueRows = await reads.settle(issuePromise);
   const issuesAvailable = issueRows.length > 0;
-  const issuesOpened = issueRows.filter(r => String(r.created_at) >= fromIso && String(r.created_at) <= toIso);
-  const issuesClosed = issueRows.filter(r => typeof r.closed_at === 'string' && r.closed_at >= fromIso && r.closed_at <= toIso);
-  const issuesOpenBacklog = issueRows.filter(r => String(r.state) === 'open').length;
-  const issueTtfrSamples: Array<{ hours: number; feedbackAt: string }> = [];
-  for (const r of issuesOpened) {
-    const at = typeof r.first_effective_response_at === 'string' ? r.first_effective_response_at : null;
-    if (!at) continue;
-    if (at < fromIso || at > toIso) continue;
-    const hours = hoursBetween(String(r.created_at), at);
-    if (hours !== null) issueTtfrSamples.push({ hours, feedbackAt: at });
-  }
-  const issueCloseHours: number[] = [];
-  for (const r of issuesClosed) {
-    const h = hoursBetween(String(r.created_at), typeof r.closed_at === 'string' ? r.closed_at : null);
-    if (h !== null) issueCloseHours.push(h);
-  }
-  const leadTimeHours: number[] = [];
   const linkRows = await reads.settle(linkRowsPromise);
-  if (issuesOpened.length) {
-    const createdByIssue = new Map(issuesOpened.map(r => [Number(r.issue_number), String(r.created_at)]));
-    for (const row of linkRows) {
-      const created = createdByIssue.get(Number(row.issue_number));
-      const h = hoursBetween(created, typeof row.first_pr_at === 'string' ? row.first_pr_at : null);
-      if (h !== null) leadTimeHours.push(h);
+
+  const summarizeIssueGroup = (rows: Row[]): IssueLifecycleBreakdown => {
+    const openedGroup = rows.filter(r => String(r.created_at) >= fromIso && String(r.created_at) <= toIso);
+    const closedGroup = rows.filter(r => typeof r.closed_at === 'string' && r.closed_at >= fromIso && r.closed_at <= toIso);
+    const openBacklog = rows.filter(r => String(r.state) === 'open').length;
+    const ttfrSamplesGroup: Array<{ hours: number; feedbackAt: string }> = [];
+    for (const r of openedGroup) {
+      const at = typeof r.first_effective_response_at === 'string' ? r.first_effective_response_at : null;
+      if (!at) continue;
+      if (at < fromIso || at > toIso) continue;
+      const hours = hoursBetween(String(r.created_at), at);
+      if (hours !== null) ttfrSamplesGroup.push({ hours, feedbackAt: at });
     }
-  }
-  const waitingHumanHours: number[] = [];
+    const closeHoursGroup: number[] = [];
+    for (const r of closedGroup) {
+      const h = hoursBetween(String(r.created_at), typeof r.closed_at === 'string' ? r.closed_at : null);
+      if (h !== null) closeHoursGroup.push(h);
+    }
+    const leadHoursGroup: number[] = [];
+    if (openedGroup.length) {
+      const createdByIssue = new Map(openedGroup.map(r => [Number(r.issue_number), String(r.created_at)]));
+      for (const row of linkRows) {
+        const created = createdByIssue.get(Number(row.issue_number));
+        const h = hoursBetween(created, typeof row.first_pr_at === 'string' ? row.first_pr_at : null);
+        if (h !== null) leadHoursGroup.push(h);
+      }
+    }
+    const waitingHoursGroup: number[] = [];
+    for (const r of rows) {
+      let ms = Number(r.waiting_human_ms || 0);
+      if (r.waiting_human_since) {
+        const sinceMs = Date.parse(String(r.waiting_human_since));
+        if (Number.isFinite(sinceMs) && sinceMs < nowMs) ms += Math.max(0, nowMs - sinceMs);
+      }
+      if (ms > 0) waitingHoursGroup.push(ms / 3_600_000);
+    }
+    return {
+      opened: issuesAvailable ? openedGroup.length : null,
+      closed: issuesAvailable ? closedGroup.length : null,
+      open_backlog: issuesAvailable ? openBacklog : null,
+      net_change: issuesAvailable ? openedGroup.length - closedGroup.length : null,
+      response_coverage_pct: issuesAvailable ? pct(
+        openedGroup.filter(r => typeof r.first_effective_response_at === 'string' && r.first_effective_response_at).length,
+        openedGroup.length,
+      ) : null,
+      ttfr: summarizeTtfr(ttfrSamplesGroup),
+      close_cycle: dwell(closeHoursGroup),
+      lead_time: dwell(leadHoursGroup),
+      waiting_human_avg_hours: waitingHoursGroup.length
+        ? round2(waitingHoursGroup.reduce((a, b) => a + b, 0) / waitingHoursGroup.length)
+        : null,
+      waiting_human_p90_hours: percentile(waitingHoursGroup, 90),
+    };
+  };
+
+  const featureIssueRows: Row[] = [];
+  const bugIssueRows: Row[] = [];
   for (const r of issueRows) {
-    let ms = Number(r.waiting_human_ms || 0);
-    if (r.waiting_human_since) {
-      const sinceMs = Date.parse(String(r.waiting_human_since));
-      if (Number.isFinite(sinceMs) && sinceMs < nowMs) ms += Math.max(0, nowMs - sinceMs);
-    }
-    if (ms > 0) waitingHumanHours.push(ms / 3_600_000);
+    const { isFeature, isBug } = classifyIssueLabels(safeJsonArray(r.labels));
+    if (isFeature) featureIssueRows.push(r);
+    if (isBug) bugIssueRows.push(r);
   }
-  const issueTtfr = summarizeTtfr(issueTtfrSamples);
+  const issueTotalSummary = summarizeIssueGroup(issueRows);
+  const issueByType = {
+    feature: summarizeIssueGroup(featureIssueRows),
+    bug: summarizeIssueGroup(bugIssueRows),
+  };
 
   // ---- 8. PR gate CI ----
   const ciRows = await reads.settle(ciPromise);
@@ -844,21 +878,8 @@ export async function computeDeliveryObservability(
     },
     issues: {
       available: issuesAvailable,
-      opened: issuesAvailable ? issuesOpened.length : null,
-      closed: issuesAvailable ? issuesClosed.length : null,
-      open_backlog: issuesAvailable ? issuesOpenBacklog : null,
-      net_change: issuesAvailable ? issuesOpened.length - issuesClosed.length : null,
-      response_coverage_pct: issuesAvailable ? pct(
-        issuesOpened.filter(r => typeof r.first_effective_response_at === 'string' && r.first_effective_response_at).length,
-        issuesOpened.length,
-      ) : null,
-      ttfr: issueTtfr,
-      close_cycle: dwell(issueCloseHours),
-      lead_time: dwell(leadTimeHours),
-      waiting_human_avg_hours: waitingHumanHours.length
-        ? round2(waitingHumanHours.reduce((a, b) => a + b, 0) / waitingHumanHours.length)
-        : null,
-      waiting_human_p90_hours: percentile(waitingHumanHours, 90),
+      ...issueTotalSummary,
+      by_type: issueByType,
     },
     ci_gate: {
       available: ciAvailable,

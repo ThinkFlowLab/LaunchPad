@@ -713,13 +713,42 @@
       </section>`;
     }
 
+    const fmtDwellPair = (d) => (finite(d?.p50_hours)
+      ? `${hours(d.p50_hours)} / ${hours(d.p90_hours)}`
+      : '—');
+    const byTypeRows = iss?.available && iss?.by_type
+      ? [
+          ['总计', iss],
+          ['Feature', iss.by_type.feature || {}],
+          ['Bug', iss.by_type.bug || {}],
+        ].map(([label, group]) => `<tr>
+          <td>${esc(label)}</td>
+          <td class="num">${n(group.opened)}</td>
+          <td class="num">${n(group.closed)}</td>
+          <td class="num">${n(group.open_backlog)}</td>
+          <td class="num">${pct(group.response_coverage_pct)}</td>
+          <td class="num">${fmtDwellPair(group.ttfr)}</td>
+          <td class="num">${fmtDwellPair(group.close_cycle)}</td>
+          <td class="num">${fmtDwellPair(group.lead_time)}</td>
+          <td class="num">${hours(group.waiting_human_avg_hours)}</td>
+        </tr>`).join('')
+      : '';
+    const byTypeTable = byTypeRows
+      ? `<div class="table-wrap" style="margin-top:10px">
+        <table data-testid="public-board-observability-issues-by-type" style="min-width:660px">
+          <thead><tr><th>类型</th><th class="num">窗口新建</th><th class="num">窗口关闭</th><th class="num">开放积压</th><th class="num">首响覆盖</th><th class="num">首次响应 P50 / P90</th><th class="num">关闭周期 P50 / P90</th><th class="num">Lead Time P50 / P90</th><th class="num">等待人工均值</th></tr></thead>
+          <tbody>${byTypeRows}</tbody>
+        </table>
+      </div>`
+      : '';
+
     const metricsCard = `<div class="card" data-testid="public-board-observability-issues">
       <div class="dv-card-head">
         <h3>响应与关闭周期<span class="sub">仅含脱敏汇总计数与分位数</span></h3>
         ${iss?.available ? `<span class="dv-meta-chip num">窗口新建 ${n(iss.opened)} · 关闭 ${n(iss.closed)} · 开放积压 ${n(iss.open_backlog)}（净变化 ${signed(iss.net_change)}）</span>` : ''}
       </div>
       ${iss?.available
-        ? tileGrid([
+        ? `${tileGrid([
             {
               label: '首次响应覆盖率',
               value: pct(iss.response_coverage_pct),
@@ -751,7 +780,7 @@
               value: hours(iss.waiting_human_avg_hours),
               sub: `均值 · P90 ${hours(iss.waiting_human_p90_hours)}`,
             },
-          ], 'dv-tiles-3')
+          ], 'dv-tiles-3')}${byTypeTable}`
         : '<div class="empty">当前窗口暂未采集到 Issue 生命周期观测数据。</div>'}
     </div>`;
 

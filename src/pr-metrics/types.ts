@@ -523,6 +523,19 @@ export interface EffectiveThroughput {
   revert_rate_per_1k: number | null;
 }
 
+export interface IssueLifecycleBreakdown {
+  opened: number | null;
+  closed: number | null;
+  open_backlog: number | null;
+  net_change: number | null;
+  response_coverage_pct: number | null;
+  ttfr: TtfrSummary;
+  close_cycle: DwellMetricSummary;
+  lead_time: DwellMetricSummary;
+  waiting_human_avg_hours: number | null;
+  waiting_human_p90_hours: number | null;
+}
+
 export interface DeliveryObservability {
   definitions_version: string;
   window: { from: string; to: string; days: number };
@@ -593,18 +606,12 @@ export interface DeliveryObservability {
     avg_blocking_per_pr: number | null;
     merged_context_prs: number;
   };
-  issues: {
+  issues: IssueLifecycleBreakdown & {
     available: boolean;
-    opened: number | null;
-    closed: number | null;
-    open_backlog: number | null;
-    net_change: number | null;
-    response_coverage_pct: number | null;
-    ttfr: TtfrSummary;
-    close_cycle: DwellMetricSummary;
-    lead_time: DwellMetricSummary;
-    waiting_human_avg_hours: number | null;
-    waiting_human_p90_hours: number | null;
+    by_type?: {
+      feature: IssueLifecycleBreakdown;
+      bug: IssueLifecycleBreakdown;
+    };
   };
   ci_gate: {
     available: boolean;

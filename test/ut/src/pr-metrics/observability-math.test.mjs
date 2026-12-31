@@ -10,7 +10,7 @@ import {
   csvCell, hoursBetween, pct, pct2, percentile, round1, round2,
 } from '../../../../dist/pr-metrics/math.js';
 import {
-  PR_METRICS_DEFINITIONS, PR_METRICS_DEFINITIONS_VERSION, agingBucket, isEffectiveAiReviewer,
+  PR_METRICS_DEFINITIONS, PR_METRICS_DEFINITIONS_VERSION, agingBucket, classifyIssueLabels, isEffectiveAiReviewer,
   isNoiseBot, isNonWorkingHours, isWorkingHours, minutesOfLocalDay,
 } from '../../../../dist/pr-metrics/definitions.js';
 import {
@@ -252,4 +252,113 @@ test('only count matured default branch merges and deduplicate non-dismissed rev
   assert.equal(future.funnel.throughput_30d.samples, 1);
   assert.equal(future.funnel.throughput_30d.effective, 0);
   assert.equal(future.funnel.throughput_30d.revert_rate_per_1k, 1000);
+});
+
+test('issue lifecycle persists labels and splits observability timing into Total / Feature / Bug', async (t) => {
+  assert.deepEqual(classifyIssueLabels(['type/feature']), { isFeature: true, isBug: false });
+  assert.deepEqual(classifyIssueLabels(['enhancement']), { isFeature: true, isBug: false });
+  assert.deepEqual(classifyIssueLabels(['bug']), { isFeature: false, isBug: true });
+  assert.deepEqual(classifyIssueLabels(['type/bug', 'priority/high']), { isFeature: false, isBug: true });
+  assert.deepEqual(classifyIssueLabels(['documentation']), { isFeature: false, isBug: false });
+
+  const store = await createTempStore(t);
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+
+  // Issue #1: Feature (closed in 48h, TTFR 4h)
+  await upsertIssueLifecycleMetric(store, {
+    repositoryId: '101',
+    issueNumber: 1,
+    title: 'Add export API',
+    state: 'closed',
+    isBotIssue: false,
+    authorGithubId: 'u1',
+    authorLogin: 'alice',
+    createdAt: '2026-12-06T00:00:00.000Z',
+    closedAt: '2026-12-08T00:00:00.000Z',
+    labels: ['type/feature', 'priority/medium'],
+    updatedAt: '2026-12-08T00:00:00.000Z',
+  });
+  await recordIssueLifecycleEvent(store, {
+    repositoryId: '101', issueNumber: 1, eventType: 'comment', externalRef: 'c1',
+    actorGithubId: 'u2', meta: { actor_login: 'bob' }, occurredAt: '2026-12-06T04:00:00.000Z',
+  });
+  await recomputeIssueLifecycleFromEvents(store, '101', 1, '2026-12-08T00:00:00.000Z');
+
+  // Issue #2: Bug (closed in 12h, TTFR 1h)
+  await upsertIssueLifecycleMetric(store, {
+    repositoryId: '101',
+    issueNumber: 2,
+    title: 'Crash on empty input',
+    state: 'closed',
+    isBotIssue: false,
+    authorGithubId: 'u1',
+    authorLogin: 'alice',
+    createdAt: '2026-12-07T00:00:00.000Z',
+    closedAt: '2026-12-07T12:00:00.000Z',
+    labels: ['bug'],
+    updatedAt: '2026-12-07T12:00:00.000Z',
+  });
+  await recordIssueLifecycleEvent(store, {
+    repositoryId: '101', issueNumber: 2, eventType: 'comment', externalRef: 'c2',
+    actorGithubId: 'u2', meta: { actor_login: 'bob' }, occurredAt: '2026-12-07T01:00:00.000Z',
+  });
+  await recomputeIssueLifecycleFromEvents(store, '101', 2, '2026-12-07T12:00:00.000Z');
+
+  // Issue #3: Open unlabeled/other issue (counted in Total only)
+  await upsertIssueLifecycleMetric(store, {
+    repositoryId: '101',
+    issueNumber: 3,
+    title: 'Question about config',
+    state: 'open',
+    isBotIssue: false,
+    authorGithubId: 'u1',
+    authorLogin: 'alice',
+    createdAt: '2026-12-09T00:00:00.000Z',
+    labels: ['type/question'],
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  });
+
+  const obs = await computeDeliveryObservability(store, '101', {
+    fromIso: '2026-12-03T12:00:00.000Z',
+    toIso: '2026-12-10T12:00:00.000Z',
+    nowMs,
+  });
+  assert.equal(obs.issues.available, true);
+  assert.equal(obs.issues.opened, 3);
+  assert.equal(obs.issues.closed, 2);
+  assert.equal(obs.issues.open_backlog, 1);
+  assert.equal(obs.issues.close_cycle.p50_hours, 30);
+  assert.equal(obs.issues.ttfr.p50_hours, 2.5);
+
+  assert.equal(obs.issues.by_type?.feature.opened, 1);
+  assert.equal(obs.issues.by_type?.feature.closed, 1);
+  assert.equal(obs.issues.by_type?.feature.close_cycle.p50_hours, 48);
+  assert.equal(obs.issues.by_type?.feature.ttfr.p50_hours, 4);
+
+  assert.equal(obs.issues.by_type?.bug.opened, 1);
+  assert.equal(obs.issues.by_type?.bug.closed, 1);
+  assert.equal(obs.issues.by_type?.bug.close_cycle.p50_hours, 12);
+  assert.equal(obs.issues.by_type?.bug.ttfr.p50_hours, 1);
+
+  // Label updates replace persisted labels cleanly (e.g. removing bug label).
+  await upsertIssueLifecycleMetric(store, {
+    repositoryId: '101',
+    issueNumber: 2,
+    title: 'Crash on empty input',
+    state: 'closed',
+    isBotIssue: false,
+    authorGithubId: 'u1',
+    authorLogin: 'alice',
+    createdAt: '2026-12-07T00:00:00.000Z',
+    closedAt: '2026-12-07T12:00:00.000Z',
+    labels: ['enhancement'],
+    updatedAt: '2026-12-08T01:00:00.000Z',
+  });
+  const obsAfter = await computeDeliveryObservability(store, '101', {
+    fromIso: '2026-12-03T12:00:00.000Z',
+    toIso: '2026-12-10T12:00:00.000Z',
+    nowMs,
+  });
+  assert.equal(obsAfter.issues.by_type?.bug.opened, 0);
+  assert.equal(obsAfter.issues.by_type?.feature.opened, 2);
 });

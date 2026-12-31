@@ -263,7 +263,10 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
             { name: 'area/ci', color: '0075ca', count: 4 },
           ],
           items: [
-            { number: 29, title: 'Fix truncation edge case', url: 'https://github.com/agent-test-zone/bot-demo/issues/29', age_days: 12, labels: [{ name: 'priority/high' }], updated_at: '2026-12-27T10:00:00Z' },
+            { number: 29, title: 'Fix truncation edge case', url: 'https://github.com/agent-test-zone/bot-demo/issues/29', age_days: 12, labels: [{ name: 'type/bug' }, { name: 'priority/high' }], updated_at: '2026-12-27T10:00:00Z' },
+            { number: 31, title: 'Add batch export endpoint', url: 'https://github.com/agent-test-zone/bot-demo/issues/31', age_days: 5, labels: [{ name: 'type/feature' }], updated_at: '2026-12-27T11:00:00Z' },
+            { number: 32, title: 'Support custom theme tokens', url: 'https://github.com/agent-test-zone/bot-demo/issues/32', age_days: 40, labels: [{ name: 'enhancement' }], updated_at: '2026-12-26T10:00:00Z' },
+            { number: 33, title: 'Clarify CLI docs', url: 'https://github.com/agent-test-zone/bot-demo/issues/33', age_days: 2, labels: [{ name: 'documentation' }], updated_at: '2026-12-27T09:00:00Z' },
           ],
         },
       },
@@ -304,9 +307,53 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
       ],
     },
     observability: {
-      wip: { open_total: 10, draft: 1, waiting_review: 7, waiting_author: 1, waiting_ci: 0, conflicted: 1, aging_buckets: { gt_7d: 4 } },
+      wip: {
+        open_total: 10,
+        draft: 1,
+        non_draft: 9,
+        waiting_review: 7,
+        waiting_author: 1,
+        waiting_ci: 0,
+        conflicted: 1,
+        aging_buckets: { lt_24h: 2, d1_3: 2, d3_7: 1, gt_7d: 4 },
+      },
       ci_gate: { first_pass_rate_pct: 94.5, rerun_waste_rate_pct: 5.5 },
-      issues: { close_cycle: { p50_hours: 36 }, ttfr: { p50_hours: 2.5 } },
+      issues: {
+        available: true,
+        opened: 6,
+        closed: 4,
+        open_backlog: 15,
+        net_change: 2,
+        response_coverage_pct: 83.3,
+        close_cycle: { samples: 4, p50_hours: 36, p90_hours: 84 },
+        ttfr: { samples: 5, p50_hours: 2.5, p90_hours: 9.0 },
+        by_type: {
+          feature: {
+            opened: 2,
+            closed: 1,
+            open_backlog: 2,
+            net_change: 1,
+            response_coverage_pct: 100,
+            ttfr: { samples: 2, p50_hours: 4.0, p90_hours: 6.0 },
+            close_cycle: { samples: 1, p50_hours: 48, p90_hours: 48 },
+            lead_time: { samples: 1, p50_hours: 12, p90_hours: 12 },
+            waiting_human_avg_hours: null,
+            waiting_human_p90_hours: null,
+          },
+          bug: {
+            opened: 3,
+            closed: 2,
+            open_backlog: 1,
+            net_change: 1,
+            response_coverage_pct: 66.7,
+            ttfr: { samples: 2, p50_hours: 1.2, p90_hours: 2.0 },
+            close_cycle: { samples: 2, p50_hours: 18, p90_hours: 28 },
+            lead_time: { samples: 1, p50_hours: 6, p90_hours: 6 },
+            waiting_human_avg_hours: null,
+            waiting_human_p90_hours: null,
+          },
+        },
+      },
     },
   };
   const reportData = {
@@ -351,8 +398,44 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
   assert.match(html7, /4\.5h/);
   assert.match(html7, /P90 16\.0h/);
   assert.match(html7, /开放 PR 等待与阻塞分布/);
-  assert.match(html7, /&gt;7 天老化 4 个/);
-  assert.match(html7, /存量年龄分布与高频标签/);
+  assert.match(html7, /data-testid="mgmt-pr-waiting-breakdown"/);
+  assert.match(html7, /data-testid="mgmt-pr-aging-breakdown"/);
+  assert.match(html7, /开放 PR 滞留时间分布/);
+  // Waiting/blocking breakdown must NOT mix >7d aging into its block; aging lives solely in mgmt-pr-aging-breakdown.
+  const waitingMatch = html7.match(/data-testid="mgmt-pr-waiting-breakdown"[\s\S]*?(?=data-testid="mgmt-pr-aging-breakdown")/);
+  assert.ok(waitingMatch, 'waiting breakdown renders before aging breakdown');
+  assert.match(waitingMatch[0], /共 10 个开放 PR/);
+  assert.match(waitingMatch[0], /存在冲突/);
+  assert.doesNotMatch(waitingMatch[0], /&gt;7 天|&lt; 24 小时/);
+  const agingMatch = html7.match(/data-testid="mgmt-pr-aging-breakdown"[\s\S]*?(?=<div class="mgmt-highlight-wrap"|<\/article>)/);
+  assert.ok(agingMatch, 'aging breakdown renders as a separate sub-block');
+  assert.match(agingMatch[0], /&gt;7 天老化 4 个 · 非草稿 9 个/);
+  assert.match(agingMatch[0], /&lt; 24 小时[\s\S]*?>2<\/b>/);
+  assert.match(agingMatch[0], /1 ~ 3 天[\s\S]*?>2<\/b>/);
+  assert.match(agingMatch[0], /3 ~ 7 天[\s\S]*?>1<\/b>/);
+  assert.match(agingMatch[0], /&gt; 7 天[\s\S]*?>4<\/b>/);
+
+  // Issue time statistics split cleanly into Total / Feature / Bug cards with aging + lifecycle metrics.
+  assert.match(html7, /data-testid="mgmt-issue-time-breakdown"/);
+  assert.match(html7, /Issue 时间统计（总计 \/ Feature \/ Bug）/);
+  assert.match(html7, /data-testid="mgmt-issue-time-total"/);
+  assert.match(html7, /data-testid="mgmt-issue-time-feature"/);
+  assert.match(html7, /data-testid="mgmt-issue-time-bug"/);
+  const totalCard = html7.match(/data-testid="mgmt-issue-time-total"[\s\S]*?(?=data-testid="mgmt-issue-time-feature")/)?.[0] || '';
+  const featureCard = html7.match(/data-testid="mgmt-issue-time-feature"[\s\S]*?(?=data-testid="mgmt-issue-time-bug")/)?.[0] || '';
+  const bugCard = html7.match(/data-testid="mgmt-issue-time-bug"[\s\S]*?(?=<div class="mgmt-label-row"|<\/div>\s*<\/div>)/)?.[0] || '';
+  assert.match(totalCard, /开放 15 项/);
+  assert.match(totalCard, /24\.5 天/);
+  assert.match(totalCard, /2\.5h/);
+  assert.match(totalCard, /36\.0h/);
+  assert.match(featureCard, /开放 2 项/);
+  assert.match(featureCard, /22\.5 天/);
+  assert.match(featureCard, /4\.0h/);
+  assert.match(featureCard, /2\.0d/);
+  assert.match(bugCard, /开放 1 项/);
+  assert.match(bugCard, /12\.0 天/);
+  assert.match(bugCard, /1\.2h/);
+  assert.match(bugCard, /18\.0h/);
   assert.match(html7, /type\/bug/);
   assert.match(html7, /闭环周期 P50/);
   assert.match(html7, /94\.5%/);
@@ -374,6 +457,72 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
   for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
     assert.equal(html7.includes(forbidden), false, `detailed pulse HTML must not expose "${forbidden}"`);
   }
+});
+
+test('GSBManagementView classifies Feature/Bug labels, resolves PR aging fallback without archive clock drift, and splits Issue time stats from precomputed or fallback items', () => {
+  const M = loadManagementView();
+
+  // Label classification covers standard GitHub, LaunchPad type/*, kind/*, and Chinese conventions.
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(M.classifyIssueType([{ name: 'bug' }])), { isFeature: false, isBug: true });
+  assert.deepEqual(plain(M.classifyIssueType([{ name: 'type/bug' }])), { isFeature: false, isBug: true });
+  assert.deepEqual(plain(M.classifyIssueType(['kind:defect'])), { isFeature: false, isBug: true });
+  assert.deepEqual(plain(M.classifyIssueType(['缺陷'])), { isFeature: false, isBug: true });
+  assert.deepEqual(plain(M.classifyIssueType([{ name: 'enhancement' }])), { isFeature: true, isBug: false });
+  assert.deepEqual(plain(M.classifyIssueType([{ name: 'type/feature' }])), { isFeature: true, isBug: false });
+  assert.deepEqual(plain(M.classifyIssueType([{ name: 'type/enhancement' }])), { isFeature: true, isBug: false });
+  assert.deepEqual(plain(M.classifyIssueType(['feature-request'])), { isFeature: true, isBug: false });
+  assert.deepEqual(plain(M.classifyIssueType(['需求'])), { isFeature: true, isBug: false });
+  assert.deepEqual(plain(M.classifyIssueType(['type/bug', 'enhancement'])), { isFeature: true, isBug: true });
+  assert.deepEqual(plain(M.classifyIssueType(['documentation', 'priority/high'])), { isFeature: false, isBug: false });
+
+  // PR aging fallback from prs.items anchors to snap.generated_at so archived periods never drift with wall clock.
+  const archivedSnap = {
+    generated_at: '2026-12-10T12:00:00Z',
+  };
+  const fallbackPrs = {
+    open_count: 5,
+    items: [
+      { number: 1, draft: false, created_at: '2026-12-10T06:00:00Z' }, // 6h -> lt_24h
+      { number: 2, draft: false, created_at: '2026-12-08T12:00:00Z' }, // 2d -> d1_3
+      { number: 3, draft: false, created_at: '2026-12-05T12:00:00Z' }, // 5d -> d3_7
+      { number: 4, draft: false, created_at: '2026-11-30T12:00:00Z' }, // 10d -> gt_7d
+      { number: 5, draft: true, created_at: '2026-11-01T12:00:00Z' }, // draft excluded when non-draft exists
+    ],
+  };
+  assert.deepEqual(plain(M.resolveOpenPrAging(null, fallbackPrs, archivedSnap, { archived: true })), {
+    lt_24h: 1,
+    d1_3: 1,
+    d3_7: 1,
+    gt_7d: 1,
+    total: 4,
+    scopeLabel: '非草稿',
+  });
+  // Archived snapshot with neither age_days nor generated_at must not fabricate ages from Date.now().
+  assert.equal(M.resolveOpenPrAging(null, fallbackPrs, {}, { archived: true }), null);
+
+  // Issue time resolution prefers precomputed aging_by_type and computes closed_recent fallback when observability is absent.
+  const precomputedIss = {
+    open_count: 10,
+    aging_by_type: {
+      total: { count: 10, median_age_days: 18.0, oldest_age_days: 95.0, aging: [{ bucket: '<7d', count: 2 }, { bucket: '7-30d', count: 4 }, { bucket: '30-90d', count: 3 }, { bucket: '>90d', count: 1 }] },
+      feature: { count: 4, median_age_days: 22.0, oldest_age_days: 60.0, aging: [{ bucket: '<7d', count: 1 }, { bucket: '7-30d', count: 2 }, { bucket: '30-90d', count: 1 }, { bucket: '>90d', count: 0 }] },
+      bug: { count: 3, median_age_days: 8.5, oldest_age_days: 95.0, aging: [{ bucket: '<7d', count: 1 }, { bucket: '7-30d', count: 1 }, { bucket: '30-90d', count: 0 }, { bucket: '>90d', count: 1 }] },
+    },
+    closed_recent: [
+      { number: 90, created_at: '2026-12-08T00:00:00Z', closed_at: '2026-12-09T00:00:00Z', labels: [{ name: 'type/bug' }] }, // 24h
+      { number: 91, created_at: '2026-12-06T00:00:00Z', closed_at: '2026-12-09T00:00:00Z', labels: [{ name: 'type/feature' }] }, // 72h
+    ],
+  };
+  const resolved = M.resolveIssueTimeByType(precomputedIss, null, archivedSnap, { window: '7d', archived: true });
+  assert.equal(resolved.sampled, false);
+  const byKey = Object.fromEntries(resolved.groups.map((g) => [g.key, g]));
+  assert.equal(byKey.total.openCount, 10);
+  assert.equal(byKey.total.closeCycle.p50_hours, 48);
+  assert.equal(byKey.feature.openCount, 4);
+  assert.equal(byKey.feature.closeCycle.p50_hours, 72);
+  assert.equal(byKey.bug.openCount, 3);
+  assert.equal(byKey.bug.closeCycle.p50_hours, 24);
 });
 
 test('GSBManagementView renders committed plan origin tags, append-only progress updates, change logs, and frozen next-week badge without forbidden words', () => {
