@@ -141,11 +141,11 @@ test('recovers 5xx and status_code=0/null failures in causal order, replays thro
     assert.equal(pd.n, 1);
     assert.equal(del.n, 1);
   }
-  const attempts = await h.store.pg.sql`SELECT guid, attempts, last_delivery_id FROM webhook_recovery_attempts WHERE account_id=${appAcct.id} ORDER BY last_delivery_id`;
-  assert.deepEqual(attempts.map(r => [r.guid, Number(r.attempts), Number(r.last_delivery_id)]), [
-    ['guid-issue-opened', 1, 100],
-    ['guid-issue-labeled', 1, 200],
-    ['guid-pr-open', 1, 300],
+  const attempts = await h.store.pg.sql`SELECT guid, attempts, last_delivery_id::text AS last_delivery_id FROM webhook_recovery_attempts WHERE account_id=${appAcct.id} ORDER BY last_delivery_id`;
+  assert.deepEqual(attempts.map(r => [r.guid, Number(r.attempts), String(r.last_delivery_id)]), [
+    ['guid-issue-opened', 1, '100'],
+    ['guid-issue-labeled', 1, '200'],
+    ['guid-pr-open', 1, '300'],
   ]);
 
   // Even past the retry cooldown, a subsequent sweep sees all 3 guids in local DB and issues zero redeliveries.
@@ -1167,4 +1167,162 @@ test('handles rate limits, network errors, 422 convergence, safeShutdown pause, 
   await lifecycle.close();
   const afterClose = await lifecycle.runOnce();
   assert.equal(afterClose.skipped, 'stopped');
+});
+
+test('preserves 19-digit 64-bit delivery IDs end-to-end across raw JSON, URL paths, PG BIGINT, and url_mismatch re-checks', async t => {
+  let clock = Date.parse('2026-12-31T06:00:00.000Z');
+  const iso = offsetSec => new Date(clock + offsetSec * 1000).toISOString();
+  const detailIds = [];
+  const redeliveredIds = [];
+  let hookUrl = '';
+  let stagingUrl = '';
+  let rawListBody = '[]';
+  let detailUrlById = new Map();
+
+  // Raw fake GitHub server keeping IDs as exact decimal strings (never passing 19-digit IDs through JS Number).
+  const githubUrl = await startFakeGithub(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://fake');
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/config') {
+      res.end(JSON.stringify({ url: hookUrl }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/deliveries') {
+      res.end(rawListBody);
+      return;
+    }
+    const detail = /^\/app\/hook\/deliveries\/(\d+)$/.exec(parsed.pathname);
+    if (req.method === 'GET' && detail) {
+      const id = detail[1];
+      detailIds.push(id);
+      const url = detailUrlById.get(id) ?? null;
+      res.end(`{"id":${id},"url":${JSON.stringify(url)}}`);
+      return;
+    }
+    const attempt = /^\/app\/hook\/deliveries\/(\d+)\/attempts$/.exec(parsed.pathname);
+    if (req.method === 'POST' && attempt) {
+      redeliveredIds.push(attempt[1]);
+      res.statusCode = 202;
+      res.end('{}');
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+
+  const h = await harness(t, undefined, { githubUrl });
+  const { admin } = await setup(h);
+  const appAcct = await account(admin, { type: 'github_app', app_id: '52', private_key: makePem(), token: undefined });
+  // Register a >MAX_SAFE_INTEGER repository ID to verify 64-bit repository_id preservation as well.
+  const largeRepoId = '9007199254740993';
+  await repository(admin, appAcct.id, largeRepoId);
+  hookUrl = `https://prod.example.com${appAcct.path}`;
+  stagingUrl = `https://staging.example.com${appAcct.path}`;
+
+  // Adjacent 19-digit IDs that collide to the exact same float64 (3862680830706983000) under plain JSON.parse:
+  // - g-pair shares timestamp: ...912 (502) and ...913 (503) -> must select exact ...913.
+  // - g-tie-hi (...915) and g-tie-lo (...914) share timestamp -> must replay ...914 before ...915.
+  // - g-wrong-url-max uses exact signed PG BIGINT max (9223372036854775807) targeting stagingUrl -> persisted skip.
+  // - g-wrong-url-upgrade initially fails on ...916 (stagingUrl), then sweep 2 sees adjacent ...917 (hookUrl)
+  //   which collides in float64 with ...916 -> proves exact string equality triggers re-inspection and redelivery!
+  // - g-overflow (9223372036854775808 = INT64_MAX + 1) -> discarded fail-closed.
+  const id912 = '3862680830706982912';
+  const id913 = '3862680830706982913';
+  const id914 = '3862680830706982914';
+  const id915 = '3862680830706982915';
+  const id916 = '3862680830706982916';
+  const id917 = '3862680830706982917';
+  const idInt64Max = '9223372036854775807';
+  const idOverflow = '9223372036854775808';
+
+  assert.equal(JSON.parse(id912), JSON.parse(id913));
+  assert.equal(JSON.parse(id916), JSON.parse(id917));
+
+  const tPair = iso(-180);
+  const tTie = iso(-120);
+  const tSkipMax = iso(-90);
+  const tUpgrade = iso(-60);
+  const tOverflow = iso(-30);
+
+  rawListBody = `[
+    {"id":${idOverflow},"guid":"g-overflow","delivered_at":"${tOverflow}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${id916},"guid":"g-wrong-url-upgrade","delivered_at":"${tUpgrade}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${idInt64Max},"guid":"g-wrong-url-max","delivered_at":"${tSkipMax}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${id915},"guid":"g-tie-hi","delivered_at":"${tTie}","status_code":502,"event":"issues","action":"labeled","repository_id":${largeRepoId}},
+    {"id":${id914},"guid":"g-tie-lo","delivered_at":"${tTie}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${id913},"guid":"g-pair","delivered_at":"${tPair}","status_code":503,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${id912},"guid":"g-pair","delivered_at":"${tPair}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}}
+  ]`;
+
+  detailUrlById = new Map([
+    [id913, hookUrl],
+    [id914, hookUrl],
+    [id915, hookUrl],
+    [idInt64Max, stagingUrl],
+    [id916, stagingUrl],
+    [id917, hookUrl],
+  ]);
+
+  const makeRecovery = () => new WebhookRecovery(h.store, {
+    apiUrl: githubUrl,
+    publicOrigin: 'https://prod.example.com',
+    retryCooldownMs: 10 * 60_000,
+    now: () => clock,
+    pacingConfig: { ...DISABLED_GITHUB_PACING },
+    log: () => {},
+  });
+
+  // Sweep 1: exact 19-digit IDs hit detail & attempt URLs, PG BIGINT stores exact values, INT64_MAX+1 is discarded.
+  const r1 = await makeRecovery().runOnce();
+  assert.equal(r1.discardedRecords, 1);
+  assert.equal(r1.candidatesFound, 5);
+  assert.equal(r1.redelivered, 3);
+  assert.equal(r1.skippedUrl, 2);
+  assert.deepEqual(detailIds, [id913, id914, id915, idInt64Max, id916]);
+  assert.deepEqual(redeliveredIds, [id913, id914, id915]);
+
+  // Verify PostgreSQL BIGINT stored all exact 19-digit delivery IDs without rounding.
+  const rows1 = await h.store.pg.sql`
+    SELECT guid, attempts, last_delivery_id::text AS last_delivery_id, skip_reason
+    FROM webhook_recovery_attempts
+    WHERE account_id = ${appAcct.id}
+    ORDER BY last_delivery_id`;
+  assert.deepEqual(rows1.map(r => [r.guid, Number(r.attempts), String(r.last_delivery_id), r.skip_reason]), [
+    ['g-pair', 1, id913, null],
+    ['g-tie-lo', 1, id914, null],
+    ['g-tie-hi', 1, id915, null],
+    ['g-wrong-url-upgrade', 0, id916, 'url_mismatch'],
+    ['g-wrong-url-max', 0, idInt64Max, 'url_mismatch'],
+  ]);
+
+  // Sweep 2 (inside cooldown): reading back 19-digit PG BIGINT rows must NOT throw parseInt8 RangeError.
+  // - g-pair, g-tie-lo, g-tie-hi hit cooldown with 0 detail calls.
+  // - g-wrong-url-max (9223372036854775807) stays skipped with 0 detail calls.
+  // - g-wrong-url-upgrade now gets an adjacent newer delivery id917 (...917) with matching hookUrl -> must NOT be
+  //   confused with id916 (...916); re-inspects detail once and redelivers exact id917!
+  detailIds.length = 0;
+  redeliveredIds.length = 0;
+  clock += 60_000;
+  rawListBody = `[
+    {"id":${id917},"guid":"g-wrong-url-upgrade","delivered_at":"${iso(-10)}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${id916},"guid":"g-wrong-url-upgrade","delivered_at":"${tUpgrade}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${idInt64Max},"guid":"g-wrong-url-max","delivered_at":"${tSkipMax}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${id915},"guid":"g-tie-hi","delivered_at":"${tTie}","status_code":502,"event":"issues","action":"labeled","repository_id":${largeRepoId}},
+    {"id":${id914},"guid":"g-tie-lo","delivered_at":"${tTie}","status_code":502,"event":"issues","action":"opened","repository_id":${largeRepoId}},
+    {"id":${id913},"guid":"g-pair","delivered_at":"${tPair}","status_code":503,"event":"issues","action":"opened","repository_id":${largeRepoId}}
+  ]`;
+
+  const r2 = await makeRecovery().runOnce();
+  assert.equal(r2.erroredAccounts, 0);
+  assert.equal(r2.skippedCooldown, 3);
+  assert.equal(r2.skippedUrl, 1);
+  assert.equal(r2.redelivered, 1);
+  assert.deepEqual(detailIds, [id917]);
+  assert.deepEqual(redeliveredIds, [id917]);
+
+  const [upgraded] = await h.store.pg.sql`
+    SELECT attempts, last_delivery_id::text AS last_delivery_id, skip_reason
+    FROM webhook_recovery_attempts
+    WHERE account_id = ${appAcct.id} AND guid = 'g-wrong-url-upgrade'`;
+  assert.deepEqual([Number(upgraded.attempts), String(upgraded.last_delivery_id), upgraded.skip_reason], [1, id917, null]);
 });

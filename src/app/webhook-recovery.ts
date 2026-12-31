@@ -80,7 +80,7 @@ export interface WebhookRecoveryOptions {
 }
 
 export interface GithubAppHookDelivery {
-  id: number;
+  id: number | string;
   guid: string;
   delivered_at: string;
   redelivery?: boolean;
@@ -96,8 +96,8 @@ export interface GithubAppHookDelivery {
 
 export interface RecoveryCandidate {
   guid: string;
-  /** Numeric delivery id to pass to `POST /app/hook/deliveries/{delivery_id}/attempts` (latest failed attempt). */
-  deliveryId: number;
+  /** Canonical positive decimal delivery ID string (up to signed 64-bit) for `POST /app/hook/deliveries/{delivery_id}/attempts`. */
+  deliveryId: string;
   /** Earliest failed `delivered_at` timestamp (ms) for causal ordering (`issues.opened` before `issues.labeled`). */
   firstFailedAtMs: number;
   /** Latest failed `delivered_at` timestamp (ms) for this guid. */
@@ -350,13 +350,71 @@ export function parseNextDeliveryCursor(linkHeader: string | null | undefined, a
   return null;
 }
 
+/** Maximum signed 64-bit integer stored by PostgreSQL `BIGINT` (`webhook_recovery_attempts.last_delivery_id`). */
+export const MAX_PG_BIGINT_DELIVERY_ID = 9_223_372_036_854_775_807n;
+
+const RAW_JSON_INTEGER_RE = /^-?(?:0|[1-9]\d*)$/;
+const CANONICAL_POSITIVE_INT_RE = /^[1-9]\d{0,18}$/;
+
+type JsonReviverContext = { source?: string };
+type JsonParseWithContext = (
+  text: string,
+  reviver: (this: unknown, key: string, value: unknown, context?: JsonReviverContext) => unknown,
+) => unknown;
+
+/**
+ * Parses a GitHub REST JSON response while preserving raw integer tokens outside JavaScript's IEEE-754 safe-integer
+ * range (`|n| > Number.MAX_SAFE_INTEGER`) as exact base-10 strings via Node 22's `JSON.parse` reviver `context.source`.
+ * Safe integers, floats, strings, booleans, nulls, arrays, and objects retain their standard JS types.
+ */
+export function parseGithubJsonPreservingLargeIds(text: string): unknown {
+  return (JSON.parse as JsonParseWithContext)(text, (_key, value, context) => {
+    if (
+      typeof value === 'number'
+      && !Number.isSafeInteger(value)
+      && typeof context?.source === 'string'
+      && RAW_JSON_INTEGER_RE.test(context.source)
+    ) {
+      return context.source;
+    }
+    return value;
+  });
+}
+
+/**
+ * Validates and normalizes a GitHub App webhook delivery ID to a canonical positive base-10 string within PostgreSQL
+ * signed `BIGINT` range (`1..9223372036854775807`).
+ *
+ * - Safe positive JS `number` values (`1 <= v <= Number.MAX_SAFE_INTEGER`) are converted to `String(v)`.
+ * - Already-corrupted unsafe JS `number` values (`!Number.isSafeInteger(v)`) are rejected fail-closed so rounded
+ *   float64 IDs are never sent to GitHub detail or redelivery endpoints.
+ * - Canonical positive decimal strings (`/^[1-9]\d{0,18}$/` and `<= 9223372036854775807n`) are returned verbatim.
+ */
+export function canonicalDeliveryId(raw: unknown): string | null {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 1 ? String(raw) : null;
+  }
+  if (typeof raw === 'string') {
+    if (!CANONICAL_POSITIVE_INT_RE.test(raw)) return null;
+    return BigInt(raw) <= MAX_PG_BIGINT_DELIVERY_ID ? raw : null;
+  }
+  return null;
+}
+
+/** Orders two canonical decimal ID strings numerically (`-1`, `0`, `1`) via `BigInt` without float64 precision loss. */
+export function compareDecimalIds(a: string, b: string): number {
+  const ba = BigInt(a);
+  const bb = BigInt(b);
+  return ba < bb ? -1 : ba > bb ? 1 : 0;
+}
+
 interface GuidGroup {
   guid: string;
   hasSuccess: boolean;
   latestAtMs: number;
-  latestId: number;
+  latestId: string;
   latestTransient: boolean;
-  latestFailedId: number | null;
+  latestFailedId: string | null;
   latestFailedAtMs: number;
   earliestFailedAtMs: number;
   latestFailedUrl: string | null;
@@ -368,7 +426,7 @@ interface GuidGroup {
 
 /**
  * Pure candidate selection over one account's scanned delivery pages, returning both the selected candidates and the
- * count of malformed/unsafe-integer records discarded so callers can log anomalies instead of dropping silently.
+ * count of malformed/invalid-id records discarded so callers can log anomalies instead of dropping silently.
  */
 export function selectRecoveryCandidatesWithStats(
   deliveries: readonly GithubAppHookDelivery[],
@@ -386,9 +444,14 @@ export function selectRecoveryCandidatesWithStats(
       continue;
     }
     const guid = typeof raw.guid === 'string' ? raw.guid.trim() : '';
-    const deliveryId = Number(raw.id);
+    const deliveryId = canonicalDeliveryId(raw.id);
     const deliveredAtMs = typeof raw.delivered_at === 'string' ? Date.parse(raw.delivered_at) : NaN;
-    if (!guid || !Number.isSafeInteger(deliveryId) || deliveryId < 1 || !Number.isFinite(deliveredAtMs)) {
+    if (
+      !guid
+      || deliveryId === null
+      || !Number.isFinite(deliveredAtMs)
+      || (typeof raw.repository_id === 'number' && !Number.isSafeInteger(raw.repository_id))
+    ) {
       discarded++;
       continue;
     }
@@ -422,7 +485,10 @@ export function selectRecoveryCandidatesWithStats(
     }
 
     if (succeeded) group.hasSuccess = true;
-    if (deliveredAtMs > group.latestAtMs || (deliveredAtMs === group.latestAtMs && deliveryId > group.latestId)) {
+    if (
+      deliveredAtMs > group.latestAtMs
+      || (deliveredAtMs === group.latestAtMs && compareDecimalIds(deliveryId, group.latestId) > 0)
+    ) {
       group.latestAtMs = deliveredAtMs;
       group.latestId = deliveryId;
       group.latestTransient = transient;
@@ -436,7 +502,7 @@ export function selectRecoveryCandidatesWithStats(
       if (
         group.latestFailedId === null
         || deliveredAtMs > group.latestFailedAtMs
-        || (deliveredAtMs === group.latestFailedAtMs && deliveryId > group.latestFailedId)
+        || (deliveredAtMs === group.latestFailedAtMs && compareDecimalIds(deliveryId, group.latestFailedId) > 0)
       ) {
         group.latestFailedId = deliveryId;
         group.latestFailedAtMs = deliveredAtMs;
@@ -466,7 +532,7 @@ export function selectRecoveryCandidatesWithStats(
     });
   }
 
-  candidates.sort((a, b) => (a.firstFailedAtMs - b.firstFailedAtMs) || (a.deliveryId - b.deliveryId));
+  candidates.sort((a, b) => (a.firstFailedAtMs - b.firstFailedAtMs) || compareDecimalIds(a.deliveryId, b.deliveryId));
   return { candidates, discarded };
 }
 
@@ -808,7 +874,7 @@ export class WebhookRecovery {
       const selection = selectRecoveryCandidatesWithStats(pageScan.deliveries, { cutoffMs, registeredRepoIds });
       if (selection.discarded > 0) {
         result.discardedRecords += selection.discarded;
-        this.log(`account ${accountId}: discarded ${selection.discarded} malformed or unsafe-integer delivery record(s)`);
+        this.log(`account ${accountId}: discarded ${selection.discarded} malformed or invalid-id delivery record(s)`);
       }
 
       const candidates = selection.candidates;
@@ -1070,7 +1136,12 @@ export class WebhookRecovery {
         return { kind: 'ok', status: response.status, headers: response.headers, body: null };
       }
       try {
-        return { kind: 'ok', status: response.status, headers: response.headers, body: JSON.parse(text) };
+        return {
+          kind: 'ok',
+          status: response.status,
+          headers: response.headers,
+          body: parseGithubJsonPreservingLargeIds(text),
+        };
       } catch {
         return { kind: 'http_error', status: 502, headers: response.headers };
       }
@@ -1178,17 +1249,17 @@ export class WebhookRecovery {
   private async loadRecoveryAttempts(
     accountId: string,
     guids: readonly string[],
-  ): Promise<Map<string, { attempts: number; lastAttemptAtMs: number; lastDeliveryId: number | null; skipReason: string | null }>> {
-    const map = new Map<string, { attempts: number; lastAttemptAtMs: number; lastDeliveryId: number | null; skipReason: string | null }>();
+  ): Promise<Map<string, { attempts: number; lastAttemptAtMs: number; lastDeliveryId: string | null; skipReason: string | null }>> {
+    const map = new Map<string, { attempts: number; lastAttemptAtMs: number; lastDeliveryId: string | null; skipReason: string | null }>();
     if (guids.length === 0) return map;
     const rows = await this.store.pg.sql<{
       guid: string;
       attempts: number;
       last_attempt_at: Date | string;
-      last_delivery_id: number | null;
+      last_delivery_id: string | null;
       skip_reason: string | null;
     }[]>`
-      SELECT guid, attempts, last_attempt_at, last_delivery_id, skip_reason
+      SELECT guid, attempts, last_attempt_at, last_delivery_id::text AS last_delivery_id, skip_reason
       FROM webhook_recovery_attempts
       WHERE account_id = ${accountId}
         AND guid = ANY(${guids}::text[])`;
@@ -1199,18 +1270,18 @@ export class WebhookRecovery {
       map.set(String(row.guid), {
         attempts: Number(row.attempts ?? 0),
         lastAttemptAtMs: Number.isFinite(ts) ? ts : 0,
-        lastDeliveryId: row.last_delivery_id == null ? null : Number(row.last_delivery_id),
+        lastDeliveryId: row.last_delivery_id == null ? null : canonicalDeliveryId(String(row.last_delivery_id)),
         skipReason: row.skip_reason == null ? null : String(row.skip_reason),
       });
     }
     return map;
   }
 
-  private async recordAttempt(accountId: string, guid: string, deliveryId: number, nowMs: number): Promise<void> {
+  private async recordAttempt(accountId: string, guid: string, deliveryId: string, nowMs: number): Promise<void> {
     const at = new Date(nowMs);
     await this.store.pg.sql`
       INSERT INTO webhook_recovery_attempts (account_id, guid, last_delivery_id, attempts, skip_reason, last_attempt_at)
-      VALUES (${accountId}, ${guid}, ${deliveryId}, 1, NULL, ${at})
+      VALUES (${accountId}, ${guid}, ${deliveryId}::bigint, 1, NULL, ${at})
       ON CONFLICT (account_id, guid) DO UPDATE SET
         last_delivery_id = excluded.last_delivery_id,
         attempts = webhook_recovery_attempts.attempts + 1,
@@ -1218,11 +1289,11 @@ export class WebhookRecovery {
         last_attempt_at = excluded.last_attempt_at`;
   }
 
-  private async recordUrlMismatchSkip(accountId: string, guid: string, deliveryId: number, nowMs: number): Promise<void> {
+  private async recordUrlMismatchSkip(accountId: string, guid: string, deliveryId: string, nowMs: number): Promise<void> {
     const at = new Date(nowMs);
     await this.store.pg.sql`
       INSERT INTO webhook_recovery_attempts (account_id, guid, last_delivery_id, attempts, skip_reason, last_attempt_at)
-      VALUES (${accountId}, ${guid}, ${deliveryId}, 0, 'url_mismatch', ${at})
+      VALUES (${accountId}, ${guid}, ${deliveryId}::bigint, 0, 'url_mismatch', ${at})
       ON CONFLICT (account_id, guid) DO UPDATE SET
         last_delivery_id = excluded.last_delivery_id,
         skip_reason = 'url_mismatch',
