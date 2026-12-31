@@ -777,10 +777,17 @@ test('#550 CI delivery pruning and payload stripping never leak skipped rows whe
   // referenced by decided dispatch_events (retained 30d), plus 50 newer unreferenced check_run deliveries aged 8d.
   const aged9d = new Date(baseMs - 9 * day);
   const aged8d = new Date(baseMs - 8 * day);
-  await sql`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status, request_headers, payload, body_complete, response)
+  // Nine-day-old deliveries normally lost their bodies after day three. Keep 401 live across
+  // the retry boundary for two full 200-row body batches and a tail. All 10,500 rows still
+  // exercise the real pruning cap, without separately archiving each historical body.
+  const body = Buffer.from('{}'), digest = createHash('sha256').update(body).digest('hex');
+  const strippedAt = new Date(baseMs - 4 * day);
+  await sql`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status, request_headers, payload, body_complete, response, payload_sha256, payload_bytes, payload_removed_at)
     SELECT 'ci-ref-' || lpad(n::text, 6, '0'), 'a', NULL, '101', 'gh-ci-ref-' || n, 'workflow_run', 'workflow_run.completed', 'accepted', 0,
-      ${aged9d}::timestamptz + (n || ' milliseconds')::interval, 200, '{}', ${Buffer.from('{}')}, 1, '{}'
-    FROM generate_series(1, 10500) n`;
+      ${aged9d}::timestamptz + (n || ' milliseconds')::interval, 200, '{}',
+      CASE WHEN live THEN ${body}::bytea ELSE ''::bytea END, 1, '{}', ${digest}, ${body.length},
+      CASE WHEN live THEN NULL ELSE ${strippedAt}::timestamptz END
+    FROM (SELECT n, n BETWEEN 9800 AND 10200 AS live FROM generate_series(1, 10500) n) fixture_rows`;
   await sql`INSERT INTO dispatch_events(id, repository_id, event_key, type, source, object_type, object_number, delivery_id, summary, facts, options, merge, state, thread_key, created_at, decided_at)
     SELECT 'ev-ref-' || lpad(n::text, 6, '0'), '101', 'ev-ref-' || n, 'actions.failed', 'github', 'workflow', n, 'ci-ref-' || lpad(n::text, 6, '0'),
       'ci fail', '{}', '[]', NULL, 'decided', '101:workflow:' || n,
@@ -802,6 +809,14 @@ test('#550 CI delivery pruning and payload stripping never leak skipped rows whe
   assert.equal(cleanup.state().ci_deliveries_prune_skipped.length, 10_000);
   assert.equal(cleanup.state().ci_deliveries_prune_after[1], 'ci-ref-010000', 'persisted cursor must freeze strictly before the first untracked row');
   assert.equal(Number((await sql`SELECT count(*) AS n FROM deliveries`)[0].n), 10_500);
+  assert.equal(pass1.deliveries.failed, 0);
+  assert.equal(pass1.deliveries.count, 401);
+  assert.equal(pass1.deliveries.bytes, 401 * body.length);
+  const [stripped] = await sql`SELECT count(*) AS n FROM deliveries
+    WHERE octet_length(payload) = 0 AND payload_sha256 = ${digest} AND payload_bytes = ${body.length}
+      AND payload_removed_at = CASE WHEN id BETWEEN 'ci-ref-009800' AND 'ci-ref-010200'
+        THEN ${new Date(baseMs)}::timestamptz ELSE ${strippedAt}::timestamptz END`;
+  assert.equal(Number(stripped.n), 10_500, 'only the live bodies should receive a new removal timestamp');
 
   // Move clock +40 days forward so decided dispatch_events expire (>30d), then run Pass 2:
   // all 10,000 tracked skipped rows AND the 500 overflow rows beyond the frozen cursor must be pruned with ZERO leaks!
