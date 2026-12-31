@@ -60,7 +60,7 @@ test('the Dockerfiles build only on mirrored bases, at the digests mirror.yml co
 });
 
 test('Compose, the image builds and the tests pull third-party images only from the mirror', () => {
-  const own = /^ghcr\.io\/thinkflowlab\/bot-[a-z-]+:\$\{BOT_IMAGE_TAG:-latest\}$/;
+  const own = /^ghcr\.io\/thinkflowlab\/bot-[a-z-]+:(?:\$\{BOT_IMAGE_TAG:-latest\}|\$\{BOT_(?:WEBHOOK|TUNNEL)_IMAGE_TAG:-\$\{BOT_IMAGE_TAG:-latest\}\})$/;
   for (const file of ['docker/compose.yaml', 'docker/compose.node.yaml']) {
     for (const [name, service] of Object.entries(parse(readFileSync(file, 'utf8')).services))
       if (service.image) assert.ok(own.test(service.image) || pinned(service.image), `${file}: ${name} runs ${service.image}`);

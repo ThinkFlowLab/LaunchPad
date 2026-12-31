@@ -55,6 +55,8 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `BOT_IMAGE_TAG` | `latest` | 固定镜像标签，如 `v0.4.8` 或 `sha-<12 位提交>`。镜像由每天北京时间 0 点的 Nightly 在 `main` 上构建发布，`latest` 指向最近一次发布成功的 Nightly 所构建的提交，不一定是 `main` 的最新提交 |
+| `BOT_WEBHOOK_IMAGE_TAG` / `BOT_TUNNEL_IMAGE_TAG` | 回退 `${BOT_IMAGE_TAG:-latest}` | 可选覆盖边缘服务 `webhook` 与 `tunnel` 的镜像标签，用于在边缘网关与隧道代码未变更时保持入口容器与控制面（`bot`/`manager`）发版生命周期解耦，避免日常升级无故重建入口 |
+| `BOT_WEBHOOK_SPOOL_MAX_BYTES` / `_MAX_ITEMS` / `_MAX_PAYLOAD_BYTES` / `_MAX_PER_MINUTE` / `_MAX_AGE_MS` | `67108864` / `2000` / `2097152` / `600` / `86400000` | `webhook` 边缘网关 GitHub Webhook 有界暂存（挂载独立卷 `webhook-spool:/spool`）的总字节上限（默认 64 MiB）、总条数上限（2000）、单包体长上限（2 MiB，与控制面一致，超限直接返回 `413`）、滑动 1 分钟入队速率上限（600/分）与最大留存时长（24 小时）；仅当 `bot:8791` 不可达或返回瞬态 `502`/`503`/`504` 时落盘并返回 `202 Accepted`，超限或异常一律 fail-closed 返回 `503`，上游恢复后按 FIFO 逐字节重放（附 `x-launchpad-edge-replay: 1`），可通过内部 `http://webhook:8794/spool` 查看非敏感队列计数 |
 | `BOT_NODE_OPTIONS` / `NODE_OPTIONS` | `--max-old-space-size=4096` | 控制面 Node.js V8 老生代堆上限（Compose `bot` 服务同时默认设置 `MALLOC_ARENA_MAX=2` 抑制多线程/WASM 场景下的 glibc 内存碎片）。请保持合理上限，**切勿无依据大幅调高**（如 8 GiB 以上），否则 V8 会延迟 Full GC、长期驻留数 GiB 匿名页并放大 GC 卡顿抖动；若在外部 Compose 覆盖文件中为 `bot` 设置了容器 `mem_limit`（如 `4g`），建议将 `BOT_NODE_OPTIONS` 调至容器内存上限的 60%–75%（如 `--max-old-space-size=2560` 或 `3072`），为 Worker/WASM、`undici` 响应缓冲与公开看板采集子进程留出原生内存余量 |
 | `BOT_APPROVAL_GATE_MAX_CONCURRENCY` / `BOT_APPROVAL_GATE_MAX_QUEUE` | `4` / `128` | 审批门禁 Webhook 触发评估的跨 PR 全局并发上限与有界等待队列长度（同仓库同 PR 同 head 仍自动合并去重） |
 | `BOT_PORT` | `8791` | 业务端口的宿主机映射端口 |
@@ -200,6 +202,16 @@ docker compose exec -T bot node dist/safe-shutdown.js --wait 15m
 docker compose up -d
 ```
 
+若本次升级仅涉及控制面与计算面（`webhook/` 与 `tunnel/` 未变化），可在 `.env` 中固定 `BOT_WEBHOOK_IMAGE_TAG` 与 `BOT_TUNNEL_IMAGE_TAG` 为当前已运行标签后再执行常规 `docker compose pull && docker compose up -d`，或按服务范围仅更新控制面与计算面（保留 `depends_on` 依赖顺序，不重建 `webhook` 与 `tunnel`）：
+
+```sh
+docker compose pull key-init db-init project-image manager bot
+docker compose exec -T bot node dist/safe-shutdown.js --wait 15m
+docker compose up -d manager bot
+```
+
+控制面 `bot` 重启窗口期间，`webhook` 容器继续维持公网入站连接，将校验通过的 GitHub Webhook 原子暂存在 `webhook-spool` 卷并向 GitHub 返回 `202 Accepted`，待 `bot` 就绪后按 FIFO 顺序自动逐字节重放（`2xx`/`4xx` 自动清理，`5xx` 指数退避）。
+
 > `docker compose down` 会保留数据卷；**切勿在日常升级或维护时执行 `docker compose down -v`**，否则会删除主密钥、数据库和账本。
 
 ### 从 SQLite 切换到 PostgreSQL
@@ -318,6 +330,7 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 | `model-gateway` | 控制面统一透传模型网关的 Unix Socket 运行时卷（`bot` 可写监听 `/run/model-gateway/gateway.sock`，`manager` 与所有项目/助手电脑只读挂载；纯运行时套接字卷，无需备份） |
 | `runner-sockets` | `manager` 与容器内常驻 `runner/daemon.mjs` 通信的 Unix Socket 运行时卷（仅 `manager` 挂载并按每容器子路径挂入项目/助手电脑 `/run/bot-runner`，`bot`/`webhook`/`tunnel` 不挂载；纯运行时套接字卷，无需备份） |
 | `tunnel-keys` | Cloudflare Tunnel token 文件 |
+| `webhook-spool` | `webhook` 边缘网关专用的 GitHub Webhook 有界暂存卷（仅 `webhook` 挂载至 `/spool`，默认上限 64 MiB / 2000 条 / 24 小时 TTL；仅保存控制面短时重启期间待重放的校验后原始投递，不存放任何主密钥或业务凭据，无需纳入停写备份） |
 
 ### 备份与恢复要点
 

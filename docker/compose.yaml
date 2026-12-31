@@ -379,7 +379,7 @@ services:
     init: true
     restart: unless-stopped
   tunnel:
-    image: ghcr.io/thinkflowlab/bot-cloudflare-tunnel:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/thinkflowlab/bot-cloudflare-tunnel:${BOT_TUNNEL_IMAGE_TAG:-${BOT_IMAGE_TAG:-latest}}
     volumes:
       - tunnel-keys:/tunnel:ro
     networks: [edge]
@@ -390,10 +390,21 @@ services:
     restart: unless-stopped
   # Fixed gateway from the tunnel network to the business listener bot:8791 (the whole public entry). It runs from the
   # control-plane image but stays a separate container, so the tunnel never joins the control network and cannot reach
-  # the manager. Cloudflare routes keep the service URL http://webhook:8791.
+  # the manager. Cloudflare routes keep the service URL http://webhook:8791. It keeps a bounded disk spool on its own
+  # webhook-spool volume for validated GitHub webhook deliveries during transient control-plane restarts, without
+  # joining the database network or mounting any control-plane keys or business data.
   webhook:
-    image: ghcr.io/thinkflowlab/bot-control-plane:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/thinkflowlab/bot-control-plane:${BOT_WEBHOOK_IMAGE_TAG:-${BOT_IMAGE_TAG:-latest}}
     command: ["node", "webhook/main.mjs"]
+    environment:
+      BOT_WEBHOOK_SPOOL_DIR: /spool
+      BOT_WEBHOOK_SPOOL_MAX_BYTES: "${BOT_WEBHOOK_SPOOL_MAX_BYTES:-67108864}"
+      BOT_WEBHOOK_SPOOL_MAX_ITEMS: "${BOT_WEBHOOK_SPOOL_MAX_ITEMS:-2000}"
+      BOT_WEBHOOK_SPOOL_MAX_PAYLOAD_BYTES: "${BOT_WEBHOOK_SPOOL_MAX_PAYLOAD_BYTES:-2097152}"
+      BOT_WEBHOOK_SPOOL_MAX_PER_MINUTE: "${BOT_WEBHOOK_SPOOL_MAX_PER_MINUTE:-600}"
+      BOT_WEBHOOK_SPOOL_MAX_AGE_MS: "${BOT_WEBHOOK_SPOOL_MAX_AGE_MS:-86400000}"
+    volumes:
+      - webhook-spool:/spool
     networks: [control, edge]
     healthcheck:
       disable: true
@@ -498,6 +509,7 @@ volumes:
   internal-keys:
   manager-data:
   tunnel-keys:
+  webhook-spool:
   web-read-keys:
   postgres-data:
   database-keys-postgres:
