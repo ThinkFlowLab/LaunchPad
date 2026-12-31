@@ -316,3 +316,29 @@ test('the first script of a freshly started sandbox worker does not pay the modu
     `the first script took ${first.duration_ms} ms, the next one ${second.duration_ms} ms`,
   );
 });
+
+test('the first script of a freshly started sandbox worker matches a delivery-sized event inside the task-wait budget', async () => {
+  // The task-wait matcher evaluates every subscription script with a 50 ms budget. A fresh worker spent about 38 ms of
+  // that budget on the one-time QuickJS module set-up, so the first delivery after a start-up reported a timeout for a
+  // script that needs about 10 ms, and the subscription resolved as an error diagnostic instead of waking its task.
+  await closeEventFilterSandbox();
+  const changedFiles = Array.from({ length: 1500 }, (_, i) => `src/features/module-${i}/component-${i}.tsx`);
+  const envelope = {
+    ...prEnvelope,
+    data: { ...prEnvelope.data, changed_files: changedFiles, body: 'x'.repeat(60_000) },
+  };
+  const script = `
+    function filter(event, helpers) {
+      const files = event.data.changed_files;
+      for (let i = 0; i < files.length; i++) {
+        if (helpers.anyPathMatch([files[i]], ['src/features/**'])) {
+          return { decision: 'match', reason: 'touched a feature module', tags: ['feature'] };
+        }
+      }
+      return { decision: 'ignore', reason: 'no feature module touched' };
+    }
+  `;
+
+  const first = await evaluateFilterScript(script, envelope, { timeoutMs: 50 });
+  assert.equal(first.decision, 'match', `${first.error_code ?? ''} ${first.reason ?? ''}`.trim());
+});
