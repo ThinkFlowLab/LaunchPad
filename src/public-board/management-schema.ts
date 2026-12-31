@@ -19,6 +19,7 @@ import {
   BOARD_REPORT_SECTION_LAYOUTS,
   BOARD_REPORT_TASK_STATUSES,
   BOARD_REPORT_WEEKLY_STATUSES,
+  BOARD_REPORT_WIDGET_PLACEMENTS,
 } from './reports.js';
 
 const boardExtensionWebhookSchema = obj({
@@ -177,6 +178,22 @@ const boardReportCustomItemSchema = obj({
   url: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_url_length }, { type: 'null' }] },
 }, ['title']);
 
+const boardReportEmbeddedWidgetSchema = obj({
+  id: { type: 'string', maxLength: 64 },
+  slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length },
+  title: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_title_length },
+  entry: { type: 'string', maxLength: 240 },
+  placement: { type: 'string', enum: [...BOARD_REPORT_WIDGET_PLACEMENTS] },
+  height: { type: 'integer', minimum: 240, maximum: 2400 },
+}, ['slug']);
+
+const boardReportEcosystemSectionSchema = obj({
+  layout: { type: 'string', enum: [...BOARD_REPORT_SECTION_LAYOUTS] },
+  badges: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_badges, items: boardReportBadgeSchema },
+  items: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_items, items: boardReportCustomItemSchema },
+  markdown: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_markdown_length },
+});
+
 const boardReportCustomSectionSchema = obj({
   id: { type: 'string', maxLength: 64 },
   title: { ...str, maxLength: BOARD_REPORT_LIMITS.max_title_length },
@@ -328,10 +345,11 @@ export const boardCommands = {
       defaults: obj({
         show_roadmap: bool,
         default_window: { type: 'string', enum: ['7d', '30d'] },
+        embedded_widgets: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_embedded_widgets, items: boardReportEmbeddedWidgetSchema },
       }),
       filter_groups: boardReportFilterGroupsSchema,
     }),
-    description: 'Save project-level Roadmap milestones, default display preferences, and PR/Issue boolean label filter groups (AND/OR/NOT label combinations) for the public board Management (#management) tab. Fails closed on secret/credential detection; takes effect immediately without container rebuilds.',
+    description: 'Save project-level Roadmap milestones, default display preferences (including optional embedded custom static widgets from this repository), and PR/Issue boolean label filter groups (AND/OR/NOT label combinations) for the public board Management (#management) tab. Fails closed on secret/credential detection; takes effect immediately without container rebuilds.',
   },
   'board.report.period.save': {
     capability: 'config.write',
@@ -345,6 +363,7 @@ export const boardCommands = {
       weekly_plan: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_weekly_plan_items, items: boardReportWeeklyItemSchema },
       next_week_plan: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_next_week_plan_items, items: boardReportNextWeekItemSchema },
       quality_tasks: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_quality_tasks, items: boardReportTaskItemSchema },
+      ecosystem_section: boardReportEcosystemSectionSchema,
       custom_sections: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_sections, items: boardReportCustomSectionSchema },
       roadmap_snapshot: {
         anyOf: [
@@ -353,7 +372,7 @@ export const boardCommands = {
         ],
       },
     }, ['period_key']),
-    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, executive summary, legacy issues, weekly plan progress, next week plan, quality hardening tasks, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Ad-hoc weekly_plan items not planned in the previous period may be added freely during an active period (with locked_plan omitted/false and no origin_period_key) and are displayed on the board as newly added; locked_plan=true and origin_period_key are reserved for items rolled over from an earlier period\'s next_week_plan. Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Once a period has passed the global seal cutoff (default: Monday 00:00 Asia/Shanghai), has been superseded by a newer period, or was sealed, the entire historical period is permanently read-only and rejects edits. Omitted fields preserve existing values when updating an active period; fails closed on secret detection and updates data/report.json immediately.',
+    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, rich Markdown executive summary with optional uploaded bitmap images, legacy issues, weekly plan progress, next week plan, fixed quality hardening tasks and ecosystem/customer progress section, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Ad-hoc weekly_plan items not planned in the previous period may be added freely during an active period (with locked_plan omitted/false and no origin_period_key) and are displayed on the board as newly added; locked_plan=true and origin_period_key are reserved for items rolled over from an earlier period\'s next_week_plan. Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Once a period has passed the global seal cutoff (default: Monday 00:00 Asia/Shanghai), has been superseded by a newer period, or was sealed, the entire historical period is permanently read-only and rejects edits. Omitted fields preserve existing values when updating an active period; fails closed on secret detection and updates data/report.json immediately.',
   },
   'board.report.period.rollover': {
     capability: 'config.write',

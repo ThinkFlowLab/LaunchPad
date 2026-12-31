@@ -71,12 +71,14 @@ import {
 import {
   BOARD_REPORT_LIMITS,
   deleteBoardReportPeriod,
+  listAvailableBoardWidgets,
   readBoardReportBundle,
   rolloverBoardReportPeriod,
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
   type BoardReportPeriodView,
 } from './reports.js';
+import { resolveRepositoryBoardLocation } from './editor-preview.js';
 import type { PublicBoards } from './service.js';
 import { channelGet } from '../channels/repo.js';
 
@@ -92,6 +94,7 @@ function compactReportForAssistant(report: BoardReportPeriodView | null): Json |
         has_delivery_7d: Boolean(archive_snapshot.delivery_7d),
         has_delivery_30d: Boolean(archive_snapshot.delivery_30d),
         extension_summary_count: archive_snapshot.extension_summaries.length,
+        archived_widget_count: archive_snapshot.archived_widgets?.length ?? 0,
         filter_group_counts: {
           prs: archive_snapshot.filter_groups.prs.length,
           issues: archive_snapshot.filter_groups.issues.length,
@@ -215,9 +218,18 @@ export async function runBoardManagementQuery(
 
   if (operation === 'get_board_report') {
     const periodKey = typeof args.period_key === 'string' && args.period_key.trim() ? args.period_key.trim() : undefined;
-    const [bundle, live] = await Promise.all([
+    let activePath: string | null = null;
+    if (boards) {
+      try {
+        activePath = (await resolveRepositoryBoardLocation(store, boards.directory, projectId))?.activePath ?? null;
+      } catch {
+        activePath = null;
+      }
+    }
+    const [bundle, live, availableWidgets] = await Promise.all([
       readBoardReportBundle(store, projectId, periodKey),
       boardStatus(store, projectId),
+      listAvailableBoardWidgets(store, projectId, activePath),
     ]);
     return {
       project_id: projectId,
@@ -233,6 +245,7 @@ export async function runBoardManagementQuery(
       selected_period_key: bundle.selected_period_key,
       ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
       report: compactReportForAssistant(bundle.report),
+      available_widgets: availableWidgets,
       can_configure: canConfigureBoard(actor, projectId),
       board_url: live.url ? `${live.url}#management` : null,
       limits: BOARD_REPORT_LIMITS,
@@ -639,7 +652,19 @@ export async function executeBoardManagementCommand(
     const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
     if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
     const { period_key: _ignoredPeriodKey, ...rest } = args;
-    const saved = await saveBoardReportPeriod(store, projectId, periodKey, rest, user.id, { partial: true });
+    let activePath: string | null = null;
+    if (boards) {
+      try {
+        activePath = (await resolveRepositoryBoardLocation(store, boards.directory, projectId))?.activePath ?? null;
+      } catch {
+        activePath = null;
+      }
+    }
+    const saved = await saveBoardReportPeriod(store, projectId, periodKey, rest, user.id, {
+      partial: true,
+      activePath,
+      boardDirectory: boards?.directory,
+    });
     const live = await boardStatus(store, projectId);
     return {
       saved: true,
@@ -655,7 +680,18 @@ export async function executeBoardManagementCommand(
     const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
     if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
     const { period_key: _ignoredPeriodKey, ...rest } = args;
-    const rolled = await rolloverBoardReportPeriod(store, projectId, periodKey, rest, user.id);
+    let activePath: string | null = null;
+    if (boards) {
+      try {
+        activePath = (await resolveRepositoryBoardLocation(store, boards.directory, projectId))?.activePath ?? null;
+      } catch {
+        activePath = null;
+      }
+    }
+    const rolled = await rolloverBoardReportPeriod(store, projectId, periodKey, rest, user.id, {
+      activePath,
+      boardDirectory: boards?.directory,
+    });
     const live = await boardStatus(store, projectId);
     return {
       rolled_over: true,
@@ -670,7 +706,9 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.report.period.delete') {
     const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
     if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
-    const deleted = await deleteBoardReportPeriod(store, projectId, periodKey, user.id);
+    const deleted = await deleteBoardReportPeriod(store, projectId, periodKey, user.id, {
+      boardDirectory: boards?.directory,
+    });
     return {
       ...deleted,
       project_id: projectId,

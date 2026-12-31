@@ -1165,11 +1165,22 @@ test('public board Management (#management) tab renders one-page report, extensi
     });
     expect(w51Save.status).toBe(200);
 
+    const png1x1 = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082',
+      'hex',
+    );
+    const assetUpload = await f.admin('/api/repositories/101/board/report-assets', 'POST', {
+      content_base64: `data:image/png;base64,${png1x1.toString('base64')}`,
+      filename: 'perf-trend.png',
+    });
+    expect(assetUpload.status).toBe(201);
+    expect(assetUpload.value?.url).toMatch(/^\.\/data\/report-assets\/[0-9a-f]{64}\.png$/);
+
     const activeSave = await f.admin('/api/repositories/101/board/reports/2099-W01', 'PUT', {
       expected_revision: 0,
       period_label: '1/1 – 1/7',
       health_status: 'on_track',
-      executive_summary: '本周完成多节点调度核心重构与 v2.4.0-rc1 回归，聚焦正式版发版。',
+      executive_summary: `本周完成多节点调度核心重构与 v2.4.0-rc1 回归，聚焦正式版发版。\n\n![压测曲线](${assetUpload.value.url})`,
       legacy_issues: [
         { id: 'leg_1', title: '跨机房心跳偶发超时遗留追踪', status: 'at_risk', progress: 45, owner: '内核组', note: '等待网关窗口联调', refs: ['#29'] },
       ],
@@ -1184,6 +1195,12 @@ test('public board Management (#management) tab renders one-page report, extensi
         { id: 'qt_1', title: '补齐 72h 内存泄漏与混沌压测门禁', status: 'in_progress', progress: 60, owner: '质量组', note: '覆盖 32 节点压测场景', refs: [] },
         { id: 'qt_2', title: 'PR 阶段耗时监控与超时告警看板接入', status: 'done', progress: 100, owner: '效能组', note: '已上线 4 阶段耗时分解统计', refs: [] },
       ],
+      ecosystem_section: {
+        layout: 'items',
+        badges: [],
+        items: [],
+        markdown: '',
+      },
       custom_sections: [
         {
           id: 'sec_eco',
@@ -1219,8 +1236,17 @@ test('public board Management (#management) tab renders one-page report, extensi
     await expect(mgmtPanel).toBeVisible();
     await expect(page.locator('#tabs a[data-tab="management"]')).toHaveAttribute('aria-current', 'page');
     await expect(mgmtPanel).toContainText('本周完成多节点调度核心重构与 v2.4.0-rc1 回归');
+    await expect(mgmtPanel.getByTestId('mgmt-exec-summary-rich')).toBeVisible();
+    const summaryImgBtn = mgmtPanel.locator('.mgmt-exec-summary [data-mgmt-lightbox-src]').first();
+    await expect(summaryImgBtn).toBeVisible();
+    await summaryImgBtn.click();
+    await expect(page.locator('dialog.mgmt-lightbox[open]')).toBeVisible();
+    await page.locator('dialog.mgmt-lightbox .mgmt-lightbox-close').click();
+    await expect(page.locator('dialog.mgmt-lightbox[open]')).toHaveCount(0);
     await expect(mgmtPanel.getByTestId('mgmt-sec-legacy')).toContainText('跨机房心跳偶发超时遗留追踪');
     await expect(mgmtPanel.getByTestId('mgmt-sec-quality')).toContainText('补齐 72h 内存泄漏与混沌压测门禁');
+    await expect(mgmtPanel.getByTestId('mgmt-sec-ecosystem')).toHaveAttribute('data-empty', 'true');
+    await expect(mgmtPanel.getByTestId('mgmt-pr-gate-summary')).toContainText('PR / 提交门禁总览');
     await expect(mgmtPanel.getByTestId('mgmt-pr-stage-timing')).toContainText('PR 各阶段处理时间统计');
     await expect(mgmtPanel.getByTestId('mgmt-pr-waiting-breakdown')).toContainText('开放 PR 等待与阻塞分布');
     await expect(mgmtPanel.getByTestId('mgmt-pr-waiting-breakdown')).not.toContainText('>7 天');
@@ -1252,9 +1278,9 @@ test('public board Management (#management) tab renders one-page report, extensi
         'mgmt-sec-weekly',
         'mgmt-sec-next-week',
         'mgmt-sec-quality',
+        'mgmt-sec-ecosystem',
         'mgmt-sec-prs',
         'mgmt-sec-issues',
-        'mgmt-sec-ci',
         'mgmt-sec-tests',
         'mgmt-sec-block-0',
       ];

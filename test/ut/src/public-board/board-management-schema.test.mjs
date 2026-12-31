@@ -46,9 +46,20 @@ test('board upload rules distinguish workflow events from task data file extensi
   assert.throws(() => validate(task, { events: ['push'] }), { code: 'unexpected_management_field' });
 });
 
-test('board report schemas validate filter_groups, legacy_issues, and quality_tasks cleanly', () => {
+test('board report schemas validate filter_groups, embedded_widgets, legacy_issues, quality_tasks, and ecosystem_section cleanly', () => {
   const roadmapSchema = commands['board.report.roadmap.save'].arguments;
   validate(roadmapSchema, {
+    defaults: {
+      show_roadmap: true,
+      default_window: '7d',
+      embedded_widgets: [{
+        slug: 'ci-health',
+        title: 'CI 定时测试日历',
+        entry: 'index.html?view=card',
+        placement: 'replace_scheduled_ci',
+        height: 480,
+      }],
+    },
     filter_groups: {
       prs: [{
         title: '高优缺陷 PR',
@@ -63,10 +74,27 @@ test('board report schemas validate filter_groups, legacy_issues, and quality_ta
       }],
     },
   });
+  assert.throws(() => validate(roadmapSchema, {
+    defaults: {
+      embedded_widgets: [{ slug: 'ci-health', placement: 'invalid_slot' }],
+    },
+  }), { code: 'invalid_management_arguments' });
   const periodSchema = commands['board.report.period.save'].arguments;
   validate(periodSchema, {
     period_key: '2026-W53',
     legacy_issues: [{ title: '跨区超时遗留', status: 'at_risk', progress: 40, owner: '内核组', refs: ['#29'] }],
     quality_tasks: [{ title: '补齐长稳内存压测', status: 'in_progress', progress: 60, owner: '质量组', refs: ['#30'] }],
+    ecosystem_section: {
+      layout: 'items',
+      badges: [{ text: '2 家试点', tone: 'info' }],
+      items: [{ title: '完成金融客户 PoC 验收', status_label: '已完成', tone: 'good', owner: '生态组' }],
+    },
+  });
+  validate(periodSchema, {
+    period_key: '2026-W53',
+    ecosystem_section: {
+      layout: 'markdown',
+      markdown: '| 客户 | 阶段 |\n| --- | --- |\n| 试点 A | 已上线 |',
+    },
   });
 });

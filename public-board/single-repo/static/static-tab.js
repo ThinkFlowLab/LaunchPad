@@ -65,6 +65,31 @@
   }
 
   /**
+   * Validates an embedded report widget iframe URL strictly against either live `./apps/<slug>/`
+   * or an immutable archived period directory `./report-archives/<periodKey>/apps/<slug>/`.
+   */
+  function safeReportWidgetUrl(entryRaw, slug, opts = {}) {
+    if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug)) return null;
+    let basePrefix = `./apps/${slug}/`;
+    if (opts.archiveBasePath) {
+      const cleanArch = String(opts.archiveBasePath).trim();
+      const archRe = /^\.\/report-archives\/([A-Za-z0-9._%-]{2,64})\/apps\/([a-z0-9][a-z0-9-]{0,31})\/$/;
+      const m = archRe.exec(cleanArch);
+      if (!m || m[2] !== slug) return null;
+      basePrefix = cleanArch;
+    }
+    const rawEntry = typeof entryRaw === 'string' ? entryRaw.trim() : '';
+    const cleanedEntry = rawEntry.replace(/^\.\/+/, '');
+    if (cleanedEntry.startsWith('/') || cleanedEntry.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanedEntry)) {
+      return null;
+    }
+    const combined = `${basePrefix}${cleanedEntry}`;
+    const verified = safeUrl(combined);
+    if (!verified || !verified.startsWith(basePrefix)) return null;
+    return verified;
+  }
+
+  /**
    * Sanitizes a sub-route hash segment exchanged between the single-repo shell and a static-tab iframe.
    * Returns `''` for empty hash, a clean relative sub-hash string, or `null` if invalid/unsafe.
    */
@@ -173,6 +198,7 @@
   window.GSBStaticTab = {
     safeUrl,
     safeStaticTabUrl,
+    safeReportWidgetUrl,
     sanitizeSubHash,
     clampFrameHeight,
     parseStaticTabMessage,

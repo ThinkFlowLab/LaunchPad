@@ -275,6 +275,37 @@
     };
   }
 
+  function cloneEmbeddedWidgets(list) {
+    return (Array.isArray(list) ? list : []).map((w) => ({
+      id: w.id || genId('ew'),
+      slug: String(w.slug || '').trim().toLowerCase(),
+      title: String(w.title || ''),
+      entry: String(w.entry || ''),
+      placement: w.placement === 'replace_scheduled_ci' ? 'replace_scheduled_ci' : 'section',
+      height: Number.isFinite(Number(w.height)) && Number(w.height) >= 240 && Number(w.height) <= 2400
+        ? Math.round(Number(w.height))
+        : 480,
+    })).filter((w) => w.slug);
+  }
+
+  function cloneEcosystemSection(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+      layout: src.layout === 'markdown' ? 'markdown' : 'items',
+      badges: Array.isArray(src.badges) ? src.badges.map((b) => ({ text: String(b.text || ''), tone: String(b.tone || 'neutral') })) : [],
+      items: Array.isArray(src.items) ? src.items.map((it) => ({
+        id: it.id || genId('ci'),
+        title: String(it.title || ''),
+        status_label: String(it.status_label || ''),
+        tone: String(it.tone || 'neutral'),
+        detail: String(it.detail || ''),
+        owner: String(it.owner || ''),
+        url: it.url ? String(it.url) : '',
+      })) : [],
+      markdown: String(src.markdown || ''),
+    };
+  }
+
   function clonePeriod(rep, fallbackKey = '', fallbackLabel = '') {
     if (!rep) {
       return {
@@ -287,6 +318,7 @@
         weekly_plan: [],
         next_week_plan: [],
         quality_tasks: [],
+        ecosystem_section: cloneEcosystemSection(null),
         custom_sections: [],
         next_week_plan_locked: false,
         next_week_plan_lock_reason: null,
@@ -326,6 +358,7 @@
         owner: String(it.owner || ''),
       })),
       quality_tasks: cloneTaskItems(rep.quality_tasks, 'qt'),
+      ecosystem_section: cloneEcosystemSection(rep.ecosystem_section),
       custom_sections: (Array.isArray(rep.custom_sections) ? rep.custom_sections : []).map((sec) => ({
         id: sec.id || genId('sec'),
         title: String(sec.title || ''),
@@ -369,6 +402,8 @@
     roadmapRevision: 1,
     roadmap: [],
     showRoadmap: true,
+    embeddedWidgets: [],
+    availableWidgets: [],
     filterGroups: { prs: [], issues: [] },
     period: null,
     baselineRoadmapJson: '',
@@ -376,9 +411,13 @@
     lastCtx: null,
     lastPanel: null,
     forceFullRender: false,
+    summaryPreview: false,
+    summaryUploadStatus: '',
+    summaryUploadError: '',
     sectionMdMode: {}, // sec.id -> 'table' | 'source' | 'preview'
     openComposer: null, // { itemIdx, kind: 'progress' | 'adjust' | 'close', error?: string }
     popoverEl: null,
+    pendingAssetUploads: new Map(),
   };
 
   function currentLimits() {
@@ -396,8 +435,58 @@
       maxSections: Number(raw.max_custom_sections) || 20,
       maxSectionItems: Number(raw.max_custom_section_items) || 50,
       maxSectionBadges: Number(raw.max_custom_section_badges) || 8,
+      maxEmbeddedWidgets: Number(raw.max_embedded_widgets) || 6,
+      maxSummaryLen: Number(raw.max_executive_summary_length) || 16000,
+      maxAssetBytes: Number(raw.max_report_asset_bytes) || (5 * 1024 * 1024),
       maxMarkdownLen: Number(raw.max_markdown_length) || 64000,
     };
+  }
+
+  function uploadImageFile(file) {
+    return new Promise((resolve, reject) => {
+      if (!file) { reject(new Error('未选择图片文件')); return; }
+      const lim = currentLimits();
+      if (file.size > lim.maxAssetBytes) {
+        reject(new Error(`图片文件超过 ${Math.round(lim.maxAssetBytes / (1024 * 1024))} MiB 上限，请压缩后再上传。`));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('读取本地图片失败'));
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const reqId = genId('asset');
+        const timer = setTimeout(() => {
+          st.pendingAssetUploads.delete(reqId);
+          reject(new Error('图片上传超时，请重试'));
+        }, 30000);
+        st.pendingAssetUploads.set(reqId, {
+          resolve: (asset) => { clearTimeout(timer); resolve(asset); },
+          reject: (err) => { clearTimeout(timer); reject(err); },
+        });
+        post({
+          type: 'launchpad:mgmt-editor:upload-asset',
+          reqId,
+          contentBase64: result,
+          filename: String(file.name || 'image.png').slice(0, 120),
+        });
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function insertTextAtCursor(ta, snippet, onValue) {
+    const cur = ta.value || '';
+    const start = Number.isInteger(ta.selectionStart) ? ta.selectionStart : cur.length;
+    const end = Number.isInteger(ta.selectionEnd) ? ta.selectionEnd : cur.length;
+    const next = cur.slice(0, start) + snippet + cur.slice(end);
+    ta.value = next;
+    onValue(next);
+    const nextPos = start + snippet.length;
+    try {
+      ta.focus();
+      ta.setSelectionRange(nextPos, nextPos);
+    } catch { /* ignore */ }
+    ta.dispatchEvent(new Event('input'));
   }
 
   function post(payload) {
@@ -482,9 +571,24 @@
       rule: serializeLabelRule(g.rule),
       max_items: Math.max(1, Math.min(currentLimits().maxFilterGroupItems, Math.round(Number(g.max_items) || 20))),
     }));
+    const serializedWidgets = (st.embeddedWidgets || [])
+      .filter((w) => w && String(w.slug || '').trim())
+      .map((w) => ({
+        ...(w.id ? { id: w.id } : {}),
+        slug: String(w.slug).trim().toLowerCase(),
+        title: String(w.title || '').trim(),
+        entry: String(w.entry || '').trim(),
+        placement: w.placement === 'replace_scheduled_ci' ? 'replace_scheduled_ci' : 'section',
+        ...(Number.isFinite(Number(w.height)) && Number(w.height) >= 240 && Number(w.height) <= 2400
+          ? { height: Math.round(Number(w.height)) }
+          : {}),
+      }));
     return {
       expected_revision: st.roadmapRevision || 1,
-      defaults: { show_roadmap: Boolean(st.showRoadmap) },
+      defaults: {
+        show_roadmap: Boolean(st.showRoadmap),
+        embedded_widgets: serializedWidgets,
+      },
       roadmap: st.roadmap.map((m) => ({
         ...(m.id ? { id: m.id } : {}),
         title: String(m.title || '').trim(),
@@ -550,6 +654,26 @@
         owner: String(it.owner || '').trim(),
       })),
       quality_tasks: serializeTaskItems(p.quality_tasks),
+      ecosystem_section: (() => {
+        const eco = p.ecosystem_section || cloneEcosystemSection(null);
+        return {
+          layout: eco.layout === 'markdown' ? 'markdown' : 'items',
+          badges: (eco.badges || []).filter((b) => String(b.text || '').trim()).map((b) => ({
+            text: String(b.text).trim(),
+            tone: b.tone || 'neutral',
+          })),
+          items: (eco.items || []).map((it) => ({
+            ...(it.id ? { id: it.id } : {}),
+            title: String(it.title || '').trim(),
+            status_label: String(it.status_label || '').trim(),
+            tone: it.tone || 'neutral',
+            detail: String(it.detail || '').trim(),
+            owner: String(it.owner || '').trim(),
+            url: String(it.url || '').trim() || null,
+          })),
+          markdown: String(eco.markdown || '').trim(),
+        };
+      })(),
       custom_sections: (p.custom_sections || []).map((sec) => ({
         ...(sec.id ? { id: sec.id } : {}),
         title: String(sec.title || '').trim(),
@@ -601,6 +725,10 @@
     for (let i = 0; i < (st.period.quality_tasks || []).length; i++) {
       if (!String(st.period.quality_tasks[i].title || '').trim()) return `质量加固任务第 ${i + 1} 项标题不能为空。`;
     }
+    const ecoItems = st.period.ecosystem_section?.items || [];
+    for (let i = 0; i < ecoItems.length; i++) {
+      if (!String(ecoItems[i].title || '').trim()) return `生态与客户进展第 ${i + 1} 条标题不能为空。`;
+    }
     for (let i = 0; i < st.period.custom_sections.length; i++) {
       const sec = st.period.custom_sections[i];
       if (!String(sec.title || '').trim()) return `第 ${i + 1} 个模块的标题不能为空。`;
@@ -648,6 +776,8 @@
     st.roadmapRevision = Number(bundle.settings?.revision || 1);
     st.roadmap = cloneRoadmap(bundle.settings?.roadmap);
     st.showRoadmap = bundle.settings?.defaults?.show_roadmap !== false;
+    st.embeddedWidgets = cloneEmbeddedWidgets(bundle.settings?.defaults?.embedded_widgets);
+    st.availableWidgets = Array.isArray(bundle.available_widgets) ? bundle.available_widgets : [];
     st.filterGroups = cloneFilterGroups(bundle.settings?.filter_groups);
     st.isDraftNewPeriod = Boolean(msg.isDraftNewPeriod || !bundle.report);
     st.period = clonePeriod(
@@ -656,6 +786,9 @@
       msg.draftPeriodLabel || '',
     );
     st.openComposer = null;
+    st.summaryPreview = false;
+    st.summaryUploadStatus = '';
+    st.summaryUploadError = '';
     st.sectionMdMode = {};
     const rmPayload = buildRoadmapPayload();
     const prPayload = buildPeriodPayload();
@@ -694,7 +827,10 @@
       generated_at: new Date().toISOString(),
       schedule: st.bundle?.schedule || liveReport?.schedule || null,
       roadmap: st.roadmap,
-      defaults: { show_roadmap: st.showRoadmap },
+      defaults: {
+        show_roadmap: st.showRoadmap,
+        embedded_widgets: st.embeddedWidgets,
+      },
       filter_groups: archiveSnap && archiveSnap.filter_groups
         ? archiveSnap.filter_groups
         : (isArchived ? { prs: [], issues: [] } : st.filterGroups),
@@ -705,6 +841,7 @@
         custom_sections: (st.period.custom_sections || []).filter((s) => s.enabled !== false && String(s.title || '').trim()),
       } : null,
       extension_summaries: extSummaries,
+      available_widgets: st.availableWidgets.length ? st.availableWidgets : (Array.isArray(liveReport?.available_widgets) ? liveReport.available_widgets : []),
     };
   }
 
@@ -993,12 +1130,37 @@
     top.append(left, right);
     sec.append(top);
 
-    const sumWrap = el('div', 'ie-summary-wrap');
-    sumWrap.append(el('span', 'ie-summary-label', '本期总评：'));
+    const repoName = ctx.snap?.repo || ctx.report?.repository || '';
+    const repoUrl = ctx.snap?.repo_url || (repoName ? `https://github.com/${repoName}` : '');
+    const lim = currentLimits();
+
+    const sumWrap = el('div', 'ie-summary-rich');
+    const sumHead = el('div', 'ie-summary-toolbar');
+    const sumLeft = el('div', 'ie-action-group');
+    sumLeft.append(el('span', 'ie-summary-label', '本期总评'));
+    const sumRight = el('div', 'ie-action-group');
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+    fileInput.hidden = true;
+    fileInput.dataset.testid = 'ie-summary-image-input';
+
+    const statusLine = el('div', 'ie-upload-feedback');
+    const syncUploadFeedback = () => {
+      statusLine.replaceChildren();
+      if (st.summaryUploadError) {
+        statusLine.append(el('span', 'ie-upload-err', st.summaryUploadError));
+      } else if (st.summaryUploadStatus) {
+        statusLine.append(el('span', 'ie-upload-ok', st.summaryUploadStatus));
+      }
+    };
+    syncUploadFeedback();
+
     const ta = autoGrowTextarea(el('textarea', 'ie-inline-textarea ie-summary-ta'));
-    ta.rows = 1;
-    ta.maxLength = 2000;
-    ta.placeholder = '直接输入 1–2 句本期核心进展、关键风险与下阶段焦点…';
+    ta.rows = 3;
+    ta.maxLength = lim.maxSummaryLen;
+    ta.placeholder = '支持自由 Markdown：段落、加粗、列表、表格、代码块，以及粘贴/拖拽或上传 PNG/JPG/WebP/GIF 截图…';
     ta.value = p.executive_summary || '';
     ta.setAttribute('aria-label', '本期总评');
     ta.dataset.testid = 'ie-exec-summary';
@@ -1006,7 +1168,117 @@
       p.executive_summary = ta.value;
       emitDraft();
     });
-    sumWrap.append(ta);
+
+    const handleSummaryUpload = async (file) => {
+      if (!file) return;
+      st.summaryUploadError = '';
+      st.summaryUploadStatus = '正在上传图片并执行安全扫描…';
+      syncUploadFeedback();
+      try {
+        const asset = await uploadImageFile(file);
+        const alt = String(file.name || '截图').replace(/\.[^.]+$/, '').replace(/[\[\]()]/g, '').trim() || '截图';
+        const snippet = `\n![${alt}](${asset.url})\n`;
+        const activePeriod = st.period;
+        if (!activePeriod || activePeriod.period_key !== p.period_key) return;
+        if (st.summaryPreview || !ta.isConnected) {
+          activePeriod.executive_summary = `${(activePeriod.executive_summary || '').trimEnd()}${snippet}`;
+          st.summaryPreview = false;
+          st.summaryUploadStatus = '图片已上传并插入 Markdown。';
+          emitDraft();
+          rerender();
+        } else {
+          insertTextAtCursor(ta, snippet, (next) => {
+            activePeriod.executive_summary = next;
+            emitDraft();
+          });
+          st.summaryUploadStatus = '图片已上传并插入。';
+          syncUploadFeedback();
+        }
+      } catch (err) {
+        st.summaryUploadStatus = '';
+        st.summaryUploadError = err instanceof Error ? err.message : String(err);
+        syncUploadFeedback();
+      }
+    };
+
+    fileInput.addEventListener('change', () => {
+      const f = fileInput.files?.[0];
+      fileInput.value = '';
+      if (f) void handleSummaryUpload(f);
+    });
+
+    ta.addEventListener('paste', (ev) => {
+      const files = ev.clipboardData?.files;
+      const imgFile = files ? Array.from(files).find((f) => f.type?.startsWith('image/')) : null;
+      if (!imgFile) return;
+      ev.preventDefault();
+      void handleSummaryUpload(imgFile);
+    });
+    ta.addEventListener('dragover', (ev) => {
+      if (ev.dataTransfer?.types?.includes('Files')) {
+        ev.preventDefault();
+        ta.classList.add('is-dragover');
+      }
+    });
+    ta.addEventListener('dragleave', () => ta.classList.remove('is-dragover'));
+    ta.addEventListener('drop', (ev) => {
+      ta.classList.remove('is-dragover');
+      const files = ev.dataTransfer?.files;
+      const imgFile = files ? Array.from(files).find((f) => f.type?.startsWith('image/')) : null;
+      if (!imgFile) return;
+      ev.preventDefault();
+      void handleSummaryUpload(imgFile);
+    });
+
+    if (!st.summaryPreview) {
+      const uploadBtn = el('button', 'ie-btn', '上传图片');
+      uploadBtn.type = 'button';
+      uploadBtn.dataset.testid = 'ie-summary-upload-img';
+      uploadBtn.addEventListener('click', () => fileInput.click());
+
+      const boldBtn = el('button', 'ie-btn is-ghost', 'B');
+      boldBtn.type = 'button';
+      boldBtn.title = '插入加粗';
+      boldBtn.addEventListener('click', () => insertTextAtCursor(ta, '**重点内容**', (v) => { p.executive_summary = v; emitDraft(); }));
+
+      const listBtn = el('button', 'ie-btn is-ghost', '• 列表');
+      listBtn.type = 'button';
+      listBtn.addEventListener('click', () => insertTextAtCursor(ta, '\n- **要点**：补充说明', (v) => { p.executive_summary = v; emitDraft(); }));
+
+      const tblBtn = el('button', 'ie-btn is-ghost', '⊞ 表格');
+      tblBtn.type = 'button';
+      tblBtn.addEventListener('click', () => insertTextAtCursor(ta, '\n| 维度 | 现状 | 备注 |\n| --- | --- | --- |\n| 示例 | 正常 | 说明 |\n', (v) => { p.executive_summary = v; emitDraft(); }));
+
+      const codeBtn = el('button', 'ie-btn is-ghost', '</> 代码');
+      codeBtn.type = 'button';
+      codeBtn.addEventListener('click', () => insertTextAtCursor(ta, '\n```\n示例片段\n```\n', (v) => { p.executive_summary = v; emitDraft(); }));
+
+      sumLeft.append(uploadBtn, boldBtn, listBtn, tblBtn, codeBtn);
+    }
+
+    const previewBtn = el('button', `ie-btn${st.summaryPreview ? ' is-active' : ''}`, st.summaryPreview ? '返回编辑' : '预览渲染');
+    previewBtn.type = 'button';
+    previewBtn.dataset.testid = 'ie-summary-preview-toggle';
+    previewBtn.addEventListener('click', () => {
+      st.summaryPreview = !st.summaryPreview;
+      rerender();
+    });
+    sumRight.append(previewBtn);
+    sumHead.append(sumLeft, sumRight);
+    sumWrap.append(sumHead, fileInput);
+
+    if (st.summaryPreview) {
+      const prevBox = el('div', 'ie-summary-preview');
+      prevBox.dataset.testid = 'ie-summary-preview';
+      prevBox.innerHTML = window.GSBManagementView?.renderSafeMarkdown
+        ? window.GSBManagementView.renderSafeMarkdown(p.executive_summary || '', repoUrl)
+        : esc(p.executive_summary || '暂无总评内容');
+      sumWrap.append(prevBox);
+    } else {
+      sumWrap.append(ta);
+      sumWrap.append(el('div', 'ie-summary-hint muted small', '支持自由 Markdown、Ctrl+V 粘贴/拖拽图片（PNG/JPG/WebP/GIF ≤ 5 MiB）；上传图片将公开只读展示，请勿上传密钥或内部敏感截图。'));
+    }
+    sumWrap.append(statusLine);
     sec.append(sumWrap);
 
     if (anchors.length > 1) {
@@ -1574,7 +1846,12 @@
   function buildPulseModuleElements(ctx) {
     const M = window.GSBManagementView;
     const previewReportData = buildPreviewReportData(ctx.report);
-    const modOpts = { window: ctx.window, enabledTabs: ctx.enabledTabs, hideFilterGroups: true };
+    const modOpts = {
+      window: ctx.window,
+      enabledTabs: ctx.enabledTabs,
+      independentOrigin: ctx.independentOrigin === true,
+      hideFilterGroups: true,
+    };
     const parseSec = (html) => {
       const box = document.createElement('div');
       box.innerHTML = html || '';
@@ -1607,10 +1884,186 @@
     const issCard = issSec.querySelector('#mgmt-mod-issues');
     if (issCard) issCard.append(buildFilterGroupsEditor('issues', ctx));
 
-    const ciSec = parseSec(M?.renderCiModule ? M.renderCiModule(ctx.snap, ctx.delivery, previewReportData, modOpts) : '');
     const testSec = parseSec(M?.renderScheduledTestsModule ? M.renderScheduledTestsModule(ctx.snap, ctx.delivery, previewReportData, modOpts) : '');
 
-    return [prSec, issSec, ciSec, testSec];
+    return [prSec, issSec, testSec];
+  }
+
+  function buildEmbeddedWidgetsManager(ctx) {
+    const lim = currentLimits();
+    const avail = st.availableWidgets.length
+      ? st.availableWidgets
+      : (Array.isArray(ctx.report?.available_widgets) ? ctx.report.available_widgets : []);
+    const sec = el('section', 'mgmt-section ie-widget-manager');
+    sec.id = 'mgmt-sec-widgets-mgr';
+    sec.dataset.testid = 'ie-embedded-widgets-section';
+
+    const head = el('div', 'mgmt-sec-head mgmt-sec-head-split');
+    const hLeft = el('div', 'mgmt-sec-head-left');
+    hLeft.append(
+      el('h2', '', `嵌入本仓看板组件（${st.embeddedWidgets.length}）`),
+      el('span', 'sub', '可将本仓已发布的自定义静态页以独立板块或定时 CI 视图形式直接嵌入项目管理页，周报封存时自动整目录归档'),
+    );
+    const tools = el('div', 'ie-sec-head-tools');
+    if (avail.length) {
+      const addBtn = el('button', 'ie-btn', '+ 嵌入看板组件');
+      addBtn.type = 'button';
+      addBtn.disabled = st.embeddedWidgets.length >= lim.maxEmbeddedWidgets;
+      addBtn.dataset.testid = 'ie-add-embedded-widget';
+      addBtn.addEventListener('click', () => {
+        const first = avail.find((a) => !st.embeddedWidgets.some((w) => w.slug === a.slug)) || avail[0];
+        if (!first) return;
+        st.embeddedWidgets.push({
+          id: genId('ew'),
+          slug: first.slug,
+          title: first.title || first.slug,
+          entry: first.has_widget_entry ? 'widget.html' : '',
+          placement: 'section',
+          height: 480,
+        });
+        emitDraft();
+        rerender();
+      });
+      tools.append(addBtn);
+    }
+    head.append(hLeft, tools);
+    sec.append(head);
+
+    const card = el('div', 'card mgmt-full-card ie-widget-card');
+    if (!avail.length && !st.embeddedWidgets.length) {
+      card.append(el('div', 'empty', '当前仓库尚未配置自定义静态站页签；创建并发布自定义静态站后，可在此一键嵌入至项目管理页。'));
+      sec.append(card);
+      return sec;
+    }
+    if (!st.embeddedWidgets.length) {
+      card.append(el('div', 'empty', `当前检测到 ${avail.length} 个可嵌入的本仓静态站页签；点击右上角「+ 嵌入看板组件」即可在项目管理页原生呈现。`));
+      sec.append(card);
+      return sec;
+    }
+
+    const previewData = buildPreviewReportData(ctx.report);
+    const M = window.GSBManagementView;
+    st.embeddedWidgets.forEach((w, idx) => {
+      const row = el('div', 'ie-widget-row');
+      row.dataset.testid = `ie-embedded-widget-row-${idx}`;
+
+      const top = el('div', 'ie-widget-row-top');
+      const slugSel = document.createElement('select');
+      slugSel.className = 'ie-fg-select';
+      slugSel.setAttribute('aria-label', '选择看板静态页');
+      slugSel.dataset.testid = `ie-widget-slug-${idx}`;
+      const slugOptions = avail.slice();
+      if (w.slug && !slugOptions.some((a) => a.slug === w.slug)) {
+        slugOptions.push({ slug: w.slug, title: w.title || w.slug, published: false, has_widget_entry: false });
+      }
+      for (const a of slugOptions) {
+        const opt = document.createElement('option');
+        opt.value = a.slug;
+        opt.textContent = `${a.title || a.slug} (${a.slug})${a.published === false ? ' · 未发布' : ''}`;
+        if (a.slug === w.slug) opt.selected = true;
+        slugSel.append(opt);
+      }
+      slugSel.addEventListener('change', () => {
+        w.slug = slugSel.value;
+        const picked = slugOptions.find((a) => a.slug === w.slug);
+        if (picked && !w.title) w.title = picked.title || picked.slug;
+        emitDraft();
+        rerender();
+      });
+
+      const titleInp = el('input', 'ie-inline-input is-compact');
+      titleInp.type = 'text';
+      titleInp.maxLength = 160;
+      titleInp.placeholder = '板块标题（留空使用页签标题）';
+      titleInp.value = w.title || '';
+      titleInp.dataset.testid = `ie-widget-title-${idx}`;
+      titleInp.addEventListener('input', () => { w.title = titleInp.value; emitDraft(); });
+
+      const placeSel = document.createElement('select');
+      placeSel.className = 'ie-fg-select';
+      placeSel.setAttribute('aria-label', '展示位置');
+      placeSel.dataset.testid = `ie-widget-placement-${idx}`;
+      for (const [val, lbl] of [['section', '独立通栏板块'], ['replace_scheduled_ci', '替代默认定时 CI']]) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = lbl;
+        if (w.placement === val) opt.selected = true;
+        placeSel.append(opt);
+      }
+      placeSel.addEventListener('change', () => {
+        const nextVal = placeSel.value === 'replace_scheduled_ci' ? 'replace_scheduled_ci' : 'section';
+        if (nextVal === 'replace_scheduled_ci') {
+          st.embeddedWidgets.forEach((other, j) => {
+            if (j !== idx && other.placement === 'replace_scheduled_ci') other.placement = 'section';
+          });
+        }
+        w.placement = nextVal;
+        emitDraft();
+        rerender();
+      });
+
+      const entryInp = el('input', 'ie-inline-input is-compact');
+      entryInp.type = 'text';
+      entryInp.maxLength = 240;
+      entryInp.placeholder = '入口文件（默认首页，如 widget.html）';
+      entryInp.value = w.entry || '';
+      entryInp.dataset.testid = `ie-widget-entry-${idx}`;
+      entryInp.addEventListener('input', () => { w.entry = entryInp.value; emitDraft(); });
+
+      const hInp = el('input', 'ie-inline-input is-compact num');
+      hInp.type = 'number';
+      hInp.min = '240';
+      hInp.max = '2400';
+      hInp.step = '20';
+      hInp.style.width = '82px';
+      hInp.title = '初始高度（px，支持页面自动撑高）';
+      hInp.value = String(w.height || 480);
+      hInp.addEventListener('input', () => {
+        const v = Number(hInp.value);
+        if (Number.isFinite(v) && v >= 240 && v <= 2400) {
+          w.height = Math.round(v);
+          emitDraft();
+        }
+      });
+
+      const acts = el('div', 'ie-action-group');
+      acts.append(
+        makeIconBtn('↑', '上移组件', () => {
+          [st.embeddedWidgets[idx - 1], st.embeddedWidgets[idx]] = [st.embeddedWidgets[idx], st.embeddedWidgets[idx - 1]];
+          emitDraft();
+          rerender();
+        }, { disabled: idx === 0 }),
+        makeIconBtn('↓', '下移组件', () => {
+          [st.embeddedWidgets[idx], st.embeddedWidgets[idx + 1]] = [st.embeddedWidgets[idx + 1], st.embeddedWidgets[idx]];
+          emitDraft();
+          rerender();
+        }, { disabled: idx === st.embeddedWidgets.length - 1 }),
+        makeIconBtn('', '移除嵌入组件', () => {
+          st.embeddedWidgets.splice(idx, 1);
+          emitDraft();
+          rerender();
+        }, { danger: true, svg: 'trash', testId: `ie-widget-del-${idx}` }),
+      );
+
+      top.append(slugSel, titleInp, placeSel, entryInp, hInp, acts);
+      row.append(top);
+
+      if (w.placement === 'section' && M?.renderEmbeddedWidgetSection) {
+        const previewHost = document.createElement('div');
+        previewHost.className = 'ie-widget-live-preview';
+        previewHost.innerHTML = M.renderEmbeddedWidgetSection(w, idx, previewData, {
+          independentOrigin: ctx.independentOrigin === true,
+          archived: false,
+        });
+        const frameWrap = previewHost.querySelector('.mgmt-widget-frame-wrap');
+        if (frameWrap) row.append(frameWrap);
+      }
+
+      card.append(row);
+    });
+
+    sec.append(card);
+    return sec;
   }
 
   function buildRoadmapSection() {
@@ -2382,6 +2835,29 @@
     };
 
     if (!isPreview) {
+      const mdFileInput = document.createElement('input');
+      mdFileInput.type = 'file';
+      mdFileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+      mdFileInput.hidden = true;
+      mdFileInput.addEventListener('change', async () => {
+        const f = mdFileInput.files?.[0];
+        mdFileInput.value = '';
+        if (!f) return;
+        try {
+          const asset = await uploadImageFile(f);
+          const alt = String(f.name || '截图').replace(/\.[^.]+$/, '').replace(/[\[\]()]/g, '').trim() || '截图';
+          insertTextAtCursor(ta, `\n![${alt}](${asset.url})\n`, (next) => { sec.markdown = next; emitDraft(); });
+        } catch (err) {
+          st.summaryUploadError = err instanceof Error ? err.message : String(err);
+          rerender();
+        }
+      });
+      body.append(mdFileInput);
+      const insImg = el('button', 'ie-btn', '+ 图片');
+      insImg.type = 'button';
+      insImg.addEventListener('click', () => mdFileInput.click());
+      leftGroup.append(insImg);
+
       const insTbl = el('button', 'ie-btn', '+ 表格');
       insTbl.type = 'button';
       insTbl.addEventListener('click', () => insertSnippet('| 项目 | 状态 | 说明 |\n| --- | --- | --- |\n| 示例条目 | 进行中 | 补充说明 |'));
@@ -2635,6 +3111,179 @@
     return node;
   }
 
+  function buildEcosystemSection(repoUrl) {
+    if (!st.period.ecosystem_section) st.period.ecosystem_section = cloneEcosystemSection(null);
+    const eco = st.period.ecosystem_section;
+    const secProxy = {
+      id: '__ecosystem__',
+      get layout() { return eco.layout; },
+      set layout(v) { eco.layout = v; },
+      get markdown() { return eco.markdown; },
+      set markdown(v) { eco.markdown = v; },
+    };
+
+    const node = el('section', 'mgmt-section');
+    node.id = 'mgmt-sec-ecosystem';
+    node.dataset.testid = 'ie-ecosystem-section';
+
+    const head = el('div', 'mgmt-sec-head mgmt-sec-head-split');
+    const hLeft = el('div', 'mgmt-sec-head-left');
+    hLeft.append(
+      el('h2', '', '生态与客户进展'),
+      el('span', 'sub', '常驻板块：社区协作、合作方试点、客户交付与反馈动态（留空时前台仅展示板块标题）'),
+    );
+
+    const tools = el('div', 'ie-sec-head-tools');
+    const badgesBar = el('div', 'ie-badges-bar');
+    (eco.badges || []).forEach((b, bIdx) => {
+      badgesBar.append(makePillButton(b.text || '标签', b.tone || 'neutral', (btn) => {
+        openBadgeEditorPopover(
+          btn,
+          b,
+          (text, tone) => {
+            if (!text) eco.badges.splice(bIdx, 1);
+            else { b.text = text; b.tone = tone; }
+            emitDraft();
+            rerender();
+          },
+          () => {
+            eco.badges.splice(bIdx, 1);
+            emitDraft();
+            rerender();
+          },
+        );
+      }));
+    });
+    if ((eco.badges || []).length < currentLimits().maxSectionBadges) {
+      const addBadgeBtn = el('button', 'ie-btn is-ghost', '+ 标签');
+      addBadgeBtn.type = 'button';
+      addBadgeBtn.dataset.testid = 'ie-eco-add-badge';
+      addBadgeBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openBadgeEditorPopover(addBadgeBtn, { text: '', tone: 'good' }, (text, tone) => {
+          if (!text) return;
+          eco.badges.push({ text, tone });
+          emitDraft();
+          rerender();
+        }, null);
+      });
+      badgesBar.append(addBadgeBtn);
+    }
+    tools.append(badgesBar);
+
+    const layoutBtn = el('button', 'ie-btn', eco.layout === 'markdown' ? '切为条目列表' : '切为 Markdown');
+    layoutBtn.type = 'button';
+    layoutBtn.dataset.testid = 'ie-eco-layout-toggle';
+    layoutBtn.addEventListener('click', () => {
+      eco.layout = eco.layout === 'markdown' ? 'items' : 'markdown';
+      emitDraft();
+      rerender();
+    });
+    tools.append(layoutBtn);
+
+    head.append(hLeft, tools);
+    node.append(head);
+
+    const card = el('div', 'card mgmt-full-card');
+    if (eco.layout === 'markdown') {
+      card.append(buildMarkdownModuleBody(secProxy, 'eco', repoUrl));
+    } else {
+      const items = eco.items || (eco.items = []);
+      if (!items.length) {
+        card.append(el('div', 'empty', '暂未填写生态与客户进展（留空时公开看板仅保留板块标题，不展示空卡片）。'));
+      } else {
+        items.forEach((it, iIdx) => {
+          const row = el('div', 'ie-ext-item-row');
+          row.dataset.testid = `ie-eco-item-${iIdx}`;
+
+          const tInp = el('input', 'ie-inline-input');
+          tInp.type = 'text';
+          tInp.maxLength = 160;
+          tInp.placeholder = '客户 / 生态合作事项…';
+          tInp.value = it.title || '';
+          tInp.style.fontWeight = '600';
+          tInp.dataset.testid = `ie-eco-it-title-${iIdx}`;
+          tInp.addEventListener('input', () => { it.title = tInp.value; emitDraft(); });
+
+          const statusBtn = makePillButton(it.status_label || '状态标签', it.tone || 'neutral', (btn) => {
+            openBadgeEditorPopover(btn, { text: it.status_label || '', tone: it.tone || 'neutral' }, (text, tone) => {
+              it.status_label = text;
+              it.tone = tone;
+              emitDraft();
+              rerender();
+            }, () => {
+              it.status_label = '';
+              it.tone = 'neutral';
+              emitDraft();
+              rerender();
+            });
+          });
+
+          const dTa = autoGrowTextarea(el('textarea', 'ie-inline-textarea'));
+          dTa.rows = 1;
+          dTa.maxLength = 1000;
+          dTa.placeholder = '进展详情、试点反馈或下一步计划…';
+          dTa.value = it.detail || '';
+          dTa.style.fontSize = '13px';
+          dTa.dataset.testid = `ie-eco-it-detail-${iIdx}`;
+          dTa.addEventListener('input', () => { it.detail = dTa.value; emitDraft(); });
+
+          const owInp = el('input', 'ie-inline-input');
+          owInp.type = 'text';
+          owInp.maxLength = 64;
+          owInp.placeholder = '负责人';
+          owInp.value = it.owner || '';
+          owInp.style.fontSize = '12.5px';
+          owInp.dataset.testid = `ie-eco-it-owner-${iIdx}`;
+          owInp.addEventListener('input', () => { it.owner = owInp.value; emitDraft(); });
+
+          const acts = el('div', 'ie-action-group');
+          const urlBtn = makeIconBtn('', it.url ? `已设链接：${it.url}` : '设置公开链接', (btn) => {
+            openUrlPopover(btn, it);
+          }, { svg: 'link' });
+          if (it.url) urlBtn.style.color = '#2a78d6';
+          acts.append(
+            urlBtn,
+            makeIconBtn('↑', '上移条目', () => {
+              [items[iIdx - 1], items[iIdx]] = [items[iIdx], items[iIdx - 1]];
+              emitDraft();
+              rerender();
+            }, { disabled: iIdx === 0 }),
+            makeIconBtn('↓', '下移条目', () => {
+              [items[iIdx], items[iIdx + 1]] = [items[iIdx + 1], items[iIdx]];
+              emitDraft();
+              rerender();
+            }, { disabled: iIdx === items.length - 1 }),
+            makeIconBtn('', '删除条目', () => {
+              items.splice(iIdx, 1);
+              emitDraft();
+              rerender();
+            }, { danger: true, svg: 'trash', testId: `ie-eco-it-del-${iIdx}` }),
+          );
+
+          row.append(tInp, statusBtn, dTa, owInp, acts);
+          card.append(row);
+        });
+      }
+      const lim = currentLimits();
+      const foot = el('div', 'ie-card-foot-bar');
+      const addItBtn = el('button', 'ie-btn', '+ 添加生态/客户条目');
+      addItBtn.type = 'button';
+      addItBtn.disabled = items.length >= lim.maxSectionItems;
+      addItBtn.dataset.testid = 'ie-eco-add-item';
+      addItBtn.addEventListener('click', () => {
+        items.push({ id: genId('ci'), title: '', status_label: '推进中', tone: 'info', detail: '', owner: '', url: '' });
+        emitDraft();
+        rerender();
+      });
+      foot.append(addItBtn, el('span', 'muted small', `已填 ${items.length} / ${lim.maxSectionItems} 条`));
+      card.append(foot);
+    }
+
+    node.append(card);
+    return node;
+  }
+
   function buildAddModuleBar() {
     const sections = st.period.custom_sections;
     const lim = currentLimits();
@@ -2754,11 +3403,10 @@
       const existingCanvas = panel.querySelector('[data-testid="mgmt-inline-editor-canvas"]');
       if (existingCanvas) {
         const active = document.activeElement;
-        const [prSec, issSec, ciSec, testSec] = buildPulseModuleElements(ctx);
+        const [prSec, issSec, testSec] = buildPulseModuleElements(ctx);
         for (const [sel, nextEl] of [
           ['#mgmt-sec-prs', prSec],
           ['#mgmt-sec-issues', issSec],
-          ['#mgmt-sec-ci', ciSec],
           ['#mgmt-sec-tests', testSec],
         ]) {
           const curEl = existingCanvas.querySelector(sel);
@@ -2779,6 +3427,7 @@
         panel.innerHTML = window.GSBManagementView.render(ctx.snap, ctx.delivery, previewData, {
           window: ctx.window,
           enabledTabs: ctx.enabledTabs,
+          independentOrigin: ctx.independentOrigin === true,
           reportLoading: ctx.reportLoading,
           reportError: ctx.reportError,
         });
@@ -2795,10 +3444,10 @@
       { id: 'mgmt-sec-weekly', label: '本周计划' },
       { id: 'mgmt-sec-next-week', label: '下周计划' },
       { id: 'mgmt-sec-quality', label: '质量加固任务' },
-      { id: 'mgmt-sec-prs', label: 'PR 状况' },
+      { id: 'mgmt-sec-ecosystem', label: '生态与客户进展' },
+      { id: 'mgmt-sec-prs', label: 'PR 状况与门禁' },
       { id: 'mgmt-sec-issues', label: 'Issue 状况' },
-      { id: 'mgmt-sec-ci', label: 'CI 与版本' },
-      { id: 'mgmt-sec-tests', label: '定时测试' },
+      { id: 'mgmt-sec-tests', label: '定时 CI 与测试' },
     ];
     (st.period.custom_sections || []).forEach((sec, idx) => {
       anchors.push({ id: `mgmt-sec-block-${idx}`, label: sec.title || `新模块 #${idx + 1}` });
@@ -2829,13 +3478,15 @@
         id: 'mgmt-sec-quality',
         testPrefix: 'quality',
         title: '质量加固任务',
-        subtitle: '稳定性、测试覆盖、缺陷收敛、性能与安全加固等质量专项（每周期纳入考量）',
+        subtitle: '常驻板块：稳定性、测试覆盖、缺陷收敛、性能与安全加固等质量专项（留空时前台仅展示板块标题）',
         addLabel: '+ 添加质量加固任务',
-        emptyText: '尚未填写质量加固任务。建议每周期纳入至少一项稳定性、测试补齐、性能或安全加固事项。',
+        emptyText: '尚未填写质量加固任务（留空时公开看板仅保留板块标题，不展示空卡片）。',
         prefix: 'qt',
         maxItems: lim.maxQuality,
       }),
+      buildEcosystemSection(repoUrl),
       ...pulseSections,
+      buildEmbeddedWidgetsManager(ctx),
     );
     (st.period.custom_sections || []).forEach((sec, idx) => {
       page.append(buildCustomSection(sec, idx, repoUrl));
@@ -2882,6 +3533,13 @@
       st.editable = Boolean(msg.editable) && st.canConfigure;
       syncInlineEditingFlag();
       rerender();
+    } else if (msg.type === 'launchpad:mgmt-editor:upload-asset-result' && typeof msg.reqId === 'string') {
+      const pending = st.pendingAssetUploads.get(msg.reqId);
+      if (pending) {
+        st.pendingAssetUploads.delete(msg.reqId);
+        if (msg.ok && msg.asset) pending.resolve(msg.asset);
+        else pending.reject(new Error(msg.error || '图片上传失败'));
+      }
     } else if (msg.type === 'launchpad:mgmt-editor:discard') {
       if (st.bundle) {
         applyBundleMessage({

@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Row, Store } from '../storage/database.js';
 import { configuredRedactor, publicContent } from '../core/redaction.js';
@@ -13,6 +13,16 @@ import {
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { listBoardExtensions, RESERVED_SLUGS } from './extensions.js';
 import { hasPresignedUrlParameter, scanPublicBoardBuffer } from './security-scan.js';
+import { BOARD_REPORT_ASSET_LIMITS } from './report-assets.js';
+import {
+  cleanupStagedWidgetArchives,
+  publishStagedWidgetArchives,
+  removePeriodWidgetArchives,
+  stageMountedWidgetsForPeriod,
+  type BoardArchivedWidgetRecord,
+  type StagedWidgetArchive,
+  type WidgetArchiveRequestItem,
+} from './widget-archive.js';
 
 export const BOARD_REPORT_SCHEDULE_KEY = 'public_board.report_schedule' as const;
 
@@ -79,6 +89,9 @@ export type BoardReportBadgeTone = (typeof BOARD_REPORT_BADGE_TONES)[number];
 export const BOARD_REPORT_SECTION_LAYOUTS = ['items', 'markdown'] as const;
 export type BoardReportSectionLayout = (typeof BOARD_REPORT_SECTION_LAYOUTS)[number];
 
+export const BOARD_REPORT_WIDGET_PLACEMENTS = ['section', 'replace_scheduled_ci'] as const;
+export type BoardReportWidgetPlacement = (typeof BOARD_REPORT_WIDGET_PLACEMENTS)[number];
+
 export const BOARD_REPORT_LIMITS = {
   max_periods_per_repo: 5200,
   max_payload_bytes: 256 * 1024,
@@ -96,12 +109,16 @@ export const BOARD_REPORT_LIMITS = {
   max_custom_sections: 20,
   max_custom_section_items: 50,
   max_custom_section_badges: 8,
+  max_embedded_widgets: 6,
   max_refs_per_item: 10,
   max_highlights_per_kind: 10,
   max_extension_summary_bytes: 32 * 1024,
+  max_extension_summary_metrics: 6,
+  max_extension_summary_calendar_days: 31,
+  max_report_asset_bytes: BOARD_REPORT_ASSET_LIMITS.max_file_bytes,
   max_period_key_length: 24,
   max_period_label_length: 64,
-  max_executive_summary_length: 2000,
+  max_executive_summary_length: 16_000,
   max_title_length: 160,
   max_subtitle_length: 240,
   max_note_length: 1000,
@@ -126,6 +143,8 @@ const ISSUE_FILTER_SCOPE_SET = new Set<string>(BOARD_REPORT_ISSUE_FILTER_SCOPES)
 const CHANGE_ACTION_SET = new Set<string>(BOARD_REPORT_CHANGE_ACTIONS);
 const TONE_SET = new Set<string>(BOARD_REPORT_BADGE_TONES);
 const LAYOUT_SET = new Set<string>(BOARD_REPORT_SECTION_LAYOUTS);
+const WIDGET_PLACEMENT_SET = new Set<string>(BOARD_REPORT_WIDGET_PLACEMENTS);
+const WIDGET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const REF_TOKEN_RE = /^(?:#[1-9]\d{0,7}|[A-Za-z0-9][A-Za-z0-9._/@-]{0,63})$/;
 const ITEM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -138,10 +157,34 @@ export interface BoardReportRoadmapItem {
   summary: string;
 }
 
+export interface BoardReportEmbeddedWidget {
+  id: string;
+  slug: string;
+  title: string;
+  entry: string;
+  placement: BoardReportWidgetPlacement;
+  height?: number;
+}
+
 export interface BoardReportDefaults {
   show_roadmap?: boolean;
   default_window?: '7d' | '30d';
+  embedded_widgets?: BoardReportEmbeddedWidget[];
 }
+
+export interface BoardReportEcosystemSection {
+  layout: BoardReportSectionLayout;
+  badges: BoardReportBadge[];
+  items: BoardReportCustomItem[];
+  markdown: string;
+}
+
+export const EMPTY_ECOSYSTEM_SECTION: BoardReportEcosystemSection = {
+  layout: 'items',
+  badges: [],
+  items: [],
+  markdown: '',
+};
 
 export type BoardReportLabelRule =
   | { op: 'label'; label: string }
@@ -257,6 +300,7 @@ export interface BoardReportArchiveSnapshot {
   delivery_sampled_at: string | null;
   filter_groups: BoardReportFilterGroups;
   extension_summaries: BoardExtensionSummaryItem[];
+  archived_widgets?: BoardArchivedWidgetRecord[];
   snapshot_slice: Record<string, unknown> | null;
   delivery_7d: Record<string, unknown> | null;
   delivery_30d: Record<string, unknown> | null;
@@ -285,6 +329,7 @@ export interface BoardReportPeriodView {
   weekly_plan: BoardReportWeeklyItem[];
   next_week_plan: BoardReportNextWeekItem[];
   quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
   custom_sections: BoardReportCustomSection[];
   roadmap_snapshot: BoardReportRoadmapItem[] | null;
   archive_snapshot: BoardReportArchiveSnapshot | null;
@@ -301,6 +346,21 @@ export interface BoardReportPeriodView {
   updated_by: string | null;
 }
 
+export interface BoardExtensionSummaryMetric {
+  label: string;
+  value: string;
+  delta?: string;
+  delta_tone?: BoardReportBadgeTone;
+  sub?: string;
+}
+
+export interface BoardExtensionSummaryCalendarDay {
+  date: string;
+  status: BoardReportBadgeTone;
+  label?: string;
+  detail?: string;
+}
+
 export interface BoardExtensionSummaryItem {
   slug: string;
   tab_title: string;
@@ -309,8 +369,20 @@ export interface BoardExtensionSummaryItem {
   headline: { value: string; label: string } | null;
   badges: BoardReportBadge[];
   notes: string[];
+  metrics?: BoardExtensionSummaryMetric[];
+  calendar?: BoardExtensionSummaryCalendarDay[];
   updated_at: string | null;
   href: string;
+}
+
+export interface BoardAvailableWidgetItem {
+  slug: string;
+  title: string;
+  routing_mode: 'static' | 'spa';
+  published: boolean;
+  has_widget_entry: boolean;
+  revision: number;
+  last_collected_at: number | null;
 }
 
 export interface PublicBoardReportPayload {
@@ -327,6 +399,7 @@ export interface PublicBoardReportPayload {
   requested_period_missing?: boolean;
   report: Omit<BoardReportPeriodView, 'repository_id' | 'updated_by' | 'sealed_by'> | null;
   extension_summaries: BoardExtensionSummaryItem[];
+  available_widgets: BoardAvailableWidgetItem[];
 }
 
 type CacheInvalidator = (store: Store, repositoryId?: string) => void;
@@ -919,10 +992,85 @@ export function parseRoadmapInput(raw: unknown, field = 'roadmap'): BoardReportR
   });
 }
 
+function parseWidgetEntryPath(raw: unknown, field: string): string {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') return fail(400, 'invalid_board_report_field', field);
+  let trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('./')) trimmed = trimmed.slice(2);
+  if (
+    trimmed.length > 240
+    || trimmed.startsWith('/')
+    || trimmed.startsWith('//')
+    || trimmed.includes('\\')
+    || /[\x00-\x1f\x7f\s]/.test(trimmed)
+    || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+    || hasPresignedUrlParameter(trimmed)
+  ) {
+    return fail(400, 'invalid_board_report_field', field);
+  }
+  const pathOnly = trimmed.split(/[?#]/)[0] || '';
+  if (pathOnly.split('/').some(seg => seg === '..' || seg === '.' || seg.startsWith('.') || /^%2e%2e$/i.test(seg))) {
+    return fail(400, 'invalid_board_report_field', field);
+  }
+  return trimmed;
+}
+
+export function parseEmbeddedWidgetsInput(raw: unknown, field = 'defaults.embedded_widgets'): BoardReportEmbeddedWidget[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_embedded_widgets) {
+    return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_embedded_widgets });
+  }
+  const seenIds = new Set<string>();
+  let replaceCount = 0;
+  return raw.map((entry, idx) => {
+    const item = object(entry);
+    fields(item, ['id', 'slug', 'title', 'entry', 'placement', 'height']);
+    let id = parseItemId(item.id, 'ew', `${field}[${idx}].id`);
+    while (seenIds.has(id)) id = `ew_${randomId().slice(0, 12)}`;
+    seenIds.add(id);
+    if (typeof item.slug !== 'string') return fail(400, 'invalid_board_report_field', `${field}[${idx}].slug`);
+    const slug = item.slug.trim().toLowerCase();
+    if (!WIDGET_SLUG_RE.test(slug) || RESERVED_SLUGS.has(slug)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].slug`);
+    }
+    const title = parseTextField(item.title, `${field}[${idx}].title`, {
+      maxLength: BOARD_REPORT_LIMITS.max_title_length,
+    });
+    const entryPath = parseWidgetEntryPath(item.entry, `${field}[${idx}].entry`);
+    const placementRaw = item.placement === undefined ? 'section' : item.placement;
+    if (typeof placementRaw !== 'string' || !WIDGET_PLACEMENT_SET.has(placementRaw)) {
+      return fail(400, 'invalid_board_report_field', `${field}[${idx}].placement`);
+    }
+    const placement = placementRaw as BoardReportWidgetPlacement;
+    if (placement === 'replace_scheduled_ci') {
+      replaceCount++;
+      if (replaceCount > 1) {
+        return fail(400, 'invalid_board_report_field', `${field}[${idx}].placement`);
+      }
+    }
+    let height: number | undefined;
+    if (item.height !== undefined && item.height !== null) {
+      if (typeof item.height !== 'number' || !Number.isFinite(item.height) || item.height < 240 || item.height > 2400) {
+        return fail(400, 'invalid_board_report_field', `${field}[${idx}].height`);
+      }
+      height = Math.round(item.height);
+    }
+    return {
+      id,
+      slug,
+      title,
+      entry: entryPath,
+      placement,
+      ...(height !== undefined ? { height } : {}),
+    };
+  });
+}
+
 export function parseDefaultsInput(raw: unknown, current: BoardReportDefaults = {}, field = 'defaults'): BoardReportDefaults {
   if (raw === undefined) return current;
   const item = object(raw);
-  fields(item, ['show_roadmap', 'default_window']);
+  fields(item, ['show_roadmap', 'default_window', 'embedded_widgets']);
   const out: BoardReportDefaults = { ...current };
   if (item.show_roadmap !== undefined) {
     if (typeof item.show_roadmap !== 'boolean') return fail(400, 'invalid_board_report_field', `${field}.show_roadmap`);
@@ -933,6 +1081,11 @@ export function parseDefaultsInput(raw: unknown, current: BoardReportDefaults = 
       return fail(400, 'invalid_board_report_field', `${field}.default_window`);
     }
     out.default_window = item.default_window;
+  }
+  if (item.embedded_widgets !== undefined) {
+    const parsed = parseEmbeddedWidgetsInput(item.embedded_widgets, `${field}.embedded_widgets`);
+    if (parsed.length) out.embedded_widgets = parsed;
+    else delete out.embedded_widgets;
   }
   return out;
 }
@@ -1312,6 +1465,26 @@ function parseCustomItemsInput(raw: unknown, field: string): BoardReportCustomIt
   });
 }
 
+export function parseEcosystemSectionInput(raw: unknown, field = 'ecosystem_section'): BoardReportEcosystemSection {
+  if (raw === undefined || raw === null) {
+    return { layout: 'items', badges: [], items: [], markdown: '' };
+  }
+  const sec = object(raw);
+  fields(sec, ['layout', 'badges', 'items', 'markdown']);
+  const layoutRaw = sec.layout === undefined ? 'items' : sec.layout;
+  if (typeof layoutRaw !== 'string' || !LAYOUT_SET.has(layoutRaw)) {
+    return fail(400, 'invalid_board_report_field', `${field}.layout`);
+  }
+  const layout = layoutRaw as BoardReportSectionLayout;
+  const badges = parseBadgesInput(sec.badges, `${field}.badges`);
+  const items = parseCustomItemsInput(sec.items, `${field}.items`);
+  const markdown = parseTextField(sec.markdown, `${field}.markdown`, {
+    maxLength: BOARD_REPORT_LIMITS.max_markdown_length,
+    allowNewlines: true,
+  });
+  return { layout, badges, items, markdown };
+}
+
 export function parseCustomSectionsInput(raw: unknown, field = 'custom_sections'): BoardReportCustomSection[] {
   if (!Array.isArray(raw) || raw.length > BOARD_REPORT_LIMITS.max_custom_sections) {
     return fail(400, 'invalid_board_report_field', field, { limit: BOARD_REPORT_LIMITS.max_custom_sections });
@@ -1395,6 +1568,41 @@ function normalizeRoadmapSafe(raw: unknown): BoardReportRoadmapItem[] {
   return out;
 }
 
+function normalizeEmbeddedWidgetsSafe(raw: unknown): BoardReportEmbeddedWidget[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BoardReportEmbeddedWidget[] = [];
+  let replaceSeen = false;
+  for (const entry of raw) {
+    if (out.length >= BOARD_REPORT_LIMITS.max_embedded_widgets) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const o = entry as Record<string, unknown>;
+    const slug = typeof o.slug === 'string' ? o.slug.trim().toLowerCase() : '';
+    if (!WIDGET_SLUG_RE.test(slug) || RESERVED_SLUGS.has(slug)) continue;
+    let placement: BoardReportWidgetPlacement = typeof o.placement === 'string' && WIDGET_PLACEMENT_SET.has(o.placement)
+      ? (o.placement as BoardReportWidgetPlacement)
+      : 'section';
+    if (placement === 'replace_scheduled_ci') {
+      if (replaceSeen) placement = 'section';
+      else replaceSeen = true;
+    }
+    let entryPath = '';
+    if (typeof o.entry === 'string' && o.entry.trim()) {
+      try { entryPath = parseWidgetEntryPath(o.entry, 'entry'); } catch { entryPath = ''; }
+    }
+    const rawH = Number(o.height);
+    const height = Number.isFinite(rawH) && rawH >= 240 && rawH <= 2400 ? Math.round(rawH) : undefined;
+    out.push({
+      id: safeStr(o.id, 64) || `ew_${out.length + 1}`,
+      slug,
+      title: safeStr(o.title, BOARD_REPORT_LIMITS.max_title_length),
+      entry: entryPath,
+      placement,
+      ...(height !== undefined ? { height } : {}),
+    });
+  }
+  return out;
+}
+
 function normalizeDefaultsSafe(raw: unknown): BoardReportDefaults {
   const objVal = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : safeJsonParse(raw);
   if (!objVal || typeof objVal !== 'object' || Array.isArray(objVal)) return {};
@@ -1402,6 +1610,8 @@ function normalizeDefaultsSafe(raw: unknown): BoardReportDefaults {
   const out: BoardReportDefaults = {};
   if (typeof o.show_roadmap === 'boolean') out.show_roadmap = o.show_roadmap;
   if (o.default_window === '7d' || o.default_window === '30d') out.default_window = o.default_window;
+  const widgets = normalizeEmbeddedWidgetsSafe(o.embedded_widgets);
+  if (widgets.length) out.embedded_widgets = widgets;
   return out;
 }
 
@@ -1533,6 +1743,41 @@ function normalizeSafeUrl(raw: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+function normalizeEcosystemSectionSafe(raw: unknown): BoardReportEcosystemSection {
+  const objVal = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : safeJsonParse(raw);
+  if (!objVal || typeof objVal !== 'object' || Array.isArray(objVal)) {
+    return { layout: 'items', badges: [], items: [], markdown: '' };
+  }
+  const o = objVal as Record<string, unknown>;
+  const layout: BoardReportSectionLayout = typeof o.layout === 'string' && LAYOUT_SET.has(o.layout)
+    ? (o.layout as BoardReportSectionLayout)
+    : 'items';
+  const badges: BoardReportBadge[] = Array.isArray(o.badges)
+    ? o.badges
+        .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && !Array.isArray(b)))
+        .map(b => ({ text: safeStr(b.text, 48), tone: safeTone(b.tone) }))
+        .filter(b => b.text.length > 0)
+        .slice(0, BOARD_REPORT_LIMITS.max_custom_section_badges)
+    : [];
+  const items: BoardReportCustomItem[] = Array.isArray(o.items)
+    ? o.items
+        .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object' && !Array.isArray(it)))
+        .map((it, idx) => ({
+          id: safeStr(it.id, 64) || `eco_${idx + 1}`,
+          title: safeStr(it.title, BOARD_REPORT_LIMITS.max_title_length),
+          status_label: safeStr(it.status_label, 40),
+          tone: safeTone(it.tone),
+          detail: safeStr(it.detail, BOARD_REPORT_LIMITS.max_note_length),
+          owner: safeStr(it.owner, BOARD_REPORT_LIMITS.max_owner_length),
+          url: normalizeSafeUrl(it.url),
+        }))
+        .filter(it => it.title.length > 0)
+        .slice(0, BOARD_REPORT_LIMITS.max_custom_section_items)
+    : [];
+  const markdown = typeof o.markdown === 'string' ? o.markdown.trim().slice(0, BOARD_REPORT_LIMITS.max_markdown_length) : '';
+  return { layout, badges, items, markdown };
 }
 
 function normalizeCustomSectionsSafe(raw: unknown): BoardReportCustomSection[] {
@@ -1710,12 +1955,16 @@ function normalizeArchiveSnapshotSafe(raw: unknown): BoardReportArchiveSnapshot 
   const o = parsed as Record<string, unknown>;
   const captured_at = typeof o.captured_at === 'string' && o.captured_at.trim() ? o.captured_at.trim() : null;
   if (!captured_at) return null;
+  const archived_widgets: BoardArchivedWidgetRecord[] | undefined = Array.isArray(o.archived_widgets)
+    ? (o.archived_widgets as BoardArchivedWidgetRecord[])
+    : undefined;
   return {
     captured_at,
     snapshot_generated_at: typeof o.snapshot_generated_at === 'string' ? o.snapshot_generated_at : null,
     delivery_sampled_at: typeof o.delivery_sampled_at === 'string' ? o.delivery_sampled_at : null,
     filter_groups: normalizeFilterGroupsSafe(o.filter_groups),
     extension_summaries: Array.isArray(o.extension_summaries) ? (o.extension_summaries as BoardExtensionSummaryItem[]) : [],
+    ...(archived_widgets?.length ? { archived_widgets } : {}),
     snapshot_slice: o.snapshot_slice && typeof o.snapshot_slice === 'object' && !Array.isArray(o.snapshot_slice)
       ? (o.snapshot_slice as Record<string, unknown>)
       : null,
@@ -1760,6 +2009,7 @@ function projectReportRow(
     weekly_plan: normalizeWeeklyPlanSafe(row.weekly_plan_json),
     next_week_plan: normalizeNextWeekPlanSafe(row.next_week_plan_json),
     quality_tasks: normalizeTaskItemsSafe(row.quality_tasks_json, 'qt', BOARD_REPORT_LIMITS.max_quality_tasks),
+    ecosystem_section: normalizeEcosystemSectionSafe(row.ecosystem_section_json),
     custom_sections: normalizeCustomSectionsSafe(row.custom_sections_json),
     roadmap_snapshot,
     archive_snapshot,
@@ -1986,6 +2236,7 @@ interface PreCapturedPriorPeriod {
   priorKey: string;
   settings: BoardReportSettingsView;
   archive: BoardReportArchiveSnapshot | null;
+  staged: StagedWidgetArchive[];
 }
 
 const ARCHIVE_RETRY_BACKOFF_MS = [5 * 60_000, 10 * 60_000, 15 * 60_000] as const;
@@ -2015,6 +2266,7 @@ async function prepareSupersededPeriodSnapshot(
   nowMs: number,
   schedule: BoardReportSchedule,
   activePath?: string | null,
+  boardDirectory?: string,
 ): Promise<PreCapturedPriorPeriod | null> {
   const [priorMeta] = await store.pg.sql`
     SELECT period_key, sealed_at,
@@ -2040,12 +2292,15 @@ async function prepareSupersededPeriodSnapshot(
     return null;
   }
   const settings = await readBoardReportSettings(store, repositoryId);
-  const archive = await captureBoardReportArchiveSnapshot(store, repositoryId, {
+  const captured = await captureBoardReportArchiveSnapshotWithStage(store, repositoryId, {
     activePath,
+    boardDirectory,
+    periodKey: priorKey,
     filterGroups: settings.filter_groups,
+    embeddedWidgets: settings.defaults.embedded_widgets,
     nowMs,
   });
-  return { priorKey, settings, archive };
+  return { priorKey, settings, archive: captured.snapshot, staged: captured.staged };
 }
 
 async function sealSupersededPriorPeriodTx(
@@ -2059,7 +2314,7 @@ async function sealSupersededPriorPeriodTx(
     sealedBy: string;
     preCaptured: PreCapturedPriorPeriod | null;
   },
-): Promise<string | null> {
+): Promise<{ priorKey: string; wroteArchive: boolean } | null> {
   const [priorRow] = await sql`
     SELECT period_key, sealed_at,
            (roadmap_snapshot_json IS NULL) AS missing_roadmap,
@@ -2078,6 +2333,7 @@ async function sealSupersededPriorPeriodTx(
        AND period_key <> ${newPeriodKey}
      LIMIT 1`;
   if (newerThanPrior) return null;
+  let wroteArchive = false;
   if (!priorRow.sealed_at || Boolean(priorRow.missing_roadmap) || Boolean(priorRow.missing_archive)) {
     const canFreezePrior = isWithinArchiveCaptureWindow(priorKey, nowMs, schedule);
     let priorRoadmapFreezeJson: string | null = null;
@@ -2098,6 +2354,7 @@ async function sealSupersededPriorPeriodTx(
       && options.preCaptured.archive
       ? JSON.stringify(options.preCaptured.archive)
       : null;
+    wroteArchive = priorArchiveFreezeJson !== null;
     await sql`
       UPDATE public_board_reports
          SET sealed_at = COALESCE(sealed_at, ${now}),
@@ -2106,7 +2363,7 @@ async function sealSupersededPriorPeriodTx(
              archive_snapshot_json = COALESCE(archive_snapshot_json, ${priorArchiveFreezeJson})
        WHERE repository_id=${repositoryId} AND period_key=${priorKey}`;
   }
-  return priorKey;
+  return { priorKey, wroteArchive };
 }
 
 export async function saveBoardReportPeriod(
@@ -2115,7 +2372,7 @@ export async function saveBoardReportPeriod(
   rawPeriodKey: string,
   rawInput: unknown,
   actorId: string,
-  options: { partial?: boolean; nowMs?: number; activePath?: string | null } = {},
+  options: { partial?: boolean; nowMs?: number; activePath?: string | null; boardDirectory?: string } = {},
 ): Promise<{ report: BoardReportPeriodView; created: boolean }> {
   const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
   const input = object(rawInput);
@@ -2129,6 +2386,7 @@ export async function saveBoardReportPeriod(
     'weekly_plan',
     'next_week_plan',
     'quality_tasks',
+    'ecosystem_section',
     'custom_sections',
     'roadmap_snapshot',
   ]);
@@ -2151,10 +2409,12 @@ export async function saveBoardReportPeriod(
      WHERE repository_id=${repositoryId} AND period_key=${periodKey}
      LIMIT 1`;
   const preCapturedPrior = !preExisting
-    ? await prepareSupersededPeriodSnapshot(store, repositoryId, periodKey, nowMs, schedule, options.activePath)
+    ? await prepareSupersededPeriodSnapshot(store, repositoryId, periodKey, nowMs, schedule, options.activePath, options.boardDirectory)
     : null;
 
-  const saved = await store.pg.transaction(async sql => {
+  let saved: { report: BoardReportPeriodView; created: boolean };
+  try {
+    saved = await store.pg.transaction(async sql => {
     const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
     if (!repo) return fail(404, 'repository_not_found');
     await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repositoryId}, 0))`;
@@ -2233,6 +2493,9 @@ export async function saveBoardReportPeriod(
     const quality_tasks = input.quality_tasks !== undefined
       ? parseTaskItemsInput(input.quality_tasks, 'qt', 'quality_tasks', BOARD_REPORT_LIMITS.max_quality_tasks)
       : (keepExisting ? current!.quality_tasks : []);
+    const ecosystem_section = input.ecosystem_section !== undefined
+      ? parseEcosystemSectionInput(input.ecosystem_section, 'ecosystem_section')
+      : (keepExisting ? current!.ecosystem_section : { layout: 'items' as const, badges: [], items: [], markdown: '' });
     const custom_sections = input.custom_sections !== undefined
       ? parseCustomSectionsInput(input.custom_sections, 'custom_sections')
       : (keepExisting ? current!.custom_sections : []);
@@ -2252,13 +2515,15 @@ export async function saveBoardReportPeriod(
       weekly_plan,
       next_week_plan,
       quality_tasks,
+      ecosystem_section,
       custom_sections,
       roadmap_snapshot,
     });
 
     const now = new Date(nowMs);
+    let supersededPrior: { priorKey: string; wroteArchive: boolean } | null = null;
     if (!current) {
-      await sealSupersededPriorPeriodTx(sql, repositoryId, periodKey, now, nowMs, schedule, {
+      supersededPrior = await sealSupersededPriorPeriodTx(sql, repositoryId, periodKey, now, nowMs, schedule, {
         sealedBy: 'system:superseded',
         preCaptured: preCapturedPrior,
       });
@@ -2273,12 +2538,12 @@ export async function saveBoardReportPeriod(
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
-         custom_sections_json, roadmap_snapshot_json, sealed_at, sealed_by, revision, created_at, updated_at, updated_by)
+         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, sealed_at, sealed_by, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${periodKey}, ${period_label}, ${health_status}, ${executive_summary},
          ${JSON.stringify(highlights)}, ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)},
          ${JSON.stringify(next_week_plan)}, ${JSON.stringify(quality_tasks)},
-         ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${sealedAtOnInsert}, ${sealedByOnInsert}, ${nextRevision}, ${now}, ${now}, ${actorId})
+         ${JSON.stringify(ecosystem_section)}, ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${sealedAtOnInsert}, ${sealedByOnInsert}, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
@@ -2288,15 +2553,22 @@ export async function saveBoardReportPeriod(
         weekly_plan_json = excluded.weekly_plan_json,
         next_week_plan_json = excluded.next_week_plan_json,
         quality_tasks_json = excluded.quality_tasks_json,
+        ecosystem_section_json = excluded.ecosystem_section_json,
         custom_sections_json = excluded.custom_sections_json,
         roadmap_snapshot_json = excluded.roadmap_snapshot_json,
         revision = excluded.revision,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
       RETURNING *`;
+    if (supersededPrior?.wroteArchive && preCapturedPrior?.staged.length) {
+      await publishStagedWidgetArchives(preCapturedPrior.staged);
+    }
     store.audit(actorId, 'repository.board.report_period_saved', `${repositoryId}/${periodKey}`, repositoryId);
     return { report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod, nowMs, schedule }), created: !current };
-  });
+    });
+  } finally {
+    await cleanupStagedWidgetArchives(preCapturedPrior?.staged);
+  }
 
   invalidateBoardReportCache(store, repositoryId);
   return saved;
@@ -2393,13 +2665,15 @@ function extractArchiveSnapshotSlice(
           const tr = Array.isArray(w.triggers) ? (w.triggers as Record<string, unknown>[]) : [];
           return Boolean(ss?.is_scheduled || tr.some(t => t?.event === 'schedule'));
         })
-        .slice(0, 12)
+        .slice(0, 64)
         .map(w => ({
           name: w.name,
           filename: w.filename,
           state: w.state,
           triggers: Array.isArray(w.triggers) ? w.triggers.slice(0, 8) : [],
           schedule_status: w.schedule_status ?? null,
+          stats_7d: w.stats_7d ?? null,
+          stats_30d: w.stats_30d ?? null,
           default_branch_streak: w.default_branch_streak ?? null,
           last_run: isSchedEvent(w.last_run) ? w.last_run : null,
           ...(opts.includeCalendar && Array.isArray(w.calendar_30d)
@@ -2413,7 +2687,7 @@ function extractArchiveSnapshotSlice(
     : undefined;
 
   const slimWorkflows = Array.isArray(ciData?.workflows)
-    ? (ciData!.workflows as Record<string, unknown>[]).slice(0, 16).map(w => ({
+    ? (ciData!.workflows as Record<string, unknown>[]).slice(0, 64).map(w => ({
         name: w.name,
         all: w.all,
         main: w.main,
@@ -2491,6 +2765,7 @@ function extractArchiveSnapshotSlice(
                 main: ciData.main,
                 pull_request: ciData.pull_request,
                 overall: ciData.overall,
+                gate: ciData.gate && typeof ciData.gate === 'object' ? ciData.gate : undefined,
                 red_streak_main: ciData.red_streak_main,
                 latest_main: ciData.latest_main,
                 failures_7d: ciData.failures_7d,
@@ -2504,7 +2779,7 @@ function extractArchiveSnapshotSlice(
             },
           }
         : {}),
-      ...(schedData ? { scheduled: { data: { workflows: Array.isArray(schedData.workflows) ? schedData.workflows.slice(0, 12) : [] } } } : {}),
+      ...(schedData ? { scheduled: { data: { workflows: Array.isArray(schedData.workflows) ? schedData.workflows.slice(0, 64) : [] } } } : {}),
       ...(opsData?.releases ? { ops: { data: { releases: opsData.releases } } } : {}),
     },
   };
@@ -2541,21 +2816,116 @@ async function readPublishedBoardSnapshotRaw(activePath: string | null): Promise
   }
 }
 
-export async function captureBoardReportArchiveSnapshot(
+async function captureBoardReportArchiveSnapshotWithStage(
   store: Store,
   repositoryId: string,
-  options: { activePath?: string | null; filterGroups?: BoardReportFilterGroups; nowMs?: number; skipDelivery?: boolean } = {},
-): Promise<BoardReportArchiveSnapshot | null> {
+  options: {
+    activePath?: string | null;
+    boardDirectory?: string;
+    periodKey?: string;
+    filterGroups?: BoardReportFilterGroups;
+    embeddedWidgets?: BoardReportEmbeddedWidget[];
+    existingArchivedWidgets?: BoardArchivedWidgetRecord[];
+    nowMs?: number;
+    skipDelivery?: boolean;
+    skipWidgets?: boolean;
+  } = {},
+): Promise<{ snapshot: BoardReportArchiveSnapshot | null; staged: StagedWidgetArchive[] }> {
+  let stagedToClean: StagedWidgetArchive[] = [];
   try {
     const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
     const [activePath, settings] = await Promise.all([
       resolveActiveBoardPath(store, repositoryId, options.activePath),
-      options.filterGroups ? Promise.resolve(null) : readBoardReportSettings(store, repositoryId),
+      options.filterGroups && options.embeddedWidgets !== undefined
+        ? Promise.resolve(null)
+        : readBoardReportSettings(store, repositoryId),
     ]);
     const filterGroups = options.filterGroups ?? settings?.filter_groups ?? { prs: [], issues: [] };
-    const [rawSnap, extensionSummaries, deliveryPair] = await Promise.all([
+    const embeddedWidgets = options.embeddedWidgets ?? settings?.defaults.embedded_widgets ?? [];
+    const existingArchivedBySlug = new Map(
+      (options.existingArchivedWidgets ?? [])
+        .filter(rec => rec && rec.status === 'archived')
+        .map(rec => [String(rec.slug || '').trim().toLowerCase(), rec]),
+    );
+    const redactor = configuredRedactor(store, repositoryId);
+    const redactorValues = collectRedactorValues(store, repositoryId);
+
+    const [rawSnap, extensionSummaries, widgetStage, deliveryPair] = await Promise.all([
       readPublishedBoardSnapshotRaw(activePath),
       readPublishedExtensionSummaries(store, repositoryId, activePath),
+      (async (): Promise<{ records: BoardArchivedWidgetRecord[]; staged: StagedWidgetArchive[] }> => {
+        if (options.skipWidgets || !options.boardDirectory || !options.periodKey || !embeddedWidgets.length) {
+          return { records: options.existingArchivedWidgets ? [...options.existingArchivedWidgets] : [], staged: [] };
+        }
+        try {
+          const exts = await listBoardExtensions(store, repositoryId);
+          const extBySlug = new Map(exts.filter(e => e.enabled && !RESERVED_SLUGS.has(e.slug)).map(e => [e.slug, e]));
+          const preservedOrSkippedByIdx = new Map<number, BoardArchivedWidgetRecord>();
+          const reqItems: Array<{ idx: number; item: WidgetArchiveRequestItem }> = [];
+          embeddedWidgets.forEach((w, idx) => {
+            const cleanSlug = String(w.slug || '').trim().toLowerCase();
+            // Never re-archive widgets that were already immutably archived for this sealed period.
+            const alreadyArchived = existingArchivedBySlug.get(cleanSlug);
+            if (alreadyArchived) {
+              preservedOrSkippedByIdx.set(idx, alreadyArchived);
+              return;
+            }
+            const ext = extBySlug.get(cleanSlug);
+            if (!ext) {
+              preservedOrSkippedByIdx.set(idx, {
+                id: w.id,
+                slug: cleanSlug,
+                tab_title: cleanSlug,
+                title: w.title || cleanSlug,
+                entry: w.entry || '',
+                placement: w.placement,
+                ...(w.height !== undefined ? { height: w.height } : {}),
+                routing_mode: 'static',
+                archive_base_path: null,
+                file_count: 0,
+                total_bytes: 0,
+                status: 'skipped_not_found',
+                reason: 'extension_disabled_or_missing',
+              });
+              return;
+            }
+            reqItems.push({
+              idx,
+              item: {
+                id: w.id,
+                slug: cleanSlug,
+                tab_title: ext.title || cleanSlug,
+                title: w.title || ext.title || cleanSlug,
+                entry: w.entry || '',
+                placement: w.placement,
+                ...(w.height !== undefined ? { height: w.height } : {}),
+                routing_mode: ext.routing_mode === 'spa' ? 'spa' : 'static',
+              },
+            });
+          });
+          const stagedRes = reqItems.length
+            ? await stageMountedWidgetsForPeriod({
+                boardDirectory: options.boardDirectory,
+                repositoryId,
+                periodKey: options.periodKey,
+                activePath,
+                widgets: reqItems.map(r => r.item),
+                redactorValues,
+                existingArchivedRecords: options.existingArchivedWidgets,
+              })
+            : { records: [], staged: [] };
+          const out: BoardArchivedWidgetRecord[] = [];
+          let activeCursor = 0;
+          for (let idx = 0; idx < embeddedWidgets.length; idx++) {
+            const fixed = preservedOrSkippedByIdx.get(idx);
+            if (fixed) out.push(fixed);
+            else if (stagedRes.records[activeCursor]) out.push(stagedRes.records[activeCursor++]!);
+          }
+          return { records: out, staged: stagedRes.staged };
+        } catch {
+          return { records: options.existingArchivedWidgets ? [...options.existingArchivedWidgets] : [], staged: [] };
+        }
+      })(),
       options.skipDelivery
         ? Promise.resolve({ d7: null, d30: null, sampledAt: null })
         : (async () => {
@@ -2576,12 +2946,14 @@ export async function captureBoardReportArchiveSnapshot(
           })(),
     ]);
 
-    if (!rawSnap && !deliveryPair.d7 && !deliveryPair.d30 && !extensionSummaries.length) {
-      return null;
+    const archivedWidgets = widgetStage.records;
+    stagedToClean = widgetStage.staged;
+
+    if (!rawSnap && !deliveryPair.d7 && !deliveryPair.d30 && !extensionSummaries.length && !archivedWidgets.length) {
+      await cleanupStagedWidgetArchives(stagedToClean);
+      return { snapshot: null, staged: [] };
     }
 
-    const redactor = configuredRedactor(store, repositoryId);
-    const redactorValues = collectRedactorValues(store, repositoryId);
     const tiers = [
       { maxItems: 200, maxTrendDays: 365, includeCalendar: true },
       { maxItems: 100, maxTrendDays: 120, includeCalendar: true },
@@ -2589,8 +2961,9 @@ export async function captureBoardReportArchiveSnapshot(
     ];
     for (const tier of tiers) {
       const snapshotSlice = extractArchiveSnapshotSlice(rawSnap, tier);
-      if (!snapshotSlice && !deliveryPair.d7 && !deliveryPair.d30 && !extensionSummaries.length) {
-        return null;
+      if (!snapshotSlice && !deliveryPair.d7 && !deliveryPair.d30 && !extensionSummaries.length && !archivedWidgets.length) {
+        await cleanupStagedWidgetArchives(stagedToClean);
+        return { snapshot: null, staged: [] };
       }
       const rawCandidate: BoardReportArchiveSnapshot = {
         captured_at: nowIso,
@@ -2600,6 +2973,7 @@ export async function captureBoardReportArchiveSnapshot(
         delivery_sampled_at: deliveryPair.sampledAt,
         filter_groups: filterGroups,
         extension_summaries: extensionSummaries,
+        ...(archivedWidgets.length ? { archived_widgets: archivedWidgets } : {}),
         snapshot_slice: snapshotSlice,
         delivery_7d: deliveryPair.d7,
         delivery_30d: deliveryPair.d30,
@@ -2608,28 +2982,125 @@ export async function captureBoardReportArchiveSnapshot(
       const bytes = Buffer.from(JSON.stringify(sanitized), 'utf8');
       if (bytes.length <= BOARD_REPORT_LIMITS.max_archive_snapshot_bytes) {
         if (!scanPublicBoardBuffer(bytes, 'archive-snapshot.json', redactorValues)) {
-          return sanitized;
+          return { snapshot: sanitized, staged: widgetStage.staged };
         }
         // Fail closed on unexpected secret pattern in raw snapshot slice: preserve clean extension summaries only if non-empty.
-        if (!extensionSummaries.length) return null;
+        if (!extensionSummaries.length && !archivedWidgets.length) {
+          await cleanupStagedWidgetArchives(stagedToClean);
+          return { snapshot: null, staged: [] };
+        }
         const fallbackClean = publicContent({
           captured_at: nowIso,
           snapshot_generated_at: rawCandidate.snapshot_generated_at,
           delivery_sampled_at: rawCandidate.delivery_sampled_at,
           filter_groups: filterGroups,
           extension_summaries: extensionSummaries,
+          ...(archivedWidgets.length ? { archived_widgets: archivedWidgets } : {}),
           snapshot_slice: null,
           delivery_7d: null,
           delivery_30d: null,
         }, redactor) as BoardReportArchiveSnapshot;
         const fallbackBytes = Buffer.from(JSON.stringify(fallbackClean), 'utf8');
-        return scanPublicBoardBuffer(fallbackBytes, 'archive-snapshot.json', redactorValues) ? null : fallbackClean;
+        if (scanPublicBoardBuffer(fallbackBytes, 'archive-snapshot.json', redactorValues)) {
+          await cleanupStagedWidgetArchives(stagedToClean);
+          return { snapshot: null, staged: [] };
+        }
+        return { snapshot: fallbackClean, staged: widgetStage.staged };
       }
     }
-    return null;
+    await cleanupStagedWidgetArchives(stagedToClean);
+    return { snapshot: null, staged: [] };
   } catch {
-    return null;
+    await cleanupStagedWidgetArchives(stagedToClean);
+    return { snapshot: null, staged: [] };
   }
+}
+
+export async function captureBoardReportArchiveSnapshot(
+  store: Store,
+  repositoryId: string,
+  options: {
+    activePath?: string | null;
+    boardDirectory?: string;
+    periodKey?: string;
+    filterGroups?: BoardReportFilterGroups;
+    embeddedWidgets?: BoardReportEmbeddedWidget[];
+    existingArchivedWidgets?: BoardArchivedWidgetRecord[];
+    nowMs?: number;
+    skipDelivery?: boolean;
+    skipWidgets?: boolean;
+  } = {},
+): Promise<BoardReportArchiveSnapshot | null> {
+  const { snapshot, staged } = await captureBoardReportArchiveSnapshotWithStage(store, repositoryId, options);
+  try {
+    if (snapshot && staged.length) {
+      await publishStagedWidgetArchives(staged);
+    }
+    return snapshot;
+  } finally {
+    await cleanupStagedWidgetArchives(staged);
+  }
+}
+
+function mergeArchivedWidgets(
+  existingWidgets: readonly BoardArchivedWidgetRecord[] | undefined,
+  freshWidgets: readonly BoardArchivedWidgetRecord[] | undefined,
+): { widgets: BoardArchivedWidgetRecord[] | undefined; improved: boolean; newlyArchivedSlugs: Set<string> } {
+  const existingList = existingWidgets ?? [];
+  const freshList = freshWidgets ?? [];
+  if (!freshList.length) {
+    return {
+      widgets: existingList.length ? [...existingList] : undefined,
+      improved: false,
+      newlyArchivedSlugs: new Set(),
+    };
+  }
+  if (!existingList.length) {
+    const newlyArchivedSlugs = new Set(
+      freshList.filter(w => w.status === 'archived').map(w => String(w.slug || '').trim().toLowerCase()),
+    );
+    return { widgets: [...freshList], improved: true, newlyArchivedSlugs };
+  }
+  const freshArchivedBySlug = new Map<string, BoardArchivedWidgetRecord>();
+  for (const fw of freshList) {
+    const slug = String(fw.slug || '').trim().toLowerCase();
+    if (fw.status === 'archived' && !freshArchivedBySlug.has(slug)) {
+      freshArchivedBySlug.set(slug, fw);
+    }
+  }
+  let improved = false;
+  const newlyArchivedSlugs = new Set<string>();
+  const seenExistingSlugs = new Set<string>();
+  const merged: BoardArchivedWidgetRecord[] = existingList.map(ew => {
+    const slug = String(ew.slug || '').trim().toLowerCase();
+    seenExistingSlugs.add(slug);
+    if (ew.status === 'archived') return ew;
+    const upgraded = freshArchivedBySlug.get(slug);
+    if (upgraded) {
+      improved = true;
+      newlyArchivedSlugs.add(slug);
+      return {
+        ...upgraded,
+        id: ew.id,
+        title: ew.title || upgraded.title,
+        entry: ew.entry || upgraded.entry,
+        placement: ew.placement,
+        ...(ew.height !== undefined ? { height: ew.height } : {}),
+      };
+    }
+    return ew;
+  });
+  for (const fw of freshList) {
+    const slug = String(fw.slug || '').trim().toLowerCase();
+    if (seenExistingSlugs.has(slug)) continue;
+    seenExistingSlugs.add(slug);
+    if (fw.status === 'archived') {
+      improved = true;
+      newlyArchivedSlugs.add(slug);
+      merged.push(fw);
+    }
+  }
+  return { widgets: merged.length ? merged : undefined, improved, newlyArchivedSlugs };
 }
 
 function mergeArchiveSnapshots(
@@ -2637,15 +3108,24 @@ function mergeArchiveSnapshots(
   repositoryId: string,
   existing: BoardReportArchiveSnapshot | null,
   fresh: BoardReportArchiveSnapshot | null,
-): { merged: BoardReportArchiveSnapshot | null; improved: boolean } {
-  if (!fresh) return { merged: existing, improved: false };
-  if (!existing) return { merged: fresh, improved: true };
+): { merged: BoardReportArchiveSnapshot | null; improved: boolean; newlyArchivedSlugs: Set<string> } {
+  if (!fresh) return { merged: existing, improved: false, newlyArchivedSlugs: new Set() };
+  if (!existing) {
+    const newlyArchivedSlugs = new Set(
+      (fresh.archived_widgets ?? [])
+        .filter(w => w.status === 'archived')
+        .map(w => String(w.slug || '').trim().toLowerCase()),
+    );
+    return { merged: fresh, improved: true, newlyArchivedSlugs };
+  }
   const tookSnap = !existing.snapshot_slice && Boolean(fresh.snapshot_slice);
   const tookD7 = !existing.delivery_7d && Boolean(fresh.delivery_7d);
   const tookD30 = !existing.delivery_30d && Boolean(fresh.delivery_30d);
   const tookExt = !existing.snapshot_slice && !existing.extension_summaries.length && fresh.extension_summaries.length > 0;
-  if (!tookSnap && !tookD7 && !tookD30 && !tookExt) {
-    return { merged: existing, improved: false };
+  const widgetMerge = mergeArchivedWidgets(existing.archived_widgets, fresh.archived_widgets);
+  const tookWidgets = widgetMerge.improved;
+  if (!tookSnap && !tookD7 && !tookD30 && !tookExt && !tookWidgets) {
+    return { merged: existing, improved: false, newlyArchivedSlugs: new Set() };
   }
   const merged: BoardReportArchiveSnapshot = {
     captured_at: existing.captured_at,
@@ -2653,18 +3133,19 @@ function mergeArchiveSnapshots(
     delivery_sampled_at: existing.delivery_sampled_at ?? fresh.delivery_sampled_at,
     filter_groups: existing.filter_groups,
     extension_summaries: existing.extension_summaries.length ? existing.extension_summaries : fresh.extension_summaries,
+    ...(widgetMerge.widgets?.length ? { archived_widgets: widgetMerge.widgets } : {}),
     snapshot_slice: existing.snapshot_slice ?? fresh.snapshot_slice,
     delivery_7d: existing.delivery_7d ?? fresh.delivery_7d,
     delivery_30d: existing.delivery_30d ?? fresh.delivery_30d,
   };
   const bytes = Buffer.from(JSON.stringify(merged), 'utf8');
   if (bytes.length > BOARD_REPORT_LIMITS.max_archive_snapshot_bytes) {
-    return { merged: existing, improved: false };
+    return { merged: existing, improved: false, newlyArchivedSlugs: new Set() };
   }
   if (scanPublicBoardBuffer(bytes, 'archive-snapshot.json', collectRedactorValues(store, repositoryId))) {
-    return { merged: existing, improved: false };
+    return { merged: existing, improved: false, newlyArchivedSlugs: new Set() };
   }
-  return { merged, improved: true };
+  return { merged, improved: true, newlyArchivedSlugs: widgetMerge.newlyArchivedSlugs };
 }
 
 function fitRolloverPayloadWithinLimit(input: {
@@ -2673,15 +3154,17 @@ function fitRolloverPayloadWithinLimit(input: {
   legacy_issues: BoardReportTaskItem[];
   weekly_plan: BoardReportWeeklyItem[];
   quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
   custom_sections: BoardReportCustomSection[];
 }): {
   legacy_issues: BoardReportTaskItem[];
   weekly_plan: BoardReportWeeklyItem[];
   quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
   custom_sections: BoardReportCustomSection[];
   trimmed_fields: string[];
 } {
-  let { legacy_issues, weekly_plan, quality_tasks, custom_sections } = input;
+  let { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections } = input;
   const trimmed_fields: string[] = [];
   const fits = () => Buffer.byteLength(JSON.stringify({
     period_key: input.period_key,
@@ -2693,23 +3176,28 @@ function fitRolloverPayloadWithinLimit(input: {
     weekly_plan,
     next_week_plan: [],
     quality_tasks,
+    ecosystem_section,
     custom_sections,
   }), 'utf8') <= BOARD_REPORT_LIMITS.max_payload_bytes;
 
-  if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+  if (fits()) return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
 
   // Tier 1: drop duplicated note text on rolled-over weekly_plan items (original_target & original_owner remain intact).
   if (weekly_plan.some(item => item.locked_plan && item.note)) {
     weekly_plan = weekly_plan.map(item => (item.locked_plan ? { ...item, note: '' } : item));
     trimmed_fields.push('weekly_plan_notes');
-    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
   }
 
-  // Tier 2: clear carried custom_sections content while retaining section structure.
-  if (custom_sections.some(sec => sec.badges.length || sec.items.length || sec.markdown)) {
+  // Tier 2: clear carried custom_sections & ecosystem_section content while retaining section structure.
+  if (
+    custom_sections.some(sec => sec.badges.length || sec.items.length || sec.markdown)
+    || ecosystem_section.badges.length || ecosystem_section.items.length || ecosystem_section.markdown
+  ) {
     custom_sections = custom_sections.map(sec => ({ ...sec, badges: [], items: [], markdown: '' }));
+    ecosystem_section = { layout: ecosystem_section.layout, badges: [], items: [], markdown: '' };
     trimmed_fields.push('custom_sections_content');
-    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
   }
 
   // Tier 3: trim carried legacy_issues / quality_tasks notes, then omit carried tasks (still archived in source).
@@ -2717,13 +3205,13 @@ function fitRolloverPayloadWithinLimit(input: {
     legacy_issues = legacy_issues.map(it => ({ ...it, note: '' }));
     quality_tasks = quality_tasks.map(it => ({ ...it, note: '' }));
     trimmed_fields.push('carried_task_notes');
-    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
   }
   if (legacy_issues.length || quality_tasks.length) {
     legacy_issues = [];
     quality_tasks = [];
     trimmed_fields.push('carried_tasks');
-    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+    if (fits()) return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
   }
 
   // Tier 4: omit redundant original_title when identical to title (normalizeWeeklyPlanSafe reconstructs it on read).
@@ -2732,7 +3220,7 @@ function fitRolloverPayloadWithinLimit(input: {
     const { original_title: _dup, ...rest } = item;
     return rest;
   });
-  return { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields };
+  return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
 }
 
 export async function rolloverBoardReportPeriod(
@@ -2741,7 +3229,7 @@ export async function rolloverBoardReportPeriod(
   rawTargetPeriodKey: string,
   rawInput: unknown,
   actorId: string,
-  options: { activePath?: string | null; nowMs?: number } = {},
+  options: { activePath?: string | null; boardDirectory?: string; nowMs?: number } = {},
 ): Promise<{
   report: BoardReportPeriodView;
   source_period_key: string | null;
@@ -2779,9 +3267,18 @@ export async function rolloverBoardReportPeriod(
     nowMs,
     schedule,
     options.activePath,
+    options.boardDirectory,
   );
 
-  const rolled = await store.pg.transaction(async sql => {
+  let rolled: {
+    report: BoardReportPeriodView;
+    source_period_key: string | null;
+    carried_items: number;
+    carried_sections: number;
+    trimmed_fields?: string[];
+  };
+  try {
+    rolled = await store.pg.transaction(async sql => {
     const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
     if (!repo) return fail(404, 'repository_not_found');
     await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repositoryId}, 0))`;
@@ -2849,10 +3346,11 @@ export async function rolloverBoardReportPeriod(
 
     // 1. Always seal & freeze the immediately preceding latest period superseded by targetPeriodKey
     //    (covers both normal W52->W53 and explicit older-source W51->W53 superseding W52).
-    const supersededPriorKey = await sealSupersededPriorPeriodTx(sql, repositoryId, targetPeriodKey, now, nowMs, schedule, {
+    const supersededPrior = await sealSupersededPriorPeriodTx(sql, repositoryId, targetPeriodKey, now, nowMs, schedule, {
       sealedBy: 'system:superseded',
       preCaptured: preCapturedPrior,
     });
+    const supersededPriorKey = supersededPrior?.priorKey ?? null;
 
     // 2. Mark the explicit rollover source as explicitly sealed by actorId (upgrading system:superseded
     //    when source === supersededPriorKey so an explicit rollover cannot be undone by delete).
@@ -2901,6 +3399,15 @@ export async function rolloverBoardReportPeriod(
           .map(it => ({ ...it, refs: [...it.refs] }))
       : [];
 
+    const rawEcosystemSection: BoardReportEcosystemSection = source
+      ? {
+          layout: source.ecosystem_section.layout,
+          badges: clearSectionContent ? [] : source.ecosystem_section.badges.map(b => ({ ...b })),
+          items: clearSectionContent ? [] : source.ecosystem_section.items.map(it => ({ ...it })),
+          markdown: clearSectionContent ? '' : source.ecosystem_section.markdown,
+        }
+      : { layout: 'items', badges: [], items: [], markdown: '' };
+
     const rawCustomSections: BoardReportCustomSection[] = source
       ? source.custom_sections.map(sec => ({
           id: sec.id,
@@ -2914,12 +3421,13 @@ export async function rolloverBoardReportPeriod(
         }))
       : [];
 
-    const { legacy_issues, weekly_plan, quality_tasks, custom_sections, trimmed_fields } = fitRolloverPayloadWithinLimit({
+    const { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields } = fitRolloverPayloadWithinLimit({
       period_key: targetPeriodKey,
       period_label: periodLabel,
       legacy_issues: rawLegacyIssues,
       weekly_plan: rawWeeklyPlan,
       quality_tasks: rawQualityTasks,
+      ecosystem_section: rawEcosystemSection,
       custom_sections: rawCustomSections,
     });
 
@@ -2933,6 +3441,7 @@ export async function rolloverBoardReportPeriod(
       weekly_plan,
       next_week_plan: [],
       quality_tasks,
+      ecosystem_section,
       custom_sections,
     });
 
@@ -2941,11 +3450,11 @@ export async function rolloverBoardReportPeriod(
       INSERT INTO public_board_reports
         (repository_id, period_key, period_label, health_status, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
-         custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
       VALUES
         (${repositoryId}, ${targetPeriodKey}, ${periodLabel}, 'on_track', '',
          '{"prs":[],"issues":[]}', ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)}, '[]',
-         ${JSON.stringify(quality_tasks)}, ${JSON.stringify(custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
+         ${JSON.stringify(quality_tasks)}, ${JSON.stringify(ecosystem_section)}, ${JSON.stringify(custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
@@ -2955,12 +3464,16 @@ export async function rolloverBoardReportPeriod(
         weekly_plan_json = excluded.weekly_plan_json,
         next_week_plan_json = excluded.next_week_plan_json,
         quality_tasks_json = excluded.quality_tasks_json,
+        ecosystem_section_json = excluded.ecosystem_section_json,
         custom_sections_json = excluded.custom_sections_json,
         roadmap_snapshot_json = excluded.roadmap_snapshot_json,
         revision = excluded.revision,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
       RETURNING *`;
+    if (supersededPrior?.wroteArchive && preCapturedPrior?.staged.length) {
+      await publishStagedWidgetArchives(preCapturedPrior.staged);
+    }
     store.audit(actorId, 'repository.board.report_period_rolled_over', `${repositoryId}/${targetPeriodKey}`, repositoryId);
     const [newerRow] = await sql`
       SELECT 1 AS hit FROM public_board_reports
@@ -2973,7 +3486,10 @@ export async function rolloverBoardReportPeriod(
       carried_sections: custom_sections.length,
       ...(trimmed_fields.length ? { trimmed_fields } : {}),
     };
-  });
+    });
+  } finally {
+    await cleanupStagedWidgetArchives(preCapturedPrior?.staged);
+  }
 
   invalidateBoardReportCache(store, repositoryId);
   return rolled;
@@ -2988,7 +3504,7 @@ export async function rolloverBoardReportPeriod(
  */
 export async function reconcileDueBoardReportPeriods(
   store: Store,
-  options: { nowMs?: number } = {},
+  options: { nowMs?: number; boardDirectory?: string } = {},
 ): Promise<{ sealed: number; rolled_over: number; retried: number; errors: number }> {
   const nowMs = options.nowMs ?? Date.now();
   const schedule = readBoardReportSchedule(store);
@@ -3043,32 +3559,47 @@ export async function reconcileDueBoardReportPeriods(
       if (!row.sealed_at) {
         let roadmapFreezeJson: string | null = null;
         let archiveFreezeJson: string | null = null;
+        let stagedWidgets: StagedWidgetArchive[] = [];
         if (withinCaptureWindow) {
           attemptedInStep2.add(`${repoId}\0${periodKey}`);
           const settings = await readBoardReportSettings(store, repoId);
-          const archiveSnapshot = await captureBoardReportArchiveSnapshot(store, repoId, {
+          const captured = await captureBoardReportArchiveSnapshotWithStage(store, repoId, {
+            boardDirectory: options.boardDirectory,
+            periodKey,
             filterGroups: settings.filter_groups,
+            embeddedWidgets: settings.defaults.embedded_widgets,
             nowMs,
           });
+          const archiveSnapshot = captured.snapshot;
+          stagedWidgets = captured.staged;
           roadmapFreezeJson = JSON.stringify(settings.roadmap);
           archiveFreezeJson = archiveSnapshot ? JSON.stringify(archiveSnapshot) : null;
-          if (!archiveSnapshot || !archiveSnapshot.snapshot_slice || !archiveSnapshot.delivery_7d || !archiveSnapshot.delivery_30d) {
+          const hasSkippedWidgets = (archiveSnapshot?.archived_widgets ?? []).some(w => w.status !== 'archived');
+          if (!archiveSnapshot || !archiveSnapshot.snapshot_slice || !archiveSnapshot.delivery_7d || !archiveSnapshot.delivery_30d || hasSkippedWidgets) {
             recordArchiveRetryFailure(store, `${repoId}\0${periodKey}`, nowMs);
           }
         }
         const now = new Date(nowMs);
-        const updated = await store.pg.transaction(async sql => {
-          await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repoId}, 0))`;
-          const [res] = await sql`
-            UPDATE public_board_reports
-               SET sealed_at = COALESCE(sealed_at, ${now}),
-                   sealed_by = COALESCE(sealed_by, 'system:auto-rollover'),
-                   roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${roadmapFreezeJson}),
-                   archive_snapshot_json = COALESCE(archive_snapshot_json, ${archiveFreezeJson})
-             WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NULL
-             RETURNING period_key`;
-          return Boolean(res);
-        });
+        let updated = false;
+        try {
+          updated = await store.pg.transaction(async sql => {
+            await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repoId}, 0))`;
+            const [res] = await sql`
+              UPDATE public_board_reports
+                 SET sealed_at = COALESCE(sealed_at, ${now}),
+                     sealed_by = COALESCE(sealed_by, 'system:auto-rollover'),
+                     roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${roadmapFreezeJson}),
+                     archive_snapshot_json = COALESCE(archive_snapshot_json, ${archiveFreezeJson})
+               WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NULL
+               RETURNING period_key`;
+            if (res && archiveFreezeJson !== null && stagedWidgets.length) {
+              await publishStagedWidgetArchives(stagedWidgets);
+            }
+            return Boolean(res);
+          });
+        } finally {
+          await cleanupStagedWidgetArchives(stagedWidgets);
+        }
         if (updated) {
           sealed++;
           store.audit('system:auto-rollover', 'repository.board.report_period_sealed', `${repoId}/${periodKey}`, repoId);
@@ -3089,7 +3620,7 @@ export async function reconcileDueBoardReportPeriods(
               period_label: currentPeriod.period_label,
             },
             'system:auto-rollover',
-            { nowMs },
+            { nowMs, boardDirectory: options.boardDirectory },
           );
           rolled_over++;
         } catch (err) {
@@ -3121,6 +3652,7 @@ export async function reconcileDueBoardReportPeriods(
            OR archive_snapshot_json LIKE '%"snapshot_slice":null%'
            OR archive_snapshot_json LIKE '%"delivery_7d":null%'
            OR archive_snapshot_json LIKE '%"delivery_30d":null%'
+           OR archive_snapshot_json LIKE '%"status":"skipped_%'
          )
        ORDER BY repository_id, period_key DESC`) as Row[];
 
@@ -3139,53 +3671,104 @@ export async function reconcileDueBoardReportPeriods(
 
         const missingRoadmap = Boolean(row.missing_roadmap);
         const existingArchive = normalizeArchiveSnapshotSafe(row.archive_snapshot_json);
+        const settings = await readBoardReportSettings(store, repoId);
+        const existingArchivedSlugs = new Set(
+          (existingArchive?.archived_widgets ?? [])
+            .filter(rec => rec && rec.status === 'archived')
+            .map(rec => String(rec.slug || '').trim().toLowerCase()),
+        );
+        const configuredWidgets = settings.defaults.embedded_widgets ?? [];
+        const hasPendingWidgets = configuredWidgets.some(
+          w => !existingArchivedSlugs.has(String(w.slug || '').trim().toLowerCase()),
+        );
         const needsArchive = !existingArchive
           || existingArchive.snapshot_slice === null
           || existingArchive.delivery_7d === null
-          || existingArchive.delivery_30d === null;
+          || existingArchive.delivery_30d === null
+          || hasPendingWidgets;
         if (!missingRoadmap && !needsArchive) {
           retryMap.delete(backoffKey);
           continue;
         }
 
-        const settings = await readBoardReportSettings(store, repoId);
         const hasDeliveryAlready = Boolean(existingArchive?.delivery_7d && existingArchive?.delivery_30d);
-        const freshArchive = needsArchive
-          ? await captureBoardReportArchiveSnapshot(store, repoId, {
+        const freshCapture = needsArchive
+          ? await captureBoardReportArchiveSnapshotWithStage(store, repoId, {
+              boardDirectory: options.boardDirectory,
+              periodKey,
               filterGroups: existingArchive?.filter_groups ?? settings.filter_groups,
+              embeddedWidgets: hasPendingWidgets ? configuredWidgets : [],
+              existingArchivedWidgets: existingArchive?.archived_widgets,
               nowMs,
               skipDelivery: hasDeliveryAlready,
+              skipWidgets: !hasPendingWidgets,
             })
           : null;
-        const { merged, improved } = needsArchive
-          ? mergeArchiveSnapshots(store, repoId, existingArchive, freshArchive)
-          : { merged: existingArchive, improved: false };
-        if (!missingRoadmap && !improved) {
-          recordArchiveRetryFailure(store, backoffKey, nowMs);
-          continue;
-        }
+        try {
+          const quickMerge = needsArchive
+            ? mergeArchiveSnapshots(store, repoId, existingArchive, freshCapture?.snapshot ?? null)
+            : { merged: existingArchive, improved: false, newlyArchivedSlugs: new Set<string>() };
+          if (!missingRoadmap && !quickMerge.improved) {
+            recordArchiveRetryFailure(store, backoffKey, nowMs);
+            continue;
+          }
 
-        const nextRoadmapJson = missingRoadmap ? JSON.stringify(settings.roadmap) : null;
-        const nextArchiveJson = improved && merged ? JSON.stringify(merged) : null;
-        const updated = await store.pg.transaction(async sql => {
-          await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repoId}, 0))`;
-          const [res] = await sql`
-            UPDATE public_board_reports
-               SET roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${nextRoadmapJson}),
-                   archive_snapshot_json = COALESCE(${nextArchiveJson}, archive_snapshot_json)
-             WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NOT NULL
-             RETURNING period_key`;
-          return Boolean(res);
-        });
-        if (updated) {
-          retried++;
-          invalidateBoardReportCache(store, repoId);
-        }
-        const nowComplete = Boolean(merged?.snapshot_slice && merged?.delivery_7d && merged?.delivery_30d);
-        if (nowComplete) {
-          retryMap.delete(backoffKey);
-        } else {
-          recordArchiveRetryFailure(store, backoffKey, nowMs);
+          const txResult = await store.pg.transaction(async sql => {
+            await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repoId}, 0))`;
+            const [lockedRow] = oldRows(await sql`
+              SELECT roadmap_snapshot_json, archive_snapshot_json
+                FROM public_board_reports
+               WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NOT NULL
+               FOR UPDATE`) as Row[];
+            if (!lockedRow) return { updated: false, merged: existingArchive };
+
+            const lockedMissingRoadmap = lockedRow.roadmap_snapshot_json == null;
+            const lockedArchive = normalizeArchiveSnapshotSafe(lockedRow.archive_snapshot_json);
+            const lockedMerge = needsArchive
+              ? mergeArchiveSnapshots(store, repoId, lockedArchive, freshCapture?.snapshot ?? null)
+              : { merged: lockedArchive, improved: false, newlyArchivedSlugs: new Set<string>() };
+            if (!lockedMissingRoadmap && !lockedMerge.improved) {
+              return { updated: false, merged: lockedArchive };
+            }
+
+            const nextRoadmapJson = lockedMissingRoadmap ? JSON.stringify(settings.roadmap) : null;
+            const nextArchiveJson = lockedMerge.improved && lockedMerge.merged ? JSON.stringify(lockedMerge.merged) : null;
+            const [res] = await sql`
+              UPDATE public_board_reports
+                 SET roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${nextRoadmapJson}),
+                     archive_snapshot_json = COALESCE(${nextArchiveJson}, archive_snapshot_json)
+               WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NOT NULL
+               RETURNING period_key`;
+            if (res && lockedMerge.improved && lockedMerge.newlyArchivedSlugs.size > 0 && freshCapture?.staged.length) {
+              await publishStagedWidgetArchives(freshCapture.staged, lockedMerge.newlyArchivedSlugs);
+            }
+            return { updated: Boolean(res), merged: lockedMerge.merged };
+          });
+          if (txResult.updated) {
+            retried++;
+            invalidateBoardReportCache(store, repoId);
+          }
+          const finalArchivedSlugs = new Set(
+            (txResult.merged?.archived_widgets ?? [])
+              .filter(rec => rec && rec.status === 'archived')
+              .map(rec => String(rec.slug || '').trim().toLowerCase()),
+          );
+          const remainingWidgets = configuredWidgets.some(
+            w => !finalArchivedSlugs.has(String(w.slug || '').trim().toLowerCase()),
+          );
+          const nowComplete = Boolean(
+            txResult.merged?.snapshot_slice
+            && txResult.merged?.delivery_7d
+            && txResult.merged?.delivery_30d
+            && !remainingWidgets,
+          );
+          if (nowComplete) {
+            retryMap.delete(backoffKey);
+          } else {
+            recordArchiveRetryFailure(store, backoffKey, nowMs);
+          }
+        } finally {
+          await cleanupStagedWidgetArchives(freshCapture?.staged);
         }
       } catch (err) {
         errors++;
@@ -3206,7 +3789,7 @@ export async function deleteBoardReportPeriod(
   repositoryId: string,
   rawPeriodKey: string,
   actorId: string,
-  options: { nowMs?: number } = {},
+  options: { nowMs?: number; boardDirectory?: string } = {},
 ): Promise<{ deleted: true; period_key: string }> {
   const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
   const nowMs = options.nowMs ?? Date.now();
@@ -3265,6 +3848,9 @@ export async function deleteBoardReportPeriod(
                  roadmap_snapshot_json = NULL,
                  archive_snapshot_json = NULL
            WHERE repository_id=${repositoryId} AND period_key=${prevKey}`;
+        if (options.boardDirectory) {
+          await removePeriodWidgetArchives(options.boardDirectory, repositoryId, prevKey);
+        }
       }
     }
 
@@ -3307,12 +3893,49 @@ function normalizeExtensionSummaryJson(
         .filter(Boolean)
         .slice(0, 4)
     : [];
+  const metrics: BoardExtensionSummaryMetric[] = Array.isArray(o.metrics)
+    ? o.metrics
+        .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object' && !Array.isArray(m)))
+        .map(m => {
+          const label = safeStr(m.label, 48);
+          const value = safeStr(m.value, 32);
+          const delta = safeStr(m.delta, 24);
+          const sub = safeStr(m.sub, 80);
+          if (!label || !value) return null;
+          return {
+            label,
+            value,
+            ...(delta ? { delta, delta_tone: safeTone(m.delta_tone) } : {}),
+            ...(sub ? { sub } : {}),
+          } as BoardExtensionSummaryMetric;
+        })
+        .filter((m): m is BoardExtensionSummaryMetric => m !== null)
+        .slice(0, BOARD_REPORT_LIMITS.max_extension_summary_metrics)
+    : [];
+  const calendar: BoardExtensionSummaryCalendarDay[] = Array.isArray(o.calendar)
+    ? o.calendar
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c)))
+        .map(c => {
+          const date = safeStr(c.date, 24);
+          if (!date) return null;
+          const label = safeStr(c.label, 40);
+          const detail = safeStr(c.detail, 140);
+          return {
+            date,
+            status: safeTone(c.status),
+            ...(label ? { label } : {}),
+            ...(detail ? { detail } : {}),
+          } as BoardExtensionSummaryCalendarDay;
+        })
+        .filter((c): c is BoardExtensionSummaryCalendarDay => c !== null)
+        .slice(-BOARD_REPORT_LIMITS.max_extension_summary_calendar_days)
+    : [];
   let updated_at: string | null = null;
   if (typeof o.updated_at === 'string' && o.updated_at.trim()) {
     const ms = Date.parse(o.updated_at.trim());
     if (Number.isFinite(ms)) updated_at = new Date(ms).toISOString();
   }
-  if (!headline && !badges.length && !notes.length) return null;
+  if (!headline && !badges.length && !notes.length && !metrics.length && !calendar.length) return null;
   return {
     slug,
     tab_title: tabTitle || slug,
@@ -3321,6 +3944,8 @@ function normalizeExtensionSummaryJson(
     headline,
     badges,
     notes,
+    ...(metrics.length ? { metrics } : {}),
+    ...(calendar.length ? { calendar } : {}),
     updated_at,
     href: `#${slug}`,
   };
@@ -3365,6 +3990,36 @@ export async function readPublishedExtensionSummaries(
   return results.filter((item): item is BoardExtensionSummaryItem => item !== null);
 }
 
+/** Lists enabled custom static tabs with their publish status and optional compact `widget.html` detection. */
+export async function listAvailableBoardWidgets(
+  store: Store,
+  repositoryId: string,
+  activePath: string | null | undefined,
+): Promise<BoardAvailableWidgetItem[]> {
+  const extensions = await listBoardExtensions(store, repositoryId);
+  const enabled = extensions.filter(ext => ext.enabled && !RESERVED_SLUGS.has(ext.slug));
+  if (!enabled.length) return [];
+  const checkFile = async (p: string) => {
+    const info = await stat(p).catch(() => null);
+    return Boolean(info?.isFile());
+  };
+  return Promise.all(enabled.map(async ext => {
+    const appDir = activePath ? join(activePath, 'board/apps', ext.slug) : null;
+    const [published, hasWidgetEntry] = appDir
+      ? await Promise.all([checkFile(join(appDir, 'index.html')), checkFile(join(appDir, 'widget.html'))])
+      : [false, false];
+    return {
+      slug: ext.slug,
+      title: ext.title || ext.slug,
+      routing_mode: ext.routing_mode === 'spa' ? 'spa' : 'static',
+      published,
+      has_widget_entry: hasWidgetEntry,
+      revision: ext.revision,
+      last_collected_at: ext.last_collected_at,
+    };
+  }));
+}
+
 /** Builds the public `data/report.json` response payload (caller applies live redaction). */
 export async function buildPublicBoardReportPayload(
   store: Store,
@@ -3373,9 +4028,10 @@ export async function buildPublicBoardReportPayload(
   activePath: string | null | undefined,
   requestedPeriodKey?: string | null,
 ): Promise<PublicBoardReportPayload> {
-  const [bundle, liveExtensionSummaries] = await Promise.all([
+  const [bundle, liveExtensionSummaries, availableWidgets] = await Promise.all([
     readBoardReportBundle(store, repositoryId, requestedPeriodKey),
     readPublishedExtensionSummaries(store, repositoryId, activePath),
+    listAvailableBoardWidgets(store, repositoryId, activePath),
   ]);
   const archiveSnap = bundle.report?.archive_snapshot ?? null;
   const publicReport = bundle.report
@@ -3389,6 +4045,7 @@ export async function buildPublicBoardReportPayload(
         weekly_plan: bundle.report.weekly_plan,
         next_week_plan: bundle.report.next_week_plan,
         quality_tasks: bundle.report.quality_tasks,
+        ecosystem_section: bundle.report.ecosystem_section,
         custom_sections: bundle.report.custom_sections.filter(sec => sec.enabled !== false),
         roadmap_snapshot: bundle.report.roadmap_snapshot,
         archive_snapshot: archiveSnap,
@@ -3422,6 +4079,7 @@ export async function buildPublicBoardReportPayload(
     extension_summaries: archiveSnap
       ? archiveSnap.extension_summaries
       : (isArchived ? [] : liveExtensionSummaries),
+    available_widgets: availableWidgets,
   };
 }
 

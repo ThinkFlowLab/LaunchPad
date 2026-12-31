@@ -171,19 +171,26 @@ test('GSBManagementView.render outputs full one-page briefing with zero admin/cu
   assert.match(html, /data-mgmt-jump="mgmt-sec-block-0">生态建设/);
   assert.match(html, /data-mgmt-jump="mgmt-sec-block-1">客户情况介绍/);
 
-  // Verify sequential vertical order: Roadmap -> 本周计划 -> 下周计划 -> PR -> Issue -> CI -> 定时测试 -> 自定义模块
+  // Verify sequential vertical order: Roadmap -> 本周计划 -> 下周计划 -> 质量加固任务 -> 生态与客户进展 -> PR(含门禁) -> Issue -> 定时 CI 与测试 -> 通栏板块
   const idxRm = html.indexOf('id="mgmt-sec-roadmap"');
   const idxWeekly = html.indexOf('id="mgmt-sec-weekly"');
   const idxNext = html.indexOf('id="mgmt-sec-next-week"');
+  const idxQual = html.indexOf('id="mgmt-sec-quality"');
+  const idxEco = html.indexOf('id="mgmt-sec-ecosystem"');
   const idxPrs = html.indexOf('id="mgmt-sec-prs"');
   const idxIss = html.indexOf('id="mgmt-sec-issues"');
-  const idxCi = html.indexOf('id="mgmt-sec-ci"');
   const idxTests = html.indexOf('id="mgmt-sec-tests"');
   const idxBlock0 = html.indexOf('id="mgmt-sec-block-0"');
-  assert.ok(idxRm > 0 && idxRm < idxWeekly && idxWeekly < idxNext && idxNext < idxPrs && idxPrs < idxIss && idxIss < idxCi && idxCi < idxTests && idxTests < idxBlock0);
+  assert.ok(idxRm > 0 && idxRm < idxWeekly && idxWeekly < idxNext && idxNext < idxQual && idxQual < idxEco && idxEco < idxPrs && idxPrs < idxIss && idxIss < idxTests && idxTests < idxBlock0);
+  // Fixed sections render clean heading skeletons when empty (zero empty-card noise)
+  assert.match(html, /id="mgmt-sec-quality"[^>]*data-empty="true"/);
+  assert.match(html, /id="mgmt-sec-ecosystem"[^>]*data-empty="true"/);
+  assert.match(html, /data-testid="mgmt-pr-gate-summary"/);
+  assert.match(html, /v2\.4\.0-rc1 验证通过/);
+  assert.match(html, /14 提交待发布/);
 
   // Hard rule: ZERO internal admin / "自定义" / "可编辑" / "自动采集" labels exposed on public board!
-  for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
+  for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块', '固定板块']) {
     assert.equal(html.includes(forbidden), false, `public board HTML must not expose "${forbidden}"`);
   }
 });
@@ -390,10 +397,10 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
 
   const html7 = M.render(snap, delivery, reportData, { window: '7d' });
   assert.match(html7, /data-testid="mgmt-pulse-prs"/);
+  assert.match(html7, /data-testid="mgmt-pr-gate-summary"/);
   assert.match(html7, /data-testid="mgmt-pulse-issues"/);
-  assert.match(html7, /data-testid="mgmt-pulse-ci"/);
   assert.match(html7, /data-testid="mgmt-pulse-tests"/);
-  assert.match(html7, /代码交付 · PR 状况/);
+  assert.match(html7, /代码交付 · PR 状况与门禁/);
   assert.match(html7, /近 7 天合入/);
   assert.match(html7, /4\.5h/);
   assert.match(html7, /P90 16\.0h/);
@@ -440,12 +447,12 @@ test('GSBManagementView renders 4 detailed R&D and test statistical modules with
   assert.match(html7, /闭环周期 P50/);
   assert.match(html7, /94\.5%/);
   assert.match(html7, /100\.0%/);
-  assert.match(html7, /核心工作流运行健康度/);
-  assert.match(html7, /actions-probe/);
+  assert.match(html7, /PR \/ 提交门禁总览/);
+  assert.doesNotMatch(html7, /actions-probe/, 'minor PR/push sub-workflows must not be listed individually');
   assert.match(html7, /mgmt-ext-test-card/);
-  assert.match(html7, /Nightly \/ Performance ↗/);
+  assert.match(html7, /Nightly ↗/);
   assert.match(html7, /\+12%/);
-  assert.match(html7, /Nightly \/ 定时 CI 执行明细/);
+  assert.match(html7, /定时 CI 工作流明细（全部 1 条）/);
   assert.match(html7, /data-testid="mgmt-pr-stage-timing"/);
   assert.match(html7, /data-trend-body="mgmt-prs"/);
   assert.match(html7, /data-trend-body="mgmt-issues"/);
@@ -826,9 +833,9 @@ test('GSBManagementView renders legacy issues, quality hardening tasks, PR 4-sta
     'id="mgmt-sec-weekly"',
     'id="mgmt-sec-next-week"',
     'id="mgmt-sec-quality"',
+    'id="mgmt-sec-ecosystem"',
     'id="mgmt-sec-prs"',
     'id="mgmt-sec-issues"',
-    'id="mgmt-sec-ci"',
     'id="mgmt-sec-tests"',
     'id="mgmt-sec-block-0"',
   ];
@@ -942,19 +949,193 @@ test('GSBManagementView filters catalog scheduled workflows by scheduled/dispatc
   };
 
   const html = M.render(snap, null, reportData, { window: '7d' });
-  assert.match(html, /定时测试与专项测试执行情况/);
-  assert.match(html, /2 条定时 CI 流程/);
+  assert.match(html, /定时 CI 与专项测试执行情况/);
+  assert.match(html, /1 条正常 · 1 条待运行/);
   assert.match(html, /Nightly E2E/);
+  assert.match(html, /每日 02:00/);
+  assert.match(html, /每周日 03:00/);
   assert.match(html, /100\.0%/);
-  assert.match(html, /近期 1\/1/);
-  assert.match(html, /取消\/跳过 1/);
+  assert.match(html, /100\.0% \(1\/1 · 近10次\)/);
   assert.doesNotMatch(html, /10\.0%/);
-  assert.match(html, /失败次数<\/span>\s*<span class="mgmt-stat-val num is-good">0<\/span>/);
-  assert.match(html, /近期无定时运行/);
-  assert.match(html, /最近 10 次定时执行轨迹/);
+  assert.match(html, /近期失败 \/ 连败<\/span>\s*<span class="mgmt-stat-val num is-good">0 次<\/span>/);
+  assert.match(html, /无近期记录/);
+  assert.match(html, /定时 CI 工作流明细（全部 2 条）/);
+  assert.match(html, /class="mgmt-sched-name-cell"/);
+  assert.match(html, /class="mgmt-sched-last-cell"/);
   assert.match(html, /专项测试报告摘要/);
   assert.match(html, /142 ms/);
   assert.doesNotMatch(html, /PR Checks/);
+});
+
+test('PR B: renderSafeMarkdown supports fenced code & safe bitmap images while blocking SVG/presigned/XSS, and executive_summary renders rich Markdown', () => {
+  const M = loadManagementView();
+  const sha = 'a'.repeat(64);
+  const md = [
+    '## 本期亮点',
+    '',
+    '```sh',
+    'npm run check && echo "<script>bad</script>"',
+    '```',
+    '',
+    `![压测截图](./data/report-assets/${sha}.png)`,
+    '![外链位图](https://cdn.example.com/chart.webp)',
+    '![被拦截SVG](https://cdn.example.com/evil.svg)',
+    '![被拦截预签名](https://s3.example.com/a.png?X-Amz-Signature=deadbeef)',
+    '![被拦截HTTP](http://insecure.example.com/a.png)',
+    '![被拦截DATA](data:image/png;base64,AAAA)',
+  ].join('\n');
+  const html = M.renderSafeMarkdown(md, 'https://github.com/acme/demo');
+  assert.match(html, /<pre class="mgmt-md-code" data-lang="sh"><code>/);
+  assert.match(html, /&lt;script&gt;bad&lt;\/script&gt;/);
+  assert.match(html, new RegExp(`data-mgmt-lightbox-src="\\.\\/data\\/report-assets\\/${sha}\\.png"`));
+  assert.match(html, /<figcaption>压测截图<\/figcaption>/);
+  assert.match(html, /data-mgmt-lightbox-src="https:\/\/cdn\.example\.com\/chart\.webp"/);
+  assert.doesNotMatch(html, /evil\.svg/);
+  assert.doesNotMatch(html, /X-Amz-Signature/);
+  assert.doesNotMatch(html, /insecure\.example\.com/);
+  assert.doesNotMatch(html, /data:image\/png/);
+
+  // Rich multi-line executive_summary uses renderSafeMarkdown with lightbox figure
+  const pageHtml = M.render(
+    { repo: 'acme/demo', sections: {} },
+    null,
+    {
+      repository: 'acme/demo',
+      roadmap: [],
+      periods: [{ period_key: '2026-W53', period_label: '12/28 – 1/3', health_status: 'on_track' }],
+      selected_period_key: '2026-W53',
+      report: {
+        period_key: '2026-W53',
+        period_label: '12/28 – 1/3',
+        health_status: 'on_track',
+        executive_summary: `核心进展：\n\n- 完成架构升级\n\n![总评图表](./data/report-assets/${sha}.png)`,
+        ecosystem_section: {
+          layout: 'items',
+          badges: [{ text: '2 家试点', tone: 'good' }],
+          items: [{ id: 'e1', title: '客户 X 完成联调', status_label: '验收通过', tone: 'good', detail: '零阻塞', owner: '生态组', url: null }],
+          markdown: '',
+        },
+      },
+    },
+    { window: '7d' },
+  );
+  assert.match(pageHtml, /data-testid="mgmt-exec-summary-rich"/);
+  assert.match(pageHtml, /data-mgmt-lightbox-src="\.\/data\/report-assets\//);
+  assert.match(pageHtml, /id="mgmt-sec-ecosystem"[^>]*data-testid="mgmt-sec-ecosystem"/);
+  assert.match(pageHtml, /客户 X 完成联调/);
+  assert.doesNotMatch(pageHtml, /id="mgmt-sec-ecosystem"[^>]*data-empty="true"/);
+});
+
+test('PR B: Scheduled CI renders ALL (>10) workflows without 6-item cap, shows explicit frequencies, enhanced summary.json metrics/calendar, and live/archived embedded widgets', () => {
+  const staticTabCode = readFileSync(resolve('public-board/single-repo/static/static-tab.js'), 'utf8');
+  const mgmtCode = readFileSync(resolve('public-board/single-repo/static/management-view.js'), 'utf8');
+  const windowObj = {};
+  vm.runInNewContext(staticTabCode, { window: windowObj, URL, Date, console }, { filename: 'static-tab.js' });
+  vm.runInNewContext(mgmtCode, { window: windowObj, URL, Date, console }, { filename: 'management-view.js' });
+  const M = windowObj.GSBManagementView;
+
+  // 10 scheduled workflows (all must be rendered, zero 6-item cap)
+  const catalog = Array.from({ length: 10 }, (_, idx) => ({
+    name: `Scheduled Suite #${idx + 1}`,
+    state: 'active',
+    schedule_status: { is_scheduled: true, cst_summary: idx % 2 === 0 ? `每天 0${idx % 6}:00` : '每 6 小时' },
+    triggers: [{ event: 'schedule' }],
+    stats_7d: { total: 7, success: 7, failure: 0, success_rate: 100, median_duration_s: 120 },
+    last_run: { event: 'schedule', conclusion: 'success', created_at: '2026-12-31T01:00:00Z' },
+  }));
+  const snap = { repo: 'acme/sci', sections: { ci: { data: { catalog, pull_request: { total: 30, success: 29, success_rate: 96.7 } } } } };
+
+  const liveReport = {
+    repository: 'acme/sci',
+    roadmap: [],
+    defaults: {
+      embedded_widgets: [
+        { id: 'ew_1', slug: 'ci-health', title: '每日构建矩阵', entry: 'widget.html?embed=1', placement: 'section', height: 520 },
+      ],
+    },
+    available_widgets: [
+      { slug: 'ci-health', title: 'CI 矩阵', routing_mode: 'static', published: true, has_widget_entry: true, revision: 2, last_collected_at: 1700000000000 },
+    ],
+    extension_summaries: [
+      {
+        slug: 'nightly-bench',
+        tab_title: '基准测试',
+        title: '基准回归',
+        status: 'good',
+        headline: { value: '99.4%', label: '近 14 天通过率' },
+        metrics: [
+          { label: 'P99 延迟', value: '128ms', delta: '-12%', delta_tone: 'good', sub: '较上周' },
+          { label: '显存峰值', value: '14.2GB', delta: '+0.1GB', delta_tone: 'neutral' },
+        ],
+        calendar: [
+          { date: '12-29', status: 'good', label: '通过', detail: '48/48' },
+          { date: '12-30', status: 'warn', label: '抖动', detail: '47/48' },
+          { date: '12-31', status: 'good', label: '通过', detail: '48/48' },
+        ],
+        badges: [],
+        notes: [],
+        href: '#nightly-bench',
+      },
+    ],
+    periods: [{ period_key: '2026-W53', period_label: '12/28 – 1/3', health_status: 'on_track' }],
+    selected_period_key: '2026-W53',
+    report: { period_key: '2026-W53', period_label: '12/28 – 1/3', health_status: 'on_track' },
+  };
+
+  const liveHtml = M.render(snap, null, liveReport, { window: '7d', independentOrigin: true });
+  assert.match(liveHtml, /定时 CI 工作流明细（全部 10 条）/);
+  for (let i = 1; i <= 10; i++) {
+    assert.match(liveHtml, new RegExp(`Scheduled Suite #${i}`), `Scheduled Suite #${i} must not be truncated`);
+  }
+  assert.match(liveHtml, /data-testid="mgmt-sched-freq">每天 00:00/);
+  assert.match(liveHtml, /data-testid="mgmt-sched-freq">每 6 小时/);
+  assert.match(liveHtml, /data-testid="mgmt-ext-metrics-nightly-bench"/);
+  assert.match(liveHtml, /-12%/);
+  assert.match(liveHtml, /data-testid="mgmt-ext-calendar-nightly-bench"/);
+  assert.match(liveHtml, /src="\.\/apps\/ci-health\/widget\.html\?embed=1"/);
+
+  // Archived mode plays back immutable archived widget URL when archived_widgets contains status='archived'
+  const archivedReport = {
+    ...liveReport,
+    report: {
+      period_key: '2026-W52',
+      period_label: '12/21 – 12/27',
+      health_status: 'on_track',
+      period_locked: true,
+      sealed_at: '2026-12-27T16:00:00Z',
+      roadmap_snapshot: [],
+      archive_snapshot: {
+        captured_at: '2026-12-27T16:00:00Z',
+        snapshot_generated_at: '2026-12-27T15:50:00Z',
+        delivery_sampled_at: null,
+        filter_groups: { prs: [], issues: [] },
+        extension_summaries: [],
+        archived_widgets: [
+          {
+            id: 'ew_1',
+            slug: 'ci-health',
+            tab_title: 'CI 矩阵',
+            title: '历史 CI 健康矩阵',
+            entry: 'widget.html',
+            placement: 'replace_scheduled_ci',
+            height: 500,
+            routing_mode: 'static',
+            archive_base_path: './report-archives/2026-W52/apps/ci-health/',
+            file_count: 4,
+            total_bytes: 12000,
+            status: 'archived',
+          },
+        ],
+        snapshot_slice: snap,
+        delivery_7d: null,
+        delivery_30d: null,
+      },
+    },
+  };
+  const archHtml = M.render(snap, null, archivedReport, { window: '7d', independentOrigin: true });
+  assert.match(archHtml, /历史归档快照/);
+  assert.match(archHtml, /src="\.\/report-archives\/2026-W52\/apps\/ci-health\/widget\.html"/);
+  assert.doesNotMatch(archHtml, /定时 CI 工作流明细/, 'replace_scheduled_ci replaces default scheduled CI table');
 });
 
 test('GSBManagementView discloses snapshot pool truncation and resolves string-array label_catalog + label_colors in view and inline editor', () => {
@@ -1195,4 +1376,110 @@ test('management-view renders truthful per-part historical archive playback (com
     extension_summaries: [],
   }, { window: '7d' });
   assert.doesNotMatch(archivedEmptyRoadmap, /后来新增的当前路线图/);
+});
+
+test('PR B review regressions: renderSafeMarkdown never hangs on spaced/punctuated/4-backtick/unclosed fences, and PR Gate strictly excludes scheduled CI failures', () => {
+  const M = loadManagementView();
+
+  // 1. Fenced code edge cases (spaced info string, C#, 4-backtick fence, unclosed fence) must terminate cleanly
+  const trickyMd = [
+    '```js title="demo"',
+    'console.log("ok");',
+    '```',
+    '',
+    '```c#',
+    'var x = 1;',
+    '```',
+    '',
+    '````markdown',
+    '```ts',
+    'const nested = true;',
+    '```',
+    '````',
+    '',
+    '```python unclosed',
+    'print(42)',
+  ].join('\n');
+  const mdHtml = M.renderSafeMarkdown(trickyMd, 'https://github.com/acme/demo');
+  assert.match(mdHtml, /<pre class="mgmt-md-code" data-lang="js"><code>console\.log\(&quot;ok&quot;\);<\/code><\/pre>/);
+  assert.match(mdHtml, /<pre class="mgmt-md-code" data-lang="c"><code>var x = 1;<\/code><\/pre>/);
+  assert.match(mdHtml, /const nested = true;/);
+  assert.match(mdHtml, /print\(42\)/);
+
+  // 2. When ONLY scheduled runs fail (polluting legacy ci.main / red_streak_main / latest_main / failures_7d),
+  //    PR / Commit Gate summary with ci.gate stays green and reports gate-only numbers (including merge_group/push).
+  const snapWithGate = {
+    repo: 'acme/demo',
+    sections: {
+      ci: {
+        data: {
+          main: { total: 13, success: 10, failure: 3, success_rate: 76.9 },
+          pull_request: { total: 20, success: 19, failure: 1, success_rate: 95.0, median_duration_s: 210 },
+          red_streak_main: 3,
+          latest_main: { run: { event: 'schedule', conclusion: 'failure' } },
+          failures_7d: 5,
+          gate: {
+            all: { total: 25, success: 25, failure: 0, success_rate: 100.0, median_duration_s: 180, p90_duration_s: 300 },
+            main: { total: 5, success: 5, failure: 0, success_rate: 100.0, median_duration_s: 160 },
+            pull_request: { total: 20, success: 20, failure: 0, success_rate: 100.0, median_duration_s: 185 },
+            runs_sampled: 25,
+            failures_7d: 0,
+            red_streak_main: 0,
+            latest_main: { run: { event: 'merge_group', conclusion: 'success' } },
+          },
+        },
+      },
+    },
+  };
+  const gateHtml = M.renderPrGateSummaryBlock(snapWithGate, { guardrails: { main_ci: { status: 'broken' } } });
+  assert.match(gateHtml, /100\.0%/);
+  assert.match(gateHtml, /通过 25\/25 次/);
+  assert.match(gateHtml, /主干绿灯/);
+  assert.match(gateHtml, /近 7 天门禁失败 0 次/);
+  assert.doesNotMatch(gateHtml, /主干告警/);
+  assert.doesNotMatch(gateHtml, /76\.9%/);
+
+  // 3. Older snapshot WITHOUT ci.gate also NEVER misreports scheduled failures as 主干告警!
+  const snapLegacyOnly = {
+    repo: 'acme/demo',
+    sections: {
+      ci: {
+        data: {
+          main: { total: 13, success: 10, failure: 3, success_rate: 76.9 },
+          pull_request: { total: 10, success: 10, failure: 0, success_rate: 100.0, median_duration_s: 200 },
+          red_streak_main: 3,
+          latest_main: { run: { event: 'schedule', conclusion: 'failure' } },
+          failures_7d: 5,
+        },
+      },
+    },
+  };
+  const legacyGateHtml = M.renderPrGateSummaryBlock(snapLegacyOnly, { guardrails: { main_ci: { status: 'broken' } } });
+  assert.match(legacyGateHtml, /100\.0%/);
+  assert.match(legacyGateHtml, /待新快照采集（不混入定时 CI）/);
+  assert.doesNotMatch(legacyGateHtml, /主干告警/);
+  assert.doesNotMatch(legacyGateHtml, /76\.9%/);
+
+  // 4. Never-run scheduled workflows are NOT shown as green "正常运行"
+  const unrunSnap = {
+    repo: 'acme/demo',
+    sections: {
+      ci: {
+        data: {
+          catalog: [
+            {
+              name: 'Brand New Nightly',
+              state: 'active',
+              schedule_status: { is_scheduled: true, cst_summary: '每天 02:00' },
+              triggers: [{ event: 'schedule' }],
+              calendar_30d: [[]],
+            },
+          ],
+        },
+      },
+    },
+  };
+  const unrunHtml = M.renderScheduledTestsModule(unrunSnap, null, { extension_summaries: [] });
+  assert.match(unrunHtml, /1 条定时 CI 待运行/);
+  assert.doesNotMatch(unrunHtml, /1 条定时 CI 正常运行/);
 });

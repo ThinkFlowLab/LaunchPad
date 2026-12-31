@@ -317,7 +317,7 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 | 卷名 | 内容与重要性 |
 | --- | --- |
-| `bot-data` | 控制面轨迹文件 `trajectories/`、Webhook 正文 `webhook-bodies/`（每条被接受的投递一个文件，数据库只存位置与哈希）、角色意见箱 `feedback/`（明文 gzip 压缩 `.json.gz`）、共享 `blobs/`、文件同步对象缓存 `sync-blobs/`（可按权威卷重建的暂存与读透 CAS 缓存）、Git 镜像缓存、公开看板快照、飞书加密附件 `channel-resources/` 与历史浏览器证据 |
+| `bot-data` | 控制面轨迹文件 `trajectories/`、Webhook 正文 `webhook-bodies/`（每条被接受的投递一个文件，数据库只存位置与哈希）、角色意见箱 `feedback/`（明文 gzip 压缩 `.json.gz`）、共享 `blobs/`、文件同步对象缓存 `sync-blobs/`（可按权威卷重建的暂存与读透 CAS 缓存）、Git 镜像缓存、公开看板快照与**项目管理不可重建磁盘资产（`public-boards/report-assets/` 托管图片、`public-boards/report-archives/` 归档组件整包与 `.cas/`）**、飞书加密附件 `channel-resources/` 与历史浏览器证据 |
 | `postgres-data` | 中心端两个库或节点端的 Manager 库。物理备份必须配套下列同一部署的数据库密码卷 |
 | `database-keys-postgres`、`database-keys-bot`、`database-keys-manager` | 中心端超级用户及两个业务角色密码卷，需加密备份并限制访问 |
 | `database-keys` | 独立计算节点的数据库密码卷，和该节点自身的 `postgres-data` 一起保管 |
@@ -335,7 +335,7 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 ### 备份与恢复要点
 
-- **停写一致备份**。先安全停机并停止 `bot`、`manager`，独立节点另停 `node-agent`。保留完整的 `bot-data`、`manager-data` 和密钥卷，确保 `trajectories/`、`webhook-bodies/`、`feedback/`、`caretaking/`、`channel-resources/`、`bot-keys`、`internal-keys`、`manager-data`、`assistant-homes` 与 `project-tools` 来自同一次停写（`sync-blobs/` 仅为可重建的同步暂存/CAS 缓存，无需单独依赖其恢复权威业务数据）。`webhook-bodies/` 与 `caretaking/` 均须与控制面 PostgreSQL 数据库一起恢复：投递记录与仓库概览评估快照/目标定义在数据库内只保留轻量索引与路径哈希，只恢复数据库会导致快照校验失败；公开看板「项目管理」汇报数据（`public_board_report_settings` 与 `public_board_reports`）全量持久化于控制面 PostgreSQL，随控制面数据库逻辑/物理备份一致备份与恢复，不额外依赖磁盘外置文件。
+- **停写一致备份**。先安全停机并停止 `bot`、`manager`，独立节点另停 `node-agent`。保留完整的 `bot-data`、`manager-data` 和密钥卷，确保 `trajectories/`、`webhook-bodies/`、`feedback/`、`caretaking/`、`channel-resources/`、`public-boards/report-assets/`、`public-boards/report-archives/`、`bot-keys`、`internal-keys`、`manager-data`、`assistant-homes` 与 `project-tools` 来自同一次停写（`sync-blobs/` 仅为可重建的同步暂存/CAS 缓存，无需单独依赖其恢复权威业务数据）。`webhook-bodies/` 与 `caretaking/` 均须与控制面 PostgreSQL 数据库一起恢复：投递记录与仓库概览评估快照/目标定义在数据库内只保留轻量索引与路径哈希，只恢复数据库会导致快照校验失败；公开看板「项目管理」结构化周报与元数据（`public_board_report_settings`、`public_board_reports`）持久化于控制面 PostgreSQL，但其总评上传图片（`bot-data/public-boards/report-assets/`）与历史归档组件整包（`bot-data/public-boards/report-archives/`，含 `.cas/` 内容寻址硬链接库）无法从 GitHub 重建，**必须与控制面 PostgreSQL 数据库同批次一致备份与恢复**，仅恢复数据库会导致总评图片与历史归档组件访问 404。
 - **物理备份与恢复**。再停止 `postgres`，确认数据库正常关闭。按上表分别保存中心端、各独立节点的数据卷和配套密码卷，记录 PostgreSQL 主版本及卷权限。恢复到同主版本的空环境，在首次启动 `key-init` 或 `postgres` 前还原整组卷及权限。缺少原超级用户密码时，重新生成的值无法登录旧集群，`db-init` 也就无法更新应用密码。缺卷应停止恢复，找回原凭据或使用逻辑备份。不要用新卷覆盖原件。
 - **逻辑备份与恢复**。保持数据库运行和业务停写，在受保护的目录执行 `docker compose exec -T postgres pg_dump -U postgres -Fc bot > bot.dump` 和 `docker compose exec -T postgres pg_dump -U postgres -Fc bot_manager > manager.dump`，逐个确认成功。节点仅导出 `bot_manager`，用户为 `bot_manager`。恢复到新集群时，先还原业务文件和加密主密钥，中心端启动 `postgres` 并运行一次 `db-init` 创建角色和空库。分别执行 `docker compose exec -T postgres pg_restore -U postgres -d bot --exit-on-error --single-transaction < bot.dump` 和对应的 `-d bot_manager < manager.dump`。节点由其 Compose 初始化角色与空库，用 `-U bot_manager` 恢复节点自己的备份。
 - **恢复验证**。在隔离环境核对两个库的迁移版本、保留源文件时的导入标记、任务和操作账本数量。中心端再次运行 `db-init`，确认应用角色连接、加密数据解密和轨迹抽样读取正常后再开放写入。

@@ -229,6 +229,19 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await previewFrame.getByTestId('ie-nw-owner-0').fill('核心研发组');
     await previewFrame.getByTestId('ie-add-quality').click();
     await previewFrame.getByTestId('ie-quality-title-0').fill('补齐 Nightly 稳定性压测用例');
+    await previewFrame.getByTestId('ie-eco-add-item').click();
+    await previewFrame.getByTestId('ie-eco-it-title-0').fill('金融客户试点验收');
+    await previewFrame.getByTestId('ie-eco-it-detail-0').fill('32 节点集群稳定运行');
+    const tinyPng = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082',
+      'hex',
+    );
+    await previewFrame.getByTestId('ie-summary-image-input').setInputFiles({
+      name: 'bench.png',
+      mimeType: 'image/png',
+      buffer: tinyPng,
+    });
+    await expect(previewFrame.getByTestId('ie-exec-summary')).toHaveValue(/!\[bench\]\(\.\/data\/report-assets\/[0-9a-f]{64}\.png\)/, { timeout: 15000 });
     await previewFrame.getByTestId('ie-add-fg-issues').click();
     await previewFrame.getByTestId('ie-fg-title-issues-0').fill('待关注非排除 Issue');
     await previewFrame.getByTestId('ie-fg-neg-issues-0-r-0').click();
@@ -291,6 +304,7 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await page.getByTestId('board-mgmt-mode-preview').click();
     await expect(previewFrame.locator('#tab-management')).toContainText('历史遗留队列超时排查', { timeout: 15000 });
     await expect(previewFrame.locator('#tab-management')).toContainText('补齐 Nightly 稳定性压测用例');
+    await expect(previewFrame.locator('#tab-management')).toContainText('金融客户试点验收');
     await expect(previewFrame.locator('#tab-management')).toContainText('待关注非排除 Issue');
     await expect(previewFrame.locator('#tab-management')).toContainText('承接自 2026-W52');
     await expect(previewFrame.locator('#tab-management')).toContainText('本周新增 1');

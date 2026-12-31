@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +35,16 @@ import {
   issueBuiltinEditorPreviewSession,
   serveEditorPreviewAsset,
 } from '../../../../dist/public-board/editor-preview.js';
+import {
+  readBoardReportAsset,
+  removeProjectReportAssets,
+  saveBoardReportAsset,
+} from '../../../../dist/public-board/report-assets.js';
+import {
+  archiveMountedWidgetsForPeriod,
+  removeProjectWidgetArchives,
+  resolveArchivedWidgetFile,
+} from '../../../../dist/public-board/widget-archive.js';
 import { buildManifestExtensions, deleteBoardExtensionRecord, listBoardExtensions } from '../../../../dist/public-board/extensions.js';
 import { configurePublicBoard } from '../../../../dist/public-board/state.js';
 import {
@@ -1288,4 +1298,401 @@ test('reconcile isolates per-repo failures, rolls over max-length 50-item CJK ne
   assert.equal(w52AfterTicks.report?.sealed_at, new Date(rolloverAt).toISOString());
   assert.equal(w52AfterTicks.report?.roadmap_snapshot?.[0]?.title, 'W52 Current Roadmap Baseline');
   assert.equal(w52AfterTicks.report?.archive_snapshot?.snapshot_slice?.sections?.prs?.data?.open_count, 11);
+});
+
+test('PR B: report bitmap image hosting (magic-byte PNG/GIF/WebP/JPEG, SVG/oversize/secret rejection, O_NOFOLLOW serve) and ecosystem_section + embedded widgets CAS archiving', async t => {
+  const store = await setupRepoFixture(t);
+  const dir = mkdtempSync(join(tmpdir(), 'board-reports-prb-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const boardDir = join(dir, 'boards');
+  const activeDir = join(boardDir, 'acc1', '101', 'snap-live');
+  const appDir = join(activeDir, 'board', 'apps', 'ci-health');
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(join(appDir, 'index.html'), '<!doctype html><html><body><h1>CI Health Matrix</h1><script src="./app.js"></script></body></html>');
+  writeFileSync(join(appDir, 'widget.html'), '<!doctype html><html><body><div id="w">Compact Matrix</div></body></html>');
+  writeFileSync(join(appDir, 'app.js'), 'console.log("static-shared-bundle-v1");');
+  writeFileSync(join(appDir, 'data.json'), JSON.stringify({ week: '2026-W52', pass_rate: 99.1 }));
+  writeFileSync(join(appDir, 'summary.json'), JSON.stringify({
+    title: 'CI 矩阵摘要',
+    status: 'good',
+    headline: { value: '99.1%', label: '近 14 天通过率' },
+    metrics: [
+      { label: '通过率', value: '99.1%', delta: '+0.8%', delta_tone: 'good', sub: '较上周' },
+    ],
+    calendar: [
+      { date: '12-26', status: 'good', label: '通过', detail: '48/48' },
+      { date: '12-27', status: 'warn', label: '抖动', detail: '47/48' },
+    ],
+  }));
+  // Write snapshot.json with 15 scheduled workflows (>12) to verify untruncated archiving
+  mkdirSync(join(activeDir, 'board', 'data'), { recursive: true });
+  writeFileSync(join(activeDir, 'board', 'data', 'snapshot.json'), JSON.stringify({
+    repo: 'acme/alpha',
+    generated_at: '2026-12-27T15:55:00Z',
+    sections: {
+      prs: { data: { open_count: 3 } },
+      issues: { data: { open_count: 5 } },
+      ci: {
+        data: {
+          catalog: Array.from({ length: 15 }, (_, i) => ({
+            name: `Nightly Job ${i + 1}`,
+            state: 'active',
+            schedule_status: { is_scheduled: true, cst_summary: '每天 02:00' },
+            triggers: [{ event: 'schedule' }],
+            stats_7d: { total: 7, success: 7, failure: 0, success_rate: 100 },
+          })),
+        },
+      },
+    },
+  }));
+  // Seed enabled extension row for ci-health
+  const nowIso = new Date().toISOString();
+  await seed(
+    store,
+    `INSERT INTO public_board_extensions(id,repository_id,slug,title,sort_order,enabled,command,routing_mode,triggers_json,runtime_json,revision,created_by,updated_by,created_at,updated_at)
+     VALUES('ext_ci','101','ci-health','CI 健康矩阵',1,1,'echo ok','static','{}','{}',1,'u-admin','u-admin',?,?)`,
+    nowIso, nowIso,
+  );
+
+  // 1. Upload valid 1x1 PNG -> deduplicates on repeat upload & serves cleanly via readBoardReportAsset
+  const png1x1 = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082',
+    'hex',
+  );
+  const saved1 = await saveBoardReportAsset(store, boardDir, '101', {
+    content_base64: `data:image/png;base64,${png1x1.toString('base64')}`,
+    filename: 'chart.png',
+  }, 'u-admin');
+  assert.equal(saved1.ext, 'png');
+  assert.equal(saved1.mime, 'image/png');
+  assert.equal(saved1.deduplicated, false);
+  assert.match(saved1.url, /^\.\/data\/report-assets\/[0-9a-f]{64}\.png$/);
+
+  const savedDup = await saveBoardReportAsset(store, boardDir, '101', {
+    content_base64: png1x1.toString('base64'),
+    filename: 'chart-copy.png',
+  }, 'u-admin');
+  assert.equal(savedDup.deduplicated, true);
+  assert.equal(savedDup.sha256, saved1.sha256);
+
+  const loaded = await readBoardReportAsset(boardDir, '101', `${saved1.sha256}.png`, []);
+  assert.ok(loaded);
+  assert.equal(loaded.mime, 'image/png');
+  assert.deepEqual(loaded.bytes, png1x1);
+
+  // Reject SVG & unknown payloads via magic-byte inspection
+  await assert.rejects(
+    saveBoardReportAsset(store, boardDir, '101', {
+      content_base64: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>').toString('base64'),
+      filename: 'evil.svg',
+    }, 'u-admin'),
+    err => err.code === 'unsupported_board_report_asset_type',
+  );
+
+  // Reject image carrying embedded registered secret (fail-closed)
+  const secretPng = Buffer.concat([png1x1, Buffer.from('ghp_1234567890abcdefghijklmnopqrstuvwxyz')]);
+  await assert.rejects(
+    saveBoardReportAsset(store, boardDir, '101', {
+      content_base64: secretPng.toString('base64'),
+      filename: 'leak.png',
+    }, 'u-admin'),
+    err => err.code === 'board_report_secret_blocked',
+  );
+
+  // 2. Save defaults.embedded_widgets (rejects >1 replace_scheduled_ci and path traversal)
+  await assert.rejects(
+    saveBoardReportRoadmap(store, '101', {
+      expected_revision: 1,
+      defaults: {
+        embedded_widgets: [
+          { slug: 'ci-health', entry: '../secret.json', placement: 'section' },
+        ],
+      },
+    }, 'u-admin', { requireExpectedRevision: true }),
+    err => err.code === 'invalid_board_report_field',
+  );
+  await assert.rejects(
+    saveBoardReportRoadmap(store, '101', {
+      expected_revision: 1,
+      defaults: {
+        embedded_widgets: [
+          { slug: 'ci-health', placement: 'replace_scheduled_ci' },
+          { slug: 'perf-tab', placement: 'replace_scheduled_ci' },
+        ],
+      },
+    }, 'u-admin', { requireExpectedRevision: true }),
+    err => err.code === 'invalid_board_report_field',
+  );
+
+  await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 1,
+    defaults: {
+      show_roadmap: true,
+      embedded_widgets: [
+        { id: 'ew_ci', slug: 'ci-health', title: '定制 CI 矩阵', entry: 'widget.html', placement: 'replace_scheduled_ci', height: 500 },
+      ],
+    },
+  }, 'u-admin', { requireExpectedRevision: true });
+
+  // 3. Save future active 2099-W10 with 16K-capable rich Markdown summary + fixed ecosystem_section, then rollover to 2099-W11 with boardDirectory
+  const beforeW10Cutoff = isoWeekEndUtcMs('2099-W10', DEFAULT_BOARD_REPORT_SCHEDULE) - 3_600_000;
+  await saveBoardReportPeriod(store, '101', '2099-W10', {
+    expected_revision: 0,
+    period_label: '3/2 – 3/8',
+    executive_summary: `## 总评\n\n![压测图](${saved1.url})\n\n${'进展详情 '.repeat(400)}`,
+    ecosystem_section: {
+      layout: 'items',
+      badges: [{ text: '2 家试点', tone: 'good' }],
+      items: [{ id: 'eco_1', title: '客户 A 试点', status_label: '验收中', tone: 'info', detail: '运行稳定', owner: '生态组', url: null }],
+      markdown: '',
+    },
+  }, 'u-admin', { nowMs: beforeW10Cutoff, activePath: activeDir, boardDirectory: boardDir });
+
+  // Enhanced summary.json & available_widgets surface on buildPublicBoardReportPayload
+  const livePayload = await buildPublicBoardReportPayload(store, '101', 'acme/alpha', activeDir, '2099-W10');
+  assert.equal(livePayload.extension_summaries.length, 1);
+  assert.equal(livePayload.extension_summaries[0].metrics?.[0]?.delta, '+0.8%');
+  assert.equal(livePayload.extension_summaries[0].calendar?.length, 2);
+  assert.equal(livePayload.available_widgets.length, 1);
+  assert.equal(livePayload.available_widgets[0].has_widget_entry, true);
+  assert.equal(livePayload.report?.ecosystem_section?.items?.[0]?.title, '客户 A 试点');
+
+  // Rollover 2099-W10 -> 2099-W11 archives the mounted widget directory AND preserves all 15 scheduled workflows in archive_snapshot!
+  const rolledW11 = await rolloverBoardReportPeriod(store, '101', '2099-W11', {
+    source_period_key: '2099-W10',
+    period_label: '3/9 – 3/15',
+  }, 'u-admin', { activePath: activeDir, boardDirectory: boardDir, nowMs: beforeW10Cutoff + 60_000 });
+  assert.equal(rolledW11.report.ecosystem_section.items[0].title, '客户 A 试点');
+
+  const w10Sealed = await readBoardReportBundle(store, '101', '2099-W10', { nowMs: beforeW10Cutoff + 60_000 });
+  assert.equal(w10Sealed.report?.archive_snapshot?.snapshot_slice?.sections?.ci?.data?.catalog?.length, 15);
+  const archivedWidgets = w10Sealed.report?.archive_snapshot?.archived_widgets ?? [];
+  assert.equal(archivedWidgets.length, 1);
+  assert.equal(archivedWidgets[0].status, 'archived');
+  assert.equal(archivedWidgets[0].archive_base_path, './report-archives/2099-W10/apps/ci-health/');
+
+  // Update live data.json to 2099-W11, rollover 2099-W11 -> 2099-W12, verify:
+  // - 2099-W10 archived data.json stays immutable
+  // - Shared unchanging app.js shares the EXACT same inode via .cas/<sha256> hardlink across 2099-W10 and 2099-W11!
+  writeFileSync(join(appDir, 'data.json'), JSON.stringify({ week: '2099-W11', pass_rate: 99.8 }));
+  await rolloverBoardReportPeriod(store, '101', '2099-W12', {
+    source_period_key: '2099-W11',
+    period_label: '3/16 – 3/22',
+  }, 'u-admin', { activePath: activeDir, boardDirectory: boardDir, nowMs: beforeW10Cutoff + 120_000 });
+
+  const w10DataRes = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W10', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  const w11DataRes = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W11', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w10DataRes.kind, 'file');
+  assert.equal(w11DataRes.kind, 'file');
+  const w10AppRes = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W10', slug: 'ci-health', rawSubpath: 'app.js', routingMode: 'static',
+  });
+  const w11AppRes = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W11', slug: 'ci-health', rawSubpath: 'app.js', routingMode: 'static',
+  });
+  assert.equal(w10AppRes.kind, 'file');
+  assert.equal(w11AppRes.kind, 'file');
+  const [stW10App, stW11App] = await Promise.all([stat(w10AppRes.filePath), stat(w11AppRes.filePath)]);
+  assert.equal(stW10App.ino, stW11App.ino, 'unchanging widget JS asset deduplicated via .cas hardlink across weeks');
+
+  // Regression: partial-snapshot archive retry MUST NOT overwrite an already-archived widget directory on disk!
+  const beforeW20Cutoff = isoWeekEndUtcMs('2099-W20', DEFAULT_BOARD_REPORT_SCHEDULE) - 3_600_000;
+  const w20Cutoff = isoWeekEndUtcMs('2099-W20', DEFAULT_BOARD_REPORT_SCHEDULE);
+  const partialActiveDir = join(dir, 'active-partial');
+  const partialAppDir = join(partialActiveDir, 'board/apps/ci-health');
+  mkdirSync(partialAppDir, { recursive: true });
+  writeFileSync(join(partialAppDir, 'index.html'), '<html><body>W20</body></html>');
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ week: '2099-W20' }));
+  // Intentionally NO board/data/snapshot.json so archive_snapshot.snapshot_slice is null (triggers step-3 retry!)
+  await store.pg.sql`
+    INSERT INTO public_board_jobs (account_id, repository_id, generation, collected_generation, active_path, next_attempt, last_collected_at, dirty_scopes)
+    VALUES ('acc1', '101', 1, 1, ${partialActiveDir}, 0, ${beforeW20Cutoff}, 'all')
+    ON CONFLICT (account_id, repository_id) DO UPDATE SET active_path = excluded.active_path`;
+  await saveBoardReportPeriod(store, '101', '2099-W20', {
+    expected_revision: 0,
+    period_label: '5/11 – 5/17',
+    executive_summary: 'W20 partial snapshot seal test',
+  }, 'u-admin', { nowMs: beforeW20Cutoff, activePath: partialActiveDir, boardDirectory: boardDir });
+
+  // Seal 2099-W20 at cutoff (widget is archived with {"week":"2099-W20"}, snapshot_slice is null)
+  await reconcileDueBoardReportPeriods(store, { nowMs: w20Cutoff + 10_000, boardDirectory: boardDir });
+  const w20BeforeRetry = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W20', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w20BeforeRetry.kind, 'file');
+  assert.deepEqual(JSON.parse(readFileSync(w20BeforeRetry.filePath, 'utf8')), { week: '2099-W20' });
+
+  // Mutate live app data.json to W21 and trigger reconcile retry 10 minutes later (within 6h grace window)
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ week: '2099-W21-LIVE' }));
+  await reconcileDueBoardReportPeriods(store, { nowMs: w20Cutoff + 10 * 60_000, boardDirectory: boardDir });
+
+  // Sealed 2099-W20 archived widget MUST STILL read {"week":"2099-W20"}!
+  const w20AfterRetry = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W20', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w20AfterRetry.kind, 'file');
+  assert.deepEqual(
+    JSON.parse(readFileSync(w20AfterRetry.filePath, 'utf8')),
+    { week: '2099-W20' },
+    'partial-snapshot retry must never overwrite an already-archived widget directory',
+  );
+
+  // Regression A (rejected save): a failed save of a newer period must NEVER publish a stale archive directory
+  // that later prevents the real cutoff seal from archiving SUNDAY content.
+  const beforeW22Cutoff = isoWeekEndUtcMs('2099-W22', DEFAULT_BOARD_REPORT_SCHEDULE) - 3 * 86_400_000;
+  const w22Cutoff = isoWeekEndUtcMs('2099-W22', DEFAULT_BOARD_REPORT_SCHEDULE);
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ day: 'WEDNESDAY' }));
+  await saveBoardReportPeriod(store, '101', '2099-W22', {
+    expected_revision: 0,
+    period_label: '5/25 – 5/31',
+    executive_summary: 'W22 rejected-save regression',
+  }, 'u-admin', { nowMs: beforeW22Cutoff, activePath: partialActiveDir, boardDirectory: boardDir });
+
+  // Attempt to create 2099-W23 with invalid field — transaction rolls back, 2099-W22 stays active/unsealed.
+  await assert.rejects(
+    saveBoardReportPeriod(store, '101', '2099-W23', {
+      expected_revision: 0,
+      health_status: 'not_a_valid_status',
+    }, 'u-admin', { nowMs: beforeW22Cutoff + 60_000, activePath: partialActiveDir, boardDirectory: boardDir }),
+    err => err.code === 'invalid_board_report_field',
+  );
+  // No stale archive directory should have been published for 2099-W22.
+  const w22BeforeSeal = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W22', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w22BeforeSeal.kind, 'not_found');
+
+  // Update live widget to SUNDAY and seal 2099-W22 at cutoff — archived widget MUST hold SUNDAY.
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ day: 'SUNDAY' }));
+  await reconcileDueBoardReportPeriods(store, { nowMs: w22Cutoff + 10_000, boardDirectory: boardDir });
+  const w22AfterSeal = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W22', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w22AfterSeal.kind, 'file');
+  assert.deepEqual(
+    JSON.parse(readFileSync(w22AfterSeal.filePath, 'utf8')),
+    { day: 'SUNDAY' },
+    'rejected newer-period save must never leave stale widget content on real cutoff seal',
+  );
+
+  // Regression B (deleted draft reopening prior period — even if delete runs WITHOUT boardDirectory leaving old dir on disk):
+  const beforeW24Cutoff = isoWeekEndUtcMs('2099-W24', DEFAULT_BOARD_REPORT_SCHEDULE) - 3 * 86_400_000;
+  const w24Cutoff = isoWeekEndUtcMs('2099-W24', DEFAULT_BOARD_REPORT_SCHEDULE);
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ day: 'WEDNESDAY' }));
+  await saveBoardReportPeriod(store, '101', '2099-W24', {
+    expected_revision: 0,
+    period_label: '6/8 – 6/14',
+    executive_summary: 'W24 deleted-draft regression',
+  }, 'u-admin', { nowMs: beforeW24Cutoff, activePath: partialActiveDir, boardDirectory: boardDir });
+  // Create 2099-W25 mid-week (auto-seals 2099-W24 with WEDNESDAY widget on disk)
+  await saveBoardReportPeriod(store, '101', '2099-W25', {
+    expected_revision: 0,
+    period_label: '6/15 – 6/21',
+  }, 'u-admin', { nowMs: beforeW24Cutoff + 60_000, activePath: partialActiveDir, boardDirectory: boardDir });
+  // Delete 2099-W25 WITHOUT passing boardDirectory (reopens 2099-W24 in DB while WEDNESDAY dir remains on disk)
+  await deleteBoardReportPeriod(store, '101', '2099-W25', 'u-admin', { nowMs: beforeW24Cutoff + 120_000 });
+  // Update live widget to SUNDAY and seal 2099-W24 at cutoff — DB-driven immutability replaces unreferenced dir!
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ day: 'SUNDAY' }));
+  await reconcileDueBoardReportPeriods(store, { nowMs: w24Cutoff + 10_000, boardDirectory: boardDir });
+  const w24AfterSeal = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W24', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w24AfterSeal.kind, 'file');
+  assert.deepEqual(
+    JSON.parse(readFileSync(w24AfterSeal.filePath, 'utf8')),
+    { day: 'SUNDAY' },
+    'reopening a superseded period must allow the real cutoff seal to replace unreferenced stale widget files',
+  );
+
+  // Also verify deleteBoardReportPeriod WITH boardDirectory immediately cleans up reopened period's archive dir.
+  const beforeW26Cutoff = isoWeekEndUtcMs('2099-W26', DEFAULT_BOARD_REPORT_SCHEDULE) - 3 * 86_400_000;
+  await saveBoardReportPeriod(store, '101', '2099-W26', {
+    expected_revision: 0,
+    period_label: '6/22 – 6/28',
+  }, 'u-admin', { nowMs: beforeW26Cutoff, activePath: partialActiveDir, boardDirectory: boardDir });
+  await saveBoardReportPeriod(store, '101', '2099-W27', {
+    expected_revision: 0,
+    period_label: '6/29 – 7/5',
+  }, 'u-admin', { nowMs: beforeW26Cutoff + 60_000, activePath: partialActiveDir, boardDirectory: boardDir });
+  await deleteBoardReportPeriod(store, '101', '2099-W27', 'u-admin', { nowMs: beforeW26Cutoff + 120_000, boardDirectory: boardDir });
+  const w26Cleaned = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W26', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w26Cleaned.kind, 'not_found', 'deleteBoardReportPeriod with boardDirectory removes reopened period archive');
+
+  // Regression C (skipped_not_found widget retried in grace window while already-archived widget stays immutable):
+  await seed(
+    store,
+    `INSERT INTO public_board_extensions(id,repository_id,slug,title,sort_order,enabled,command,routing_mode,triggers_json,runtime_json,revision,created_by,updated_by,created_at,updated_at)
+     VALUES('ext_perf','101','perf-matrix','性能矩阵',2,1,'echo ok','static','{}','{}',1,'u-admin','u-admin',?,?)`,
+    nowIso, nowIso,
+  );
+  await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 2,
+    defaults: {
+      show_roadmap: true,
+      embedded_widgets: [
+        { id: 'ew_ci', slug: 'ci-health', title: '定制 CI 矩阵', entry: 'widget.html', placement: 'replace_scheduled_ci', height: 500 },
+        { id: 'ew_perf', slug: 'perf-matrix', title: '性能趋势', entry: 'index.html', placement: 'section', height: 420 },
+      ],
+    },
+  }, 'u-admin', { requireExpectedRevision: true });
+
+  const w26Cutoff = isoWeekEndUtcMs('2099-W26', DEFAULT_BOARD_REPORT_SCHEDULE);
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ day: 'SUNDAY-IMMUTABLE' }));
+  // perf-matrix directory does NOT exist yet at cutoff, while ci-health exists.
+  await reconcileDueBoardReportPeriods(store, { nowMs: w26Cutoff + 10_000, boardDirectory: boardDir });
+  const w26Initial = await readBoardReportBundle(store, '101', '2099-W26', { nowMs: w26Cutoff + 15_000 });
+  const w26WidgetsBefore = w26Initial.report?.archive_snapshot?.archived_widgets ?? [];
+  assert.equal(w26WidgetsBefore.find(w => w.slug === 'ci-health')?.status, 'archived');
+  assert.equal(w26WidgetsBefore.find(w => w.slug === 'perf-matrix')?.status, 'skipped_not_found');
+
+  // Now mutate ci-health to MONDAY AND make perf-matrix available; trigger grace-window retry 10m later!
+  writeFileSync(join(partialAppDir, 'data.json'), JSON.stringify({ day: 'MONDAY-MUTATED' }));
+  const perfAppDir = join(partialActiveDir, 'board/apps/perf-matrix');
+  mkdirSync(perfAppDir, { recursive: true });
+  writeFileSync(join(perfAppDir, 'index.html'), '<html><body>Perf Matrix</body></html>');
+  writeFileSync(join(perfAppDir, 'metrics.json'), JSON.stringify({ p99: 42 }));
+  await reconcileDueBoardReportPeriods(store, { nowMs: w26Cutoff + 10 * 60_000, boardDirectory: boardDir });
+
+  const w26Retried = await readBoardReportBundle(store, '101', '2099-W26', { nowMs: w26Cutoff + 10 * 60_000 + 5_000 });
+  const w26WidgetsAfter = w26Retried.report?.archive_snapshot?.archived_widgets ?? [];
+  assert.equal(w26WidgetsAfter.find(w => w.slug === 'ci-health')?.status, 'archived');
+  assert.equal(w26WidgetsAfter.find(w => w.slug === 'perf-matrix')?.status, 'archived');
+
+  const w26CiFile = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W26', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w26CiFile.kind, 'file');
+  assert.deepEqual(
+    JSON.parse(readFileSync(w26CiFile.filePath, 'utf8')),
+    { day: 'SUNDAY-IMMUTABLE' },
+    'already-archived widget must remain immutable when a sibling skipped widget is retried',
+  );
+  const w26PerfFile = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W26', slug: 'perf-matrix', rawSubpath: 'metrics.json', routingMode: 'static',
+  });
+  assert.equal(w26PerfFile.kind, 'file');
+  assert.deepEqual(JSON.parse(readFileSync(w26PerfFile.filePath, 'utf8')), { p99: 42 });
+
+  // Entry path up to 240 chars is accepted consistently across schema & parser
+  const longEntry = `${'a'.repeat(180)}/widget.html`;
+  await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 3,
+    defaults: {
+      show_roadmap: true,
+      embedded_widgets: [
+        { id: 'ew_long', slug: 'ci-health', title: '长路径组件', entry: longEntry, placement: 'section' },
+      ],
+    },
+  }, 'u-admin', { requireExpectedRevision: true });
+
+  // Cleanup helpers remove project assets and widget archives cleanly
+  await removeProjectReportAssets(boardDir, '101');
+  await removeProjectWidgetArchives(boardDir, '101');
+  assert.equal(await readBoardReportAsset(boardDir, '101', `${saved1.sha256}.png`, []), null);
 });

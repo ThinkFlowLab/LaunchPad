@@ -34,6 +34,10 @@ const BOARD_REPORT_ERROR_HINTS = {
   invalid_board_report_field: '存在格式无效或超长的字段，请检查输入内容后重试。',
   invalid_board_report_roadmap: 'Roadmap 里程碑条目格式无效或超过 50 条上限。',
   invalid_board_report_rollover_source: '结转来源周期不能与目标周期相同。',
+  unsupported_board_report_asset_type: '仅支持上传 PNG、JPEG、WebP 或 GIF 位图图片（出于安全策略，不支持 SVG 与视频文件）。',
+  board_report_asset_too_large: '图片文件超过 5 MiB 单张上限，请压缩后再上传。',
+  board_report_asset_quota_exceeded: '当前项目的周报图片总容量或数量已达上限（100 MiB / 1,000 张）。',
+  invalid_board_report_asset: '图片内容格式无效，请重新选择图片文件。',
   capability_forbidden: '只有具备项目配置权限的管理员才能编辑项目管理汇报。',
 };
 

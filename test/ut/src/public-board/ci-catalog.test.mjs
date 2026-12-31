@@ -1750,3 +1750,47 @@ with tempfile.TemporaryDirectory() as tmp:
   assert.equal(shardCJobs.find((j) => j.name === 'rerun-a').queue_s, 10);
   assert.equal(shardCJobs.find((j) => j.name === 'rerun-b').queue_s, 12);
 });
+
+test('collect_ci gate aggregate strictly includes PR/merge_group/push runs and excludes schedule failures', () => {
+  const out = runPython(`
+from types import SimpleNamespace
+from gsb.collectors import Context, collect_ci, parse_ts
+p = json.load(sys.stdin)
+class FakeGH:
+    def get(self, path, params=None):
+        if path.endswith("/actions/workflows"):
+            return {"workflows": p["workflows"]}
+        return {"jobs": []}
+    def paginate(self, path, params=None, **kw):
+        return p["runs"]
+cfg = SimpleNamespace(repo="octo/hello", run_pages=1, job_history_runs=2)
+ctx = Context(FakeGH(), cfg, parse_ts(p["now"]), {"default_branch": "main"})
+print(json.dumps(collect_ci(ctx)))
+`, {
+    now: '2026-12-31T12:00:00Z',
+    workflows: [
+      { id: 1, name: 'Checks', path: '.github/workflows/checks.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/checks.yml' },
+      { id: 2, name: 'Nightly', path: '.github/workflows/nightly.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/nightly.yml' },
+    ],
+    runs: [
+      { id: 101, name: 'Nightly', workflow_id: 2, status: 'completed', conclusion: 'failure', head_branch: 'main', event: 'schedule', created_at: '2026-12-31T02:00:00Z', run_started_at: '2026-12-31T02:00:00Z', updated_at: '2026-12-31T02:10:00Z', head_sha: 'aaaaaaa' },
+      { id: 102, name: 'Nightly', workflow_id: 2, status: 'completed', conclusion: 'failure', head_branch: 'main', event: 'schedule', created_at: '2026-12-30T02:00:00Z', run_started_at: '2026-12-30T02:00:00Z', updated_at: '2026-12-30T02:10:00Z', head_sha: 'bbbbbbb' },
+      { id: 103, name: 'Checks', workflow_id: 1, status: 'completed', conclusion: 'success', head_branch: 'main', event: 'merge_group', created_at: '2026-12-31T01:00:00Z', run_started_at: '2026-12-31T01:00:00Z', updated_at: '2026-12-31T01:05:00Z', head_sha: 'ccccccc' },
+      { id: 104, name: 'Checks', workflow_id: 1, status: 'completed', conclusion: 'success', head_branch: 'main', event: 'push', created_at: '2026-12-30T20:00:00Z', run_started_at: '2026-12-30T20:00:00Z', updated_at: '2026-12-30T20:04:00Z', head_sha: 'ddddddd' },
+      { id: 105, name: 'Checks', workflow_id: 1, status: 'completed', conclusion: 'success', head_branch: 'feat/x', event: 'pull_request', created_at: '2026-12-31T00:30:00Z', run_started_at: '2026-12-31T00:30:00Z', updated_at: '2026-12-31T00:33:00Z', head_sha: 'eeeeeee' },
+    ],
+  });
+  // Legacy main still saw the 2 schedule failures, whereas gate strictly excludes schedule & includes merge_group/push/PR
+  assert.equal(out.red_streak_main, 2);
+  assert.equal(out.gate.runs_sampled, 3);
+  assert.equal(out.gate.all.total, 3);
+  assert.equal(out.gate.all.success, 3);
+  assert.equal(out.gate.all.success_rate, 100);
+  assert.equal(out.gate.main.total, 2);
+  assert.equal(out.gate.main.success_rate, 100);
+  assert.equal(out.gate.pull_request.total, 2); // pull_request + merge_group
+  assert.equal(out.gate.failures_7d, 0);
+  assert.equal(out.gate.red_streak_main, 0);
+  assert.equal(out.gate.latest_main.run.event, 'merge_group');
+  assert.equal(out.gate.latest_main.run.conclusion, 'success');
+});

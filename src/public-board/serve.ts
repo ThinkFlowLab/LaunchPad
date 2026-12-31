@@ -18,6 +18,8 @@ import {
   buildPublicBoardReportPayload,
   registerBoardReportCacheInvalidator,
 } from './reports.js';
+import { readBoardReportAsset } from './report-assets.js';
+import { resolveArchivedWidgetFile } from './widget-archive.js';
 import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
   ALLOWED_APP_OUTPUT_EXTENSIONS,
@@ -815,7 +817,7 @@ export async function servePublishedBoard(
   res: ServerResponse,
   url: URL,
   serveOptions: ServeBoardOptions,
-  { boardRedactorForRepo, regularFileExists }: {
+  { boardRedactorForRepo, regularFileExists, boardDirectory }: {
     boardRedactorForRepo: (store: Store, repositoryId: string) => Redactor;
     regularFileExists: (target: string) => Promise<boolean>;
     boardDirectory?: string;
@@ -836,6 +838,7 @@ export async function servePublishedBoard(
       subpath: editorPreviewMatch[3],
       boardRedactorForRepo,
       regularFileExists,
+      boardDirectory,
     });
   }
   if (path === '/dashboard') { res.writeHead(308, { Location: '/dashboard/' }); res.end(); return true; }
@@ -905,6 +908,7 @@ export async function servePublishedBoard(
   let matchedRepo: Row | undefined;
   let isExportedAsset = false;
   let isAppAsset = false;
+  let isArchivedWidgetAsset = false;
   let isManifestAsset = false;
   let responseStatus = 200;
 
@@ -922,8 +926,59 @@ export async function servePublishedBoard(
       let asset: string;
       try { asset = decodeURIComponent(board![2] || 'index.html'); } catch { return fail(404, 'not_found'); }
 
-      // Custom static-site tab (/boards/<owner>/<repo>/apps/<slug>/*) requires an independent board origin.
-      if (/^apps(?:\/|$)/.test(asset)) {
+      // Immutable archived custom static widget directory (/boards/<owner>/<repo>/report-archives/<periodKey>/apps/<slug>/*).
+      if (/^report-archives(?:\/|$)/.test(asset)) {
+        if (!serveOptions.independentHost || !independentBoardOrigin(store) || !boardDirectory) {
+          return fail(404, 'not_found');
+        }
+        if (/[\x00-\x1f\\]/.test(asset)) return fail(404, 'not_found');
+        const archiveMatch = /^report-archives\/([^/]+)\/apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(asset);
+        if (!archiveMatch) return fail(404, 'not_found');
+        const archivePeriodKey = archiveMatch[1]!;
+        const archiveSlug = archiveMatch[2]!;
+        if (RESERVED_SLUGS.has(archiveSlug)) return fail(404, 'not_found');
+        if (archiveMatch[3] === undefined) {
+          res.writeHead(308, {
+            Location: `/boards/${key}/report-archives/${encodeURIComponent(archivePeriodKey)}/apps/${archiveSlug}/${url.search}`,
+          });
+          res.end();
+          return true;
+        }
+        const [periodRow] = await store.pg.sql`
+          SELECT archive_snapshot_json FROM public_board_reports
+           WHERE repository_id=${String(repo.repository_id)} AND period_key=${archivePeriodKey}
+           LIMIT 1`;
+        let archivedRec: { slug?: string; routing_mode?: string; status?: string } | undefined;
+        if (periodRow && typeof periodRow.archive_snapshot_json === 'string' && periodRow.archive_snapshot_json) {
+          try {
+            const parsedSnap = JSON.parse(periodRow.archive_snapshot_json) as { archived_widgets?: Array<{ slug?: string; routing_mode?: string; status?: string }> };
+            archivedRec = parsedSnap.archived_widgets?.find(w => w?.slug === archiveSlug && w?.status === 'archived');
+          } catch { archivedRec = undefined; }
+        }
+        if (!archivedRec) return fail(404, 'not_found');
+        const routingMode: 'static' | 'spa' = archivedRec.routing_mode === 'spa' ? 'spa' : 'static';
+        const resolved = await resolveArchivedWidgetFile({
+          boardDirectory,
+          repositoryId: String(repo.repository_id),
+          periodKey: archivePeriodKey,
+          slug: archiveSlug,
+          rawSubpath: archiveMatch[3],
+          routingMode,
+        });
+        if (resolved.kind === 'redirect_dir') {
+          const safeLoc = `${path}/${url.search}`;
+          if (/[\r\n]/.test(safeLoc)) return fail(404, 'not_found');
+          res.writeHead(308, { Location: safeLoc });
+          res.end();
+          return true;
+        }
+        if (resolved.kind === 'not_found') return fail(404, 'not_found');
+        file = resolved.filePath;
+        responseStatus = resolved.status;
+        isExportedAsset = true;
+        isAppAsset = true;
+        isArchivedWidgetAsset = true;
+      } else if (/^apps(?:\/|$)/.test(asset)) {
         if (!serveOptions.independentHost || !independentBoardOrigin(store)) return fail(404, 'not_found');
         if (/[\x00-\x1f\\]/.test(asset)) return fail(404, 'not_found');
         const appMatch = /^apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(asset);
@@ -1005,6 +1060,38 @@ export async function servePublishedBoard(
           || /[\x00-\x1f\\]/.test(asset)
           || asset.split('/').some(p => !p || p === '.' || p === '..' || p.startsWith('.'))
         ) return fail(404, 'not_found');
+        const reportAssetMatch = /^data\/report-assets\/([^/]+)$/.exec(asset);
+        if (reportAssetMatch) {
+          if (!boardDirectory) return fail(404, 'not_found');
+          const redactor = boardRedactorForRepo(store, String(repo.repository_id));
+          const loaded = await readBoardReportAsset(
+            boardDirectory,
+            String(repo.repository_id),
+            reportAssetMatch[1]!,
+            [...redactor.values],
+          );
+          if (!loaded) return fail(404, 'not_found');
+          if (etagMatches(req.headers['if-none-match'], loaded.etag)) {
+            res.writeHead(304, {
+              ETag: loaded.etag,
+              'Cache-Control': 'public, max-age=31536000, immutable',
+              'Content-Security-Policy': "default-src 'none'",
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end();
+            return true;
+          }
+          res.writeHead(200, {
+            'Content-Type': loaded.mime,
+            ETag: loaded.etag,
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Content-Security-Policy': "default-src 'none'",
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Length': String(loaded.bytes.length),
+          });
+          res.end(req.method === 'HEAD' ? undefined : loaded.bytes);
+          return true;
+        }
         const extLower = extname(asset).toLowerCase();
         if (extLower === '.gz' || ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
         if (asset === 'data/report.json') {
@@ -1087,7 +1174,7 @@ export async function servePublishedBoard(
     // Fast path for immutable pre-redacted snapshot files when deployment credentials have not changed:
     // zero readFile and zero SHA-256 on 304, plus streamed precompressed `.gz` negotiation and versioned edge caching.
     // Non-JSON text files under board/data/ (e.g. .txt/.md/.csv) are not pre-redacted by redaction-worker, so keep them on the live-redaction path.
-    const preRedactedOnDisk = fingerprintMatches && (isAppAsset || fileExt === '.json' || !DATA_REDACT_TEXT_EXTS.has(fileExt));
+    const preRedactedOnDisk = !isArchivedWidgetAsset && fingerprintMatches && (isAppAsset || fileExt === '.json' || !DATA_REDACT_TEXT_EXTS.has(fileExt));
     if (isExportedAsset && preRedactedOnDisk && responseStatus === 200) {
       const liveIndependentOrigin = Boolean(serveOptions.independentHost && independentBoardOrigin(store));
       const meta = await resolveExportedAssetMeta(file, fileExt, currentFingerprint, {
@@ -1170,26 +1257,27 @@ export async function servePublishedBoard(
 
     if (isExportedAsset && fileExt === '.json') {
       resolvedContentType = 'application/json; charset=utf-8';
+      const canUsePreRedactedJson = fingerprintMatches && !isArchivedWidgetAsset;
       if (isManifestAsset) {
         const liveIndependentOrigin = Boolean(serveOptions.independentHost && independentBoardOrigin(store));
         const parsed = JSON.parse(bytes.toString('utf8'));
-        const safeManifest = fingerprintMatches ? parsed : publicContent(parsed, serveRedactor());
+        const safeManifest = canUsePreRedactedJson ? parsed : publicContent(parsed, serveRedactor());
         if (safeManifest && typeof safeManifest === 'object' && !Array.isArray(safeManifest)) {
           (safeManifest as Record<string, unknown>).independent_origin = liveIndependentOrigin;
         }
         outBuf = Buffer.from(JSON.stringify(safeManifest), 'utf8');
-      } else if (fingerprintMatches) {
+      } else if (canUsePreRedactedJson) {
         outBuf = bytes;
       } else {
         outBuf = Buffer.from(JSON.stringify(publicContent(JSON.parse(bytes.toString('utf8')), serveRedactor())), 'utf8');
       }
     } else {
       const redactTextExts = isAppAsset ? APP_REDACT_TEXT_EXTS : DATA_REDACT_TEXT_EXTS;
-      if (isExportedAsset && !fingerprintMatches && !redactTextExts.has(fileExt)) {
+      const prevalidatedExtensionAsset = !isArchivedWidgetAsset && fingerprintMatches && isAppAsset;
+      if (isExportedAsset && !prevalidatedExtensionAsset && !redactTextExts.has(fileExt)) {
         const redactor = serveRedactor();
         if (scanPublicBoardBuffer(bytes, file, [...redactor.values])) return fail(404, 'not_found');
       }
-      const prevalidatedExtensionAsset = fingerprintMatches && isAppAsset;
       if (isExportedAsset && redactTextExts.has(fileExt) && !prevalidatedExtensionAsset) {
         outBuf = Buffer.from(publicText(bytes.toString('utf8'), serveRedactor()), 'utf8');
       } else {

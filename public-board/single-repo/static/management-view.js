@@ -131,7 +131,55 @@
     return `<span class="mgmt-ref-chip">${esc(clean)}</span>`;
   }
 
-  /** Renders inline Markdown subset (escaped first -> zero XSS): code, bold, safe links, #123 refs. */
+  const PRESIGNED_IMG_PATTERNS = [
+    /[?&]X-Amz-Signature=[^&\s"'<>]+/i,
+    /[?&]X-Amz-Credential=[^&\s"'<>]+/i,
+    /[?&]X-Amz-Security-Token=[^&\s"'<>]+/i,
+    /[?&]AWSAccessKeyId=[^&\s"'<>]+/i,
+    /[?&]OSSAccessKeyId=[^&\s"'<>]+/i,
+    /[?&]X-Obs-Signature=[^&\s"'<>]+/i,
+    /[?&]X-Obs-Security-Token=[^&\s"'<>]+/i,
+    /[?&]X-Goog-Signature=[^&\s"'<>]+/i,
+    /[?&]X-Goog-Credential=[^&\s"'<>]+/i,
+    /[?&]q-signature=[^&\s"'<>]+/i,
+    /[?&](?:AccessKeyId=[^&\s"'<>]+&(?:[^&\s"'<>]+&)*Signature=[^&\s"'<>]+|Signature=[^&\s"'<>]+&(?:[^&\s"'<>]+&)*AccessKeyId=[^&\s"'<>]+)/i,
+    /[?&](?:Expires=\d{9,12}&(?:[^&\s"'<>]+&)*Signature=[^&\s"'<>]+|Signature=[^&\s"'<>]+&(?:[^&\s"'<>]+&)*Expires=\d{9,12})/i,
+    /[?&](?:sv=\d{4}-\d{2}-\d{2}&(?:[^&\s"'<>]+&)*sig=[^&\s"'<>]+|sig=[^&\s"'<>]+&(?:[^&\s"'<>]+&)*sv=\d{4}-\d{2}-\d{2})/i,
+  ];
+  const REPORT_ASSET_URL_RE = /^\.\/data\/report-assets\/[0-9a-f]{64}\.(?:png|jpg|gif|webp)$/;
+  const DISALLOWED_IMAGE_EXT_RE = /\.(?:svg|svgz|html|htm|xhtml|xml|js|mjs)(?:$|[?#])/i;
+
+  function safeReportImageUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f\s\\]/.test(trimmed)) return null;
+    let decoded = trimmed;
+    try { decoded = decodeURIComponent(trimmed); } catch { /* keep raw */ }
+    for (const re of PRESIGNED_IMG_PATTERNS) {
+      if (re.test(trimmed) || re.test(decoded)) return null;
+    }
+    if (REPORT_ASSET_URL_RE.test(trimmed)) return trimmed;
+    if (/^https:\/\//i.test(trimmed)) {
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol !== 'https:' || u.username || u.password) return null;
+        if (DISALLOWED_IMAGE_EXT_RE.test(u.pathname)) return null;
+        return u.href;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function renderSafeImageFigure(altText, rawSrc) {
+    const cleanSrc = safeReportImageUrl(rawSrc);
+    if (!cleanSrc) return null;
+    const alt = String(altText || '').trim();
+    const aria = alt ? `放大查看图片：${alt}` : '放大查看图片';
+    return `<figure class="mgmt-md-figure"><button type="button" class="mgmt-md-img-btn" data-mgmt-lightbox-src="${esc(cleanSrc)}" data-mgmt-lightbox-alt="${esc(alt)}" aria-label="${esc(aria)}"><img src="${esc(cleanSrc)}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer"></button>${alt ? `<figcaption>${esc(alt)}</figcaption>` : ''}</figure>`;
+  }
+
+  /** Renders inline Markdown subset (escaped first -> zero XSS): code, safe bitmap images, bold, safe links, #123 refs. */
   function renderInlineMarkdown(rawText, repoUrl) {
     const src = String(rawText ?? '');
     const codeTokens = [];
@@ -142,8 +190,18 @@
       return `\u0000CODE${idx}\u0000`;
     });
 
+    const mediaTokens = [];
+    const withImages = withPlaceholders.replace(/!\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, alt, url) => {
+      const clean = safeReportImageUrl(url);
+      if (!clean) return alt || '';
+      const idx = mediaTokens.length;
+      const aria = alt ? `放大查看图片：${alt}` : '放大查看图片';
+      mediaTokens.push(`<button type="button" class="mgmt-md-inline-img-btn" data-mgmt-lightbox-src="${esc(clean)}" data-mgmt-lightbox-alt="${esc(alt)}" aria-label="${esc(aria)}"><img src="${esc(clean)}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer"></button>`);
+      return `\u0000IMG${idx}\u0000`;
+    });
+
     const linkTokens = [];
-    const withLinks = withPlaceholders.replace(/\[([^\]]+)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, label, url) => {
+    const withLinks = withImages.replace(/\[([^\]]+)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, label, url) => {
       const clean = safeHref(url);
       if (!clean) return label;
       const idx = linkTokens.length;
@@ -155,6 +213,7 @@
     html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     html = linkifyRepoRefs(html, repoUrl);
     html = html.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => linkTokens[Number(idx)] || '');
+    html = html.replace(/\u0000IMG(\d+)\u0000/g, (_, idx) => mediaTokens[Number(idx)] || '');
     html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || '');
     return html;
   }
@@ -207,8 +266,40 @@
     let i = 0;
 
     while (i < lines.length) {
+      const startI = i;
       const line = lines[i];
       if (!line.trim()) {
+        i++;
+        continue;
+      }
+
+      // Fenced code block (``` or longer backtick fence with arbitrary info string)
+      const fenceMatch = /^\s*(`{3,})(.*)$/.exec(line);
+      if (fenceMatch) {
+        const fenceLen = fenceMatch[1].length;
+        const infoToken = (fenceMatch[2] || '').trim().split(/\s+/)[0] || '';
+        const lang = infoToken.replace(/[^A-Za-z0-9_+-]/g, '').slice(0, 24);
+        const closeRe = new RegExp(`^\\s*\`{${fenceLen},}\\s*$`);
+        i++;
+        const codeLines = [];
+        while (i < lines.length && !closeRe.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        out.push(`<pre class="mgmt-md-code"${lang ? ` data-lang="${esc(lang)}"` : ''}><code>${esc(codeLines.join('\n'))}</code></pre>`);
+        continue;
+      }
+
+      // Standalone safe bitmap image figure (![alt](url))
+      const imgMatch = /^!\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)$/.exec(line.trim());
+      if (imgMatch) {
+        const fig = renderSafeImageFigure(imgMatch[1], imgMatch[2]);
+        if (fig) {
+          out.push(fig);
+        } else if (imgMatch[1]?.trim()) {
+          out.push(`<p class="mgmt-md-p">${esc(imgMatch[1].trim())}</p>`);
+        }
         i++;
         continue;
       }
@@ -283,6 +374,8 @@
       while (
         i < lines.length
         && lines[i].trim()
+        && !/^\s*```/.test(lines[i])
+        && !/^!\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)$/.test(lines[i].trim())
         && !/^(#{1,6})\s+/.test(lines[i].trim())
         && !/^\s*>\s?/.test(lines[i])
         && !/^\s*[-*•]\s+/.test(lines[i])
@@ -294,6 +387,11 @@
       }
       if (pLines.length) {
         out.push(`<p class="mgmt-md-p">${pLines.map((l) => renderInlineMarkdown(l, repoUrl)).join('<br>')}</p>`);
+      }
+      // Guarantee loop progress even for unforeseen line patterns so parsing can never hang.
+      if (i === startI) {
+        out.push(`<p class="mgmt-md-p">${renderInlineMarkdown(line.trim(), repoUrl)}</p>`);
+        i++;
       }
     }
 
@@ -1136,6 +1234,152 @@
 
   // ---------------------------------------------------------------- 4 sequential full-width R&D & Test modules
 
+  // ---------------------------------------------------------------- PR / Commit Gate aggregate summary & CI source helpers
+
+  function isScheduledCatalogWorkflow(w) {
+    if (!w || typeof w !== 'object') return false;
+    if (w.schedule_status?.is_scheduled) return true;
+    if (w.schedule_hint) return true;
+    if (Array.isArray(w.triggers) && w.triggers.some((t) => String(t?.event || '').toLowerCase() === 'schedule')) return true;
+    return false;
+  }
+
+  function formatCronExpressionHint(expr) {
+    const raw = String(expr || '').trim();
+    if (!raw) return '';
+    const parts = raw.split(/\s+/);
+    if (parts.length !== 5) return `Cron: ${raw}`;
+    const [min, hr, dom, mon, dow] = parts;
+    const pad2 = (v) => String(v).padStart(2, '0');
+    if (/^\d+$/.test(min) && /^\d+$/.test(hr) && dom === '*' && mon === '*') {
+      const utcH = Number(hr);
+      const cstH = (utcH + 8) % 24;
+      const dayShift = Math.floor((utcH + 8) / 24);
+      const hhmm = `${pad2(cstH)}:${pad2(Number(min))}`;
+      if (dow === '*') return `每天 ${hhmm}`;
+      const dowNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+      if (/^[0-7]$/.test(dow)) {
+        const idx = (Number(dow) % 7 + dayShift) % 7;
+        return `每${dowNames[idx]} ${hhmm}`;
+      }
+    }
+    if (/^\d+$/.test(min) && /^\*\/(\d+)$/.test(hr) && dom === '*' && mon === '*' && dow === '*') {
+      return `每 ${hr.slice(2)} 小时`;
+    }
+    if (/^\*\/(\d+)$/.test(min) && hr === '*' && dom === '*' && mon === '*' && dow === '*') {
+      return `每 ${min.slice(2)} 分钟`;
+    }
+    return `Cron: ${raw}`;
+  }
+
+  function resolveScheduleFrequency(wf, catalogMatch) {
+    const direct = String(wf?.schedule_hint || wf?.schedule_status?.cst_summary || catalogMatch?.schedule_status?.cst_summary || '').trim();
+    if (direct) return direct;
+    const triggers = Array.isArray(wf?.triggers) ? wf.triggers : (Array.isArray(catalogMatch?.triggers) ? catalogMatch.triggers : []);
+    const schedTrigger = triggers.find((t) => String(t?.event || '').toLowerCase() === 'schedule');
+    if (schedTrigger) {
+      if (typeof schedTrigger.cst_summary === 'string' && schedTrigger.cst_summary.trim()) return schedTrigger.cst_summary.trim();
+      if (typeof schedTrigger.cron === 'string' && schedTrigger.cron.trim()) return formatCronExpressionHint(schedTrigger.cron);
+      if (Array.isArray(schedTrigger.crons) && schedTrigger.crons.length) {
+        const formatted = schedTrigger.crons.map(formatCronExpressionHint).filter(Boolean);
+        if (formatted.length) return formatted.slice(0, 2).join(' / ');
+      }
+    }
+    return '定时触发';
+  }
+
+  function renderPrGateSummaryBlock(snap, delivery, opts = {}) {
+    const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
+    const isArchived = Boolean(opts.archived);
+    const ci = snap?.sections?.ci?.data || null;
+    const gate = ci?.gate && typeof ci.gate === 'object' ? ci.gate : null;
+    const dhObs = delivery?.observability || null;
+    const dhCiGate = dhObs?.ci_gate || null;
+
+    if (isArchived && !gate && !ci?.pull_request && !dhCiGate) {
+      return `<div class="mgmt-sub-block mgmt-pr-gate-block" data-testid="mgmt-pr-gate-summary">
+        <div class="mgmt-sub-head">
+          <span class="mgmt-sub-title">PR / 提交门禁总览</span>
+          <span class="mgmt-sub-note">该历史周期封存时未采集到门禁汇总快照</span>
+        </div>
+      </div>`;
+    }
+
+    // Strictly use gate-only metrics (pull_request / pull_request_target / merge_group / push);
+    // NEVER read schedule-mixed `ci.main`, `ci.red_streak_main`, `ci.latest_main`, or `ci.failures_7d`.
+    const gateAgg = gate?.all || ci?.pull_request || null;
+    const gateRate = pickFinite(gateAgg?.success_rate);
+    const gateTotal = pickFinite(gateAgg?.total);
+    const gateSuccess = pickFinite(gateAgg?.success);
+    const firstPassRate = pickFinite(dhCiGate?.first_pass_rate_pct, dhObs?.ci?.ci_first_pass_rate_pct);
+    const rerunWaste = pickFinite(dhCiGate?.rerun_waste_rate_pct);
+    const gateMainRate = pickFinite(gate?.main?.success_rate);
+    const gateMainTotal = pickFinite(gate?.main?.total);
+    const gateMainSuccess = pickFinite(gate?.main?.success);
+    const durP50 = pickFinite(gateAgg?.median_duration_s);
+    const durP90 = pickFinite(gateAgg?.p90_duration_s);
+    const gateMainStreak = gate ? (pickFinite(gate.red_streak_main, 0) ?? 0) : null;
+    const gateMainLastConcl = gate?.latest_main?.run?.conclusion || '';
+    const gateMainHasData = Boolean(gate && ((gateMainTotal ?? 0) > 0 || gate.latest_main?.run));
+    const gateMainBroken = Boolean(gateMainHasData && (gateMainStreak > 0 || gateMainLastConcl === 'failure'));
+    const gateFailures7d = gate ? (pickFinite(gate.failures_7d, 0) ?? 0) : null;
+    const gateWorkflowCount = Array.isArray(ci?.catalog)
+      ? ci.catalog.filter((w) => w && w.state === 'active' && !isScheduledCatalogWorkflow(w)).length
+      : null;
+
+    const tiles = [
+      {
+        label: gate ? '门禁总通过率' : 'PR 门禁通过率',
+        value: pct(gateRate),
+        tone: finite(gateRate) ? (gateRate >= 90 ? 'good' : gateRate >= 75 ? 'warn' : 'bad') : '',
+        sub: finite(gateSuccess) && finite(gateTotal) && gateTotal > 0
+          ? `通过 ${n(gateSuccess)}/${n(gateTotal)} 次`
+          : (gate ? '近期无门禁运行' : '仅 PR 触发采样'),
+      },
+      {
+        label: finite(firstPassRate) ? '门禁首次通过率' : '主干门禁通过率',
+        value: finite(firstPassRate) ? pct(firstPassRate) : pct(gateMainRate),
+        tone: finite(firstPassRate)
+          ? (firstPassRate >= 85 ? 'good' : firstPassRate >= 70 ? 'warn' : 'bad')
+          : (finite(gateMainRate) ? (gateMainRate >= 90 ? 'good' : gateMainRate >= 75 ? 'warn' : 'bad') : ''),
+        sub: finite(rerunWaste)
+          ? `重跑占比 ${pct(rerunWaste)}`
+          : (gate
+            ? (gateMainTotal > 0 ? `推送/队列 ${n(gateMainSuccess)}/${n(gateMainTotal)}` : '暂无主干推送/队列采样')
+            : '待新快照采集'),
+      },
+      {
+        label: '门禁中位耗时',
+        value: durSec(durP50),
+        sub: finite(durP90)
+          ? `P90 ${durSec(durP90)}`
+          : (finite(gateWorkflowCount) && gateWorkflowCount > 0 ? `汇总 ${n(gateWorkflowCount)} 条门禁流` : '—'),
+      },
+      {
+        label: '默认分支门禁健康',
+        value: !gate ? '—' : (!gateMainHasData ? '暂无记录' : (gateMainBroken ? '主干告警' : '主干绿灯')),
+        tone: !gate || !gateMainHasData ? '' : (gateMainBroken ? 'bad' : 'good'),
+        sub: !gate
+          ? '待新快照采集（不混入定时 CI）'
+          : (!gateMainHasData
+            ? `近 7 天门禁失败 ${n(gateFailures7d)} 次`
+            : (gateMainStreak > 0 ? `连续失败 ${n(gateMainStreak)} 次` : `近 7 天门禁失败 ${n(gateFailures7d)} 次`)),
+      },
+    ];
+
+    const ciLink = enabledTabs.has('ci') ? '<a class="mgmt-drill-link" href="#ci">明细见 CI 页 ↗</a>' : '';
+    return `<div class="mgmt-sub-block mgmt-pr-gate-block" data-testid="mgmt-pr-gate-summary">
+      <div class="mgmt-sub-head">
+        <span class="mgmt-sub-title">PR / 提交门禁总览</span>
+        <div class="mgmt-pr-gate-head-right">
+          <span class="mgmt-sub-note">仅汇总 PR、合并队列与推送触发门禁（不含定时 CI）</span>
+          ${ciLink}
+        </div>
+      </div>
+      ${renderStatGrid(tiles)}
+    </div>`;
+  }
+
   function renderPrModule(snap, delivery, reportData, opts = {}) {
     const win = opts.window === '30d' ? '30d' : '7d';
     const winLabel = win === '30d' ? '近 30 天' : '近 7 天';
@@ -1147,7 +1391,7 @@
       return `<section class="mgmt-section" id="mgmt-sec-prs" data-board-block="mgmt-pulse-prs">
         <div class="mgmt-sec-head mgmt-sec-head-split">
           <div class="mgmt-sec-head-left">
-            <h2>代码交付 · PR 状况</h2>
+            <h2>代码交付 · PR 状况与门禁</h2>
             <div class="mgmt-pill-row">${pill('未采集', 'neutral')}</div>
           </div>
           ${enabledTabs.has('prs') ? '<a class="mgmt-drill-link" href="#prs">查看 PR 页 ↗</a>' : ''}
@@ -1164,6 +1408,17 @@
     const dhObs = delivery?.observability || null;
     const dhWip = dhObs?.wip || null;
     const dhDwell = dhObs?.dwell || null;
+
+    const ops = snap?.sections?.ops?.data || null;
+    const releases = snap?.releases || [];
+    const qualityRuns = snap?.quality?.runs || [];
+    const runsById = new Map(qualityRuns.map((r) => [r.id, r]));
+    const latestRel = releases[0] || null;
+    const relValRun = latestRel && Array.isArray(latestRel.validation_run_ids)
+      ? latestRel.validation_run_ids.map((id) => runsById.get(id)).find(Boolean)
+      : null;
+    const latestRelTag = latestRel?.tag || ops?.releases?.latest?.tag || delivery?.release?.last_release_tag || null;
+    const unreleasedCommits = pickFinite(ops?.releases?.unreleased?.commits);
 
     const prMergedWin = win === '30d'
       ? pickFinite(dhVel?.merged_30d_count, dhVel?.merged_window_count, dhQual?.merged_30d_default, delivery?.summary?.merged_count, prs?.merged_30d)
@@ -1189,6 +1444,14 @@
     const prBadges = [];
     if (isArchived && !prs) prBadges.push(pill('看板快照未采集', 'neutral'));
     if (isArchived && !delivery) prBadges.push(pill('交付耗时未采集', 'neutral'));
+    if (latestRel) {
+      const relOk = relValRun && relValRun.status === 'completed' && relValRun.conclusion === 'success';
+      const relFail = relValRun && relValRun.status === 'completed' && relValRun.conclusion !== 'success';
+      prBadges.push(pill(`${latestRel.tag} ${relOk ? '验证通过' : relFail ? '验证异常' : '已发布'}`, relOk ? 'good' : relFail ? 'bad' : 'info'));
+    } else if (latestRelTag) {
+      prBadges.push(pill(latestRelTag, 'info'));
+    }
+    if (finite(unreleasedCommits)) prBadges.push(pill(`${n(unreleasedCommits)} 提交待发布`, 'neutral'));
     if (finite(prMedianH)) prBadges.push(pill(`中位合入 ${hours(prMedianH)}`, 'neutral'));
     if (prWaiting > 0) prBadges.push(pill(`${n(prWaiting)} 待评审超期`, 'warn'));
     if (prConflictCount > 0) prBadges.push(pill(`${n(prConflictCount)} 冲突`, 'warn'));
@@ -1294,6 +1557,7 @@
       <div class="trend-body" data-trend-body="mgmt-prs">${isArchived && !prs?.trend?.open?.length ? '<div class="empty">该历史周期封存时未采集到每日趋势快照（未混入当前实时数据）。</div>' : ''}</div>
     </div>`;
 
+    const prGateHtml = renderPrGateSummaryBlock(snap, delivery, { enabledTabs, archived: isArchived });
     const prItems = prs ? pickHighlightItems(highlights.prs, prs.recent_merged, prs.items, repoUrl, 'pull') : [];
     const prListHtml = prItems.length
       ? `<div class="mgmt-highlight-wrap"><div class="mgmt-sub-head"><span class="mgmt-sub-title">${highlights.prs?.length ? '置顶重点 PR' : '近期重点 PR'}</span></div><ul class="mgmt-card-list">${prItems.map((p) => `<li><span class="mgmt-card-list-main">${extLink(p.url, `<span class="mgmt-item-num">#${esc(p.number)}</span> <span class="mgmt-item-text">${esc(p.title)}</span>`)}</span>${p.meta ? `<span class="mgmt-card-list-meta">${esc(p.meta)}</span>` : ''}</li>`).join('')}</ul></div>`
@@ -1303,7 +1567,7 @@
     return `<section class="mgmt-section" id="mgmt-sec-prs" data-board-block="mgmt-pulse-prs">
       <div class="mgmt-sec-head mgmt-sec-head-split">
         <div class="mgmt-sec-head-left">
-          <h2>代码交付 · PR 状况</h2>
+          <h2>代码交付 · PR 状况与门禁</h2>
           <div class="mgmt-pill-row">${prBadges.join('')}</div>
         </div>
         ${enabledTabs.has('prs') ? '<a class="mgmt-drill-link" href="#prs">查看 PR 页 ↗</a>' : ''}
@@ -1311,6 +1575,7 @@
       <article class="card mgmt-pulse-card" id="mgmt-mod-prs" data-testid="mgmt-pulse-prs">
         ${prArchiveNoticeHtml}
         ${renderStatGrid(prStatTiles)}
+        ${prGateHtml}
         ${prStageHtml}
         ${prTrendHtml}
         ${prBreakdownHtml}
@@ -1607,12 +1872,151 @@
     </section>`;
   }
 
+  function resolveEmbeddedWidgetDisplay(widget, reportData, opts = {}) {
+    const isArchived = Boolean(opts.archived);
+    const independentOrigin = opts.independentOrigin === true;
+    const slug = String(widget?.slug || '').trim().toLowerCase();
+    const safeFn = window.GSBStaticTab?.safeReportWidgetUrl;
+    const availMap = new Map((Array.isArray(reportData?.available_widgets) ? reportData.available_widgets : []).map((a) => [a.slug, a]));
+    const avail = availMap.get(slug) || null;
+    const title = widget?.title || widget?.tab_title || avail?.title || slug;
+    const height = finite(widget?.height) && Number(widget.height) >= 240 && Number(widget.height) <= 2400
+      ? Math.round(Number(widget.height))
+      : 480;
+    const openHref = `#${encodeURIComponent(slug)}`;
+
+    if (isArchived) {
+      if (widget?.status === 'archived' && widget?.archive_base_path && independentOrigin) {
+        const src = safeFn ? safeFn(widget.entry || '', slug, { archiveBasePath: widget.archive_base_path }) : null;
+        if (src) {
+          return { mode: 'iframe', archived: true, slug, title, src, height, openHref };
+        }
+      }
+      return {
+        mode: 'fallback',
+        archived: true,
+        slug,
+        title,
+        height,
+        openHref,
+        reason: !independentOrigin
+          ? '独立看板域名未启用，历史归档页面暂不嵌入展示'
+          : (widget?.status === 'skipped_too_large'
+            ? '当周归档时组件体积超出上限，仅展示文字摘要'
+            : '当周未收录该组件的静态归档快照'),
+      };
+    }
+
+    if (!independentOrigin) {
+      return { mode: 'fallback', archived: false, slug, title, height, openHref, reason: '当前域名不支持嵌入独立组件页面' };
+    }
+    if (avail && avail.published === false) {
+      return { mode: 'fallback', archived: false, slug, title, height, openHref, reason: '该页面尚未完成发布构建' };
+    }
+    const src = safeFn ? safeFn(widget?.entry || '', slug) : null;
+    if (!src) {
+      return { mode: 'fallback', archived: false, slug, title, height, openHref, reason: '组件入口路径无效' };
+    }
+    return { mode: 'iframe', archived: false, slug, title, src, height, openHref };
+  }
+
+  function renderEmbeddedWidgetFrameHtml(resolved, opts = {}) {
+    const testId = opts.testId || `mgmt-embedded-widget-frame-${resolved.slug}`;
+    return `<div class="mgmt-widget-frame-wrap" data-testid="${esc(testId)}" data-widget-archived="${resolved.archived ? 'true' : 'false'}">
+      <div class="mgmt-widget-loading" data-mgmt-widget-loading="${esc(resolved.slug)}"><span class="spinner"></span>正在载入数据视图…</div>
+      <iframe class="mgmt-widget-frame" data-mgmt-widget-frame="${esc(resolved.slug)}" src="${esc(resolved.src)}" title="${esc(resolved.title)}" referrerpolicy="same-origin" loading="lazy" style="height:${resolved.height}px"></iframe>
+    </div>`;
+  }
+
+  function renderExtensionSummaryCard(s) {
+    const href = s.href || `#${s.slug}`;
+    const toneCls = s.status === 'good' ? 'is-good' : s.status === 'bad' ? 'is-bad' : s.status === 'warn' ? 'is-warn' : '';
+    const cardBadges = Array.isArray(s.badges) && s.badges.length
+      ? `<div class="mgmt-pill-row">${s.badges.slice(0, 4).map((b) => pill(b.text, b.tone)).join('')}</div>`
+      : '';
+    const metricsHtml = Array.isArray(s.metrics) && s.metrics.length
+      ? `<div class="mgmt-ext-metrics" data-testid="mgmt-ext-metrics-${esc(s.slug)}">${s.metrics.slice(0, 6).map((m) => {
+          const deltaHtml = m.delta
+            ? `<span class="mgmt-ext-delta is-${['good', 'info', 'warn', 'bad', 'neutral'].includes(m.delta_tone) ? m.delta_tone : 'neutral'}">${esc(m.delta)}</span>`
+            : '';
+          return `<div class="mgmt-ext-metric">
+            <span class="mgmt-ext-metric-lbl">${esc(m.label)}</span>
+            <div class="mgmt-ext-metric-val-row"><span class="mgmt-ext-metric-val num">${esc(m.value)}</span>${deltaHtml}</div>
+            ${m.sub ? `<span class="mgmt-ext-metric-sub">${esc(m.sub)}</span>` : ''}
+          </div>`;
+        }).join('')}</div>`
+      : '';
+    const calendarHtml = Array.isArray(s.calendar) && s.calendar.length
+      ? `<div class="mgmt-ext-calendar-wrap" data-testid="mgmt-ext-calendar-${esc(s.slug)}">
+          <div class="mgmt-ext-calendar-head"><span>近 ${n(s.calendar.length)} 天运行状态</span><span class="num">${esc(s.calendar[0].date)} – ${esc(s.calendar[s.calendar.length - 1].date)}</span></div>
+          <div class="mgmt-ext-calendar" role="img" aria-label="${esc(`${s.tab_title || s.title} 近 ${s.calendar.length} 天健康墙`)}">${s.calendar.map((day) => {
+            const cTone = ['good', 'info', 'warn', 'bad', 'neutral'].includes(day.status) ? day.status : 'neutral';
+            const tip = [day.date, day.label, day.detail].filter(Boolean).join(' · ');
+            return `<span class="mgmt-ext-cal-cell is-${cTone}" title="${esc(tip)}"></span>`;
+          }).join('')}</div>
+        </div>`
+      : '';
+    const notes = Array.isArray(s.notes) && s.notes.length
+      ? `<ul class="mgmt-ext-test-notes">${s.notes.slice(0, 4).map((line) => `<li>${esc(line)}</li>`).join('')}</ul>`
+      : '';
+    const stamp = shortStamp(s.updated_at);
+    return `<div class="mgmt-ext-test-card" data-testid="mgmt-ext-card-${esc(s.slug)}">
+      <div class="mgmt-ext-test-head">
+        <a class="mgmt-ext-test-title" href="${esc(href)}">${esc(s.tab_title || s.title)}</a>
+        <a class="mgmt-drill-link" href="${esc(href)}">详情 ↗</a>
+      </div>
+      ${s.headline ? `<div class="mgmt-ext-test-kpi"><span class="mgmt-ext-test-val num ${toneCls}">${esc(s.headline.value)}</span><span class="mgmt-ext-test-lbl">${esc(s.headline.label || s.title)}</span></div>` : ''}
+      ${cardBadges}
+      ${metricsHtml}
+      ${calendarHtml}
+      ${notes}
+      ${stamp ? `<div class="mgmt-ext-test-foot"><span>最近汇总</span><span class="num">${esc(stamp)}</span></div>` : ''}
+    </div>`;
+  }
+
+  function renderEmbeddedWidgetSection(widget, idx, reportData, opts = {}) {
+    const resolved = resolveEmbeddedWidgetDisplay(widget, reportData, opts);
+    const extSummaries = Array.isArray(reportData?.extension_summaries) ? reportData.extension_summaries : [];
+    const matchingSummary = extSummaries.find((s) => s.slug === resolved.slug);
+    const anchorId = `mgmt-sec-widget-${idx}`;
+    const badges = [];
+    if (resolved.archived && resolved.mode === 'iframe') badges.push(pill('历史归档快照', 'neutral'));
+    let bodyHtml;
+    if (resolved.mode === 'iframe') {
+      bodyHtml = renderEmbeddedWidgetFrameHtml(resolved, { testId: `mgmt-embedded-widget-frame-${resolved.slug}` });
+    } else if (matchingSummary) {
+      bodyHtml = `<div class="mgmt-archive-partial-note">${esc(resolved.reason)}</div><div class="mgmt-ext-test-grid is-single" style="margin-top:10px">${renderExtensionSummaryCard(matchingSummary)}</div>`;
+    } else {
+      bodyHtml = `<div class="mgmt-card-empty">${esc(resolved.reason)}</div>`;
+    }
+    return `<section class="mgmt-section" id="${esc(anchorId)}" data-board-block="mgmt-widget-${esc(resolved.slug)}" data-testid="mgmt-embedded-widget-${esc(resolved.slug)}">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>${esc(resolved.title)}</h2>
+          ${badges.length ? `<div class="mgmt-pill-row">${badges.join('')}</div>` : ''}
+        </div>
+        <a class="mgmt-drill-link" href="${esc(resolved.openHref)}">打开完整页 ↗</a>
+      </div>
+      <article class="card mgmt-widget-card">${bodyHtml}</article>
+    </section>`;
+  }
+
   function renderScheduledTestsModule(snap, delivery, reportData, opts = {}) {
     const enabledTabs = opts.enabledTabs || new Set(['overview', 'management', 'issues', 'prs', 'ci']);
+    const isArchived = Boolean(opts.archived);
     const S = snap?.sections || {};
     const extSummaries = Array.isArray(reportData?.extension_summaries) ? reportData.extension_summaries : [];
     const nightlyWfs = Array.isArray(delivery?.nightly?.workflows) ? delivery.nightly.workflows : [];
     const rawSchedWfs = Array.isArray(S.scheduled?.data?.workflows) ? S.scheduled.data.workflows : [];
+    const catalogAll = Array.isArray(S.ci?.data?.catalog) ? S.ci.data.catalog : [];
+    const catalogByKey = new Map();
+    for (const cw of catalogAll) {
+      if (!cw || typeof cw !== 'object') continue;
+      for (const k of [cw.name, cw.filename, cw.path]) {
+        if (typeof k === 'string' && k.trim()) catalogByKey.set(k.trim().toLowerCase(), cw);
+      }
+    }
+
     const isScheduledEvent = (run) => {
       if (!run || typeof run !== 'object') return false;
       const ev = String(run.event || '').trim().toLowerCase();
@@ -1622,193 +2026,287 @@
       const low = String(c || '').trim().toLowerCase();
       return low === 'failure' || low === 'timed_out' || low === 'startup_failure' || low === 'action_required' || low === 'error';
     };
-    const catalogSchedWfs = !rawSchedWfs.length && Array.isArray(S.ci?.data?.catalog)
-      ? S.ci.data.catalog
-          .filter((w) => w && w.state === 'active' && (w.schedule_status?.is_scheduled || (Array.isArray(w.triggers) && w.triggers.some((t) => t?.event === 'schedule'))))
-          .map((w) => {
-            const calRuns = Array.isArray(w.calendar_30d)
-              ? w.calendar_30d.flat().filter(isScheduledEvent)
-              : [];
-            const runs = calRuns.length
-              ? calRuns
-              : (isScheduledEvent(w.last_run) ? [w.last_run] : []);
-            return {
-              name: w.name || w.filename || '定时测试',
-              runs,
-              stats_7d: w.stats_7d || null,
-              stats_30d: w.stats_30d || null,
-              schedule_hint: w.schedule_status?.cst_summary || '',
-              failure_streak: Number(w.default_branch_streak?.failure_streak || 0),
-              last_run: isScheduledEvent(w.last_run) ? w.last_run : null,
-            };
-          })
-      : [];
-    const schedWfs = rawSchedWfs.length ? rawSchedWfs : catalogSchedWfs;
+
+    // Check if an embedded widget is configured to replace the default Scheduled CI block.
+    const activeWidgets = isArchived
+      ? (Array.isArray(reportData?.report?.archive_snapshot?.archived_widgets) ? reportData.report.archive_snapshot.archived_widgets : [])
+      : (Array.isArray(reportData?.defaults?.embedded_widgets) ? reportData.defaults.embedded_widgets : []);
+    const replacementWidget = activeWidgets.find((w) => w && w.placement === 'replace_scheduled_ci') || null;
+    const replacementResolved = replacementWidget ? resolveEmbeddedWidgetDisplay(replacementWidget, reportData, opts) : null;
 
     const headBadges = [];
     const blocks = [];
 
-    // 1. Nightly / Scheduled CI execution summary (always displayed when present, even alongside extension summaries)
-    if (nightlyWfs.length) {
-      const totalPassed = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_passed) || 0), 0);
-      const totalRuns = nightlyWfs.reduce((a, w) => a + (Number(w.runs_7d_total) || 0), 0);
-      const rate = totalRuns > 0 ? (totalPassed / totalRuns) * 100 : null;
-      const breached = nightlyWfs.filter((w) => w.breached).length;
-      const maxStreak = Math.max(0, ...nightlyWfs.map((w) => Number(w.consecutive_failures || 0)));
-      const regCandidates = nightlyWfs.reduce((a, w) => a + (Number(w.regression_candidates_count) || 0), 0);
-      const newestHours = nightlyWfs.map((w) => w.hours_since_last_run).filter(finite).sort((a, b) => Number(a) - Number(b))[0];
-      headBadges.push(pill(
-        breached > 0 ? `${n(breached)} 条定时回归异常` : `${n(nightlyWfs.length)} 条定时回归健康`,
-        breached > 0 ? 'warn' : 'good',
-      ));
-      blocks.push(renderStatGrid([
-        {
-          label: '近 7 天定时通过率',
-          value: pct(rate),
-          tone: breached > 0 ? 'warn' : (rate != null && rate >= 90 ? 'good' : ''),
-          sub: `通过 ${n(totalPassed)}/${n(totalRuns)}`,
-        },
-        {
-          label: '定时 / Nightly 流水线',
-          value: `${n(nightlyWfs.length)} 条`,
-          tone: breached > 0 ? 'warn' : 'good',
-          sub: breached > 0 ? `异常 ${n(breached)} 条` : '全部达标',
-        },
-        {
-          label: '连续失败 / 候选',
-          value: `${n(maxStreak)} 次`,
-          tone: maxStreak > 0 ? 'bad' : 'good',
-          sub: `回归候选 ${n(regCandidates)} 项`,
-        },
-        {
-          label: '最近运行间隔',
-          value: finite(newestHours) ? hours(newestHours) : '—',
-          sub: nightlyWfs[0]?.last_run_conclusion === 'success' ? '最近一次通过' : (nightlyWfs[0]?.last_run_conclusion || '监控中'),
-        },
-      ]));
-      blocks.push(renderWorkflowMeters('Nightly / 定时 CI 执行明细', nightlyWfs.slice(0, 6).map((w) => ({
-        name: w.workflow_name || w.workflow_path || 'Nightly',
-        pct: w.pass_rate_7d,
-        valText: `${pct(w.pass_rate_7d)} (${n(w.runs_7d_passed)}/${n(w.runs_7d_total)})${w.consecutive_failures > 0 ? ` · 连败 ${n(w.consecutive_failures)}` : ''}`,
-      })), `共 ${n(nightlyWfs.length)} 条`));
-    } else if (schedWfs.length) {
-      let passed = 0;
-      let failed = 0;
-      let neutralOrCancelled = 0;
-      const rows = [];
-      const recentStripRows = [];
-      for (const w of schedWfs) {
-        const runs = Array.isArray(w.runs) ? w.runs.slice(-10) : [];
+    if (replacementResolved && replacementResolved.mode === 'iframe') {
+      if (replacementResolved.archived) headBadges.push(pill('历史归档快照', 'neutral'));
+      blocks.push(renderEmbeddedWidgetFrameHtml(replacementResolved, { testId: `mgmt-scheduled-widget-frame-${replacementResolved.slug}` }));
+    } else {
+      if (replacementResolved && replacementResolved.mode === 'fallback') {
+        blocks.push(`<div class="mgmt-archive-partial-note">${esc(`${replacementResolved.title}：${replacementResolved.reason}，以下展示定时 CI 统计汇总。`)}</div>`);
+      }
+
+      // Build unified, UNTRUNCATED list of ALL active scheduled workflows with explicit frequency badges.
+      const unifiedRows = [];
+      const seenNames = new Set();
+      const pushRow = (row) => {
+        const key = String(row.name || '').trim().toLowerCase();
+        if (!key || seenNames.has(key)) return;
+        seenNames.add(key);
+        unifiedRows.push(row);
+      };
+
+      for (const nw of nightlyWfs) {
+        const name = nw.workflow_name || nw.workflow_path || 'Nightly';
+        const cMatch = catalogByKey.get(String(nw.workflow_name || '').trim().toLowerCase())
+          || catalogByKey.get(String(nw.workflow_path || '').trim().toLowerCase())
+          || null;
+        const calRuns = Array.isArray(cMatch?.calendar_30d) ? cMatch.calendar_30d.flat().filter(isScheduledEvent).slice(-10) : [];
+        pushRow({
+          name,
+          frequency: resolveScheduleFrequency(nw, cMatch),
+          overdue: Boolean(cMatch?.schedule_status?.overdue),
+          passRate: finite(nw.pass_rate_7d) ? Number(nw.pass_rate_7d) : null,
+          passed: finite(nw.runs_7d_passed) ? Number(nw.runs_7d_passed) : 0,
+          total: finite(nw.runs_7d_total) ? Number(nw.runs_7d_total) : 0,
+          failed: Math.max(0, (Number(nw.runs_7d_total) || 0) - (Number(nw.runs_7d_passed) || 0)),
+          breached: Boolean(nw.breached),
+          streak: Number(nw.consecutive_failures || 0),
+          medianDur: pickFinite(cMatch?.stats_7d?.median_duration_s, cMatch?.stats_30d?.median_duration_s),
+          lastConclusion: nw.last_run_conclusion || cMatch?.last_run?.conclusion || '',
+          lastAt: nw.last_run_at || cMatch?.last_run?.created_at || '',
+          runs: calRuns,
+          windowHint: '7d',
+        });
+      }
+
+      for (const sw of rawSchedWfs) {
+        const name = sw.name || sw.filename || '定时任务';
+        const cMatch = catalogByKey.get(String(name).trim().toLowerCase()) || null;
+        const runs = Array.isArray(sw.runs) ? sw.runs.slice(-10) : [];
         let wp = 0;
         let wf = 0;
         for (const r of runs) {
-          if (r.conclusion === 'success') { passed++; wp++; }
-          else if (isFailureConclusion(r.conclusion)) { failed++; wf++; }
-          else if (r.conclusion) { neutralOrCancelled++; }
+          if (r.conclusion === 'success') wp++;
+          else if (isFailureConclusion(r.conclusion)) wf++;
         }
-        const wDecided = wp + wf;
-        const wRate = wDecided > 0 ? (wp / wDecided) * 100 : null;
-        rows.push({
-          name: w.name || '定时任务',
-          pct: wRate,
-          valText: wDecided > 0 ? `${pct(wRate)} (${n(wp)}/${n(wDecided)})` : (runs.length ? '无定论' : '暂无定时记录'),
+        const decided = wp + wf;
+        const last = runs.length ? runs[runs.length - 1] : (sw.last_run || cMatch?.last_run || null);
+        pushRow({
+          name,
+          frequency: resolveScheduleFrequency(sw, cMatch),
+          overdue: Boolean(sw.schedule_status?.overdue || cMatch?.schedule_status?.overdue),
+          passRate: decided > 0 ? (wp / decided) * 100 : pickFinite(sw.stats_7d?.success_rate, cMatch?.stats_7d?.success_rate, cMatch?.stats_30d?.success_rate),
+          passed: decided > 0 ? wp : (pickFinite(sw.stats_7d?.success, cMatch?.stats_7d?.success) ?? 0),
+          total: decided > 0 ? decided : (pickFinite(sw.stats_7d?.total, cMatch?.stats_7d?.total) ?? 0),
+          failed: decided > 0 ? wf : (pickFinite(sw.stats_7d?.failure, cMatch?.stats_7d?.failure) ?? 0),
+          breached: Number(sw.failure_streak || 0) >= 2,
+          streak: Number(sw.failure_streak || cMatch?.default_branch_streak?.failure_streak || 0),
+          medianDur: pickFinite(sw.stats_7d?.median_duration_s, cMatch?.stats_7d?.median_duration_s, cMatch?.stats_30d?.median_duration_s),
+          lastConclusion: last?.conclusion || last?.status || '',
+          lastAt: last?.created_at || last?.updated_at || '',
+          runs,
+          windowHint: decided > 0 ? '近10次' : '7d',
         });
-        const dots = runs.map((r) => {
-          const tone = r.conclusion === 'success' ? 'good' : isFailureConclusion(r.conclusion) ? 'bad' : (r.conclusion === 'cancelled' || r.conclusion === 'skipped') ? 'neutral' : 'warn';
-          return `<span class="mgmt-run-dot is-${tone}" title="${esc(`${w.name || '定时'}: ${r.conclusion || r.status || '运行中'}`)}"></span>`;
+      }
+
+      for (const cw of catalogAll) {
+        if (!cw || cw.state !== 'active' || !isScheduledCatalogWorkflow(cw)) continue;
+        const name = cw.name || cw.filename || '定时测试';
+        const calRuns = Array.isArray(cw.calendar_30d) ? cw.calendar_30d.flat().filter(isScheduledEvent).slice(-10) : [];
+        const runs = calRuns.length ? calRuns : (isScheduledEvent(cw.last_run) ? [cw.last_run] : []);
+        const st7 = cw.stats_7d && Number(cw.stats_7d.total || 0) > 0 ? cw.stats_7d : null;
+        const st30 = cw.stats_30d && Number(cw.stats_30d.total || 0) > 0 ? cw.stats_30d : null;
+        let wp = 0;
+        let wf = 0;
+        for (const r of runs) {
+          if (r.conclusion === 'success') wp++;
+          else if (isFailureConclusion(r.conclusion)) wf++;
+        }
+        const decided = wp + wf;
+        const hasCalData = Array.isArray(cw.calendar_30d);
+        const rate = decided > 0
+          ? (wp / decided) * 100
+          : (hasCalData ? null : pickFinite(st7?.success_rate, st30?.success_rate));
+        const passed = decided > 0 ? wp : (hasCalData ? 0 : (st7 ? Number(st7.success || 0) : Number(st30?.success || 0)));
+        const total = decided > 0 ? decided : (hasCalData ? 0 : (st7 ? Number(st7.total || 0) : Number(st30?.total || 0)));
+        const failed = decided > 0 ? wf : (hasCalData ? 0 : (st7 ? Number(st7.failure || 0) : Number(st30?.failure || 0)));
+        const last = runs.length ? runs[runs.length - 1] : (isScheduledEvent(cw.last_run) ? cw.last_run : null);
+        pushRow({
+          name,
+          frequency: resolveScheduleFrequency(cw, null),
+          overdue: Boolean(cw.schedule_status?.overdue),
+          passRate: rate,
+          passed,
+          total,
+          failed,
+          breached: Number(cw.default_branch_streak?.failure_streak || 0) >= 2,
+          streak: Number(cw.default_branch_streak?.failure_streak || 0),
+          medianDur: pickFinite(st7?.median_duration_s, st30?.median_duration_s),
+          lastConclusion: last?.conclusion || last?.status || '',
+          lastAt: last?.created_at || last?.updated_at || '',
+          runs,
+          windowHint: decided > 0 ? '近10次' : (st7 ? '7d' : '30d'),
+        });
+      }
+
+      if (unifiedRows.length) {
+        const totalPassed = unifiedRows.reduce((a, r) => a + (Number(r.passed) || 0), 0);
+        const totalRuns = unifiedRows.reduce((a, r) => a + (Number(r.total) || 0), 0);
+        const totalFailed = unifiedRows.reduce((a, r) => a + (Number(r.failed) || 0), 0);
+        const overallRate = totalRuns > 0 ? (totalPassed / totalRuns) * 100 : null;
+        const problemRows = unifiedRows.filter((r) => r.breached || r.overdue || (finite(r.passRate) && r.passRate < 75)).length;
+        const unrunRows = unifiedRows.filter((r) => !(Number(r.total) > 0) && !r.breached && !r.overdue).length;
+        const healthyRows = unifiedRows.length - problemRows - unrunRows;
+        const maxStreak = Math.max(0, ...unifiedRows.map((r) => Number(r.streak || 0)));
+
+        if (problemRows > 0) {
+          headBadges.push(pill(`${n(problemRows)}/${n(unifiedRows.length)} 条定时 CI 需关注`, 'warn'));
+        } else if (healthyRows === 0) {
+          headBadges.push(pill(`${n(unrunRows)} 条定时 CI 待运行`, 'neutral'));
+        } else if (unrunRows > 0) {
+          headBadges.push(pill(`${n(healthyRows)} 条正常 · ${n(unrunRows)} 条待运行`, 'good'));
+        } else {
+          headBadges.push(pill(`${n(healthyRows)} 条定时 CI 正常运行`, 'good'));
+        }
+        blocks.push(renderStatGrid([
+          {
+            label: '定时 CI 综合通过率',
+            value: pct(overallRate),
+            tone: problemRows > 0 ? 'warn' : (overallRate != null && overallRate >= 90 ? 'good' : ''),
+            sub: totalRuns > 0 ? `近期已采样 ${n(totalPassed)}/${n(totalRuns)} 次` : '近期无已结束定时运行',
+          },
+          {
+            label: '活跃定时流程',
+            value: `${n(unifiedRows.length)} 条`,
+            tone: problemRows > 0 ? 'warn' : (healthyRows > 0 ? 'good' : ''),
+            sub: problemRows > 0
+              ? `告警 ${n(problemRows)} 条 · 全部展示不截断`
+              : (unrunRows > 0 ? `待运行 ${n(unrunRows)} 条 · 全部展示不截断` : '全部展示不截断'),
+          },
+          {
+            label: '近期失败 / 连败',
+            value: `${n(totalFailed)} 次`,
+            tone: totalFailed > 0 ? (maxStreak >= 2 ? 'bad' : 'warn') : (totalRuns > 0 ? 'good' : ''),
+            sub: maxStreak > 0 ? `最长连续失败 ${n(maxStreak)} 次` : (totalRuns > 0 ? '无连续失败' : '暂无采样'),
+          },
+          {
+            label: '专项测试汇总',
+            value: extSummaries.length ? `${n(extSummaries.length)} 项` : '暂无',
+            sub: extSummaries.length ? '见下方报告摘要' : '支持 summary.json 汇总',
+          },
+        ]));
+
+        // Full untruncated scheduled CI table with explicit frequency column (flex lives on inner cells to preserve table borders)
+        const schedRowsHtml = unifiedRows.map((r, idx) => {
+          const w = finite(r.passRate) ? Math.max(0, Math.min(100, Number(r.passRate))) : 0;
+          const tone = !finite(r.passRate) ? 'neutral' : (r.passRate >= 90 ? 'good' : r.passRate >= 75 ? 'warn' : 'bad');
+          const zeroBad = w === 0 && tone === 'bad';
+          const dots = Array.isArray(r.runs) && r.runs.length
+            ? r.runs.map((run) => {
+                const rt = run.conclusion === 'success' ? 'good' : isFailureConclusion(run.conclusion) ? 'bad' : (run.conclusion === 'cancelled' || run.conclusion === 'skipped') ? 'neutral' : 'warn';
+                const ts = shortStamp(run.created_at || run.updated_at);
+                return `<span class="mgmt-run-dot is-${rt}" title="${esc(`${r.name}: ${run.conclusion || run.status || '运行中'}${ts ? ` (${ts})` : ''}`)}"></span>`;
+              }).join('')
+            : '<span class="muted small">无近期记录</span>';
+          const lastTone = r.lastConclusion === 'success' ? 'good' : isFailureConclusion(r.lastConclusion) ? 'bad' : 'neutral';
+          const lastLabel = r.lastConclusion === 'success' ? '通过' : isFailureConclusion(r.lastConclusion) ? '失败' : (r.lastConclusion || '暂无');
+          const lastStamp = shortStamp(r.lastAt);
+          const rateDetail = r.total > 0
+            ? `${pct(r.passRate)} (${n(r.passed)}/${n(r.total)}${r.windowHint ? ` · ${r.windowHint}` : ''})`
+            : '—';
+          return `<tr data-testid="mgmt-sched-wf-row-${idx}">
+            <td class="mgmt-sched-wf-name">
+              <div class="mgmt-sched-name-cell">
+                <span class="mgmt-sched-wf-title" title="${esc(r.name)}">${esc(r.name)}</span>
+                ${r.overdue ? pill('逾期未触发', 'warn') : ''}
+                ${r.streak >= 2 ? pill(`连败 ${n(r.streak)}`, 'bad') : ''}
+              </div>
+            </td>
+            <td class="mgmt-sched-wf-freq"><span class="mgmt-freq-pill" data-testid="mgmt-sched-freq">${esc(r.frequency)}</span></td>
+            <td class="mgmt-sched-wf-rate">
+              <div class="mgmt-sched-rate-cell">
+                <span class="mgmt-meter-track${zeroBad ? ' is-zero-bad' : ''}"><span class="mgmt-meter-fill is-${tone}" style="width:${w.toFixed(1)}%"></span></span>
+                <span class="num">${esc(rateDetail)}</span>
+              </div>
+            </td>
+            <td class="mgmt-sched-wf-dots"><span class="mgmt-run-dots">${dots}</span></td>
+            <td class="mgmt-sched-wf-dur num">${durSec(r.medianDur)}</td>
+            <td class="mgmt-sched-wf-last">
+              <div class="mgmt-sched-last-cell">
+                ${pill(lastLabel, lastTone)}${lastStamp ? `<span class="mgmt-sched-last-ts num">${esc(lastStamp)}</span>` : ''}
+              </div>
+            </td>
+          </tr>`;
         }).join('');
-        const last = runs.length ? runs[runs.length - 1] : null;
-        recentStripRows.push(`<div class="mgmt-sched-run-row">
-          <span class="mgmt-sched-run-name">${esc(w.name || '定时任务')}</span>
-          <span class="mgmt-run-dots">${dots || '<span class="muted small">近期无定时运行</span>'}</span>
-          <span class="mgmt-card-list-meta">${esc(last ? (last.conclusion || last.status || '未知') : '暂无记录')}</span>
+
+        blocks.push(`<div class="mgmt-sub-block" data-testid="mgmt-scheduled-ci-list">
+          <div class="mgmt-sub-head">
+            <span class="mgmt-sub-title">定时 CI 工作流明细（全部 ${n(unifiedRows.length)} 条）</span>
+            <span class="mgmt-sub-note">仅展示定时触发（schedule）工作流及执行频率</span>
+          </div>
+          <div class="table-wrap">
+            <table class="mgmt-sched-table">
+              <thead>
+                <tr>
+                  <th>定时工作流</th>
+                  <th>定时频率</th>
+                  <th>通过率</th>
+                  <th>近期轨迹</th>
+                  <th>中位耗时</th>
+                  <th>最近一次</th>
+                </tr>
+              </thead>
+              <tbody>${schedRowsHtml}</tbody>
+            </table>
+          </div>
         </div>`);
       }
-      const decided = passed + failed;
-      const rate = decided > 0 ? (passed / decided) * 100 : null;
-      headBadges.push(pill(`${n(schedWfs.length)} 条定时 CI 流程`, rate != null && rate < 75 ? 'warn' : 'info'));
-      blocks.push(renderStatGrid([
-        {
-          label: '定时任务通过率',
-          value: pct(rate),
-          tone: rate != null && rate >= 90 ? 'good' : (rate != null && rate < 75 ? 'warn' : ''),
-          sub: decided > 0 ? `近期 ${n(passed)}/${n(decided)}` : '近期无已结束定时运行',
-        },
-        { label: '已追踪流程', value: `${n(schedWfs.length)} 条`, sub: '定时执行' },
-        {
-          label: '失败次数',
-          value: n(failed),
-          tone: failed > 0 ? 'warn' : 'good',
-          sub: neutralOrCancelled > 0 ? `近 10 次采样内 · 取消/跳过 ${n(neutralOrCancelled)}` : '近 10 次采样内',
-        },
-        { label: '专项测试页', value: extSummaries.length ? `${n(extSummaries.length)} 项` : '未接入', sub: extSummaries.length ? '见下方明细' : '支持 summary.json 汇总' },
-      ]));
-      blocks.push(renderWorkflowMeters('定时测试流程通过率', rows.slice(0, 6)));
-      if (recentStripRows.length) {
-        blocks.push(`<div class="mgmt-sub-block"><div class="mgmt-sub-head"><span class="mgmt-sub-title">最近 10 次定时执行轨迹</span></div><div class="mgmt-sched-runs">${recentStripRows.slice(0, 6).join('')}</div></div>`);
-      }
     }
 
-    // 2. Special test extension summary cards (board/apps/<slug>/summary.json)
-    if (extSummaries.length) {
-      const badExt = extSummaries.filter((s) => s.status === 'bad').length;
-      const warnExt = extSummaries.filter((s) => s.status === 'warn').length;
-      headBadges.push(pill(`${n(extSummaries.length)} 项专项测试`, badExt > 0 ? 'bad' : warnExt > 0 ? 'warn' : 'good'));
-      const extCardsHtml = extSummaries.map((s) => {
-        const href = s.href || `#${s.slug}`;
-        const toneCls = s.status === 'good' ? 'is-good' : s.status === 'bad' ? 'is-bad' : s.status === 'warn' ? 'is-warn' : '';
-        const cardBadges = Array.isArray(s.badges) && s.badges.length
-          ? `<div class="mgmt-pill-row">${s.badges.slice(0, 3).map((b) => pill(b.text, b.tone)).join('')}</div>`
-          : '';
-        const notes = Array.isArray(s.notes) && s.notes.length
-          ? `<ul class="mgmt-ext-test-notes">${s.notes.slice(0, 3).map((line) => `<li>${esc(line)}</li>`).join('')}</ul>`
-          : '';
-        const stamp = shortStamp(s.updated_at);
-        return `<div class="mgmt-ext-test-card">
-          <div class="mgmt-ext-test-head">
-            <a class="mgmt-ext-test-title" href="${esc(href)}">${esc(s.tab_title || s.title)}</a>
-            <a class="mgmt-drill-link" href="${esc(href)}">详情 ↗</a>
-          </div>
-          ${s.headline ? `<div class="mgmt-ext-test-kpi"><span class="mgmt-ext-test-val num ${toneCls}">${esc(s.headline.value)}</span><span class="mgmt-ext-test-lbl">${esc(s.headline.label || s.title)}</span></div>` : ''}
-          ${cardBadges}
-          ${notes}
-          ${stamp ? `<div class="mgmt-ext-test-foot"><span>最近汇总</span><span class="num">${esc(stamp)}</span></div>` : ''}
-        </div>`;
-      }).join('');
+    // 2. Special test summary cards (board/apps/<slug>/summary.json) — exclude one already rendered as iframe replacement unless fallback
+    const shownSummaries = replacementResolved && replacementResolved.mode === 'iframe'
+      ? extSummaries.filter((s) => s.slug !== replacementResolved.slug)
+      : extSummaries;
+    if (shownSummaries.length) {
+      const badExt = shownSummaries.filter((s) => s.status === 'bad').length;
+      const warnExt = shownSummaries.filter((s) => s.status === 'warn').length;
+      headBadges.push(pill(`${n(shownSummaries.length)} 项专项测试`, badExt > 0 ? 'bad' : warnExt > 0 ? 'warn' : 'good'));
+      const extCardsHtml = shownSummaries.map(renderExtensionSummaryCard).join('');
       const extSubHead = blocks.length
-        ? `<div class="mgmt-sub-head" style="margin-top:4px"><span class="mgmt-sub-title">专项测试报告摘要</span><span class="mgmt-sub-note">共 ${n(extSummaries.length)} 项，点击卡片查看完整测试报告</span></div>`
+        ? `<div class="mgmt-sub-head" style="margin-top:4px"><span class="mgmt-sub-title">专项测试报告摘要</span><span class="mgmt-sub-note">共 ${n(shownSummaries.length)} 项，点击卡片查看完整测试报告</span></div>`
         : '';
-      blocks.push(`${extSubHead}<div class="mgmt-ext-test-grid${extSummaries.length === 1 ? ' is-single' : ''}">${extCardsHtml}</div>`);
+      blocks.push(`${extSubHead}<div class="mgmt-ext-test-grid${shownSummaries.length === 1 ? ' is-single' : ''}">${extCardsHtml}</div>`);
     }
 
-    const isArchived = Boolean(opts.archived);
     if (!blocks.length) {
       if (isArchived && !snap && !delivery) {
         headBadges.push(pill('未采集', 'neutral'));
-        blocks.push('<div class="mgmt-card-empty">该历史周期封存时未采集到当周定时测试与专项测试快照（未混入当前实时数据）。</div>');
+        blocks.push('<div class="mgmt-card-empty">该历史周期封存时未采集到当周定时 CI 与专项测试快照（未混入当前实时数据）。</div>');
       } else {
-        headBadges.push(pill('暂无定时 / 专项测试记录', 'neutral'));
+        headBadges.push(pill('暂无定时 CI 记录', 'neutral'));
         blocks.push(renderStatGrid([
-          { label: '定时测试通过率', value: '—', sub: isArchived ? '当周无定时记录' : '待采集定时任务' },
-          { label: '定时回归流水线', value: '0 条', sub: '暂无定时记录' },
-          { label: '已接入专项测试页', value: '0 项', sub: '支持 summary.json 汇总' },
+          { label: '定时 CI 通过率', value: '—', sub: isArchived ? '当周无定时记录' : '待采集定时任务' },
+          { label: '活跃定时流程', value: '0 条', sub: '暂无定时工作流' },
+          { label: '专项测试汇总', value: '0 项', sub: '支持 summary.json 汇总' },
           { label: '异常告警', value: '0 项', sub: '—' },
         ]));
-        blocks.push('<div class="mgmt-card-empty">暂无定时测试（Nightly / 定时 CI）或专项测试摘要</div>');
+        blocks.push('<div class="mgmt-card-empty">当前仓库暂未配置定时触发（schedule）工作流或专项测试摘要</div>');
       }
-    } else if (isArchived && !snap && !nightlyWfs.length) {
+    } else if (isArchived && !snap && !nightlyWfs.length && !(replacementResolved && replacementResolved.mode === 'iframe')) {
       blocks.unshift('<div class="mgmt-archive-partial-note">封存时未采集到看板定时 CI 快照，仅还原已采集的专项测试摘要（未混入当前实时数据）。</div>');
     }
 
-    const primaryExt = extSummaries.find((s) => s.headline) || extSummaries[0];
+    const primaryExt = replacementResolved && replacementResolved.mode === 'iframe'
+      ? { href: replacementResolved.openHref, title: replacementResolved.title }
+      : (shownSummaries.find((s) => s.headline) || shownSummaries[0] || null);
     const drillLink = primaryExt
-      ? `<a class="mgmt-drill-link" href="${esc(primaryExt.href || `#${primaryExt.slug}`)}">${esc(extSummaries.slice(0, 2).map((s) => s.tab_title || s.title).join(' / '))} ↗</a>`
+      ? `<a class="mgmt-drill-link" href="${esc(primaryExt.href || `#${primaryExt.slug}`)}">${esc(primaryExt.tab_title || primaryExt.title)} ↗</a>`
       : (enabledTabs.has('ci') ? '<a class="mgmt-drill-link" href="#ci">查看 CI 页 ↗</a>' : '');
 
     return `<section class="mgmt-section" id="mgmt-sec-tests" data-board-block="mgmt-pulse-tests">
       <div class="mgmt-sec-head mgmt-sec-head-split">
         <div class="mgmt-sec-head-left">
-          <h2>定时测试与专项测试执行情况</h2>
+          <h2>定时 CI 与专项测试执行情况</h2>
           <div class="mgmt-pill-row">${headBadges.join('')}</div>
         </div>
         ${drillLink}
@@ -1823,27 +2321,36 @@
     return [
       renderPrModule(snap, delivery, reportData, opts),
       renderIssueModule(snap, delivery, reportData, opts),
-      renderCiModule(snap, delivery, reportData, opts),
       renderScheduledTestsModule(snap, delivery, reportData, opts),
     ].join('');
   }
 
   // ---------------------------------------------------------------- Editable planning sections
 
-  function renderTaskListSection({ id, testid, title, subtitle, items, repoUrl }) {
-    if (!Array.isArray(items) || !items.length) return '';
-    const doneCount = items.filter((i) => i.status === 'done').length;
-    const inProgCount = items.filter((i) => i.status === 'in_progress').length;
-    const riskCount = items.filter((i) => i.status === 'at_risk').length;
-    const blockedCount = items.filter((i) => i.status === 'blocked').length;
-    const closedCount = items.filter((i) => i.status === 'closed').length;
-    const headPills = [pill(`已完成 ${doneCount}/${items.length}`, 'good')];
+  function renderTaskListSection({ id, testid, title, subtitle, items, repoUrl, alwaysShowSkeleton = false }) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) {
+      if (!alwaysShowSkeleton) return '';
+      return `<section class="mgmt-section is-empty-skeleton" id="${esc(id)}" data-board-block="${esc(id)}" data-testid="${esc(testid)}" data-empty="true">
+        <div class="mgmt-sec-head mgmt-sec-head-split">
+          <div class="mgmt-sec-head-left">
+            <h2>${esc(title)}</h2>
+          </div>
+        </div>
+      </section>`;
+    }
+    const doneCount = list.filter((i) => i.status === 'done').length;
+    const inProgCount = list.filter((i) => i.status === 'in_progress').length;
+    const riskCount = list.filter((i) => i.status === 'at_risk').length;
+    const blockedCount = list.filter((i) => i.status === 'blocked').length;
+    const closedCount = list.filter((i) => i.status === 'closed').length;
+    const headPills = [pill(`已完成 ${doneCount}/${list.length}`, 'good')];
     if (inProgCount > 0) headPills.push(pill(`进行中 ${inProgCount}`, 'info'));
     if (riskCount > 0) headPills.push(pill(`有风险 ${riskCount}`, 'warn'));
     if (blockedCount > 0) headPills.push(pill(`已阻塞 ${blockedCount}`, 'bad'));
     if (closedCount > 0) headPills.push(pill(`已关闭 ${closedCount}`, 'neutral'));
 
-    const rows = items.map((item) => {
+    const rows = list.map((item) => {
       const meta = TASK_STATUS_META[item.status] || TASK_STATUS_META.in_progress;
       const prog = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
       const refsHtml = (item.refs || []).map((r) => renderRefChip(r, repoUrl)).join('');
@@ -2032,6 +2539,50 @@
     </section>`;
   }
 
+  function renderEcosystemSection(eco, repoUrl) {
+    const data = eco && typeof eco === 'object' ? eco : { layout: 'items', badges: [], items: [], markdown: '' };
+    const isMd = data.layout === 'markdown';
+    const items = Array.isArray(data.items) ? data.items : [];
+    const mdText = String(data.markdown || '').trim();
+    const hasContent = isMd ? mdText.length > 0 : items.length > 0;
+    if (!hasContent) {
+      return `<section class="mgmt-section is-empty-skeleton" id="mgmt-sec-ecosystem" data-board-block="mgmt-sec-ecosystem" data-testid="mgmt-sec-ecosystem" data-empty="true">
+        <div class="mgmt-sec-head mgmt-sec-head-split">
+          <div class="mgmt-sec-head-left">
+            <h2>生态与客户进展</h2>
+          </div>
+        </div>
+      </section>`;
+    }
+    const badgesHtml = Array.isArray(data.badges) && data.badges.length
+      ? `<div class="mgmt-head-pills">${data.badges.map((b) => pill(b.text, b.tone)).join('')}</div>`
+      : '';
+    const bodyHtml = isMd
+      ? renderSafeMarkdown(mdText, repoUrl)
+      : `<ul class="mgmt-ext-items">${items.map((it) => {
+          const titleHtml = it.url ? extLink(it.url, esc(it.title)) : esc(it.title);
+          const statusHtml = it.status_label ? pill(it.status_label, it.tone) : '';
+          const ownerHtml = it.owner ? `<span class="mgmt-ext-owner">负责：${esc(it.owner)}</span>` : '';
+          return `<li class="mgmt-ext-item">
+            <div class="mgmt-ext-item-main">
+              <strong class="mgmt-ext-item-title">${titleHtml}</strong>
+              <span class="mgmt-ext-item-status">${statusHtml}</span>
+            </div>
+            <div class="mgmt-ext-item-detail">${linkifyRepoRefs(esc(it.detail || ''), repoUrl)}</div>
+            ${ownerHtml ? `<div class="mgmt-ext-item-side">${ownerHtml}</div>` : ''}
+          </li>`;
+        }).join('')}</ul>`;
+    return `<section class="mgmt-section" id="mgmt-sec-ecosystem" data-board-block="mgmt-sec-ecosystem" data-testid="mgmt-sec-ecosystem">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>生态与客户进展</h2>
+        </div>
+        ${badgesHtml}
+      </div>
+      <div class="card mgmt-full-card">${bodyHtml}</div>
+    </section>`;
+  }
+
   function renderExtensionSection(sec, idx, repoUrl) {
     const anchorId = `mgmt-sec-block-${idx}`;
     const badgesHtml = Array.isArray(sec.badges) && sec.badges.length
@@ -2144,8 +2695,15 @@
       const hasAttr = archiveState === 'complete' ? 'true' : (archiveState === 'partial' ? 'partial' : 'false');
       archiveBannerHtml = `<div class="mgmt-archive-banner" data-testid="mgmt-archive-banner" data-has-snapshot="${hasAttr}" data-archive-state="${archiveState}"><svg class="mgmt-archive-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.8" rx="1.6"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></svg><span>${esc(detail)}</span></div>`;
     }
-    const summaryHtml = report?.executive_summary
-      ? `<div class="mgmt-exec-summary"><strong>本期总评：</strong>${linkifyRepoRefs(esc(report.executive_summary), repoUrl)}</div>`
+    const isRichSummary = (text) => {
+      const s = String(text || '').trim();
+      return s.includes('\n') || /!\[|\*\*|`|^\s*(?:#{1,6}\s|[-*•]\s|\d+\.\s|>\s|\|)/m.test(s);
+    };
+    const summaryRaw = String(report?.executive_summary || '').trim();
+    const summaryHtml = summaryRaw
+      ? (isRichSummary(summaryRaw)
+          ? `<div class="mgmt-exec-summary is-rich" data-testid="mgmt-exec-summary-rich"><div class="mgmt-exec-summary-label">本期总评</div>${renderSafeMarkdown(summaryRaw, repoUrl)}</div>`
+          : `<div class="mgmt-exec-summary"><strong>本期总评：</strong>${renderInlineMarkdown(summaryRaw, repoUrl)}</div>`)
       : '';
     const tocHtml = anchors.length > 1
       ? `<nav class="mgmt-toc" aria-label="本页目录"><span class="mgmt-toc-label">本页目录：</span><div class="mgmt-toc-chips">${anchors.map((a) => `<button type="button" class="mgmt-toc-chip" data-mgmt-jump="${esc(a.id)}">${esc(a.label)}</button>`).join('')}</div></nav>`
@@ -2203,34 +2761,49 @@
     const weeklyItems = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
     const nextWeekItems = Array.isArray(report?.next_week_plan) ? report.next_week_plan : [];
     const qualityTasks = Array.isArray(report?.quality_tasks) ? report.quality_tasks : [];
+    const ecosystemSection = report?.ecosystem_section || null;
+    const hasEcosystem = Boolean(
+      ecosystemSection && (
+        ecosystemSection.layout === 'markdown'
+          ? String(ecosystemSection.markdown || '').trim().length > 0
+          : Array.isArray(ecosystemSection.items) && ecosystemSection.items.length > 0
+      ),
+    );
     const visibleSections = Array.isArray(report?.custom_sections)
       ? report.custom_sections.filter((s) => s && s.enabled !== false && s.title)
       : [];
+    const activeWidgets = isArchived
+      ? (Array.isArray(archive?.archived_widgets) ? archive.archived_widgets : [])
+      : (Array.isArray(reportData?.defaults?.embedded_widgets) ? reportData.defaults.embedded_widgets : []);
+    const sectionWidgets = activeWidgets.filter((w) => w && w.placement !== 'replace_scheduled_ci');
 
     const anchors = [];
     if (legacyIssues.length) anchors.push({ id: 'mgmt-sec-legacy', label: '遗留问题' });
     if (roadmapItems.length) anchors.push({ id: 'mgmt-sec-roadmap', label: 'Roadmap' });
     if (weeklyItems.length) anchors.push({ id: 'mgmt-sec-weekly', label: '本周计划' });
     if (nextWeekItems.length) anchors.push({ id: 'mgmt-sec-next-week', label: '下周计划' });
-    if (qualityTasks.length) anchors.push({ id: 'mgmt-sec-quality', label: '质量加固任务' });
     anchors.push(
-      { id: 'mgmt-sec-prs', label: 'PR 状况' },
+      { id: 'mgmt-sec-quality', label: '质量加固任务' },
+      { id: 'mgmt-sec-ecosystem', label: '生态与客户进展' },
+      { id: 'mgmt-sec-prs', label: 'PR 状况与门禁' },
       { id: 'mgmt-sec-issues', label: 'Issue 状况' },
-      { id: 'mgmt-sec-ci', label: 'CI 与版本' },
-      { id: 'mgmt-sec-tests', label: '定时测试' },
+      { id: 'mgmt-sec-tests', label: '定时 CI 与测试' },
     );
+    sectionWidgets.forEach((w, idx) => {
+      anchors.push({ id: `mgmt-sec-widget-${idx}`, label: w.title || w.tab_title || w.slug });
+    });
     visibleSections.forEach((sec, idx) => {
       anchors.push({ id: `mgmt-sec-block-${idx}`, label: sec.title });
     });
 
     const parts = [];
     if (opts.reportError) {
-      parts.push(`<div class="banner warn"><span class="icon">▲</span><div><div class="title">汇报数据读取失败</div><div class="hint">${esc(opts.reportError)}（研发与测试自动汇总仍可正常浏览）</div></div></div>`);
+      parts.push(`<div class="banner warn"><span class="icon">▲</span><div><div class="title">汇报数据读取失败</div><div class="hint">${esc(opts.reportError)}（研发与测试汇总仍可正常浏览）</div></div></div>`);
     }
     parts.push(renderBriefingStrip(reportData, { ...opts, window: win, repoUrl, anchors }));
 
     // Ordered vertical sections:
-    // 1. 遗留问题 → 2. Roadmap → 3. 本周计划 → 4. 下周计划 → 5. 质量加固任务
+    // 1. 遗留问题 → 2. Roadmap → 3. 本周计划 → 4. 下周计划 → 5. 质量加固任务（常驻）→ 6. 生态与客户进展（常驻）
     if (legacyIssues.length) {
       parts.push(renderTaskListSection({
         id: 'mgmt-sec-legacy',
@@ -2250,33 +2823,37 @@
     if (nextWeekItems.length) {
       parts.push(renderNextWeekPlanSection(report, repoUrl));
     }
-    if (qualityTasks.length) {
-      parts.push(renderTaskListSection({
-        id: 'mgmt-sec-quality',
-        testid: 'mgmt-sec-quality',
-        title: '质量加固任务',
-        subtitle: '稳定性、测试覆盖、性能与安全等质量专项事项',
-        items: qualityTasks,
-        repoUrl,
-      }));
-    }
+    parts.push(renderTaskListSection({
+      id: 'mgmt-sec-quality',
+      testid: 'mgmt-sec-quality',
+      title: '质量加固任务',
+      subtitle: '稳定性、测试覆盖、性能与安全等质量专项事项',
+      items: qualityTasks,
+      repoUrl,
+      alwaysShowSkeleton: true,
+    }));
+    parts.push(renderEcosystemSection(ecosystemSection, repoUrl));
 
-    const hasAnyEditable = legacyIssues.length || roadmapItems.length || weeklyItems.length || nextWeekItems.length || qualityTasks.length || visibleSections.length;
+    const hasAnyEditable = legacyIssues.length || roadmapItems.length || weeklyItems.length || nextWeekItems.length || qualityTasks.length || hasEcosystem || visibleSections.length;
     if (!hasAnyEditable && !opts.reportLoading && !opts.reportError) {
       parts.push(`<div class="card mgmt-empty-card" data-testid="mgmt-empty-state">
         <p class="mgmt-empty-title">当前暂未发布项目里程碑与周期汇报</p>
-        <p class="muted small">下方已自动汇总本仓库最新的代码交付、Issue、CI 与定时测试状态；项目维护者补充遗留问题、里程碑、周计划与质量加固任务后将在此即时展示。</p>
+        <p class="muted small">下方已汇总本仓库最新的代码交付、Issue 与定时 CI 状态；项目维护者补充遗留问题、里程碑、周计划与专项事项后将在此即时展示。</p>
       </div>`);
     }
 
-    // 6. PR → 7. Issue → 8. CI → 9. 定时测试（Nightly / 定时）与专项测试（全宽单列纵向排列）
+    // 7. PR 状况与门禁 → 8. Issue 状况 → 9. 定时 CI 与专项测试（全宽单列纵向排列）
     const pulseOpts = { ...opts, window: win, archived: isArchived, repoUrl };
     parts.push(renderPrModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
     parts.push(renderIssueModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
-    parts.push(renderCiModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
     parts.push(renderScheduledTestsModule(effectiveSnap, effectiveDelivery, effectiveReportData, pulseOpts));
 
-    // 10. 0..N full-width report modules (zero admin/custom labels exposed)
+    // 10. Embedded full-width static widget sections (live or immutable archived playback)
+    sectionWidgets.forEach((w, idx) => {
+      parts.push(renderEmbeddedWidgetSection(w, idx, effectiveReportData, pulseOpts));
+    });
+
+    // 11. 0..N full-width report modules (zero admin labels exposed)
     visibleSections.forEach((sec, idx) => {
       parts.push(renderExtensionSection(sec, idx, repoUrl));
     });
@@ -2303,16 +2880,21 @@
     render,
     renderPulseCards,
     renderPrModule,
+    renderPrGateSummaryBlock,
     renderIssueModule,
     classifyIssueType,
     resolveOpenPrAging,
     resolveIssueTimeByType,
+    resolveScheduleFrequency,
     renderCiModule,
     renderScheduledTestsModule,
+    renderEmbeddedWidgetSection,
+    renderEcosystemSection,
     renderPrStageTiming,
     renderFilterGroupsBlock,
     renderSafeMarkdown,
     renderInlineMarkdown,
+    safeReportImageUrl,
     evaluateLabelRule,
     formatLabelRuleText,
     formatLabelRuleHtml,

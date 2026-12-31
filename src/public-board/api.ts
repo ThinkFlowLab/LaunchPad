@@ -80,6 +80,7 @@ import {
   BOARD_REPORT_LIMITS,
   buildBoardReportScheduleView,
   deleteBoardReportPeriod,
+  listAvailableBoardWidgets,
   readBoardReportBundle,
   readBoardReportSchedule,
   rolloverBoardReportPeriod,
@@ -87,6 +88,7 @@ import {
   saveBoardReportRoadmap,
   saveBoardReportSchedule,
 } from './reports.js';
+import { saveBoardReportAsset } from './report-assets.js';
 
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
   try {
@@ -518,6 +520,18 @@ export async function publicBoardApi(
     return await listBoardTaskDataWrites(store, repoId, { offset, limit, taskId }) as unknown as Json;
   }
 
+  // 2g-0. Project management report image asset upload: POST /api/repositories/:id/board/report-assets
+  const reportAssetsMatch = /^\/api\/repositories\/([^/]+)\/board\/report-assets$/.exec(url.pathname);
+  if (reportAssetsMatch) {
+    const repoId = reportAssetsMatch[1]!;
+    repository(store, user, repoId);
+    await assertBoardScriptsAccess(store, user, repoId);
+    if (!boards) return fail(503, 'board_service_unavailable');
+    if (method !== 'POST') return fail(405, 'method_not_allowed');
+    const saved = await saveBoardReportAsset(store, boards.directory, repoId, input, user.id);
+    return saved as unknown as Json;
+  }
+
   // 2g. Project management board reports: /api/repositories/:id/board/reports[/roadmap|/:periodKey[/rollover]]
   const reportBaseMatch = /^\/api\/repositories\/([^/]+)\/board\/reports(?:\/([^/]+)(?:\/(rollover))?)?$/.exec(url.pathname);
   if (reportBaseMatch) {
@@ -526,12 +540,23 @@ export async function publicBoardApi(
     const subAction = reportBaseMatch[3];
     repository(store, user, repoId);
 
+    const resolveActivePath = async (): Promise<string | null> => {
+      if (!boards) return null;
+      try {
+        return (await resolveRepositoryBoardLocation(store, boards.directory, repoId))?.activePath ?? null;
+      } catch {
+        return null;
+      }
+    };
+
     if (!rawSegment) {
       if (method !== 'GET') return fail(405, 'method_not_allowed');
       const periodParam = url.searchParams.get('period') || undefined;
-      const [bundle, live] = await Promise.all([
+      const activePath = await resolveActivePath();
+      const [bundle, live, availableWidgets] = await Promise.all([
         readBoardReportBundle(store, repoId, periodParam),
         boardStatus(store, repoId),
+        listAvailableBoardWidgets(store, repoId, activePath),
       ]);
       return {
         schedule: bundle.schedule as unknown as Json,
@@ -540,6 +565,7 @@ export async function publicBoardApi(
         selected_period_key: bundle.selected_period_key,
         ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
         report: bundle.report as unknown as Json,
+        available_widgets: availableWidgets as unknown as Json,
         board_url: live.url ? `${live.url}#management` : null,
         board_enabled: live.enabled,
         can_configure: canConfigureRepository(user, repoId),
@@ -560,28 +586,30 @@ export async function publicBoardApi(
     if (subAction === 'rollover') {
       if (method !== 'POST') return fail(405, 'method_not_allowed');
       await assertBoardScriptsAccess(store, user, repoId);
-      let activePath: string | null = null;
-      if (boards) {
-        try {
-          activePath = (await resolveRepositoryBoardLocation(store, boards.directory, repoId))?.activePath ?? null;
-        } catch {
-          activePath = null;
-        }
-      }
-      const rolled = await rolloverBoardReportPeriod(store, repoId, segment, input, user.id, { activePath });
+      const activePath = await resolveActivePath();
+      const rolled = await rolloverBoardReportPeriod(store, repoId, segment, input, user.id, {
+        activePath,
+        boardDirectory: boards?.directory,
+      });
       return rolled as unknown as Json;
     }
 
     if (!subAction) {
       if (method === 'PUT') {
         await assertBoardScriptsAccess(store, user, repoId);
-        const saved = await saveBoardReportPeriod(store, repoId, segment, input, user.id);
+        const activePath = await resolveActivePath();
+        const saved = await saveBoardReportPeriod(store, repoId, segment, input, user.id, {
+          activePath,
+          boardDirectory: boards?.directory,
+        });
         return saved as unknown as Json;
       }
       if (method === 'DELETE') {
         await assertBoardScriptsAccess(store, user, repoId);
         fields(input, []);
-        return await deleteBoardReportPeriod(store, repoId, segment, user.id) as unknown as Json;
+        return await deleteBoardReportPeriod(store, repoId, segment, user.id, {
+          boardDirectory: boards?.directory,
+        }) as unknown as Json;
       }
       return fail(405, 'method_not_allowed');
     }

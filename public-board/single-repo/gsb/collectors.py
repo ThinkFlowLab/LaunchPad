@@ -416,6 +416,33 @@ def collect_ci(ctx: Context) -> dict:
         elif r["conclusion"] in ("success", "timed_out"):
             break
 
+    # Gate-only aggregate strictly restricted to PR / merge_group / push triggers (never schedule).
+    gate_events = ("pull_request", "pull_request_target", "merge_group", "push")
+    gate_main_events = ("push", "merge_group")
+    gate_runs = [r for r in runs if r["event"] in gate_events]
+    gate_main_runs = [r for r in runs if r["branch"] == default and r["event"] in gate_main_events]
+    gate_pr_runs = [r for r in gate_runs if r["event"] in ("pull_request", "pull_request_target", "merge_group")]
+    gate_main_streak = 0
+    for r in gate_main_runs[:40]:
+        if r["conclusion"] == "failure":
+            gate_main_streak += 1
+        elif r["conclusion"] in ("success", "timed_out"):
+            break
+    gate_latest_main = next((r for r in gate_main_runs if r["status"] == "completed"), None)
+    gate_failures_7d = sum(
+        1 for r in gate_runs
+        if r["conclusion"] == "failure" and (parse_ts(r["created_at"]) or week_ago) >= week_ago
+    )
+    gate_summary = {
+        "all": rate(gate_runs),
+        "main": rate(gate_main_runs),
+        "pull_request": rate(gate_pr_runs),
+        "runs_sampled": len(gate_runs),
+        "failures_7d": gate_failures_7d,
+        "red_streak_main": gate_main_streak,
+        "latest_main": {"run": gate_latest_main} if gate_latest_main else None,
+    }
+
     # Job-level health over the latest completed default-branch runs. The per-run job lists are
     # independent, so they are fetched concurrently (this used to be the slowest part of a refresh).
     jobs_by_name: dict[str, dict] = {}
@@ -483,6 +510,7 @@ def collect_ci(ctx: Context) -> dict:
         "overall": rate(runs),
         "main": rate([r for r in runs if r["branch"] == default and r["event"] != "pull_request"]),
         "pull_request": rate([r for r in runs if r["event"] == "pull_request"]),
+        "gate": gate_summary,
         "failures_7d": sum(1 for r in runs if r["conclusion"] == "failure" and (parse_ts(r["created_at"]) or week_ago) >= week_ago),
         "red_streak_main": streak,
         "main_timeline": main_timeline,

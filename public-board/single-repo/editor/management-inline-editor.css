@@ -291,20 +291,92 @@
   border-top: 1px dashed var(--border);
 }
 
+.ie-summary-rich {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.ie-summary-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .ie-summary-label {
   flex: none;
   font-size: 13px;
   font-weight: 650;
   color: var(--ink);
-  padding-top: 4px;
+  padding-top: 2px;
 }
 
 .ie-summary-ta {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 30px;
-  font-size: 13.5px;
-  color: var(--ink-2);
+  min-height: 76px;
+  padding: 8px 10px;
+  margin: 0;
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+.ie-summary-ta.is-dragover {
+  border-color: #2a78d6;
+  background: rgba(42, 120, 214, 0.06);
+}
+
+.ie-summary-preview {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.ie-summary-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.ie-upload-feedback {
+  font-size: 12px;
+  min-height: 0;
+}
+.ie-upload-ok { color: #0b7a0b; }
+.ie-upload-err { color: #b91c1c; font-weight: 500; }
+
+/* Embedded custom static widgets manager */
+.ie-widget-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ie-widget-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.ie-widget-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ie-widget-live-preview {
+  width: 100%;
 }
 
 /* Section header controls */

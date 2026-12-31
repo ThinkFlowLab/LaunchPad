@@ -29,6 +29,7 @@ export function jsonBodyLimit(method: string, path: string): number {
   const skillWrite = (method === 'POST' && (/^\/api\/repositories\/[^/]+\/skills$/.test(path) || path === '/api/me/skills'))
     || (method === 'PUT' && (/^\/api\/repositories\/[^/]+\/skills\/[^/]+$/.test(path) || /^\/api\/me\/skills\/[^/]+$/.test(path)));
   const boardExtensionWrite = (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/scripts$/.test(path))
+    || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/report-assets$/.test(path))
     || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions$/.test(path))
     || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+$/.test(path))
     || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path))

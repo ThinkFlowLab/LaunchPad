@@ -634,3 +634,160 @@ test('public board serve negotiates precompressed .gz with zero-read 304, versio
   assert.ok(!fallbackText.includes(rotatedSecret), 'live redaction fallback must scrub newly registered credential');
   assert.ok(fallbackText.includes('[REDACTED]'));
 });
+
+test('public board serves content-addressed report assets (PNG only, CSP none, 304) and whole-directory CAS-hardlinked archived widgets with live secret redaction', async t => {
+  const { h, admin, owner, boards, hook, boardOrigin } = await publicBoardFixture(t);
+  const act = await admin('/api/installations/101/activate', 'POST', { account_id: owner.id });
+  assert.equal(act.status, 201);
+  await hook('v2-assets-archives');
+  await boards.drain();
+
+  const png1x1 = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082',
+    'hex',
+  );
+  // 1. Report asset upload: PNG succeeds, deduplicates on retry, serves with immutable CSP default-src 'none' & 304 ETag.
+  const up1 = await admin('/api/repositories/101/board/report-assets', 'POST', {
+    content_base64: `data:image/png;base64,${png1x1.toString('base64')}`,
+    filename: 'chart.png',
+  });
+  assert.equal(up1.status, 201);
+  assert.equal(up1.value.ext, 'png');
+  assert.equal(up1.value.deduplicated, false);
+  assert.match(up1.value.url, /^\.\/data\/report-assets\/[0-9a-f]{64}\.png$/);
+
+  const up2 = await admin('/api/repositories/101/board/report-assets', 'POST', {
+    content_base64: png1x1.toString('base64'),
+    filename: 'chart-copy.png',
+  });
+  assert.equal(up2.status, 201);
+  assert.equal(up2.value.deduplicated, true);
+  assert.equal(up2.value.url, up1.value.url);
+
+  // Reject SVG and secret-bearing payloads fail-closed.
+  const svgUp = await admin('/api/repositories/101/board/report-assets', 'POST', {
+    content_base64: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8').toString('base64'),
+    filename: 'xss.svg',
+  });
+  assert.equal(svgUp.status, 400);
+  assert.equal(svgUp.value.error, 'unsupported_board_report_asset_type');
+
+  const pngWithToken = Buffer.concat([png1x1, Buffer.from(' ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 'utf8')]);
+  const secUp = await admin('/api/repositories/101/board/report-assets', 'POST', {
+    content_base64: pngWithToken.toString('base64'),
+    filename: 'leak.png',
+  });
+  assert.equal(secUp.status, 400);
+  assert.equal(secUp.value.error, 'board_report_secret_blocked');
+
+  const assetRel = up1.value.url.slice(2);
+  const imgRes = await fetch(`${boardOrigin}/boards/octo/hello/${assetRel}`);
+  assert.equal(imgRes.status, 200);
+  assert.equal(imgRes.headers.get('content-type'), 'image/png');
+  assert.equal(imgRes.headers.get('content-security-policy'), "default-src 'none'");
+  assert.equal(imgRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  const imgEtag = imgRes.headers.get('etag');
+  assert.ok(imgEtag);
+  const imgBytes = Buffer.from(await imgRes.arrayBuffer());
+  assert.deepEqual(imgBytes, png1x1);
+
+  const img304 = await fetch(`${boardOrigin}/boards/octo/hello/${assetRel}`, {
+    headers: { 'If-None-Match': imgEtag },
+  });
+  assert.equal(img304.status, 304);
+
+  // 2. Whole-directory archived custom widget with CAS hardlinks across periods + live secret redaction.
+  const nowIso = new Date().toISOString();
+  await h.store.pg.sql`INSERT INTO public_board_extensions(id,repository_id,slug,title,sort_order,enabled,command,created_by,updated_by,created_at,updated_at)
+    VALUES('ext-nightly','101','nightly','Nightly 质量',10,1,'echo ok','u1','u1',${nowIso},${nowIso})`;
+  const activePath = copyGet(h.store, 'SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101').active_path;
+  const liveWidgetDir = `${activePath}/board/apps/nightly`;
+  await mkdir(liveWidgetDir, { recursive: true });
+  const sharedHtml = '<!doctype html><html><body><div id="w">Nightly Widget Shell</div></body></html>';
+  const laterSecret = 'ARCHIVE_WIDGET_LATE_SECRET_TOKEN_778899';
+  await writeFile(`${liveWidgetDir}/index.html`, sharedHtml, 'utf8');
+  await writeFile(`${liveWidgetDir}/data.json`, JSON.stringify({ period: 'W10-frozen', marker: laterSecret }), 'utf8');
+
+  const rmSave = await admin('/api/repositories/101/board/reports/roadmap', 'PUT', {
+    expected_revision: 1,
+    defaults: {
+      show_roadmap: true,
+      embedded_widgets: [{
+        slug: 'nightly',
+        title: 'Nightly 每日门禁日历',
+        entry: 'index.html',
+        placement: 'replace_scheduled_ci',
+        height: 460,
+      }],
+    },
+    roadmap: [],
+  });
+  assert.equal(rmSave.status, 200);
+
+  const saveW10 = await admin('/api/repositories/101/board/reports/2099-W10', 'PUT', {
+    expected_revision: 0,
+    period_label: '3/2 – 3/8',
+    health_status: 'on_track',
+    executive_summary: `见图 ![chart](${up1.value.url})`,
+    weekly_plan: [],
+    next_week_plan: [{ title: '下周发布', target: '0 回归', owner: '发版组' }],
+    custom_sections: [],
+  });
+  assert.equal(saveW10.status, 200);
+
+  // Roll over 2099-W10 -> 2099-W11 seals W10 and archives board/apps/nightly/* into CAS hardlinks.
+  const roll1 = await admin('/api/repositories/101/board/reports/2099-W11/rollover', 'POST', {
+    source_period_key: '2099-W10',
+    period_label: '3/9 – 3/15',
+  });
+  assert.equal(roll1.status, 201);
+
+  // Mutate live widget data.json for W11 while keeping index.html identical.
+  await writeFile(`${liveWidgetDir}/data.json`, JSON.stringify({ period: 'W11-updated', marker: 'safe-value' }), 'utf8');
+
+  // Roll over 2099-W11 -> 2099-W12 seals W11 too.
+  const roll2 = await admin('/api/repositories/101/board/reports/2099-W12/rollover', 'POST', {
+    source_period_key: '2099-W11',
+    period_label: '3/16 – 3/22',
+  });
+  assert.equal(roll2.status, 201);
+
+  // Unchanged index.html MUST share the exact same inode via CAS hardlink across 2099-W10 and 2099-W11!
+  const w10HtmlStat = await stat(`${boards.directory}/report-archives/101/2099-W10/apps/nightly/index.html`);
+  const w11HtmlStat = await stat(`${boards.directory}/report-archives/101/2099-W11/apps/nightly/index.html`);
+  assert.equal(w10HtmlStat.ino, w11HtmlStat.ino, 'unchanged widget HTML must deduplicate via CAS hardlink across archived periods');
+  const w10DataStat = await stat(`${boards.directory}/report-archives/101/2099-W10/apps/nightly/data.json`);
+  const w11DataStat = await stat(`${boards.directory}/report-archives/101/2099-W11/apps/nightly/data.json`);
+  assert.notEqual(w10DataStat.ino, w11DataStat.ino, 'changed weekly widget data.json must keep distinct immutable snapshots');
+
+  // Historical HTTP playback serves W10's frozen data.json, W11's updated data.json, and 404 for unarchived W12!
+  const w10HtmlRes = await fetch(`${boardOrigin}/boards/octo/hello/report-archives/2099-W10/apps/nightly/`);
+  assert.equal(w10HtmlRes.status, 200);
+  assert.match(await w10HtmlRes.text(), /Nightly Widget Shell/);
+
+  const w10DataRes = await fetch(`${boardOrigin}/boards/octo/hello/report-archives/2099-W10/apps/nightly/data.json`);
+  assert.equal(w10DataRes.status, 200);
+  assert.equal((await w10DataRes.json()).period, 'W10-frozen');
+
+  const w11DataRes = await fetch(`${boardOrigin}/boards/octo/hello/report-archives/2099-W11/apps/nightly/data.json`);
+  assert.equal(w11DataRes.status, 200);
+  assert.equal((await w11DataRes.json()).period, 'W11-updated');
+
+  const w12NotFound = await fetch(`${boardOrigin}/boards/octo/hello/report-archives/2099-W12/apps/nightly/`);
+  assert.equal(w12NotFound.status, 404);
+
+  // Register a new secret AFTER archiving -> archived widget playback MUST redact live (never skip redaction via fast path)!
+  const lateModelId = 'y'.repeat(48);
+  await seed(
+    h.store,
+    `INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,NULL,'https://api.example','gpt',?,1,?)`,
+    lateModelId,
+    h.store.secrets.seal({ value: laterSecret }, `model:${lateModelId}`),
+    new Date().toISOString(),
+  );
+  const redactedArchived = await fetch(`${boardOrigin}/boards/octo/hello/report-archives/2099-W10/apps/nightly/data.json`);
+  assert.equal(redactedArchived.status, 200);
+  const redactedText = await redactedArchived.text();
+  assert.ok(!redactedText.includes(laterSecret), 'archived widget must redact newly registered credentials live');
+  assert.ok(redactedText.includes('[REDACTED]'));
+});

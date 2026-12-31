@@ -8,7 +8,7 @@ import { fail, fields, object, type Json } from '../core/security.js';
 import { oldSql } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
 import { BUILTIN_BOARD_TABS, type BuiltinBoardTabId } from './config.js';
-import { getBoardExtensionRow } from './extensions.js';
+import { getBoardExtensionRow, RESERVED_SLUGS } from './extensions.js';
 import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
   ALLOWED_APP_OUTPUT_EXTENSIONS,
@@ -22,6 +22,8 @@ import {
   sanitizeDeliverySnapshotForPublicBoard,
 } from '../pr-metrics/snapshot.js';
 import { buildPublicBoardReportPayload } from './reports.js';
+import { readBoardReportAsset } from './report-assets.js';
+import { resolveArchivedWidgetFile } from './widget-archive.js';
 
 export type EditorPreviewSource = 'published' | 'dry_run' | 'builtin';
 export type EditorBuiltinTabId = BuiltinBoardTabId;
@@ -804,6 +806,7 @@ export interface ServeEditorPreviewOptions {
   subpath?: string;
   boardRedactorForRepo: (store: Store, repositoryId: string) => Redactor;
   regularFileExists: (target: string) => Promise<boolean>;
+  boardDirectory?: string;
 }
 
 /**
@@ -881,9 +884,34 @@ export async function serveEditorPreviewAsset(
   let responseStatus = 200;
   let isBuiltinStaticAsset = false;
   let isBuiltinManifest = false;
+  let skipPickerInjection = false;
 
   if (session.source === 'builtin') {
     const asset = cleanSub || 'index.html';
+    const reportAssetMatch = /^data\/report-assets\/([^/]+)$/.exec(asset);
+    if (reportAssetMatch) {
+      if (!opts.boardDirectory) return fail(404, 'not_found');
+      const redactor = opts.boardRedactorForRepo(store, session.repositoryId);
+      const loaded = await readBoardReportAsset(
+        opts.boardDirectory,
+        session.repositoryId,
+        reportAssetMatch[1]!,
+        [...redactor.values],
+      );
+      if (!loaded) return fail(404, 'not_found');
+      res.writeHead(200, {
+        'Content-Type': loaded.mime,
+        'Content-Security-Policy': "default-src 'none'",
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Robots-Tag': 'noindex, nofollow',
+        'Content-Length': String(loaded.bytes.length),
+        ...(opts.kind === 'sandbox_degraded' ? { 'Access-Control-Allow-Origin': '*' } : {}),
+      });
+      res.end(req.method === 'HEAD' ? undefined : loaded.bytes);
+      return true;
+    }
     if (asset === 'data/report.json') {
       const requestedPeriod = url.searchParams.get('period')?.trim() || null;
       const payload = await buildPublicBoardReportPayload(
@@ -947,6 +975,103 @@ export async function serveEditorPreviewAsset(
         resolvedFile = candidate;
         isBuiltinStaticAsset = true;
       }
+    } else if (opts.kind === 'independent_origin' && /^report-archives(?:\/|$)/.test(decodedSub)) {
+      if (!opts.boardDirectory) return fail(404, 'not_found');
+      const archiveMatch = /^report-archives\/([^/]+)\/apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(decodedSub);
+      if (!archiveMatch || RESERVED_SLUGS.has(archiveMatch[2]!)) return fail(404, 'not_found');
+      const archivePeriodKey = archiveMatch[1]!;
+      const archiveSlug = archiveMatch[2]!;
+      if (archiveMatch[3] === undefined) {
+        const baseLoc = `/boards/${session.fullName.toLowerCase()}/editor-preview/${session.token}/report-archives/${encodeURIComponent(archivePeriodKey)}/apps/${archiveSlug}/${url.search}`;
+        res.writeHead(308, { Location: baseLoc, 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+      const [periodRow] = await store.pg.sql`
+        SELECT archive_snapshot_json FROM public_board_reports
+         WHERE repository_id=${session.repositoryId} AND period_key=${archivePeriodKey}
+         LIMIT 1`;
+      let archivedRec: { slug?: string; routing_mode?: string; status?: string } | undefined;
+      if (periodRow && typeof periodRow.archive_snapshot_json === 'string' && periodRow.archive_snapshot_json) {
+        try {
+          const parsedSnap = JSON.parse(periodRow.archive_snapshot_json) as { archived_widgets?: Array<{ slug?: string; routing_mode?: string; status?: string }> };
+          archivedRec = parsedSnap.archived_widgets?.find(w => w?.slug === archiveSlug && w?.status === 'archived');
+        } catch { archivedRec = undefined; }
+      }
+      if (!archivedRec) return fail(404, 'not_found');
+      const routingMode: 'static' | 'spa' = archivedRec.routing_mode === 'spa' ? 'spa' : 'static';
+      const resolved = await resolveArchivedWidgetFile({
+        boardDirectory: opts.boardDirectory,
+        repositoryId: session.repositoryId,
+        periodKey: archivePeriodKey,
+        slug: archiveSlug,
+        rawSubpath: archiveMatch[3],
+        routingMode,
+      });
+      if (resolved.kind === 'redirect_dir') {
+        const safeLoc = `${url.pathname}/${url.search}`;
+        if (/[\r\n]/.test(safeLoc)) return fail(404, 'not_found');
+        res.writeHead(308, { Location: safeLoc, 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+      if (resolved.kind === 'not_found') return fail(404, 'not_found');
+      resolvedFile = resolved.filePath;
+      responseStatus = resolved.status;
+      skipPickerInjection = true;
+    } else if (opts.kind === 'independent_origin' && /^apps(?:\/|$)/.test(decodedSub)) {
+      const appMatch = /^apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(decodedSub);
+      if (!appMatch || RESERVED_SLUGS.has(appMatch[1]!)) return fail(404, 'not_found');
+      const appSlug = appMatch[1]!;
+      const extRow = await getBoardExtensionRow(store, session.repositoryId, appSlug);
+      if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
+      if (appMatch[2] === undefined) {
+        const baseLoc = `/boards/${session.fullName.toLowerCase()}/editor-preview/${session.token}/apps/${appSlug}/${url.search}`;
+        res.writeHead(308, { Location: baseLoc, 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+      if (!session.activePath) return fail(404, 'not_found');
+      const appRoot = join(session.activePath, 'board/apps', appSlug);
+      const routingMode = String(extRow.routing_mode) === 'spa' ? 'spa' : 'static';
+      const rawSub = appMatch[2];
+      const subTrail = rawSub.endsWith('/');
+      const subClean = subTrail ? rawSub.slice(0, -1) : rawSub;
+      const subSegs = subClean ? subClean.split('/') : [];
+      if (subSegs.some(p => !p || p === '.' || p === '..' || p.startsWith('.'))) return fail(404, 'not_found');
+      if (!subClean || subTrail) {
+        const indexCandidate = join(appRoot, ...subSegs, 'index.html');
+        if (await opts.regularFileExists(indexCandidate)) resolvedFile = indexCandidate;
+      } else {
+        const candidate = join(appRoot, ...subSegs);
+        const info = await stat(candidate).catch(() => null);
+        if (info?.isDirectory()) {
+          const safeLoc = `${url.pathname}/${url.search}`;
+          if (/[\r\n]/.test(safeLoc)) return fail(404, 'not_found');
+          res.writeHead(308, { Location: safeLoc, 'Cache-Control': 'no-store' });
+          res.end();
+          return true;
+        }
+        if (info?.isFile()) {
+          if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(candidate).toLowerCase())) return fail(404, 'not_found');
+          resolvedFile = candidate;
+        }
+      }
+      if (!resolvedFile) {
+        const lastSeg = subSegs.length ? subSegs[subSegs.length - 1]! : '';
+        const hasFileExt = !subTrail && Boolean(extname(lastSeg));
+        if (routingMode === 'spa' && !hasFileExt) {
+          const rootIndex = join(appRoot, 'index.html');
+          if (await opts.regularFileExists(rootIndex)) resolvedFile = rootIndex;
+        } else if (routingMode === 'static') {
+          const custom404 = join(appRoot, '404.html');
+          if (await opts.regularFileExists(custom404)) {
+            resolvedFile = custom404;
+            responseStatus = 404;
+          }
+        }
+      }
+      skipPickerInjection = true;
     } else if (/^data\//.test(asset) && !asset.startsWith('data/ext/')) {
       const extLower = extname(asset).toLowerCase();
       if (extLower === '.gz' || ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
@@ -1034,7 +1159,7 @@ export async function serveEditorPreviewAsset(
     outBuf = Buffer.from(finalHtml, 'utf8');
   } else if (PREVIEW_REDACT_TEXT_EXTS.has(fileExt)) {
     const cleaned = publicText(bytes.toString('utf8'), redactor);
-    const finalHtml = fileExt === '.html' || fileExt === '.htm'
+    const finalHtml = !skipPickerInjection && (fileExt === '.html' || fileExt === '.htm')
       ? injectBoardPickerIntoHtml(cleaned, session.consoleOrigin, session.nonce)
       : cleaned;
     outBuf = Buffer.from(finalHtml, 'utf8');

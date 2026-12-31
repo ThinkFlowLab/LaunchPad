@@ -135,11 +135,14 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
     # Daily aging, board configuration and health metadata still trigger a rebuild, and an older layout or pre-catalog snapshot is rebuilt once.
     old_issues_data = ((old.get("sections") or {}).get("issues") or {}).get("data") or {}
     has_label_catalog = isinstance(old_issues_data.get("label_catalog"), list)
+    old_ci_data = ((old.get("sections") or {}).get("ci") or {}).get("data") or {}
+    has_ci_gate = isinstance(old_ci_data.get("gate"), dict)
     generated = parse_ts(old.get("generated_at"))
     if (not require_shards and not history.changed and not getattr(sync, "workflows_changed", False)
             and old.get("schema_version") == SCHEMA_VERSION
             and old.get("layout_version") == SNAPSHOT_LAYOUT_VERSION
             and has_label_catalog
+            and has_ci_gate
             and old.get("ci_catalog_hash") == catalog_hash
             and old.get("lines") == lines and old.get("config") == desired_config
             and old.get("deployment") == desired_deployment and old.get("sync") == progress and old_repo == repo

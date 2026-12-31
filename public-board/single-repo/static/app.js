@@ -1269,6 +1269,88 @@
     }
   }
 
+  let mgmtLightboxEl = null;
+  function openMgmtLightbox(src, alt) {
+    const safeSrc = window.GSBManagementView?.safeReportImageUrl
+      ? window.GSBManagementView.safeReportImageUrl(src)
+      : null;
+    if (!safeSrc) return;
+    if (!mgmtLightboxEl) {
+      mgmtLightboxEl = document.createElement('dialog');
+      mgmtLightboxEl.className = 'mgmt-lightbox';
+      mgmtLightboxEl.setAttribute('aria-label', '图片预览');
+      mgmtLightboxEl.innerHTML = '<div class="mgmt-lightbox-inner"><button type="button" class="mgmt-lightbox-close" aria-label="关闭预览">×</button><img class="mgmt-lightbox-img" alt="" referrerpolicy="no-referrer"><p class="mgmt-lightbox-caption"></p></div>';
+      mgmtLightboxEl.addEventListener('click', (ev) => {
+        if (ev.target === mgmtLightboxEl || ev.target.closest('.mgmt-lightbox-close')) {
+          mgmtLightboxEl.close();
+        }
+      });
+      document.body.appendChild(mgmtLightboxEl);
+    }
+    const img = mgmtLightboxEl.querySelector('.mgmt-lightbox-img');
+    const cap = mgmtLightboxEl.querySelector('.mgmt-lightbox-caption');
+    if (img) {
+      img.src = safeSrc;
+      img.alt = alt || '';
+    }
+    if (cap) {
+      cap.textContent = alt || '';
+      cap.hidden = !alt;
+    }
+    if (!mgmtLightboxEl.open) {
+      try { mgmtLightboxEl.showModal(); } catch { mgmtLightboxEl.setAttribute('open', ''); }
+    }
+  }
+
+  function bindManagementInteractive(panel) {
+    if (!panel) return;
+    if (panel.dataset.mgmtLightboxBound !== '1') {
+      panel.dataset.mgmtLightboxBound = '1';
+      panel.addEventListener('click', (ev) => {
+        const trigger = ev.target.closest('[data-mgmt-lightbox-src]');
+        if (!trigger) return;
+        ev.preventDefault();
+        openMgmtLightbox(trigger.dataset.mgmtLightboxSrc || '', trigger.dataset.mgmtLightboxAlt || '');
+      });
+    }
+    const widgetFrames = panel.querySelectorAll('iframe[data-mgmt-widget-frame]');
+    for (const frame of widgetFrames) {
+      if (frame.dataset.mgmtWidgetBound === '1') continue;
+      frame.dataset.mgmtWidgetBound = '1';
+      const wrap = frame.closest('.mgmt-widget-frame-wrap');
+      const loadingEl = wrap?.querySelector('.mgmt-widget-loading');
+      let rafId = 0;
+      const syncWidgetHeight = () => {
+        rafId = 0;
+        if (!frame.isConnected || frame.dataset.resizedByMsg === '1') return;
+        try {
+          const measured = measureStaticTabHeight(frame);
+          const clamped = window.GSBStaticTab?.clampFrameHeight?.(measured);
+          if (clamped) frame.style.height = `${clamped}px`;
+        } catch { /* ignore cross-origin */ }
+      };
+      const schedule = () => {
+        if (rafId) return;
+        rafId = window.requestAnimationFrame ? window.requestAnimationFrame(syncWidgetHeight) : setTimeout(syncWidgetHeight, 16);
+      };
+      frame.addEventListener('load', () => {
+        if (loadingEl) loadingEl.classList.add('hidden');
+        try {
+          const doc = frame.contentDocument;
+          if (!doc) return;
+          if (frame.dataset.resizedByMsg !== '1') syncWidgetHeight();
+          if (typeof ResizeObserver === 'function' && doc.body) {
+            const ro = new ResizeObserver(() => {
+              if (!frame.isConnected) { ro.disconnect(); return; }
+              schedule();
+            });
+            ro.observe(doc.body);
+          }
+        } catch { /* ignore */ }
+      });
+    }
+  }
+
   function renderManagementTab() {
     const panel = $('#tab-management');
     if (!panel) return;
@@ -1277,6 +1359,7 @@
     const win = STATE.deliveryWindow === '30d' ? '30d' : '7d';
     const mgmtSnap = effectiveManagementSnap();
     const dh = effectiveManagementDelivery(win);
+    const independentOrigin = STATE.manifest?.independent_origin === true;
     try {
       if (window.GSBManagementInlineEditor?.isActive?.()) {
         window.GSBManagementInlineEditor.renderInto(panel, {
@@ -1285,22 +1368,26 @@
           report: STATE.report,
           window: win,
           enabledTabs: enabledSet,
+          independentOrigin,
           reportLoading: STATE.reportLoading,
           reportError: STATE.reportError,
         });
         drawTrend('mgmt-prs');
         drawTrend('mgmt-issues');
+        bindManagementInteractive(panel);
         return;
       }
       if (window.GSBManagementView?.render) {
         panel.innerHTML = window.GSBManagementView.render(mgmtSnap, dh, STATE.report, {
           window: win,
           enabledTabs: enabledSet,
+          independentOrigin,
           reportLoading: STATE.reportLoading,
           reportError: STATE.reportError,
         });
         drawTrend('mgmt-prs');
         drawTrend('mgmt-issues');
+        bindManagementInteractive(panel);
       }
     } catch (err) {
       console.error(err);
@@ -1763,6 +1850,20 @@
 
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin || !window.GSBStaticTab?.parseStaticTabMessage) return;
+    const widgetFrames = document.querySelectorAll('iframe[data-mgmt-widget-frame]');
+    for (const wFrame of widgetFrames) {
+      if (wFrame.contentWindow && wFrame.contentWindow === ev.source) {
+        const wSlug = wFrame.dataset.mgmtWidgetFrame;
+        const wMsg = window.GSBStaticTab.parseStaticTabMessage(ev.data, wSlug);
+        if (wMsg && wMsg.type === 'board:resize') {
+          wFrame.style.height = `${wMsg.height}px`;
+          wFrame.dataset.resizedByMsg = '1';
+          const loadingEl = wFrame.closest('.mgmt-widget-frame-wrap')?.querySelector('.mgmt-widget-loading');
+          if (loadingEl) loadingEl.classList.add('hidden');
+        }
+        return;
+      }
+    }
     const frames = document.querySelectorAll('iframe[data-ext-app-frame]');
     let matchedFrame = null;
     for (const frame of frames) {

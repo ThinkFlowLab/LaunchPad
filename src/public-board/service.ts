@@ -66,6 +66,8 @@ import { claimDueExtensionTriggers } from './extension-triggers.js';
 import { updateBoardJob } from './repo.js';
 import { removeProjectBoardScripts } from './scripts.js';
 import { removeProjectBoardData } from './data.js';
+import { removeProjectReportAssets } from './report-assets.js';
+import { removeProjectWidgetArchives } from './widget-archive.js';
 import { addObsoleteCiShards } from './ci-shards.js';
 import { servePublishedBoard, type ServeBoardOptions } from './serve.js';
 import { setRepositoryPrivacy } from '../installations/repositories.js';
@@ -206,7 +208,7 @@ export class PublicBoards {
       }
       if (!Number.isFinite(lastReportReconcileAt) || Math.abs(nowMs - lastReportReconcileAt) >= 60_000) {
         lastReportReconcileAt = nowMs;
-        await reconcileDueBoardReportPeriods(this.store, { nowMs }).catch(err => {
+        await reconcileDueBoardReportPeriods(this.store, { nowMs, boardDirectory: this.directory }).catch(err => {
           console.error('[public-board] report reconcile tick failed:', err);
         });
       }
@@ -314,11 +316,13 @@ export class PublicBoards {
     invalidateBoardReportCache(this.store, repositoryId);
     await removeProjectBoardScripts(this.directory, repositoryId);
     await removeProjectBoardData(this.directory, repositoryId);
+    await removeProjectReportAssets(this.directory, repositoryId);
+    await removeProjectWidgetArchives(this.directory, repositoryId);
     let entries;
     try { entries = await readdir(this.directory, { withFileTypes: true }); }
     catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return; throw err; }
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === 'scripts' || entry.name === 'data') continue;
+      if (!entry.isDirectory() || entry.name === 'scripts' || entry.name === 'data' || entry.name === 'report-assets' || entry.name === 'report-archives') continue;
       await rm(join(this.directory, entry.name, repositoryId), { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -346,7 +350,7 @@ export class PublicBoards {
         const accountIds = new Set(jobs.map(j => String(j.account_id)));
         try {
           for (const entry of await readdir(this.directory, { withFileTypes: true })) {
-            if (entry.isDirectory() && entry.name !== 'scripts' && entry.name !== 'data') accountIds.add(entry.name);
+            if (entry.isDirectory() && entry.name !== 'scripts' && entry.name !== 'data' && entry.name !== 'report-assets' && entry.name !== 'report-archives') accountIds.add(entry.name);
           }
         } catch { /* directory may not exist yet */ }
         for (const accountId of accountIds) {
@@ -784,6 +788,7 @@ export class PublicBoards {
       subpath: match[2],
       boardRedactorForRepo,
       regularFileExists,
+      boardDirectory: this.directory,
     });
   }
 }

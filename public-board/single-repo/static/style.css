@@ -2256,10 +2256,148 @@ td.nowrap { white-space: nowrap; }
   margin: 0; padding: 8px 12px; border-left: 3px solid var(--s1);
   background: var(--surface-2); border-radius: 0 6px 6px 0; color: var(--ink-2);
 }
+.mgmt-md-code {
+  margin: 0; padding: 10px 12px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  overflow-x: auto; font-size: 12.5px; line-height: 1.5; color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.mgmt-md-figure {
+  margin: 4px 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 100%;
+}
+.mgmt-md-img-btn {
+  padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  background: var(--surface-2); cursor: zoom-in; max-width: 100%; display: inline-flex;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.mgmt-md-img-btn:hover { border-color: var(--s1); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08); }
+.mgmt-md-img-btn img { display: block; max-width: 100%; max-height: 440px; width: auto; height: auto; object-fit: contain; }
+.mgmt-md-figure figcaption { font-size: 12px; color: var(--muted); }
+.mgmt-md-inline-img-btn {
+  padding: 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+  background: var(--surface-2); cursor: zoom-in; vertical-align: middle; display: inline-flex; margin: 2px 4px;
+}
+.mgmt-md-inline-img-btn img { display: block; max-width: 100%; max-height: 220px; width: auto; height: auto; }
 .mgmt-md-table table { min-width: 580px; }
 .mgmt-md-table table th { background: var(--surface-2); padding: 9px 10px; white-space: nowrap; }
 .mgmt-md-table table td { padding: 10px 10px; color: var(--ink-2); }
 .mgmt-inline-ref { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+
+/* Rich executive summary */
+.mgmt-exec-summary.is-rich {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 14px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.mgmt-exec-summary-label { font-size: 12px; font-weight: 700; color: var(--ink); letter-spacing: 0.02em; }
+
+/* Lightbox modal for full-res Markdown bitmap images */
+.mgmt-lightbox {
+  padding: 0; border: none; background: transparent; max-width: 94vw; max-height: 92vh; overflow: visible;
+}
+.mgmt-lightbox::backdrop { background: rgba(15, 23, 42, 0.72); backdrop-filter: blur(2px); }
+.mgmt-lightbox-inner {
+  position: relative; display: flex; flex-direction: column; align-items: center; gap: 10px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 16px; max-width: 94vw; max-height: 90vh; box-shadow: 0 20px 48px rgba(0, 0, 0, 0.35);
+}
+.mgmt-lightbox-close {
+  position: absolute; top: 8px; right: 10px; width: 32px; height: 32px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+  font-size: 20px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.mgmt-lightbox-close:hover { background: var(--surface-2); }
+.mgmt-lightbox-img { display: block; max-width: min(88vw, 1280px); max-height: 76vh; width: auto; height: auto; border-radius: 6px; }
+.mgmt-lightbox-caption { margin: 0; font-size: 13px; color: var(--ink-2); text-align: center; max-width: 72ch; }
+
+/* Fixed empty section skeletons (clean title only, zero empty card noise) */
+.mgmt-section.is-empty-skeleton { gap: 0; }
+.mgmt-section.is-empty-skeleton .mgmt-sec-head {
+  padding-bottom: 6px; border-bottom: 1px dashed var(--grid);
+}
+.mgmt-section.is-empty-skeleton h2 { color: var(--ink-2); font-size: 15px; }
+
+/* PR / Commit gate aggregate block */
+.mgmt-pr-gate-head-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* Untruncated Scheduled CI table with explicit frequency pills */
+.mgmt-sched-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 680px; }
+.mgmt-sched-table th {
+  text-align: left; padding: 8px 10px; font-size: 11.5px; font-weight: 600; color: var(--muted);
+  background: var(--surface-2); border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.mgmt-sched-table td {
+  padding: 9px 10px; border-bottom: 1px solid var(--grid); vertical-align: middle; color: var(--ink-2);
+}
+.mgmt-sched-table tbody tr:last-child td { border-bottom: 0; }
+.mgmt-sched-wf-name { min-width: 170px; }
+.mgmt-sched-name-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mgmt-sched-wf-title { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.mgmt-sched-wf-freq { white-space: nowrap; }
+.mgmt-freq-pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 500; white-space: nowrap;
+  background: var(--ci-blue-bg); color: var(--ci-blue-ink); border: 1px solid var(--ci-blue-border);
+}
+.mgmt-sched-rate-cell { display: flex; align-items: center; gap: 8px; min-width: 165px; white-space: nowrap; }
+.mgmt-sched-rate-cell .mgmt-meter-track { width: 64px; flex: none; }
+.mgmt-sched-wf-dots { white-space: nowrap; }
+.mgmt-sched-wf-dur { white-space: nowrap; color: var(--ink-2); }
+.mgmt-sched-wf-last { white-space: nowrap; }
+.mgmt-sched-last-cell { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.mgmt-sched-last-ts { font-size: 11.5px; color: var(--muted); }
+
+/* Enhanced summary.json metrics strip & 14-31d calendar wall */
+.mgmt-ext-metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px;
+}
+.mgmt-ext-metric {
+  display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; border-radius: 7px;
+  background: var(--surface); border: 1px solid var(--border); min-width: 0;
+}
+.mgmt-ext-metric-lbl { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mgmt-ext-metric-val-row { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.mgmt-ext-metric-val { font-size: 16px; font-weight: 700; color: var(--ink); line-height: 1.2; }
+.mgmt-ext-delta {
+  font-size: 11px; font-weight: 600; padding: 0 5px; border-radius: 4px; white-space: nowrap;
+}
+.mgmt-ext-delta.is-good { background: var(--ci-good-bg, rgba(22, 163, 74, 0.12)); color: var(--good-text); }
+.mgmt-ext-delta.is-bad { background: var(--ci-bad-bg); color: var(--critical); }
+.mgmt-ext-delta.is-warn { background: var(--ci-warn-bg, rgba(217, 119, 6, 0.14)); color: var(--ci-warn-ink); }
+.mgmt-ext-delta.is-info { background: var(--ci-blue-bg); color: var(--ci-blue-ink); }
+.mgmt-ext-delta.is-neutral { background: var(--surface-2); color: var(--muted); }
+.mgmt-ext-metric-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mgmt-ext-calendar-wrap { display: flex; flex-direction: column; gap: 5px; }
+.mgmt-ext-calendar-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 11.5px; color: var(--muted);
+}
+.mgmt-ext-calendar {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(12px, 1fr)); gap: 4px;
+}
+.mgmt-ext-cal-cell {
+  height: 14px; border-radius: 3px; background: var(--surface); border: 1px solid var(--border);
+}
+.mgmt-ext-cal-cell.is-good { background: var(--good); border-color: transparent; }
+.mgmt-ext-cal-cell.is-warn { background: var(--warning); border-color: transparent; }
+.mgmt-ext-cal-cell.is-bad { background: var(--critical); border-color: transparent; }
+.mgmt-ext-cal-cell.is-info { background: var(--s1); border-color: transparent; }
+.mgmt-ext-cal-cell.is-neutral { background: var(--axis); border-color: transparent; opacity: 0.45; }
+
+/* Embedded custom static widget frames inside #management */
+.mgmt-widget-card { padding: 12px 14px; }
+.mgmt-widget-frame-wrap {
+  position: relative; width: 100%; border-radius: 8px; overflow: hidden;
+  border: 1px solid var(--border); background: var(--surface);
+}
+.mgmt-widget-loading {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px;
+  background: var(--surface); color: var(--muted); font-size: 12.5px; z-index: 2;
+}
+.mgmt-widget-loading.hidden { display: none; }
+.mgmt-widget-frame {
+  display: block; width: 100%; border: 0; background: transparent; min-height: 240px;
+}
 
 .mgmt-empty-card { padding: 18px 20px; text-align: center; }
 .mgmt-empty-title { margin: 0 0 4px; font-size: 14px; font-weight: 600; color: var(--ink); }

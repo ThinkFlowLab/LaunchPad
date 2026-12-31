@@ -679,6 +679,28 @@ function boardEditorSection() {
       void saveMgmtAll();
     } else if (msg.type === 'launchpad:mgmt-editor:request-period' && typeof msg.periodKey === 'string') {
       void switchMgmtPeriod(msg.periodKey);
+    } else if (msg.type === 'launchpad:mgmt-editor:upload-asset' && typeof msg.reqId === 'string' && typeof msg.contentBase64 === 'string') {
+      const reqId = msg.reqId;
+      if (!state.data?.can_configure) {
+        postToPreviewFrame({ type: 'launchpad:mgmt-editor:upload-asset-result', reqId, ok: false, error: '当前账号仅有只读权限，无法上传周报图片。' });
+        return;
+      }
+      void (async () => {
+        try {
+          const uploaded = await api(`/api/repositories/${encodeURIComponent(projectId)}/board/report-assets`, 'POST', {
+            content_base64: msg.contentBase64,
+            ...(typeof msg.filename === 'string' && msg.filename.trim() ? { filename: msg.filename.trim().slice(0, 120) } : {}),
+          });
+          if (!live()) return;
+          postToPreviewFrame({ type: 'launchpad:mgmt-editor:upload-asset-result', reqId, ok: true, asset: uploaded });
+        } catch (err) {
+          if (!live()) return;
+          const errMsg = typeof projectBoardReportErrorMessage === 'function'
+            ? projectBoardReportErrorMessage(err)
+            : boardEditorErrorText(err);
+          postToPreviewFrame({ type: 'launchpad:mgmt-editor:upload-asset-result', reqId, ok: false, error: errMsg });
+        }
+      })();
     } else if (msg.type === 'launchpad:board-picker:selected' && msg.region && typeof msg.region === 'object') {
       state.selectedRegion = {
         block_id: typeof msg.region.block_id === 'string' && msg.region.block_id ? msg.region.block_id.slice(0, 80) : null,

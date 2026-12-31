@@ -47,6 +47,20 @@ test('GSBStaticTab URL, sub-hash, height clamping, and postMessage helpers enfor
   assert.equal(S.safeStaticTabUrl('./apps/prod-metrics/?X-Amz-Signature=deadbeef', 'prod-metrics'), null);
   assert.equal(S.safeStaticTabUrl('./apps/prod-metrics/', 'BAD_SLUG'), null);
 
+  assert.equal(S.safeReportWidgetUrl('', 'ci-health'), './apps/ci-health/');
+  assert.equal(S.safeReportWidgetUrl('widget.html?embed=1', 'ci-health'), './apps/ci-health/widget.html?embed=1');
+  assert.equal(
+    S.safeReportWidgetUrl('widget.html?embed=1', 'ci-health', { archiveBasePath: './report-archives/2026-W52/apps/ci-health/' }),
+    './report-archives/2026-W52/apps/ci-health/widget.html?embed=1',
+  );
+  assert.equal(S.safeReportWidgetUrl('../other/index.html', 'ci-health'), null);
+  assert.equal(S.safeReportWidgetUrl('https://evil.example/a.html', 'ci-health'), null);
+  assert.equal(S.safeReportWidgetUrl('widget.html?X-Amz-Signature=abc', 'ci-health'), null);
+  assert.equal(
+    S.safeReportWidgetUrl('widget.html', 'ci-health', { archiveBasePath: './report-archives/2026-W52/apps/other/' }),
+    null,
+  );
+
   assert.equal(S.sanitizeSubHash(''), '');
   assert.equal(S.sanitizeSubHash(null), '');
   assert.equal(S.sanitizeSubHash('#/errors/p99?range=7d'), 'errors/p99?range=7d');
