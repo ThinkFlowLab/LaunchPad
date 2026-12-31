@@ -5,7 +5,7 @@ import type { RuleService } from '../rules/service.js';
 import { defaultManagerPrompt, eventFilters, readEffectiveManagerPrompt, readManagerPrompt, saveManager } from './settings.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { oldRows } from '../tasks/repo/shape.js';
-import { retryEvent } from './worker.js';
+import { retryEvent, skipEvent } from './worker.js';
 import { projectCeiling } from '../projects/ceiling.js';
 import { readUnifiedStandingRules } from '../triggers/builtin-rules.js';
 import { taskDispatch } from './store.js';
@@ -82,16 +82,26 @@ export async function managerApi(store: Store, rules: RuleService, user: Actor, 
     superAdmin(user);
     return { success_rate: await dispatchSuccessRate(store, { window: url.searchParams.get('window') ?? undefined, until: url.searchParams.get('until') ?? undefined }) };
   }
-  const events = /^\/api\/repositories\/([^/]+)\/dispatch(?:\/([^/]+)(\/retry)?)?$/.exec(url.pathname);
+  const events = /^\/api\/repositories\/([^/]+)\/dispatch(?:\/([^/]+)(\/retry|\/skip)?)?$/.exec(url.pathname);
   if (events) {
     const repositoryId = events[1]!; repository(store, user, repositoryId);
     if (!events[2] && method === 'GET') return dispatchList(store, repositoryId, url.searchParams);
     if (events[2] && !events[3] && method === 'GET') return dispatchDetail(store, repositoryId, dispatchEventId(events[2]), url.searchParams);
-    if (events[2] && events[3] && method === 'POST') {
+    if (events[2] && events[3] === '/retry' && method === 'POST') {
       fields(input, []);
       const eventId = dispatchEventId(events[2]);
       if (!await retryEvent(store, repositoryId, eventId)) fail(409, 'dispatch_event_not_failed');
       store.audit(user.id, 'dispatch.retry', eventId, repositoryId);
+      return { ok: true };
+    }
+    if (events[2] && events[3] === '/skip' && method === 'POST') {
+      fields(input, ['reason']);
+      if (input.reason !== undefined && (typeof input.reason !== 'string' || input.reason.length > 1000)) {
+        fail(400, 'invalid_skip_reason');
+      }
+      const eventId = dispatchEventId(events[2]);
+      const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim() : undefined;
+      if (!await skipEvent(store, repositoryId, eventId, reason, user.id)) fail(409, 'dispatch_event_not_skippable');
       return { ok: true };
     }
     return fail(405, 'method_not_allowed');

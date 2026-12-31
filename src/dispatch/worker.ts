@@ -25,10 +25,16 @@ import {
   genericRefusal,
   isObjectContinuation,
   pruneFiltered,
+  readFailuresSinceLastRetry,
   type Decision,
   type DispatchContext,
   resumeDispatchHandoffs,
+  wakeDispatch,
 } from './store.js';
+import {
+  evaluatePoisonCircuitBreaker,
+  shouldDegradeDispatchAttempt,
+} from './poison.js';
 import { evaluateUnifiedDispatchRules, inspectUnifiedDispatchRuleMode } from '../triggers/automation-rules.js';
 import { managerDecision } from './manager.js';
 import { isEmptyApprovedPullRequestReview } from '../review/blocking-state.js';
@@ -338,6 +344,7 @@ export class Dispatcher {
 
   private async run(event: Row, lease: string): Promise<'done' | 'deferred_llm'> {
     const eventId = String(event.id);
+    let usedDegraded = false;
     try {
       const context = await dispatchContext(this.store, event);
       const answering = !!event.error || !!Number(event.answer_round);
@@ -379,7 +386,16 @@ export class Dispatcher {
           if (this.deferredLlmIds.size < MAX_DEFERRED_LLM_IDS) this.deferredLlmIds.add(eventId);
           return 'deferred_llm';
         }
-        decision = await this.decide(this.store, decisionContext);
+        let llmContext = decisionContext;
+        if (event.error || Number(event.attempts) > 1) {
+          const recentFailures = await readFailuresSinceLastRetry(this.store, eventId);
+          const degradeHint = shouldDegradeDispatchAttempt(recentFailures);
+          if (degradeHint.degraded) {
+            usedDegraded = true;
+            llmContext = { ...decisionContext, degraded: degradeHint };
+          }
+        }
+        decision = await this.decide(this.store, llmContext);
       } else {
         this.releaseLlmReservationToFastLane(eventId);
         decision = ruled
@@ -423,28 +439,72 @@ export class Dispatcher {
       }
       const code = error instanceof TaskError || error instanceof InvalidDecision ? error.code : 'dispatch_runtime_failure';
       const detail = error instanceof TaskError ? String(error.detail ?? '') : String((error as Error)?.message ?? '');
+      const errorState = error instanceof TaskError ? error.state : undefined;
       if (!(error instanceof TaskError || error instanceof InvalidDecision)) console.error(`[dispatch] event ${event.id}: ${detail}`);
+      let unblocked = false;
       await this.store.pg.transaction(async sql => {
         const current = await readDispatchEvent(this.store, eventId, true);
         if (!current || !validDispatchLease(current, lease)) return;
-        const terminal = error instanceof TaskError && error.state === 'cancelled';
-        const attempt = Number(current.attempts), next = Date.now() + backoff(attempt), report = !terminal && attempt % reportEvery === 0;
+        const cancelled = error instanceof TaskError && error.state === 'cancelled';
+        const attempt = Number(current.attempts);
+        const priorFailures = cancelled
+          ? []
+          : (await readFailuresSinceLastRetry(this.store, eventId)).filter(row => row.attempt !== attempt);
+        const breaker = cancelled
+          ? null
+          : evaluatePoisonCircuitBreaker(priorFailures, { code, detail, errorState, degraded: usedDegraded });
+        const circuitBroken = !cancelled && breaker?.trip === true;
+        const stopDispatch = cancelled || circuitBroken;
+        const next = stopDispatch ? 0 : Date.now() + backoff(attempt);
+        const report = !stopDispatch && attempt % reportEvery === 0;
         const evidenceRef = 'dispatch_failures:' + event.id + ':' + attempt;
-        const failure = traceClean({ code, detail: detail.slice(0, 2000), ...(terminal ? { terminal: true } : {}) });
+        const failure = traceClean({
+          code,
+          detail: detail.slice(0, 2000),
+          ...(usedDegraded ? { degraded: true } : {}),
+          ...(breaker ? { poison_tier: breaker.classification.tier } : {}),
+          ...(cancelled ? { terminal: true } : {}),
+          ...(circuitBroken && breaker
+            ? {
+                circuit_breaker: true,
+                circuit_breaker_reason: breaker.classification.reason,
+                consecutive_poison_failures: breaker.consecutivePoison,
+                degraded_attempts: breaker.degradedAttempts,
+              }
+            : {}),
+        });
         await sql`INSERT INTO dispatch_failures (event_id,attempt,created_at,error,next_run_at,report)
           VALUES (${event.id},${attempt},${new Date().toISOString()},${JSON.stringify(failure)},${next},${report ? 1 : 0})`;
-        await sql`UPDATE dispatch_events SET state=${terminal ? 'failed' : 'pending'},lease=NULL,lease_owner=NULL,lease_until=NULL,
-          next_run_at=${next},error=${JSON.stringify({ ...failure, attempts: attempt, evidence_ref: evidenceRef, ...(report ? { retry_report: true } : {}) })}
+        await sql`UPDATE dispatch_events SET state=${stopDispatch ? 'failed' : 'pending'},lease=NULL,lease_owner=NULL,lease_until=NULL,
+          next_run_at=${next},error=${JSON.stringify({
+            ...failure,
+            attempts: attempt,
+            evidence_ref: evidenceRef,
+            ...(report ? { retry_report: true } : {}),
+            ...(!stopDispatch && breaker?.nextAttemptDegraded ? { next_attempt_degraded: true } : {}),
+          })}
           WHERE id=${event.id}`;
         if (report) this.store.audit('system', 'dispatch.retry_report', event.id, event.repository_id);
-        if (terminal) {
+        if (circuitBroken) this.store.audit('system', 'dispatch.poison_skipped', event.id, event.repository_id);
+        if (stopDispatch) {
+          unblocked = true;
+          let hasHandoff = false;
           for (const option of dispatchPayloads(this.store, current).options(true)) {
-            if (option.hook) await enqueueDispatchHandoff(this.store, `failure:${event.id}:${attempt}:${option.id}`, {
-              kind: 'declined', hook: option.hook, event: current, reason: code, ref: option.ref ?? null,
-            });
+            if (option.hook) {
+              hasHandoff = true;
+              await enqueueDispatchHandoff(this.store, `failure:${event.id}:${attempt}:${option.id}`, {
+                kind: 'declined', hook: option.hook, event: current, reason: code, ref: option.ref ?? null,
+              });
+            }
           }
+          if (hasHandoff) {
+            const prefix = `failure:${event.id}:${attempt}:`;
+            await this.store.pg.afterCommit(() => resumeDispatchHandoffs(this.store, prefix));
+          }
+          await this.store.notifications.notify('dispatch', 'retry');
         }
       });
+      if (unblocked) this.markFastPassDirty(true);
       return 'done';
     }
   }
@@ -462,6 +522,61 @@ export async function retryEvent(store: Store, repositoryId: string, id: string)
       VALUES (${retry},${id},${new Date().toISOString()},${previous.attempts},${previous.error})`;
     await sql`UPDATE dispatch_events SET state='pending',next_run_at=0,error=NULL WHERE id=${id}`;
     await store.notifications.notify('dispatch', 'retry');
+    return true;
+  });
+}
+
+/**
+ * Operator-controlled escape hatch to skip a pending or stalled dispatching event,
+ * marking it terminal `failed`, releasing any lease, running declined handoffs, auditing `dispatch.skip`,
+ * and waking the dispatcher immediately so subsequent events on the same `thread_key` proceed.
+ */
+export async function skipEvent(
+  store: Store,
+  repositoryId: string,
+  id: string,
+  reason?: string,
+  actorId?: string,
+): Promise<boolean> {
+  return store.pg.transaction(async sql => {
+    const [current] = await sql<Row[]>`SELECT * FROM dispatch_events WHERE id=${id} AND repository_id=${repositoryId}
+      AND state IN ('pending', 'dispatching') FOR UPDATE`;
+    if (!current) return false;
+    const nowIso = new Date().toISOString();
+    const cleanReason = (typeof reason === 'string' && reason.trim() ? reason.trim() : '运维手动跳过阻塞分派事件').slice(0, 1000);
+    let previousError: Record<string, any> | null = null;
+    try { previousError = current.error ? JSON.parse(String(current.error)) : null; } catch { previousError = null; }
+    const failure = traceClean({
+      code: 'dispatch_skipped',
+      detail: cleanReason,
+      terminal: true,
+      skipped: true,
+      reason: cleanReason,
+      previous_state: String(current.state),
+      ...(actorId ? { skipped_by: actorId } : {}),
+      skipped_at: nowIso,
+      ...(typeof previousError?.code === 'string' ? { previous_error_code: previousError.code } : {}),
+    });
+    await sql`UPDATE dispatch_events
+      SET state='failed', lease=NULL, lease_owner=NULL, lease_until=NULL, next_run_at=0,
+          error=${JSON.stringify({ ...failure, attempts: Number(current.attempts) })}
+      WHERE id=${id}`;
+    let hasHandoff = false;
+    for (const option of dispatchPayloads(store, current).options(true)) {
+      if (option.hook) {
+        hasHandoff = true;
+        await enqueueDispatchHandoff(store, `skip:${id}:${option.id}`, {
+          kind: 'declined', hook: option.hook, event: current, reason: 'dispatch_skipped', ref: option.ref ?? null,
+        });
+      }
+    }
+    store.audit(actorId ?? 'system', 'dispatch.skip', id, repositoryId);
+    await store.notifications.notify('dispatch', 'retry');
+    if (hasHandoff) {
+      const prefix = `skip:${id}:`;
+      await store.pg.afterCommit(() => resumeDispatchHandoffs(store, prefix));
+    }
+    await store.pg.afterCommit(() => wakeDispatch());
     return true;
   });
 }

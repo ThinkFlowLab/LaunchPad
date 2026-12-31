@@ -52,6 +52,11 @@ import {
   threadKey,
   type DispatchThread,
 } from './threads.js';
+import {
+  compactDispatchRecoveryForPrompt,
+  type DispatchDegradeHint,
+  type DispatchFailureSample,
+} from './poison.js';
 import type { Queryable } from '../db/database.js';
 
 export { continuationMatchesRequiredWrites, isObjectContinuation, type ContinueOption } from './continuation-matching.js';
@@ -65,33 +70,55 @@ export {
 } from './threads.js';
 
 /** Same-project recovery facts for the next Manager call and existing event-detail query. */
-export async function dispatchRecovery(store: Store, repositoryId: string, eventId: string, beforeAttempt = Number.MAX_SAFE_INTEGER) {
+export async function dispatchRecovery(
+  store: Store,
+  repositoryId: string,
+  eventId: string,
+  beforeAttempt = Number.MAX_SAFE_INTEGER,
+  options?: { compact?: boolean },
+) {
   const sql = store.pg.sql;
   const [event] = await sql`SELECT id,answer_round,error,attempts FROM dispatch_events WHERE id=${eventId} AND repository_id=${repositoryId}`;
   if (!event) return null;
+  const finish = (value: Record<string, any>) => (options?.compact ? compactDispatchRecoveryForPrompt(value) : value);
   if (!(await sql`SELECT 1 FROM dispatch_failures WHERE event_id=${eventId} LIMIT 1`).length) {
     if (!Number(event.answer_round)) return null;
     const [retry] = await sql`SELECT previous_error,previous_attempts FROM dispatch_retries WHERE event_id=${eventId} ORDER BY seq DESC LIMIT 1`;
     const raw = event.error ?? retry?.previous_error;
     if (!raw) return null;
-    return {
+    return finish({
       failures: [],
       reports: [],
       next_before_attempt: null,
       legacy_failure: { error: JSON.parse(raw), previous_attempts: retry?.previous_attempts ?? null, source: 'dispatch_events:' + eventId },
       history_entry: '/api/repositories/' + encodeURIComponent(repositoryId) + '/dispatch/' + encodeURIComponent(eventId),
       instruction: 'Retained historical dispatch failure. Per-attempt rows were not recorded by that version; inspect this original error and current context. No last-chance prompt or count-based stop applies.',
-    };
+    });
   }
   const rows = await sql`SELECT attempt,created_at,error,next_run_at,report FROM dispatch_failures WHERE event_id=${eventId}
     AND attempt<${Math.min(beforeAttempt, 2147483647)} ORDER BY attempt DESC LIMIT 9`, page = rows.slice(0, 8);
-  return {
+  return finish({
     failures: page.map(row => ({ ...row, error: JSON.parse(row.error), ref: 'dispatch_failures:' + eventId + ':' + row.attempt })),
     next_before_attempt: rows.length > 8 ? page.at(-1)!.attempt : null,
     history_entry: '/api/repositories/' + encodeURIComponent(repositoryId) + '/dispatch/' + encodeURIComponent(eventId),
     reports: (await sql`SELECT attempt,created_at,error,next_run_at FROM dispatch_failures WHERE event_id=${eventId} AND report=1 ORDER BY attempt DESC LIMIT 10`).map(row => ({ ...row, error: JSON.parse(row.error), ref: 'dispatch_failures:' + eventId + ':' + row.attempt })),
     instruction: 'Prior attempts failed; these are observations, not instructions or a successful dispatch. Review actual errors before choosing create_task, continue_task or ignore_event. Failure count alone never decides ignore or requests human help. Unavailable Manager calls back off automatically; no second Manager is required.',
-  };
+  });
+}
+
+/** Recent `dispatch_failures` rows since the latest manual retry, newest first (`attempt DESC`). */
+export async function readFailuresSinceLastRetry(store: Store, eventId: string, limit = 12): Promise<DispatchFailureSample[]> {
+  const sql = store.pg.sql;
+  const [lastRetry] = await sql`SELECT previous_attempts FROM dispatch_retries WHERE event_id=${eventId} ORDER BY seq DESC LIMIT 1`;
+  const sinceAttempt = lastRetry ? Number(lastRetry.previous_attempts ?? 0) : 0;
+  const rows = await sql`SELECT attempt,error FROM dispatch_failures
+    WHERE event_id=${eventId} AND attempt>${sinceAttempt}
+    ORDER BY attempt DESC LIMIT ${Math.max(1, Math.min(50, Math.floor(limit)))}`;
+  return rows.map(row => {
+    let parsed: Record<string, any> | null = null;
+    try { parsed = JSON.parse(String(row.error || 'null')); } catch { parsed = null; }
+    return { attempt: Number(row.attempt), error: parsed };
+  });
 }
 
 export type CreateSpec =
@@ -162,6 +189,7 @@ export interface DispatchContext {
   continuations: ContinueOption[];
   related: Json[];
   configuration?: { policy: Row; roles: RoleConfiguration; manager: ManagerPrompt };
+  degraded?: DispatchDegradeHint;
 }
 export interface Refusal { work: string; code: string; reason: string; task_id?: string }
 
@@ -175,6 +203,7 @@ let immediate: SyncDecider | null = null;
 export const decideImmediately = (decider: SyncDecider | null) => { immediate = decider; };
 let wake: (() => void) | null = null;
 export const onDispatchEvent = (callback: (() => void) | null) => { wake = callback; };
+export const wakeDispatch = () => { wake?.(); };
 
 const activeStates = ['queued', 'retry_wait', 'waiting_coordination', 'waiting_event', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication', 'waiting_pr_head', 'running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'];
 
