@@ -1,10 +1,12 @@
 import { oldSql } from '../db/old-sql.js';
 import type { Store, Row } from '../storage/database.js';
 import { onboardingObject } from '../onboarding/settings.js';
-import { fail } from '../core/security.js';
+import { fail, type Json } from '../core/security.js';
 import { executionDenials } from '../installations/archive.js';
 import { sameOriginHostname, savedBoardOriginRecord } from '../onboarding/public-url.js';
 import { setRepositoryPrivacy } from '../installations/repositories.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { parseProjectBoardConfigInput, projectBoardSettings, type ProjectBoardConfig } from './config.js';
 
 export const DEFAULT_BOARD_COOLDOWN_MS = 5 * 60_000;
 export const DEFAULT_BOARD_RECONCILE_MS = 24 * 60 * 60_000;
@@ -234,6 +236,60 @@ export async function boardStatuses(store: Store, repositoryIds: readonly string
   for (const row of await publishedRepositories(store)) published.set(String(row.repository_id), row);
   return new Map(repositoryIds.map(id => [id, statusOf(store, published.get(id))]));
 }
+
+export interface SaveProjectBoardSettingsResult {
+  revision: number;
+  config: ProjectBoardConfig;
+  queued: boolean;
+}
+
+export async function saveProjectBoardSettings(
+  store: Store,
+  repositoryId: string,
+  input: Json,
+  actorId: string,
+  options: { expectedRevision?: number } = {},
+): Promise<SaveProjectBoardSettingsResult> {
+  const saved = await store.pg.transaction(async sql => {
+    const [repo] = await sql`SELECT full_name FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
+    if (!repo) return fail(404, 'repository_not_found');
+    const fullName = String(repo.full_name);
+    // The repository also serializes the first save, when the settings row does not exist yet.
+    const [row] = oldRows(await sql`SELECT repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by
+      FROM public_board_settings WHERE repository_id=${repositoryId} FOR UPDATE`) as Row[];
+    const current = projectBoardSettings(repositoryId, fullName, row);
+    if (options.expectedRevision !== undefined && current.revision !== options.expectedRevision) {
+      fail(409, 'board_config_revision_conflict');
+    }
+    const nextConfig = parseProjectBoardConfigInput(input, current.config, fullName);
+    const nextRevision = current.revision + 1;
+    const now = new Date();
+    const internalExplicit = input.internal_contributors === null
+      ? false
+      : input.internal_contributors !== undefined
+        ? true
+        : current.internal_contributors_explicit;
+    const persisted: Record<string, unknown> = { ...nextConfig };
+    if (!internalExplicit) delete persisted.internal_contributors;
+    await sql`INSERT INTO public_board_settings(repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by)
+       VALUES(${repositoryId}, 0, 0, ${JSON.stringify(persisted)}, ${nextRevision}, ${now}, ${actorId})
+       ON CONFLICT(repository_id) DO UPDATE SET
+         config_json = excluded.config_json,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at,
+         updated_by = excluded.updated_by`;
+    store.audit(actorId, 'repository.board.config_updated', repositoryId, repositoryId);
+    return { revision: nextRevision, config: nextConfig };
+  });
+  // Whether it is published is read once the settings are saved.
+  const published = (await publishedRepositories(store, repositoryId)).find(row => String(row.repository_id) === repositoryId);
+  const hasBoardOrigin = Boolean(independentBoardOrigin(store));
+  if (published && hasBoardOrigin) {
+    await queueBoard(store, String(published.account_id), repositoryId, { immediate: true, scopes: ['all'] });
+  }
+  return { ...saved, queued: Boolean(published && hasBoardOrigin) };
+}
+
 /**
  * Atomically updates a repository's explicit public-board visibility choice (`enabled_explicit = 1`),
  * enforces installation scope and independent board-origin presence when enabling, queues immediate

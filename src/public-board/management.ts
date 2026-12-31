@@ -24,8 +24,8 @@ import { previewBoardExtensionChange } from './editor-change.js';
 import {
   boardOriginView,
   boardStatus,
+  saveProjectBoardSettings,
 } from './state.js';
-import { saveProjectBoardSettings } from './api.js';
 import {
   BOARD_EXTENSION_LIMITS,
   createBoardExtension,
