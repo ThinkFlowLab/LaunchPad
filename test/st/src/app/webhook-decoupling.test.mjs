@@ -15,7 +15,7 @@ import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { ChannelTurnMessages } from '../../../../dist/channels/turn-messages.js';
-import { ciWebhookShard, classifyProcessingError, WebhookProcessor, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
+import { ciWebhookShard, classifyProcessingError, WebhookProcessor, webhookQueueKey, webhookQueueLane } from '../../../../dist/app/webhook-processor.js';
 import { saveEventTrigger } from '../../../../dist/triggers/service.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
@@ -30,6 +30,30 @@ function deferred() {
   let resolve, reject;
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
   return { promise, resolve, reject };
+}
+
+// tick() counts starts across pump passes. Hold the first wave after real claims so a
+// fast completion cannot free a slot and wake another pass while tick is still running.
+async function assertClaimedSlots(t, processor, ciSlots, ...priorityKeys) {
+  const release = deferred();
+  const keys = [];
+  const runItem = processor.runItem.bind(processor);
+  const held = t.mock.method(processor, 'runItem', async (item, key) => {
+    keys.push(key);
+    await release.promise;
+    return runItem(item, key);
+  });
+  try {
+    const expected = ciSlots + priorityKeys.length;
+    assert.equal(await processor.tick(), expected);
+    assert.equal(processor.stats().activeItems, expected);
+    assert.equal(new Set(keys).size, expected, 'each slot must run a distinct queue');
+    assert.equal(keys.filter(key => webhookQueueLane(key) === 'ci').length, ciSlots);
+    assert.deepEqual(keys.filter(key => webhookQueueLane(key) !== 'ci'), priorityKeys);
+  } finally {
+    held.mock.restore();
+    release.resolve();
+  }
 }
 
 test('#1402 GitHub webhook accepts HTTP 200 without awaiting slow GitHub preflight and processes repos in parallel', async t => {
@@ -767,8 +791,7 @@ test('#364 interactive lane bypasses CI backlog and legacy repo queue, respects 
   }, { 'X-GitHub-Event': 'check_run' });
   assert.equal(c101.value.queued, true);
   assert.equal(c202.value.queued, true);
-  const startedOnlyLow = await slowProcessor.tick();
-  assert.equal(startedOnlyLow, 1, 'with concurrency=2, low-priority CI lanes must leave 1 slot reserved for high-priority lanes');
+  await assertClaimedSlots(t, slowProcessor, 1);
   await slowProcessor.drain();
 
   // With 1 interactive + 2 CI lanes ready simultaneously and concurrency=2, tick() claims 1 interactive + 1 CI = 2!
@@ -788,8 +811,7 @@ test('#364 interactive lane bypasses CI backlog and legacy repo queue, respects 
     sender: { id: 50, login: 'alice', type: 'User' },
     issue: { number: 78, title: 'Uses reserved fast-lane slot', state: 'open', user: { id: 50, login: 'alice', type: 'User' } },
   }, { 'X-GitHub-Event': 'issues' });
-  const startedMixed = await slowProcessor.tick();
-  assert.equal(startedMixed, 2, 'high-priority interactive lane must use the reserved slot alongside 1 low-priority CI lane');
+  await assertClaimedSlots(t, slowProcessor, 1, 'repo:101:interactive');
   await slowProcessor.drain();
 
   // Verify same-repo CI backoff NEVER blocks interactive lane on the same repository.
@@ -1457,8 +1479,7 @@ test('#483 status webhook routes to default lane (priority 1) and bypasses large
   }, { 'X-GitHub-Event': 'status' });
   const proc2 = new WebhookProcessor(h.store, { concurrency: 2 });
   t.after(() => proc2.close());
-  const started = await proc2.tick();
-  assert.equal(started, 2, 'status (:default) must claim the reserved high-priority slot alongside 1 :ci lane');
+  await assertClaimedSlots(t, proc2, 1, 'repo:101:default');
   const slotSettled = await proc2.waitFor(statusSlotHook.value.record_id);
   assert.equal(slotSettled.state, 'completed');
 
@@ -1511,8 +1532,7 @@ test('#549 CI affinity sharding parallelizes across 8 shards with 2 reserved hig
       `repo:101:ci:${s}`,
     );
   }
-  const startedOnlyCi = await proc.tick();
-  assert.equal(startedOnlyCi, 6, 'default concurrency=8 must run 6 CI shards in parallel and reserve 2 slots for high-priority lanes');
+  await assertClaimedSlots(t, proc, 6);
   await proc.drain();
 
   // With 8 CI shards + 1 interactive + 1 default ready simultaneously, tick() fills all 8 slots (2 high-priority + 6 CI).
@@ -1537,8 +1557,7 @@ test('#549 CI affinity sharding parallelizes across 8 shards with 2 reserved hig
     repository: { id: 202, full_name: 'fixture/project-202' },
     sender: { id: 99, login: 'gate-bot' },
   }, { 'X-GitHub-Event': 'status' });
-  const startedMixed = await proc.tick();
-  assert.equal(startedMixed, 8, 'high-priority interactive + default lanes must occupy both reserved slots alongside 6 CI shards');
+  await assertClaimedSlots(t, proc, 6, 'repo:101:interactive', 'repo:202:default');
   await proc.drain();
 
   // 2. Same head_sha routes check_run, workflow_job, check_suite, workflow_run onto the SAME shard,
