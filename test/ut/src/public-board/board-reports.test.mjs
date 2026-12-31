@@ -2126,4 +2126,110 @@ test('PR C review regressions: committed next_week_plan carried across drafts, r
   for (let i = 0; i < 4; i++) {
     assert.equal(w14Promoted.report?.custom_sections[i].markdown.length, 60_000, `fallback-promoted hand-written section ${i + 1} stays 60,000 chars intact`);
   }
+
+  // 6. Round-2 review regressions:
+  //    (a) Editing a carried next_week_plan item's title in draft (even round-tripping old original_title) locks the
+  //        finalized draft title as baseline so subsequent active-period progress saves SUCCEED!
+  //    (b) Deleting a carried next_week_plan item from draft persists across sync-inherited, manual start, AND Tuesday fallback!
+  //    (c) A draft saved near the 248 KiB draft limit still promotes cleanly on Tuesday fallback with headroom for lock metadata & progress updates!
+  const w20Before = isoWeekEndUtcMs('2099-W20', DEFAULT_BOARD_REPORT_SCHEDULE) - 12 * 3_600_000;
+  await saveBoardReportPeriod(store, '101', '2099-W20', {
+    expected_revision: 0,
+    period_label: '5/11 – 5/17',
+    next_week_plan: [
+      { id: 'nw_edit_keep', title: 'OLD-DRAFT-TITLE', target: '周五交付', owner: '架构组' },
+      { id: 'nw_del_manual', title: 'DELETE-IN-DRAFT-MANUAL', target: '待评估', owner: '研发' },
+    ],
+  }, 'u-admin', { nowMs: w20Before, activePath: activeDir });
+
+  // Sync W21 draft -> carries both items; then edit nw_edit_keep title (round-tripping old original_title) AND delete nw_del_manual!
+  const w21Synced = await syncBoardReportDraftInherited(store, '101', '2099-W21', { source_period_key: '2099-W20' }, 'u-admin', { nowMs: w20Before + 60_000 });
+  assert.equal(w21Synced.report.weekly_plan.length, 2);
+  const keptItem = w21Synced.report.weekly_plan.find(w => w.origin_item_id === 'nw_edit_keep');
+  assert.ok(keptItem);
+  await saveBoardReportPeriod(store, '101', '2099-W21', {
+    expected_revision: w21Synced.report.revision,
+    cycle_state: 'draft',
+    weekly_plan: [{
+      ...keptItem,
+      title: 'FINALIZED-EDITED-TITLE',
+      original_title: 'OLD-DRAFT-TITLE',
+    }],
+  }, 'u-admin', { nowMs: w20Before + 120_000 });
+
+  // (b1) Re-running sync-inherited MUST NOT resurrect deleted nw_del_manual!
+  const w21ReSynced = await syncBoardReportDraftInherited(store, '101', '2099-W21', { source_period_key: '2099-W20' }, 'u-admin', { nowMs: w20Before + 150_000 });
+  assert.equal(w21ReSynced.report.weekly_plan.length, 1, 'deleted carried next_week_plan must not resurrect on sync-inherited');
+  assert.equal(w21ReSynced.report.weekly_plan[0].title, 'FINALIZED-EDITED-TITLE');
+
+  // (b2 + a) Manual startBoardReportCycle MUST NOT resurrect deleted nw_del_manual AND must lock FINALIZED-EDITED-TITLE as baseline!
+  const w21Started = await startBoardReportCycle(store, '101', '2099-W21', { provision_next_draft: false }, 'u-admin', {
+    nowMs: w20Before + 180_000,
+    activePath: activeDir,
+  });
+  assert.equal(w21Started.report.weekly_plan.length, 1, 'deleted carried next_week_plan must not resurrect on manual start');
+  assert.equal(w21Started.report.weekly_plan[0].title, 'FINALIZED-EDITED-TITLE');
+  assert.equal(w21Started.report.weekly_plan[0].original_title, 'FINALIZED-EDITED-TITLE');
+  assert.equal(w21Started.report.weekly_plan[0].original_target, '周五交付');
+  assert.equal(w21Started.report.weekly_plan[0].original_owner, '架构组');
+  assert.equal(w21Started.report.weekly_plan[0].locked_plan, true);
+
+  // Subsequent active-period progress save MUST succeed (not fail board_report_committed_item_edit_forbidden)!
+  const w21Prog = await saveBoardReportPeriod(store, '101', '2099-W21', {
+    expected_revision: w21Started.report.revision,
+    weekly_plan: [{
+      ...w21Started.report.weekly_plan[0],
+      progress: 60,
+      progress_updates: [{ id: 'pu_1', at: new Date(w20Before + 240_000).toISOString(), text: '推进至 60%' }],
+    }],
+  }, 'u-admin', { partial: true, nowMs: w20Before + 240_000 });
+  assert.equal(w21Prog.report.weekly_plan[0].progress, 60);
+
+  // (b3 + c) Delete a carried next_week_plan item from a near-limit (~246 KiB) draft W22 -> Tuesday fallback
+  //          MUST promote W22 cleanly without resurrecting the deleted item AND without hitting board_report_too_large!
+  await saveBoardReportPeriod(store, '101', '2099-W21', {
+    expected_revision: w21Prog.report.revision,
+    next_week_plan: [
+      { id: 'nw_del_fallback', title: 'DELETE-IN-DRAFT-FALLBACK', target: '可删', owner: '研发' },
+      { id: 'nw_keep_fallback', title: 'KEEP-IN-DRAFT-FALLBACK', target: '保留', owner: '研发' },
+    ],
+  }, 'u-admin', { partial: true, nowMs: w20Before + 300_000 });
+
+  const w22Synced = await syncBoardReportDraftInherited(store, '101', '2099-W22', { source_period_key: '2099-W21' }, 'u-admin', { nowMs: w20Before + 330_000 });
+  assert.equal(w22Synced.report.weekly_plan.length, 2);
+  const keptFbItem = w22Synced.report.weekly_plan.find(w => w.origin_item_id === 'nw_keep_fallback');
+  assert.ok(keptFbItem);
+  // Pack draft close to 248 KiB draft limit (4 × 61,500 = 246,000 bytes + metadata) while deleting nw_del_fallback
+  await saveBoardReportPeriod(store, '101', '2099-W22', {
+    expected_revision: w22Synced.report.revision,
+    cycle_state: 'draft',
+    weekly_plan: [keptFbItem],
+    custom_sections: [1, 2, 3, 4].map(idx => ({
+      id: `sec_headroom_${idx}`,
+      title: `大容量手写板块 ${idx}`,
+      enabled: true,
+      layout: 'markdown',
+      carry_forward: true,
+      markdown: String(idx).repeat(61_500),
+    })),
+  }, 'u-admin', { nowMs: w20Before + 360_000 });
+
+  const w21Cutoff = isoWeekEndUtcMs('2099-W21', DEFAULT_BOARD_REPORT_SCHEDULE);
+  const fbRes = await reconcileDueBoardReportPeriods(store, { nowMs: w21Cutoff + 60_000 });
+  assert.equal(fbRes.errors, 0, 'near-limit draft Tuesday fallback must succeed without board_report_too_large');
+  const w22Promoted = await readBoardReportBundle(store, '101', '2099-W22', { nowMs: w21Cutoff + 60_000 });
+  assert.equal(w22Promoted.report?.cycle_state, 'active');
+  assert.equal(w22Promoted.report?.weekly_plan.length, 1, 'deleted carried next_week_plan must not resurrect on Tuesday fallback');
+  assert.equal(w22Promoted.report?.weekly_plan[0].title, 'KEEP-IN-DRAFT-FALLBACK');
+  assert.equal(w22Promoted.report?.weekly_plan[0].locked_plan, true);
+  // Active-period progress update on the promoted near-limit cycle ALSO fits within 256 KiB headroom!
+  const w22ActiveUpdate = await saveBoardReportPeriod(store, '101', '2099-W22', {
+    expected_revision: w22Promoted.report.revision,
+    weekly_plan: [{
+      ...w22Promoted.report.weekly_plan[0],
+      progress: 30,
+      progress_updates: [{ id: 'pu_fb', at: new Date(w21Cutoff + 120_000).toISOString(), text: '兜底启动后正常记录进展' }],
+    }],
+  }, 'u-admin', { partial: true, nowMs: w21Cutoff + 120_000 });
+  assert.equal(w22ActiveUpdate.report.weekly_plan[0].progress, 30);
 });

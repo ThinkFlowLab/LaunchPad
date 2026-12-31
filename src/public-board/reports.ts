@@ -458,13 +458,22 @@ function collectRedactorValues(store: Store, repositoryId: string): string[] {
   return [...values];
 }
 
-function assertCleanPayload(store: Store, repositoryId: string, payload: unknown): void {
+const DRAFT_PAYLOAD_HEADROOM_BYTES = 8 * 1024;
+const DRAFT_MAX_PAYLOAD_BYTES = BOARD_REPORT_LIMITS.max_payload_bytes - DRAFT_PAYLOAD_HEADROOM_BYTES;
+
+function assertCleanPayload(
+  store: Store,
+  repositoryId: string,
+  payload: unknown,
+  options: { maxBytes?: number } = {},
+): void {
+  const limit = options.maxBytes ?? BOARD_REPORT_LIMITS.max_payload_bytes;
   const serialized = JSON.stringify(payload);
   const bytes = Buffer.from(serialized, 'utf8');
-  if (bytes.length > BOARD_REPORT_LIMITS.max_payload_bytes) {
+  if (bytes.length > limit) {
     fail(400, 'board_report_too_large', undefined, {
       bytes: bytes.length,
-      limit: BOARD_REPORT_LIMITS.max_payload_bytes,
+      limit,
     });
   }
   const violation = scanPublicBoardBuffer(bytes, 'board-report.json', collectRedactorValues(store, repositoryId));
@@ -1287,7 +1296,6 @@ export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan', nowIso
       } : {
         ...(origin_period_key ? { origin_period_key } : {}),
         ...(origin_item_id ? { origin_item_id } : {}),
-        ...(original_title ? { original_title } : {}),
         ...(original_target ? { original_target } : {}),
         ...(original_owner ? { original_owner } : {}),
       }),
@@ -1858,7 +1866,6 @@ function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
       } : {
         ...(origin_period_key ? { origin_period_key } : {}),
         ...(origin_item_id ? { origin_item_id } : {}),
-        ...(original_title ? { original_title } : {}),
         ...(original_target ? { original_target } : {}),
         ...(original_owner ? { original_owner } : {}),
       }),
@@ -2864,6 +2871,8 @@ export async function saveBoardReportPeriod(
       ecosystem_section,
       custom_sections,
       roadmap_snapshot,
+    }, {
+      maxBytes: effectiveCycleState === 'draft' ? DRAFT_MAX_PAYLOAD_BYTES : BOARD_REPORT_LIMITS.max_payload_bytes,
     });
 
     const now = new Date(nowMs);
@@ -2891,6 +2900,7 @@ export async function saveBoardReportPeriod(
     const nextDismissedLineages = current && effectiveCycleState === 'draft'
       ? computeNextDraftDismissedLineages(existingDismissed, current, {
           legacy_issues,
+          weekly_plan,
           quality_tasks,
           ecosystem_section,
           custom_sections,
@@ -3503,6 +3513,10 @@ function mergeArchiveSnapshots(
 
 const MAX_DISMISSED_LINEAGES = 200;
 
+function weeklyOriginDismissKey(originPeriodKey: string, originItemId: string): string {
+  return `wp-origin:${originPeriodKey}:${originItemId}`;
+}
+
 function normalizeDismissedLineagesSafe(raw: unknown): string[] {
   const list = Array.isArray(raw) ? raw : safeJsonParse(raw);
   if (!Array.isArray(list)) return [];
@@ -3511,7 +3525,7 @@ function normalizeDismissedLineagesSafe(raw: unknown): string[] {
   for (const entry of list) {
     if (typeof entry !== 'string') continue;
     const clean = entry.trim();
-    if (!clean || clean.length > 80 || seen.has(clean)) continue;
+    if (!clean || clean.length > 120 || seen.has(clean)) continue;
     seen.add(clean);
     out.push(clean);
     if (out.length >= MAX_DISMISSED_LINEAGES) break;
@@ -3521,12 +3535,18 @@ function normalizeDismissedLineagesSafe(raw: unknown): string[] {
 
 function collectPresentLineages(content: {
   legacy_issues: BoardReportTaskItem[];
+  weekly_plan?: BoardReportWeeklyItem[];
   quality_tasks: BoardReportTaskItem[];
   ecosystem_section: BoardReportEcosystemSection;
   custom_sections: BoardReportCustomSection[];
 }): Set<string> {
   const present = new Set<string>();
   for (const it of content.legacy_issues) present.add(it.lineage_id || it.id);
+  for (const it of content.weekly_plan ?? []) {
+    if (it.origin_period_key && it.origin_item_id) {
+      present.add(weeklyOriginDismissKey(it.origin_period_key, it.origin_item_id));
+    }
+  }
   for (const it of content.quality_tasks) present.add(it.lineage_id || it.id);
   for (const it of content.ecosystem_section.items) present.add(it.lineage_id || it.id);
   for (const sec of content.custom_sections) {
@@ -3541,6 +3561,7 @@ function computeNextDraftDismissedLineages(
   previousDraft: BoardReportPeriodView,
   nextContent: {
     legacy_issues: BoardReportTaskItem[];
+    weekly_plan: BoardReportWeeklyItem[];
     quality_tasks: BoardReportTaskItem[];
     ecosystem_section: BoardReportEcosystemSection;
     custom_sections: BoardReportCustomSection[];
@@ -3555,6 +3576,11 @@ function computeNextDraftDismissedLineages(
     if (wasInherited && !nextPresent.has(lin)) dismissed.add(lin);
   };
   for (const it of previousDraft.legacy_issues) checkRemoved(it.lineage_id || it.id, Boolean(it.inherited_from));
+  for (const it of previousDraft.weekly_plan) {
+    if (it.origin_period_key && it.origin_item_id) {
+      checkRemoved(weeklyOriginDismissKey(it.origin_period_key, it.origin_item_id), true);
+    }
+  }
   for (const it of previousDraft.quality_tasks) checkRemoved(it.lineage_id || it.id, Boolean(it.inherited_from));
   for (const it of previousDraft.ecosystem_section.items) checkRemoved(it.lineage_id || it.id, Boolean(it.inherited_from));
   for (const sec of previousDraft.custom_sections) {
@@ -3608,7 +3634,7 @@ function mapNextWeekPlanToWeeklyItems(
 function appendMissingNextWeekPlanItems(
   existingWeekly: BoardReportWeeklyItem[],
   source: BoardReportPeriodView | null,
-  options: { locked: boolean },
+  options: { locked: boolean; dismissedSet?: ReadonlySet<string> },
 ): { weekly: BoardReportWeeklyItem[]; added: number } {
   if (!source || !source.next_week_plan.length) {
     return { weekly: existingWeekly, added: 0 };
@@ -3626,6 +3652,14 @@ function appendMissingNextWeekPlanItems(
     if (nextWeekly.length >= BOARD_REPORT_LIMITS.max_weekly_plan_items) break;
     const key = `${item.origin_period_key}\0${item.origin_item_id}`;
     if (seenOrigin.has(key)) continue;
+    if (
+      options.dismissedSet
+      && item.origin_period_key
+      && item.origin_item_id
+      && options.dismissedSet.has(weeklyOriginDismissKey(item.origin_period_key, item.origin_item_id))
+    ) {
+      continue;
+    }
     seenOrigin.add(key);
     nextWeekly.push(item);
     added++;
@@ -3641,6 +3675,7 @@ function fitRolloverPayloadWithinLimit(input: {
   quality_tasks: BoardReportTaskItem[];
   ecosystem_section: BoardReportEcosystemSection;
   custom_sections: BoardReportCustomSection[];
+  maxBytes?: number;
 }): {
   legacy_issues: BoardReportTaskItem[];
   weekly_plan: BoardReportWeeklyItem[];
@@ -3650,6 +3685,7 @@ function fitRolloverPayloadWithinLimit(input: {
   trimmed_fields: string[];
 } {
   let { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections } = input;
+  const maxBytes = input.maxBytes ?? BOARD_REPORT_LIMITS.max_payload_bytes;
   const trimmed_fields: string[] = [];
   const fits = () => Buffer.byteLength(JSON.stringify({
     period_key: input.period_key,
@@ -3663,7 +3699,7 @@ function fitRolloverPayloadWithinLimit(input: {
     quality_tasks,
     ecosystem_section,
     custom_sections,
-  }), 'utf8') <= BOARD_REPORT_LIMITS.max_payload_bytes;
+  }), 'utf8') <= maxBytes;
 
   if (fits()) return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
 
@@ -3953,6 +3989,7 @@ async function provisionNextDraftTx(
     quality_tasks: inherited.quality_tasks,
     ecosystem_section: inherited.ecosystem_section,
     custom_sections: inherited.custom_sections,
+    maxBytes: DRAFT_MAX_PAYLOAD_BYTES,
   });
   try {
     assertCleanPayload(store, repositoryId, {
@@ -3967,7 +4004,7 @@ async function provisionNextDraftTx(
       quality_tasks: fitted.quality_tasks,
       ecosystem_section: fitted.ecosystem_section,
       custom_sections: fitted.custom_sections,
-    });
+    }, { maxBytes: DRAFT_MAX_PAYLOAD_BYTES });
   } catch {
     return { periodKey: null, created: false };
   }
@@ -4364,18 +4401,55 @@ export async function startBoardReportCycle(
       ecosystemSection = cleaned.ecosystem_section;
       customSections = cleaned.custom_sections;
       nextWeekPlan = current.next_week_plan;
-      const lockedDraftWeekly = current.weekly_plan.map(it => ({
+      const draftDismissedSet = new Set(normalizeDismissedLineagesSafe(existingRow?.dismissed_lineages_json));
+      // Lock the finalized draft title as `original_title` so editing a carried item's title while in
+      // draft never creates a mismatched baseline that blocks subsequent active-period progress saves.
+      const lockedDraftWeekly: BoardReportWeeklyItem[] = current.weekly_plan.map(it => ({
         ...it,
         locked_plan: true,
         origin_period_key: it.origin_period_key ?? null,
         origin_item_id: it.origin_item_id ?? null,
-        original_title: it.original_title || it.title,
+        original_title: it.title,
         original_target: it.original_target || '',
         original_owner: it.original_owner || '',
       }));
-      // Fallback safeguard: ensure committed `prior.next_week_plan` items are never silently dropped
-      // when starting a draft that was created manually or before `next_week_plan` was edited.
-      weeklyPlan = appendMissingNextWeekPlanItems(lockedDraftWeekly, prior, { locked: true }).weekly;
+      // Fallback safeguard: carry any uncarried `prior.next_week_plan` items that were NOT explicitly
+      // deleted from the draft (tracked in `dismissed_lineages_json`).
+      const withPriorNext = appendMissingNextWeekPlanItems(lockedDraftWeekly, prior, {
+        locked: true,
+        dismissedSet: draftDismissedSet,
+      }).weekly;
+      weeklyPlan = withPriorNext;
+      // Compact redundant lock metadata if a near-limit draft barely exceeds 256 KiB upon locking
+      // (`normalizeWeeklyPlanSafe` reconstructs `original_title = title` automatically on read).
+      const startFits = (wp: BoardReportWeeklyItem[]) => measureReportPayloadBytes({
+        period_key: periodKey,
+        period_label: periodLabel,
+        health_status: healthStatus,
+        executive_summary: executiveSummary,
+        highlights,
+        legacy_issues: legacyIssues,
+        weekly_plan: wp,
+        next_week_plan: nextWeekPlan,
+        quality_tasks: qualityTasks,
+        ecosystem_section: ecosystemSection,
+        custom_sections: customSections,
+      }) <= BOARD_REPORT_LIMITS.max_payload_bytes;
+      if (!startFits(weeklyPlan)) {
+        const compactLocked = (list: BoardReportWeeklyItem[]) => list.map(item => {
+          if (!item.locked_plan || item.original_title !== item.title) return item;
+          const { original_title: _dup, ...rest } = item;
+          return rest;
+        });
+        weeklyPlan = compactLocked(weeklyPlan);
+        if (!startFits(weeklyPlan) && actorId === 'system:auto-rollover') {
+          const compactDraftOnly = compactLocked(lockedDraftWeekly);
+          if (startFits(compactDraftOnly)) {
+            weeklyPlan = compactDraftOnly;
+            trimmedFields.push('prior_next_week_plan_skipped');
+          }
+        }
+      }
     } else {
       periodLabel = explicitLabel !== undefined ? explicitLabel : isoWeekDateSpanLabel(periodKey);
       healthStatus = 'on_track';
@@ -4793,9 +4867,13 @@ export async function syncBoardReportDraftInherited(
       customSections = current.custom_sections;
     }
 
-    // Carry any committed `next_week_plan` items from source into draft (deduped by origin_period_key + origin_item_id)
+    // Carry any committed `next_week_plan` items from source into draft (deduped by origin_period_key + origin_item_id,
+    // skipping any carried plan explicitly deleted from this draft).
     if (source && source.next_week_plan.length) {
-      const carriedNext = appendMissingNextWeekPlanItems(weeklyPlan, source, { locked: false });
+      const carriedNext = appendMissingNextWeekPlanItems(weeklyPlan, source, {
+        locked: false,
+        dismissedSet,
+      });
       weeklyPlan = carriedNext.weekly;
       added_count += carriedNext.added;
     }
@@ -4812,6 +4890,7 @@ export async function syncBoardReportDraftInherited(
         if (alreadyDeferred.has(defId) || weeklyPlan.length >= BOARD_REPORT_LIMITS.max_weekly_plan_items) continue;
         const srcIt = srcById.get(defId);
         if (!srcIt || srcIt.status === 'done' || srcIt.status === 'closed') continue;
+        dismissedSet.delete(weeklyOriginDismissKey(source.period_key, srcIt.id));
         weeklyPlan.push({
           id: `wp_${randomId().slice(0, 12)}`,
           title: srcIt.title,
@@ -4830,7 +4909,7 @@ export async function syncBoardReportDraftInherited(
 
     let trimmedFields: string[] = [];
     if (!current) {
-      // Brand-new draft: everything is inherited, so tiered rollover trimming is safe.
+      // Brand-new draft: everything is inherited, so tiered rollover trimming within draft headroom is safe.
       const fitted = fitRolloverPayloadWithinLimit({
         period_key: periodKey,
         period_label: periodLabel,
@@ -4839,6 +4918,7 @@ export async function syncBoardReportDraftInherited(
         quality_tasks: qualityTasks,
         ecosystem_section: ecosystemSection,
         custom_sections: customSections,
+        maxBytes: DRAFT_MAX_PAYLOAD_BYTES,
       });
       legacyIssues = fitted.legacy_issues;
       weeklyPlan = fitted.weekly_plan;
@@ -4848,7 +4928,8 @@ export async function syncBoardReportDraftInherited(
       trimmedFields = fitted.trimmed_fields;
     } else {
       // Existing draft: NEVER modify or erase hand-written content. Only revert/skip newly inherited additions
-      // or growing untouched updates when the merged payload exceeds the 256 KiB payload limit.
+      // or growing untouched updates when the merged payload exceeds the draft payload limit (248 KiB, reserving
+      // 8 KiB headroom below the 256 KiB active cap for lock metadata & subsequent progress updates).
       const currentFits = () => measureReportPayloadBytes({
         period_key: periodKey,
         period_label: periodLabel,
@@ -4861,7 +4942,7 @@ export async function syncBoardReportDraftInherited(
         quality_tasks: qualityTasks,
         ecosystem_section: ecosystemSection,
         custom_sections: customSections,
-      }) <= BOARD_REPORT_LIMITS.max_payload_bytes;
+      }) <= DRAFT_MAX_PAYLOAD_BYTES;
 
       if (!currentFits()) {
         // Step A: skip newly added inherited custom sections & revert growing inherited custom/ecosystem content.
@@ -4944,7 +5025,7 @@ export async function syncBoardReportDraftInherited(
           };
         }
         return fail(400, 'board_report_too_large', 'payload', {
-          limit_bytes: BOARD_REPORT_LIMITS.max_payload_bytes,
+          limit_bytes: DRAFT_MAX_PAYLOAD_BYTES,
         });
       }
     }
@@ -4961,7 +5042,7 @@ export async function syncBoardReportDraftInherited(
       quality_tasks: qualityTasks,
       ecosystem_section: ecosystemSection,
       custom_sections: customSections,
-    });
+    }, { maxBytes: DRAFT_MAX_PAYLOAD_BYTES });
 
     const nextRevision = current ? current.revision + 1 : 1;
     const [written] = await sql`
@@ -4981,6 +5062,7 @@ export async function syncBoardReportDraftInherited(
         quality_tasks_json = excluded.quality_tasks_json,
         ecosystem_section_json = excluded.ecosystem_section_json,
         custom_sections_json = excluded.custom_sections_json,
+        dismissed_lineages_json = excluded.dismissed_lineages_json,
         revision = excluded.revision,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by

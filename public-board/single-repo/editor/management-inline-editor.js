@@ -710,6 +710,8 @@
         } : {
           ...(isDraft && it.origin_period_key ? { origin_period_key: it.origin_period_key } : {}),
           ...(isDraft && it.origin_item_id ? { origin_item_id: it.origin_item_id } : {}),
+          ...(isDraft && it.original_target ? { original_target: it.original_target } : {}),
+          ...(isDraft && it.original_owner ? { original_owner: it.original_owner } : {}),
         }),
         ...(Array.isArray(it.progress_updates) && it.progress_updates.length ? { progress_updates: it.progress_updates } : {}),
         ...(Array.isArray(it.change_log) && it.change_log.length ? { change_log: it.change_log } : {}),
