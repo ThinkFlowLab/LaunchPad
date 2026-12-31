@@ -1,10 +1,28 @@
 export const DEFAULT_MODEL_MAX_OUTPUT_TOKENS = 32768;
-export const COMPACTION_SUMMARY_MAX_TOKENS = 32768;
-export const SERVICE_COMPACTION_SUMMARY_MAX_TOKENS = 12288;
-export const SERVICE_TURN_MAX_CONTEXT_TOKENS = 160000;
-export const MAX_FALLBACK_SUMMARY_CHARS = 16000;
+export const COMPACTION_SUMMARY_MAX_TOKENS = 8192;
+export const SERVICE_TURN_MAX_CONTEXT_TOKENS = 256000;
+export const SERVICE_TURN_KEEP_RECENT_TOKENS = 12000;
+export const MAX_COMPACTION_SUMMARY_CHARS = 12000;
+export const MAX_PRIOR_SUMMARY_INPUT_CHARS = 8000;
+export const MAX_FALLBACK_SUMMARY_CHARS = MAX_COMPACTION_SUMMARY_CHARS;
 export const COMPACTION_TRANSIENT_EXTRA_RETRIES = 1;
 export const COMPACTION_TRANSIENT_RETRY_DELAY_MS = 1500;
+
+export const COMPACTION_OVERWRITE_INSTRUCTIONS = [
+  'IMPORTANT OVERRIDE — Overwrite-in-place compact checkpoint (prevent summary snowballing):',
+  '- Rewrite this summary as a bounded current-state snapshot, NOT an append-only history log. Ignore any rule above that asks to preserve all previous items or accumulate previously done items.',
+  '- Use ONLY this compact fixed structure (omit empty items; keep each bullet to 1-2 short lines):',
+  '  ## Open Items & Current Goal',
+  '  - Unresolved user requests, active questions, or current task objective.',
+  '  ## Key Conclusions & Entity IDs',
+  '  - Verified decisions/facts and exact identifiers still needed to continue (issue/PR/task/commit IDs, file paths, symbol names, preserved /results/ handles).',
+  '  ## Group / Project Conventions & Constraints',
+  '  - Standing preferences, group/project agreements, guardrails, and explicit user constraints.',
+  '  ## Todo & Status',
+  '  - Active in-progress work, current blockers, and concrete next steps (drop finished turns once no longer needed, or collapse to one short line).',
+  '- Actively discard completed-turn troubleshooting logs, intermediate search/inspection trails, verbose tool outputs, superseded hypotheses, and resolved chatter.',
+  '- Strict length budget: keep the entire summary body concise (target <= 4000 chars, hard ceiling <= 8000 chars; never copy or monotonically grow <previous-summary> across compactions).',
+].join('\n');
 
 const FATAL_COMPACTION_ERROR_RE = new RegExp(
   [
@@ -48,12 +66,23 @@ const TRANSIENT_UNRETRIED_ERROR_RE = new RegExp(
 );
 
 const SUMMARY_LENGTH_OR_EMPTY_RE = /hit the token cap|summary is incomplete|empty summary|attempted to call a tool/i;
+const FILE_TAGS_RE = /(?:^|\r?\n)[ \t]*<(read-files|modified-files)>[ \t]*(?:\r?\n((?:(?!<\/?\1>)[\s\S])*?))?\r?\n?[ \t]*<\/\1>[ \t]*(?=\r?\n|$)/gi;
+
+/**
+ * Composes the built-in overwrite-in-place compact summary instructions with any caller-supplied focus.
+ */
+export function buildCompactionCustomInstructions(customInstructions) {
+  const caller = typeof customInstructions === 'string' ? customInstructions.trim() : '';
+  return caller ? `${COMPACTION_OVERWRITE_INSTRUCTIONS}\n\nCaller focus: ${caller}` : COMPACTION_OVERWRITE_INSTRUCTIONS;
+}
 
 /**
  * Coordinates Pi's proactive compaction thresholds with the model's context window and output reserve.
  * For wide-context conversational service turns (`serviceTurn: true`), caps the proactive compaction trigger
- * at `SERVICE_TURN_MAX_CONTEXT_TOKENS` (160K) so 600K–1M sessions compact smoothly without 70s+ stalls while
- * preserving prompt cache reuse across interactive turns.
+ * at `SERVICE_TURN_MAX_CONTEXT_TOKENS` (256K, clamped automatically to `ctx - baseComputedReserve` on smaller
+ * windows) and tightens default `keepRecentTokens` to `SERVICE_TURN_KEEP_RECENT_TOKENS` (12K) so post-compaction
+ * baseline stays compact while keeping healthy headroom before re-compaction.
+ * Project roles (`serviceTurn: false`) keep their existing 20K `keepRecentTokens` and full-window trigger.
  * Explicit user/modelOverrides settings in SettingsManager always take precedence.
  */
 export function computeCompactionSettings(
@@ -87,9 +116,12 @@ export function computeCompactionSettings(
 
   const reserveTokens = hasExplicitReserve ? baseReserve : computedReserve;
 
+  const defaultKeepRecent = serviceTurn
+    ? Math.min(baseKeepRecent, SERVICE_TURN_KEEP_RECENT_TOKENS)
+    : baseKeepRecent;
   const keepRecentTokens = hasExplicitKeepRecent
     ? baseKeepRecent
-    : Math.min(baseKeepRecent, Math.max(2048, Math.floor(Math.max(0, ctx - reserveTokens) * 0.4)));
+    : Math.min(defaultKeepRecent, Math.max(2048, Math.floor(Math.max(0, ctx - reserveTokens) * 0.4)));
 
   return {
     ...baseSettings,
@@ -101,13 +133,14 @@ export function computeCompactionSettings(
 /**
  * Coordinates runner/repository-context.mjs compactionSummaryTokens with context window and output reserve.
  * Persisted compaction summaries store visible checkpoint text only (never thinking blocks), bounded to
- * at most 2 * 8192 = 16384 tokens across history + split-turn prefix, and scaled down for small contexts.
+ * at most 2 * COMPACTION_SUMMARY_MAX_TOKENS (16384) tokens across history + split-turn prefix, and scaled
+ * down for small contexts.
  */
 export function computeCompactionSummaryReserve({ contextWindow, outputReserve }) {
   const ctx = Number.isSafeInteger(contextWindow) && contextWindow > 0 ? contextWindow : 128000;
   const out = Number.isSafeInteger(outputReserve) && outputReserve > 0 ? outputReserve : DEFAULT_MODEL_MAX_OUTPUT_TOKENS;
   const remaining = Math.max(0, ctx - out);
-  return Math.min(2 * 8192, Math.max(2048, Math.floor(remaining * 0.25)));
+  return Math.min(2 * COMPACTION_SUMMARY_MAX_TOKENS, Math.max(2048, Math.floor(remaining * 0.25)));
 }
 
 /**
@@ -125,12 +158,9 @@ export function supportsCompactionThinkingBound(model) {
 
 /**
  * Prepares the compaction summarization model and request options:
- * - Project roles (`serviceTurn: false`) keep full `COMPACTION_SUMMARY_MAX_TOKENS` (32768) headroom so long
- *   coding/review trajectories do not truncate while capping runaway catalog ceilings (e.g. 393216).
- * - Conversational service turns (`serviceTurn: true`) use the tighter `SERVICE_COMPACTION_SUMMARY_MAX_TOKENS` (12288)
- *   whenever the model is non-reasoning or the provider supports sending a thinking bound on the wire; when an
- *   `openai-completions` endpoint disables `supportsReasoningEffort` for a reasoning (or observed-reasoning) model,
- *   full 32768 headroom is retained so unbounded chain-of-thought does not truncate the summary.
+ * - Applies a single unified output ceiling `COMPACTION_SUMMARY_MAX_TOKENS` (8192) across all roles,
+ *   reasoning modes, and API protocols (`Math.min(configuredMax, 8192)`), never expanding to 32K when
+ *   an endpoint omits `reasoning_effort`.
  * - Lowers reasoning effort to 'low' during compaction whenever reasoning is declared or observed AND the provider
  *   forwards the bound (including when thinkingLevel is unset, while preserving explicit 'off'/'minimal'/'low'),
  *   promoting `model.reasoning = true` on the summary copy when reasoning was observed in-session.
@@ -140,7 +170,7 @@ export function selectCompactionModelOptions(
   requestModel,
   thinkingLevel,
   requestHeaders,
-  { observedReasoning = false, serviceTurn = false, summaryMaxTokens } = {},
+  { observedReasoning = false, summaryMaxTokens } = {},
 ) {
   const configuredMax = Number.isSafeInteger(requestModel?.maxTokens) && requestModel.maxTokens > 0
     ? requestModel.maxTokens
@@ -149,9 +179,7 @@ export function selectCompactionModelOptions(
   const thinkingBoundSupported = supportsCompactionThinkingBound(requestModel);
   const cap = Number.isSafeInteger(summaryMaxTokens) && summaryMaxTokens > 0
     ? summaryMaxTokens
-    : serviceTurn && (!isReasoning || thinkingBoundSupported)
-      ? SERVICE_COMPACTION_SUMMARY_MAX_TOKENS
-      : COMPACTION_SUMMARY_MAX_TOKENS;
+    : COMPACTION_SUMMARY_MAX_TOKENS;
   const maxTokens = Math.min(configuredMax, cap);
   const model = requestModel
     ? { ...requestModel, maxTokens, ...(isReasoning && thinkingBoundSupported && !requestModel.reasoning ? { reasoning: true } : {}) }
@@ -169,8 +197,7 @@ export function selectCompactionModelOptions(
 export function isEmptyCompactionSummary(summary) {
   if (typeof summary !== 'string') return true;
   const stripped = summary
-    .replace(/<read-files>[\s\S]*?<\/read-files>/gi, '')
-    .replace(/<modified-files>[\s\S]*?<\/modified-files>/gi, '')
+    .replace(FILE_TAGS_RE, '')
     .replace(/\*\*Turn Context \(split turn\):\*\*/gi, '')
     .replace(/^\s*---+\s*$/gm, '')
     .trim();
@@ -205,10 +232,58 @@ function messageText(content) {
     .join('\n');
 }
 
+function safeSliceHead(text, maxChars) {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end--;
+  return text.slice(0, Math.max(0, end));
+}
+
+function safeSliceTail(text, maxChars) {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start++;
+  return text.slice(Math.min(text.length, start));
+}
+
+function trimMiddle(text, maxChars, notice) {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= notice.length + 32) {
+    return safeSliceHead(text, maxChars);
+  }
+  const budget = maxChars - notice.length;
+  const headLen = Math.floor(budget * 0.55);
+  const tailLen = budget - headLen;
+  return safeSliceHead(text, headLen).trimEnd() + notice + safeSliceTail(text, tailLen).trimStart();
+}
+
+function stripAndCollectFileTags(summary) {
+  const read = new Set();
+  const modified = new Set();
+  let readTagCount = 0;
+  let modifiedTagCount = 0;
+  const body = String(summary ?? '').replace(FILE_TAGS_RE, (_full, tag, inner) => {
+    const isModified = String(tag).toLowerCase() === 'modified-files';
+    if (isModified) modifiedTagCount++;
+    else readTagCount++;
+    const target = isModified ? modified : read;
+    for (const line of String(inner ?? '').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed) target.add(trimmed);
+    }
+    return '';
+  }).trim();
+  return { body, read, modified, readTagCount, modifiedTagCount };
+}
+
 function truncateLine(text, maxChars) {
   const compact = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (compact.length <= maxChars) return compact;
-  return compact.slice(0, Math.max(0, maxChars - 1)) + '…';
+  return safeSliceHead(compact, Math.max(0, maxChars - 1)) + '…';
 }
 
 function collectFileOps(preparation, droppedMessages) {
@@ -309,7 +384,7 @@ function formatFileTags(readFiles, modifiedFiles) {
   return blocks.length ? `\n\n${blocks.join('\n\n')}` : '';
 }
 
-function boundedFileTags(readFiles, modifiedFiles, maxChars = 4000) {
+function boundedFileTags(readFiles, modifiedFiles, maxChars = 3000) {
   let reads = readFiles.slice(-100);
   let mods = modifiedFiles.slice(-100);
   let out = formatFileTags(reads, mods);
@@ -319,6 +394,64 @@ function boundedFileTags(readFiles, modifiedFiles, maxChars = 4000) {
     out = formatFileTags(reads, mods);
   }
   return out.length <= maxChars ? out : '';
+}
+
+/**
+ * Strips accumulated `<read-files>` / `<modified-files>` tags from `preparation.previousSummary` (already
+ * carried in `preparation.fileOps` by Pi's `prepareCompaction`) and bounds oversized prior summaries so
+ * split-turn compactions or legacy pre-upgrade checkpoints cannot snowball across rounds.
+ */
+export function sanitizeCompactionPreparation(preparation, maxPriorChars = MAX_PRIOR_SUMMARY_INPUT_CHARS) {
+  if (!preparation || typeof preparation !== 'object' || typeof preparation.previousSummary !== 'string') {
+    return preparation;
+  }
+  const { body, readTagCount, modifiedTagCount } = stripAndCollectFileTags(preparation.previousSummary);
+  const needsTrim = body.length > maxPriorChars;
+  if (readTagCount === 0 && modifiedTagCount === 0 && !needsTrim) {
+    return preparation;
+  }
+  const boundedPrior = needsTrim
+    ? trimMiddle(body, maxPriorChars, '\n\n[... earlier summary content trimmed ...]\n\n')
+    : body;
+  return {
+    ...preparation,
+    previousSummary: boundedPrior || undefined,
+  };
+}
+
+/**
+ * Enforces a hard protective length boundary and deduplicates file tags on persisted compaction summaries,
+ * preserving both the top sections (open items / goal / conclusions) and bottom sections (todo / latest
+ * split-turn context) if an LLM ignores the compact prompt target or repeats split-turn merges.
+ */
+export function boundCompactionSummary(summary, details = {}, maxChars = MAX_COMPACTION_SUMMARY_CHARS) {
+  const raw = typeof summary === 'string' ? summary : '';
+  const originalChars = raw.length;
+  const { body: strippedBody, read, modified, readTagCount, modifiedTagCount } = stripAndCollectFileTags(raw);
+  const hasDuplicateFileTags = readTagCount > 1 || modifiedTagCount > 1;
+  if (originalChars <= maxChars && !hasDuplicateFileTags) {
+    return { summary: raw, trimmed: false, originalChars };
+  }
+
+  for (const path of Array.isArray(details?.readFiles) ? details.readFiles : []) {
+    if (typeof path === 'string' && path.trim()) read.add(path.trim());
+  }
+  for (const path of Array.isArray(details?.modifiedFiles) ? details.modifiedFiles : []) {
+    if (typeof path === 'string' && path.trim()) modified.add(path.trim());
+  }
+  const readFiles = [...read].filter(path => !modified.has(path)).sort();
+  const modifiedFiles = [...modified].sort();
+  const fileTags = boundedFileTags(readFiles, modifiedFiles, Math.min(3000, Math.floor(maxChars * 0.25)));
+  const maxBodyChars = Math.max(0, maxChars - fileTags.length);
+  const boundedBody = strippedBody.length > maxBodyChars
+    ? trimMiddle(strippedBody, maxBodyChars, '\n\n[... compaction summary trimmed to stay bounded ...]\n\n')
+    : strippedBody;
+  const boundedSummary = boundedBody + fileTags;
+  return {
+    summary: boundedSummary,
+    trimmed: boundedSummary.length < originalChars || strippedBody.length > maxBodyChars,
+    originalChars,
+  };
 }
 
 /**
@@ -341,12 +474,9 @@ export function buildDeterministicFallbackCompaction(preparation, errorMessage, 
   const originalRequest = firstUser ? truncateLine(cleanText(messageText(firstUser.content)), 1200) : '';
 
   const priorRaw = typeof preparation?.previousSummary === 'string'
-    ? preparation.previousSummary
-        .replace(/<read-files>[\s\S]*?<\/read-files>/gi, '')
-        .replace(/<modified-files>[\s\S]*?<\/modified-files>/gi, '')
-        .trim()
+    ? stripAndCollectFileTags(preparation.previousSummary).body
     : '';
-  const priorExcerpt = priorRaw ? cleanText(priorRaw).slice(0, 4000) : '';
+  const priorExcerpt = priorRaw ? safeSliceHead(cleanText(priorRaw), 3000) : '';
 
   const sections = [
     [
@@ -361,7 +491,7 @@ export function buildDeterministicFallbackCompaction(preparation, errorMessage, 
     sections.push(`## Original Request Excerpt\n${originalRequest}`);
   }
   if (priorExcerpt) {
-    sections.push(`## Prior Checkpoint Summary\n${priorExcerpt}${priorRaw.length > 4000 ? '\n[... prior summary truncated]' : ''}`);
+    sections.push(`## Prior Checkpoint Summary\n${priorExcerpt}${priorRaw.length > 3000 ? '\n[... prior summary truncated]' : ''}`);
   }
   if (handles.length) {
     sections.push(`## Preserved Tool Result Handles\n${handles.join('\n')}`);
@@ -374,7 +504,7 @@ export function buildDeterministicFallbackCompaction(preparation, errorMessage, 
   let body = sections.join('\n\n');
   const maxBodyChars = Math.max(1024, MAX_FALLBACK_SUMMARY_CHARS - fileTags.length);
   if (body.length > maxBodyChars) {
-    body = body.slice(0, maxBodyChars - 48).trimEnd() + '\n\n[... fallback checkpoint truncated to stay bounded]';
+    body = safeSliceHead(body, maxBodyChars - 48).trimEnd() + '\n\n[... fallback checkpoint truncated to stay bounded]';
   }
   const summary = body + fileTags;
 
@@ -478,20 +608,17 @@ export function installCompactionSafeguard({
       : undefined;
     const initial = selectCompactionModelOptions(request.model, request.thinkingLevel, request.headers, {
       observedReasoning: Boolean(isReasoningObserved?.()),
-      serviceTurn,
     });
-    const configuredMax = Number.isSafeInteger(request.model?.maxTokens) && request.model.maxTokens > 0
-      ? request.model.maxTokens
-      : DEFAULT_MODEL_MAX_OUTPUT_TOKENS;
-    const expandedMaxTokens = Math.min(configuredMax, COMPACTION_SUMMARY_MAX_TOKENS);
+    const effectiveCustomInstructions = buildCompactionCustomInstructions(customInstructions);
+    const sanitizedPreparation = sanitizeCompactionPreparation(preparation);
 
     const runAttempt = async (summaryModel, thinkingLevel) => {
       const result = await compactFn(
-        preparation,
+        sanitizedPreparation,
         summaryModel,
         request.apiKey,
         initial.headers,
-        customInstructions,
+        effectiveCustomInstructions,
         signal,
         thinkingLevel,
         session.agent?.streamFunction,
@@ -503,7 +630,22 @@ export function installCompactionSafeguard({
       if (!result || isEmptyCompactionSummary(result.summary)) {
         throw new Error('Summarization returned empty summary text');
       }
-      return result;
+      const bounded = boundCompactionSummary(result.summary, result.details);
+      if (!bounded.trimmed) return result;
+      await writeEvent?.({
+        type: 'compaction_summary_trimmed',
+        reason,
+        original_chars: bounded.originalChars,
+        trimmed_chars: bounded.summary.length,
+      });
+      return {
+        ...result,
+        summary: bounded.summary,
+        details: {
+          ...(result.details && typeof result.details === 'object' ? result.details : {}),
+          summaryTrimmed: true,
+        },
+      };
     };
 
     let lastError;
@@ -514,18 +656,16 @@ export function installCompactionSafeguard({
       const kind = classifyCompactionError(error, signal);
       if (kind === 'abort' || kind === 'fatal') throw error;
 
-      let retryModel = initial.model;
       let retryThinkingLevel = initial.thinkingLevel;
       let shouldRetry = false;
       let retryDelayMs = 0;
 
       if (kind === 'summary_length_or_empty') {
-        const canDisableThinking = supportsCompactionThinkingBound(initial.model)
+        const canDisableThinking = Boolean(initial.model?.reasoning)
+          && supportsCompactionThinkingBound(initial.model)
           && Boolean(initial.thinkingLevel && initial.thinkingLevel !== 'off');
-        const canExpandCap = Boolean(initial.model && initial.model.maxTokens < expandedMaxTokens);
-        if (canDisableThinking || canExpandCap) {
-          if (canDisableThinking) retryThinkingLevel = 'off';
-          if (canExpandCap) retryModel = { ...initial.model, maxTokens: expandedMaxTokens };
+        if (canDisableThinking) {
+          retryThinkingLevel = 'off';
           shouldRetry = true;
         }
       } else if (kind === 'transient_unretried' && COMPACTION_TRANSIENT_EXTRA_RETRIES > 0) {
@@ -541,12 +681,12 @@ export function installCompactionSafeguard({
           attempt: 1,
           delay_ms: retryDelayMs,
           thinking_level: retryThinkingLevel ?? 'off',
-          ...(retryModel?.maxTokens ? { max_tokens: retryModel.maxTokens } : {}),
+          ...(initial.model?.maxTokens ? { max_tokens: initial.model.maxTokens } : {}),
           error: errMsg,
         });
         if (retryDelayMs > 0) await abortableSleep(retryDelayMs, signal, sleepFn);
         try {
-          return await runAttempt(retryModel, retryThinkingLevel);
+          return await runAttempt(initial.model, retryThinkingLevel);
         } catch (retryError) {
           lastError = retryError;
           const retryKind = classifyCompactionError(retryError, signal);

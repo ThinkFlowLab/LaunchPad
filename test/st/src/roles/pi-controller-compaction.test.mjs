@@ -594,10 +594,11 @@ test('Pi compaction sends x-bot-compaction to gateway, suppressing service.text/
   assert.equal(compactionCalledResponded, false, 'onResponseComplete must not call service.responded for compaction responses');
 });
 
-test('Pi compaction wire budget preserves 32K headroom for unbounded chat-completions reasoning and retries 12288 -> 32768 for non-reasoning service turns (#537)', { skip, timeout: 90000 }, async t => {
+test('Pi compaction enforces unified 8192 wire cap across service/project roles, injects overwrite instructions, and bounds oversized summaries (#575)', { skip, timeout: 90000 }, async t => {
   const { saveModelMetadata } = await import('../../../../dist/models/catalog.js');
-  const runCase = async ({ reasoning, serviceTurn = true, expectAttemptMaxTokens }) => {
-    const root = mkdtempSync(join(tmpdir(), `bot-pi-compact-cap-${serviceTurn ? 'svc' : 'proj'}-${reasoning ? 'reason' : 'plain'}-`));
+  const { MAX_COMPACTION_SUMMARY_CHARS } = await import('../../../../runner/compaction-fallback.mjs');
+  const runCase = async ({ reasoning, serviceTurn = true, summarizerMode = 'compact' }) => {
+    const root = mkdtempSync(join(tmpdir(), `bot-pi-compact-cap-${serviceTurn ? 'svc' : 'proj'}-${reasoning ? 'reason' : 'plain'}-${summarizerMode}-`));
     const store = await createPiTestStore(root), manager = new LocalManager('101', root);
     const logs = [], summarizerRequests = [];
     let mainTurn = 0;
@@ -623,13 +624,22 @@ test('Pi compaction wire budget preserves 32K headroom for unbounded chat-comple
       const isSummarizer = !body.tools?.length && text(body.messages?.[0]?.content).includes('context summarization assistant');
       if (isSummarizer) {
         const requestedMax = body.max_completion_tokens ?? body.max_tokens;
-        summarizerRequests.push({ max_tokens: requestedMax, reasoning_effort: body.reasoning_effort ?? null });
-        // Simulate a summary requiring 14000 output tokens when reasoning_effort is not constrained.
-        if (requestedMax < 14000) {
-          sendSse(res, { content: '## Goal\nPartial truncated summary' }, 'length', { prompt_tokens: 3000, completion_tokens: requestedMax }, body.model);
+        const promptText = body.messages.map(m => text(m.content)).join('\n');
+        summarizerRequests.push({
+          max_tokens: requestedMax,
+          reasoning_effort: body.reasoning_effort ?? null,
+          hasOverwriteInstructions: promptText.includes('Overwrite-in-place compact checkpoint') && promptText.includes('## Open Items & Current Goal'),
+        });
+        if (summarizerMode === 'length_truncate') {
+          sendSse(res, { content: '## Open Items & Current Goal\nTruncated at 8K' }, 'length', { prompt_tokens: 3000, completion_tokens: requestedMax }, body.model);
           return;
         }
-        sendSse(res, { content: '## Goal\nFULL_MODEL_COMPACTION_SUMMARY_14K' }, 'stop', { prompt_tokens: 3000, completion_tokens: 14000 }, body.model);
+        if (summarizerMode === 'oversized') {
+          const bloated = `## Open Items & Current Goal\nHEAD_ANCHOR_575\n\n${'z'.repeat(24000)}\n\n## Todo & Status\nTAIL_ANCHOR_575`;
+          sendSse(res, { content: bloated }, 'stop', { prompt_tokens: 3000, completion_tokens: 6500 }, body.model);
+          return;
+        }
+        sendSse(res, { content: '## Open Items & Current Goal\nCOMPACT_UNIFIED_SUMMARY_8K' }, 'stop', { prompt_tokens: 3000, completion_tokens: 600 }, body.model);
         return;
       }
       mainTurn++;
@@ -642,10 +652,19 @@ test('Pi compaction wire budget preserves 32K headroom for unbounded chat-comple
         res.end(JSON.stringify({ error: { message: 'This model\'s maximum context length is 65536 tokens. However, your messages resulted in 70000 tokens.' } }));
         return;
       }
-      // Verify the resumed main request received the model-written summary (not deterministic fallback).
       const serialized = JSON.stringify(body.messages);
-      assert.match(serialized, /FULL_MODEL_COMPACTION_SUMMARY_14K/);
-      assert.doesNotMatch(serialized, /Context Compaction Fallback Notice/);
+      if (summarizerMode === 'length_truncate') {
+        assert.match(serialized, /Context Compaction Fallback Notice/);
+      } else if (summarizerMode === 'oversized') {
+        assert.match(serialized, /HEAD_ANCHOR_575/);
+        assert.match(serialized, /TAIL_ANCHOR_575/);
+        assert.match(serialized, /compaction summary trimmed to stay bounded/);
+        const summaryMsg = body.messages.find(m => text(m.content).includes('HEAD_ANCHOR_575'));
+        assert.ok(summaryMsg && text(summaryMsg.content).length <= MAX_COMPACTION_SUMMARY_CHARS + 512, 'persisted compaction summary stays bounded');
+      } else {
+        assert.match(serialized, /COMPACT_UNIFIED_SUMMARY_8K/);
+        assert.doesNotMatch(serialized, /Context Compaction Fallback Notice/);
+      }
       if (serviceTurn) {
         sendSse(res, { content: 'FINAL_WIRE_VERIFIED_REPLY' }, 'stop', { prompt_tokens: 1800, completion_tokens: 20 }, body.model);
       } else {
@@ -686,11 +705,18 @@ test('Pi compaction wire budget preserves 32K headroom for unbounded chat-comple
         }),
       });
       assert.match(String(out?.summary ?? out?.text ?? out), /FINAL_WIRE_VERIFIED_REPLY/);
-      assert.deepEqual(summarizerRequests.map(r => r.max_tokens), expectAttemptMaxTokens);
+      assert.deepEqual(summarizerRequests.map(r => r.max_tokens), [8192]);
       assert.ok(summarizerRequests.every(r => r.reasoning_effort === null), 'openai-chat-completions disables reasoning_effort on the wire');
-      assert.equal(logs.some(e => e.type === 'compaction_fallback'), false, 'must keep the model summary without degrading to deterministic fallback');
-      if (expectAttemptMaxTokens.length === 2) {
-        assert.equal(logs.some(e => e.type === 'compaction_retry' && e.max_tokens === 32768), true, 'must record 32K expansion retry');
+      assert.ok(summarizerRequests.every(r => r.hasOverwriteInstructions), 'summarizer receives overwrite-in-place compact instructions');
+      if (summarizerMode === 'length_truncate') {
+        assert.equal(logs.some(e => e.type === 'compaction_fallback'), true, 'truncating at unified 8192 falls back without 32K retry');
+        assert.equal(logs.some(e => e.type === 'compaction_retry'), false, 'must not expand cap to 32768');
+      } else if (summarizerMode === 'oversized') {
+        assert.equal(logs.some(e => e.type === 'compaction_summary_trimmed'), true, 'oversized LLM summary records compaction_summary_trimmed');
+        assert.equal(logs.some(e => e.type === 'compaction_fallback'), false);
+      } else {
+        assert.equal(logs.some(e => e.type === 'compaction_fallback'), false, 'compact model summary persists cleanly');
+        assert.equal(logs.some(e => e.type === 'compaction_retry'), false);
       }
     } finally {
       await manager.recover();
@@ -700,10 +726,12 @@ test('Pi compaction wire budget preserves 32K headroom for unbounded chat-comple
     }
   };
 
-  // 1. Chat-completions reasoning service turn (supportsReasoningEffort: false) keeps 32768 on attempt 1 and never loses its 14K model summary.
-  await runCase({ reasoning: true, serviceTurn: true, expectAttemptMaxTokens: [32768] });
-  // 2. Chat-completions non-reasoning service turn tries 12288 first, and if truncated expands once to 32768 and still gets the model summary.
-  await runCase({ reasoning: false, serviceTurn: true, expectAttemptMaxTokens: [12288, 32768] });
-  // 3. Project role (serviceTurn: false) always keeps 32768 headroom even for non-reasoning models.
-  await runCase({ reasoning: false, serviceTurn: false, expectAttemptMaxTokens: [32768] });
+  // 1. Chat-completions reasoning service turn uses unified 8192 cap (no 32768 escape hatch) and receives overwrite instructions.
+  await runCase({ reasoning: true, serviceTurn: true, summarizerMode: 'compact' });
+  // 2. Chat-completions non-reasoning service turn truncating at 8192 falls back directly without expanding to 32768.
+  await runCase({ reasoning: false, serviceTurn: true, summarizerMode: 'length_truncate' });
+  // 3. Project role (serviceTurn: false) also uses unified 8192 cap and overwrite instructions.
+  await runCase({ reasoning: false, serviceTurn: false, summarizerMode: 'compact' });
+  // 4. Oversized LLM summary (> 12K chars) is clamped before persistence instead of snowballing.
+  await runCase({ reasoning: true, serviceTurn: true, summarizerMode: 'oversized' });
 });

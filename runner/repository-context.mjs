@@ -1,3 +1,5 @@
+import {COMPACTION_SUMMARY_MAX_TOKENS} from './compaction-fallback.mjs';
+
 export function resultPreview(value,limit=32768){
   if(!value?.file)return value;
   const {output,head='',tail='',...metadata}=value;
@@ -9,9 +11,9 @@ export function resultPreview(value,limit=32768){
 const repositoryTools=new Set(['github_read','github_search','read_job_log','download_artifact','fetch_github_media']);
 // Pi compaction summarizes older history but always keeps the latest tool call with all of its results.
 // Persisted compaction summaries store visible checkpoint text only (history plus, for a split turn, the
-// turn prefix, excluding discarded thinking blocks); reserve up to two 8192-token summary texts by default,
-// or a caller-provided reserve coordinated with the model's context window and output budget.
-export const DEFAULT_COMPACTION_SUMMARY_TOKENS=2*8192;
+// turn prefix, excluding discarded thinking blocks); reserve up to two COMPACTION_SUMMARY_MAX_TOKENS (8192)
+// summary texts by default, or a caller-provided reserve coordinated with the model's context window and output budget.
+export const DEFAULT_COMPACTION_SUMMARY_TOKENS=2*COMPACTION_SUMMARY_MAX_TOKENS;
 const toolMessage=(id,name,value)=>({role:'toolResult',toolCallId:id,toolName:name,content:[{type:'text',text:JSON.stringify(value)}],isError:false,timestamp:Date.now()});
 // A result too large for the next request is saved by the control plane before it is replaced with a preview.
 export function createToolResultGuard({getMessages,renderRequest,tooLarge,preserve,compactionSummaryTokens=DEFAULT_COMPACTION_SUMMARY_TOKENS}){
