@@ -30,10 +30,12 @@ export const DEFAULT_WEBHOOK_SPOOL_CONFIG = Object.freeze({
   maxPayloadBytes: 2 * 1024 * 1024,
   maxPerMinute: 600,
   maxAgeMs: 24 * 60 * 60 * 1000,
-  upstreamTimeoutMs: 15_000,
+  // Must stay well below GitHub's 10s webhook delivery timeout to leave room for tunnel RTT, disk fsync, and 202 reply.
+  upstreamTimeoutMs: 6_000,
   retryBaseMs: 1_000,
   retryMaxMs: 15_000,
   replayTimeoutMs: 15_000,
+  poisonRotateThreshold: 5,
 });
 
 function parsePositiveInt(value, fallback, name, logger) {
@@ -174,6 +176,11 @@ function compareFilenames(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function compareQueueEntries(a, b) {
+  if (a.deferredCount !== b.deferredCount) return a.deferredCount - b.deferredCount;
+  return compareFilenames(a.filename, b.filename);
+}
+
 export class WebhookSpool {
   constructor({
     spoolDir = '',
@@ -187,6 +194,7 @@ export class WebhookSpool {
     retryBaseMs = DEFAULT_WEBHOOK_SPOOL_CONFIG.retryBaseMs,
     retryMaxMs = DEFAULT_WEBHOOK_SPOOL_CONFIG.retryMaxMs,
     replayTimeoutMs = DEFAULT_WEBHOOK_SPOOL_CONFIG.replayTimeoutMs,
+    poisonRotateThreshold = DEFAULT_WEBHOOK_SPOOL_CONFIG.poisonRotateThreshold,
     httpImpl = http,
     setTimeoutImpl = setTimeout,
     clearTimeoutImpl = clearTimeout,
@@ -204,6 +212,7 @@ export class WebhookSpool {
     this.retryBaseMs = retryBaseMs;
     this.retryMaxMs = retryMaxMs;
     this.replayTimeoutMs = replayTimeoutMs;
+    this.poisonRotateThreshold = poisonRotateThreshold;
     this.httpImpl = httpImpl;
     this.setTimeoutImpl = setTimeoutImpl;
     this.clearTimeoutImpl = clearTimeoutImpl;
@@ -262,11 +271,13 @@ export class WebhookSpool {
             filePath: fullPath,
             sizeBytes: st.size,
             createdAt: Number.isSafeInteger(createdAt) ? createdAt : Math.trunc(st.mtimeMs),
+            deferredCount: 0,
+            consecutiveServerErrors: 0,
           });
         } catch {}
       }
 
-      recovered.sort((a, b) => compareFilenames(a.filename, b.filename));
+      recovered.sort(compareQueueEntries);
       this.queue = recovered;
       this.totalBytes = recovered.reduce((sum, item) => sum + item.sizeBytes, 0);
       if (recovered.length > 0) {
@@ -346,11 +357,25 @@ export class WebhookSpool {
 
   insertSorted(item) {
     let i = this.queue.length;
-    while (i > 0 && compareFilenames(item.filename, this.queue[i - 1].filename) < 0) {
+    while (i > 0 && compareQueueEntries(item, this.queue[i - 1]) < 0) {
       i -= 1;
     }
     this.queue.splice(i, 0, item);
     this.totalBytes += item.sizeBytes;
+  }
+
+  deferEntry(filename) {
+    const idx = this.queue.findIndex(item => item.filename === filename);
+    if (idx === -1 || this.queue.length <= 1) return false;
+    const [entry] = this.queue.splice(idx, 1);
+    entry.deferredCount += 1;
+    entry.consecutiveServerErrors = 0;
+    let i = this.queue.length;
+    while (i > 0 && compareQueueEntries(entry, this.queue[i - 1]) < 0) {
+      i -= 1;
+    }
+    this.queue.splice(i, 0, entry);
+    return true;
   }
 
   async enqueue({ path, headers, deliveryId, event, body }) {
@@ -445,6 +470,8 @@ export class WebhookSpool {
       filePath: allocated.filePath,
       sizeBytes: entryBytes,
       createdAt: allocated.createdAt,
+      deferredCount: 0,
+      consecutiveServerErrors: 0,
     });
 
     if (!this.stopped) {
@@ -485,25 +512,30 @@ export class WebhookSpool {
     this.retryTimer = timer;
   }
 
-  async removeEntry(filename, { replayed = false, dropped = false } = {}) {
-    const idx = this.queue.findIndex(item => item.filename === filename);
-    let filePath = null;
-    if (idx !== -1) {
-      const [removed] = this.queue.splice(idx, 1);
-      this.totalBytes = Math.max(0, this.totalBytes - removed.sizeBytes);
-      filePath = removed.filePath;
-    }
-    if (filePath) {
+  async removeEntry(filename, { replayed = false, dropped = false, dropReason = null } = {}) {
+    const target = this.queue.find(item => item.filename === filename);
+    if (target?.filePath) {
       try {
-        await unlink(filePath);
+        await unlink(target.filePath);
       } catch (err) {
         if (err?.code !== 'ENOENT') {
           this.recordError();
         }
       }
     }
+    // Apply all in-memory accounting changes synchronously after unlink finishes so stats() and disk stay consistent.
+    const idx = this.queue.findIndex(item => item.filename === filename);
+    if (idx !== -1) {
+      const [removed] = this.queue.splice(idx, 1);
+      this.totalBytes = Math.max(0, this.totalBytes - removed.sizeBytes);
+    }
     if (replayed) this.replayed += 1;
-    if (dropped) this.dropped += 1;
+    if (dropped) {
+      this.dropped += 1;
+      if (dropReason) {
+        this.logger?.warn?.(`[webhook-spool] dropped spooled delivery (reason=${dropReason}, queued=${this.queue.length})`);
+      }
+    }
   }
 
   sendReplay(record) {
@@ -587,7 +619,7 @@ export class WebhookSpool {
         const head = this.queue[0];
 
         if (this.now() - head.createdAt > this.maxAgeMs) {
-          await this.removeEntry(head.filename, { dropped: true });
+          await this.removeEntry(head.filename, { dropped: true, dropReason: 'expired' });
           this.backoffAttempts = 0;
           continue;
         }
@@ -601,14 +633,14 @@ export class WebhookSpool {
             await this.removeEntry(head.filename);
           } else {
             this.recordError();
-            await this.removeEntry(head.filename, { dropped: true });
+            await this.removeEntry(head.filename, { dropped: true, dropReason: 'corrupt' });
           }
           this.backoffAttempts = 0;
           continue;
         }
 
         if (this.now() - record.createdAt > this.maxAgeMs) {
-          await this.removeEntry(head.filename, { dropped: true });
+          await this.removeEntry(head.filename, { dropped: true, dropReason: 'expired' });
           this.backoffAttempts = 0;
           continue;
         }
@@ -625,7 +657,7 @@ export class WebhookSpool {
           continue;
         }
         if (outcome.kind === 'terminal_client_error') {
-          await this.removeEntry(head.filename, { dropped: true });
+          await this.removeEntry(head.filename, { dropped: true, dropReason: `http_${outcome.status}` });
           this.backoffAttempts = 0;
           continue;
         }
@@ -633,6 +665,26 @@ export class WebhookSpool {
         if (this.stopped) break;
 
         this.recordError();
+        // Keep strict FIFO across upstream outages (connection errors and 502/503/504). Only when a single delivery
+        // repeatedly triggers HTTP 500 (or other non-502/503/504 5xx) while other entries wait behind it, defer it to
+        // the tail after poisonRotateThreshold consecutive failures so one poison payload cannot starve the rest.
+        const isPayloadServerError =
+          typeof outcome.status === 'number'
+          && outcome.status >= 500
+          && outcome.status < 600
+          && outcome.status !== 502
+          && outcome.status !== 503
+          && outcome.status !== 504;
+        if (isPayloadServerError) {
+          head.consecutiveServerErrors += 1;
+          if (this.poisonRotateThreshold > 0 && head.consecutiveServerErrors >= this.poisonRotateThreshold && this.queue.length > 1) {
+            if (this.deferEntry(head.filename)) {
+              this.logger?.warn?.(`[webhook-spool] deferred head delivery after ${this.poisonRotateThreshold} consecutive HTTP ${outcome.status} responses (queued=${this.queue.length})`);
+            }
+          }
+        } else {
+          head.consecutiveServerErrors = 0;
+        }
         if (this.forceWake) {
           this.forceWake = false;
           this.backoffAttempts = 0;

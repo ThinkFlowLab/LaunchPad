@@ -395,6 +395,7 @@ test('terminal 4xx deletes spooled items immediately while 5xx retains and backs
     upstreamPort,
     retryBaseMs: 20,
     retryMaxMs: 35,
+    logger: { warn() {}, error() {} },
     setTimeoutImpl(fn, ms) {
       if (ms > 0) retryDelays.push(ms);
       return setTimeout(fn, ms);
@@ -498,6 +499,7 @@ test('restart recovers spooled items from disk, cleans .tmp remnants, expires ol
     maxAgeMs: 5_000,
     retryBaseMs: 20,
     now: () => fakeNow,
+    logger: { warn() {}, error() {} },
   });
   assert.equal(spool2.start(), true);
   t.after(() => spool2.stop());
@@ -859,12 +861,17 @@ test('docker/compose.yaml and control-plane.Dockerfile wire webhook-spool and de
   }
 
   // Env var defaults in compose.yaml stay synchronized with DEFAULT_WEBHOOK_SPOOL_CONFIG.
+  assert.ok(
+    DEFAULT_WEBHOOK_SPOOL_CONFIG.upstreamTimeoutMs > 0 && DEFAULT_WEBHOOK_SPOOL_CONFIG.upstreamTimeoutMs < 10_000,
+    'default upstream first-byte timeout must stay strictly below GitHub 10s webhook timeout',
+  );
   assert.equal(webhook.environment.BOT_WEBHOOK_SPOOL_DIR, '/spool');
   assert.equal(webhook.environment.BOT_WEBHOOK_SPOOL_MAX_BYTES, `\${BOT_WEBHOOK_SPOOL_MAX_BYTES:-${DEFAULT_WEBHOOK_SPOOL_CONFIG.maxBytes}}`);
   assert.equal(webhook.environment.BOT_WEBHOOK_SPOOL_MAX_ITEMS, `\${BOT_WEBHOOK_SPOOL_MAX_ITEMS:-${DEFAULT_WEBHOOK_SPOOL_CONFIG.maxItems}}`);
   assert.equal(webhook.environment.BOT_WEBHOOK_SPOOL_MAX_PAYLOAD_BYTES, `\${BOT_WEBHOOK_SPOOL_MAX_PAYLOAD_BYTES:-${DEFAULT_WEBHOOK_SPOOL_CONFIG.maxPayloadBytes}}`);
   assert.equal(webhook.environment.BOT_WEBHOOK_SPOOL_MAX_PER_MINUTE, `\${BOT_WEBHOOK_SPOOL_MAX_PER_MINUTE:-${DEFAULT_WEBHOOK_SPOOL_CONFIG.maxPerMinute}}`);
   assert.equal(webhook.environment.BOT_WEBHOOK_SPOOL_MAX_AGE_MS, `\${BOT_WEBHOOK_SPOOL_MAX_AGE_MS:-${DEFAULT_WEBHOOK_SPOOL_CONFIG.maxAgeMs}}`);
+  assert.equal(webhook.environment.BOT_WEBHOOK_UPSTREAM_TIMEOUT_MS, `\${BOT_WEBHOOK_UPSTREAM_TIMEOUT_MS:-${DEFAULT_WEBHOOK_SPOOL_CONFIG.upstreamTimeoutMs}}`);
 
   // parseSpoolConfigFromEnv falls back cleanly on empty/invalid values.
   const parsed = parseSpoolConfigFromEnv({
@@ -872,13 +879,172 @@ test('docker/compose.yaml and control-plane.Dockerfile wire webhook-spool and de
     BOT_WEBHOOK_SPOOL_MAX_BYTES: 'not-a-number',
     BOT_WEBHOOK_SPOOL_MAX_ITEMS: '0',
     BOT_WEBHOOK_SPOOL_MAX_PAYLOAD_BYTES: '-5',
+    BOT_WEBHOOK_UPSTREAM_TIMEOUT_MS: 'bad',
   }, { warn() {} });
   assert.equal(parsed.spoolDir, '/spool');
   assert.equal(parsed.maxBytes, DEFAULT_WEBHOOK_SPOOL_CONFIG.maxBytes);
   assert.equal(parsed.maxItems, DEFAULT_WEBHOOK_SPOOL_CONFIG.maxItems);
   assert.equal(parsed.maxPayloadBytes, DEFAULT_WEBHOOK_SPOOL_CONFIG.maxPayloadBytes);
+  assert.equal(parsed.upstreamTimeoutMs, DEFAULT_WEBHOOK_SPOOL_CONFIG.upstreamTimeoutMs);
 
   // Dockerfile prepares /spool owned by bot:bot (UID 10001) mode 0700 and copies webhook/spool.mjs.
   assert.match(dockerfile, /mkdir -p [^\n]*\/spool[\s\S]*chown bot:bot [^\n]*\/spool[\s\S]*chmod 700 [^\n]*\/spool/);
   assert.match(dockerfile, /COPY webhook\/main\.mjs webhook\/spool\.mjs \.\/webhook\//);
+});
+
+test('spools and replays when sender disconnects after full body while upstream is stalled, but never spools mid-body aborts', async t => {
+  const spoolDir = mkdtempSync(join(tmpdir(), 'webhook-spool-disconnect-'));
+  t.after(() => rmSync(spoolDir, { recursive: true, force: true }));
+
+  let mode = 'stall';
+  const upstreamArrived = Promise.withResolvers();
+  const replayed = [];
+  const stalledSockets = new Set();
+
+  const upstream = http.createServer(async (req, res) => {
+    const raw = await readStreamBytes(req);
+    if (req.headers['x-launchpad-edge-replay'] === '1') {
+      if (mode !== 'healthy') {
+        res.writeHead(503);
+        res.end('still stalled');
+        return;
+      }
+      replayed.push({ id: req.headers['x-github-delivery'], raw: raw.toString('utf8') });
+      res.writeHead(200);
+      res.end('ok');
+      return;
+    }
+    if (mode === 'stall') {
+      stalledSockets.add(res);
+      upstreamArrived.resolve(true);
+      // Accept request and stay silent well past sender disconnect.
+      return;
+    }
+    res.writeHead(200);
+    res.end('ok');
+  });
+  const upstreamPort = await listenServer(upstream);
+  t.after(() => {
+    for (const res of stalledSockets) { try { res.destroy(); } catch {} }
+    return closeServer(upstream);
+  });
+
+  const spool = new WebhookSpool({
+    spoolDir,
+    upstreamHost: '127.0.0.1',
+    upstreamPort,
+    retryBaseMs: 30,
+    retryMaxMs: 100,
+    logger: { warn() {}, error() {} },
+  });
+  spool.start();
+  t.after(() => spool.stop());
+
+  const { proxy, closeUpgrades } = createWebhookProxy({
+    upstreamHost: '127.0.0.1',
+    upstreamPort,
+    spool,
+    upstreamTimeoutMs: 6_000,
+  });
+  const proxyPort = await listenServer(proxy);
+  t.after(() => { closeUpgrades(); return closeServer(proxy); });
+
+  // 1. Sender sends the complete body, then disconnects before the 6s upstream timeout fires.
+  const fullBody = Buffer.from('{"action":"opened","stalled":true}', 'utf8');
+  const stalledReq = http.request({
+    host: '127.0.0.1',
+    port: proxyPort,
+    method: 'POST',
+    path: VALID_WEBHOOK_PATH,
+    headers: {
+      ...makeWebhookHeaders(fullBody, { deliveryId: 'disconnect-after-body' }),
+      'content-length': String(fullBody.length),
+    },
+  });
+  stalledReq.on('error', () => {});
+  stalledReq.end(fullBody);
+
+  await upstreamArrived.promise;
+  // Simulate GitHub giving up before upstream answers.
+  stalledReq.destroy();
+
+  await waitFor(() => spool.stats().queued === 1, { label: 'stalled delivery spooled after client disconnect' });
+  assert.equal(readdirSync(spoolDir).filter(f => f.endsWith('.wh')).length, 1);
+
+  // 2. Sender aborts mid-body (incomplete payload): must NOT be spooled.
+  const partialBody = Buffer.from('{"truncated":', 'utf8');
+  const midBodyReq = http.request({
+    host: '127.0.0.1',
+    port: proxyPort,
+    method: 'POST',
+    path: VALID_WEBHOOK_PATH,
+    headers: {
+      ...makeWebhookHeaders(Buffer.from('{"truncated":true}'), { deliveryId: 'abort-mid-body' }),
+      'content-length': '128',
+    },
+  });
+  midBodyReq.on('error', () => {});
+  midBodyReq.write(partialBody);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  midBodyReq.destroy();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(spool.stats().queued, 1, 'incomplete mid-body abort must not enter spool');
+
+  // 3. Upstream recovers -> the spooled delivery replays cleanly.
+  mode = 'healthy';
+  await waitFor(() => spool.stats().queued === 0 && spool.stats().replayed === 1, { label: 'replayed after recovery' });
+  assert.deepEqual(replayed, [{ id: 'disconnect-after-body', raw: '{"action":"opened","stalled":true}' }]);
+});
+
+test('a single persistently-500 poison delivery is deferred after poisonRotateThreshold retries so later healthy deliveries are not starved', async t => {
+  const spoolDir = mkdtempSync(join(tmpdir(), 'webhook-spool-poison-'));
+  t.after(() => rmSync(spoolDir, { recursive: true, force: true }));
+
+  const replayedHealthy = [];
+  let poisonAttempts = 0;
+
+  const upstream = http.createServer(async (req, res) => {
+    await readStreamBytes(req);
+    const id = String(req.headers['x-github-delivery'] || '');
+    if (id === 'poison-1') {
+      poisonAttempts += 1;
+      res.writeHead(500);
+      res.end('poison 500');
+      return;
+    }
+    replayedHealthy.push(id);
+    res.writeHead(200);
+    res.end('ok');
+  });
+  const upstreamPort = await listenServer(upstream);
+  t.after(() => closeServer(upstream));
+
+  const spool = new WebhookSpool({
+    spoolDir,
+    upstreamHost: '127.0.0.1',
+    upstreamPort,
+    retryBaseMs: 15,
+    retryMaxMs: 30,
+    poisonRotateThreshold: 3,
+    logger: { warn() {}, error() {} },
+  });
+  spool.start();
+  t.after(() => spool.stop());
+
+  for (const id of ['poison-1', 'healthy-1', 'healthy-2', 'healthy-3']) {
+    const body = Buffer.from(JSON.stringify({ id }));
+    const res = await spool.enqueue({
+      path: VALID_WEBHOOK_PATH,
+      headers: makeWebhookHeaders(body, { deliveryId: id }),
+      deliveryId: id,
+      event: 'issues',
+      body,
+    });
+    assert.equal(res.ok, true);
+  }
+
+  await waitFor(() => spool.stats().replayed === 3, { label: 'healthy deliveries replayed past poison head' });
+  assert.deepEqual(replayedHealthy, ['healthy-1', 'healthy-2', 'healthy-3']);
+  assert.ok(poisonAttempts >= 3, 'poison entry retried poisonRotateThreshold times before deferral');
+  assert.equal(spool.stats().queued, 1, 'poison entry remains queued for later retry or TTL expiry');
 });

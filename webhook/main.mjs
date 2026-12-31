@@ -322,7 +322,13 @@ export function createWebhookProxy({
     }
 
     const forwardResult = await attemptDirectWebhookForward(req, res, read.body);
-    if (forwardResult.outcome !== 'transient' || res.destroyed || res.headersSent) {
+    if (forwardResult.outcome === 'passed' || res.headersSent) {
+      return;
+    }
+    // Both transient upstream errors and a client disconnect that happens AFTER the full body has been read (e.g.
+    // GitHub's 10s timeout firing while upstream is stalled) fall back to spooling; control-plane deduplication
+    // makes any overlapping replay safe.
+    if (forwardResult.outcome !== 'transient' && forwardResult.outcome !== 'client_aborted') {
       return;
     }
 
@@ -338,6 +344,9 @@ export function createWebhookProxy({
       event: headerCheck.event,
       body: read.body,
     });
+    if (res.destroyed || res.headersSent) {
+      return;
+    }
     if (enqueued.ok) {
       writeJsonResponse(res, 202, {
         ok: true,
