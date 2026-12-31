@@ -37,11 +37,24 @@ function syncScopePicker() {
   const recent = scopeRecentProjects(visit !== scopePickerVisit && repo ? String(repo.id) : null); scopePickerVisit = visit;
   const prefixText = t('scope.trigger', { name: '' });
   for (const trigger of [$('console-project'), $('console-mobile-project')]) {
+    const showPerProjectRole = me.role !== 'super_admin';
     const name = repo ? scopeRepository(repo) : t('nav.all_projects');
-    const detail = repo ? scopeOrganization(repo) : t('scope.count', { count: repositories.length });
+    const roleInfo = showPerProjectRole && repo && typeof effectiveRoleForRepo === 'function' ? effectiveRoleForRepo(repo) : null;
+    const counts = !repo && showPerProjectRole && typeof summarizeAccountRoles === 'function' ? summarizeAccountRoles(repositories) : null;
+    const detail = repo
+      ? scopeOrganization(repo)
+      : (counts && counts.admin > 0 && counts.admin < counts.total
+        ? t('scope.count_admin', { count: repositories.length, admin: counts.admin })
+        : t('scope.count', { count: repositories.length }));
     const markText = repo ? name[0].toUpperCase() : '';
-    trigger.title = repo?.full_name || name; trigger.dataset.projectId = repo ? String(repo.id) : '';
-    const renderSignature = JSON.stringify([prefixText, repo ? markText : 'grid', name, detail]);
+    const roleLabel = roleInfo && typeof projectRoleMeta === 'function' ? projectRoleMeta(roleInfo.role).label : '';
+    const roleShort = roleInfo && typeof projectRoleMeta === 'function' ? projectRoleMeta(roleInfo.role).shortLabel : '';
+    const roleSource = roleInfo && typeof formatRoleSources === 'function' ? formatRoleSources(roleInfo.sources, roleInfo.role) : '';
+    trigger.title = repo
+      ? (roleLabel ? `${repo.full_name} · ${roleLabel}${roleSource ? `（${roleSource}）` : ''}` : (repo.full_name || name))
+      : name;
+    trigger.dataset.projectId = repo ? String(repo.id) : '';
+    const renderSignature = JSON.stringify([prefixText, repo ? markText : 'grid', name, detail, roleInfo?.role || '', roleShort, roleSource]);
     if (trigger.dataset.renderSignature === renderSignature) continue;
     trigger.dataset.renderSignature = renderSignature;
     // #1060: name the trigger from its content, not from aria-label. Decorative icon spans stay aria-hidden, so the
@@ -49,13 +62,23 @@ function syncScopePicker() {
     const prefix = element('span', prefixText, 'sr-only');
     const mark = element('span', markText, 'console-scope-mark'); mark.setAttribute('aria-hidden', 'true');
     if (!repo && typeof consoleIcon === 'function') mark.append(consoleIcon('grid'));
-    const text = element('span', '', 'console-scope-copy'); text.append(element('strong', name), element('small', detail));
+    const text = element('span', '', 'console-scope-copy');
+    const detailRow = element('small', '', 'console-scope-detail');
+    detailRow.append(element('span', detail, 'console-scope-org'));
+    const roleBadge = showPerProjectRole && repo && roleInfo && typeof createProjectRoleBadge === 'function'
+      ? createProjectRoleBadge(roleInfo, { short: true })
+      : null;
+    if (roleBadge) {
+      roleBadge.classList.add('console-scope-role');
+      detailRow.append(roleBadge);
+    }
+    text.append(element('strong', name), detailRow);
     const arrow = element('span', '', 'console-scope-arrow'); arrow.setAttribute('aria-hidden', 'true');
     if (typeof consoleIcon === 'function') arrow.append(consoleIcon('chevronDown'));
     else arrow.textContent = '⌄';
     trigger.replaceChildren(prefix, mark, text, arrow);
   }
-  const signature = JSON.stringify([me.id, me.role, id, currentLocale(), recent, repositories.map(row => [row.id, row.full_name, row.account_name, row.enabled])]);
+  const signature = JSON.stringify([me.id, me.role, id, currentLocale(), recent, repositories.map(row => [row.id, row.full_name, row.account_name, row.enabled, row.my_role || '', row.can_configure === true])]);
   if (signature !== scopePickerSignature) { scopePickerSignature = signature; drawScopePicker(); }
 }
 function drawScopePicker() {
@@ -65,12 +88,23 @@ function drawScopePicker() {
   search.placeholder = t('scope.search'); search.setAttribute('aria-label', t('scope.search'));
   list.setAttribute('aria-label', t('nav.switch_project'));
   const query = search.value.trim().toLocaleLowerCase(), selected = consoleScope();
+  const showPerProjectRole = me?.role !== 'super_admin';
   const option = row => {
     const id = row ? String(row.id) : '', name = row ? scopeRepository(row) : t('nav.all_projects');
+    const roleInfo = showPerProjectRole && row && typeof effectiveRoleForRepo === 'function' ? effectiveRoleForRepo(row) : null;
+    const roleLabel = roleInfo && typeof projectRoleMeta === 'function' ? projectRoleMeta(roleInfo.role).label : '';
     const item = element('div', '', 'console-scope-option'); item.dataset.projectId = id;
     item.setAttribute('role', 'option'); item.setAttribute('aria-selected', String((selected || '') === id));
     item.setAttribute('aria-label', row ? t('scope.project_option', { name: row.full_name }) + (!row.enabled ? ' · ' + t('scope.disabled') : '') : name);
-    item.title = row?.full_name || name; item.append(element('span', name, 'console-scope-name'));
+    item.title = row ? (roleLabel ? `${row.full_name} · ${roleLabel}` : (row.full_name || name)) : name;
+    item.append(element('span', name, 'console-scope-name'));
+    const roleBadge = showPerProjectRole && row && roleInfo && typeof createProjectRoleBadge === 'function'
+      ? createProjectRoleBadge(roleInfo, { short: true })
+      : null;
+    if (roleBadge) {
+      roleBadge.classList.add('console-scope-option-role');
+      item.append(roleBadge);
+    }
     if (row && !row.enabled) item.append(element('small', t('scope.disabled'), 'console-scope-disabled'));
     item.addEventListener('pointerdown', event => event.preventDefault());
     item.addEventListener('click', () => chooseConsoleScope(id || null).catch(error)); return item;

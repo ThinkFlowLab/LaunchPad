@@ -125,6 +125,7 @@ async function applyGithubRepositories(next, listed) {
   clearGithubRepositoriesUnread();
   repositories = listed;
   if (typeof scopePickerRepositoriesOwner !== 'undefined') scopePickerRepositoriesOwner = me.id;
+  if (typeof renderCurrentUser === 'function') renderCurrentUser();
   const settingsAppRoute = tab === 'settings' && /^#\/settings\/(?:feishu|github)(?:[?/]|$)/.test(location.hash);
   const editing = (tab === 'identity' || settingsAppRoute) && identityFormBeingEdited();
   if (!editing && !projectRoute() && (['projects', 'identity'].includes(tab) || settingsAppRoute)) { await route(); return true; }

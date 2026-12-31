@@ -27,7 +27,7 @@ function modelsSection() {
     sync = () => bar.refresh({ dirty: isDirty(), status: isDirty() ? '有未保存的更改' : '已保存' });
     page.append(bar);
   } else {
-    page.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，模型配置为只读；如需修改请联系项目管理员或超级管理员。'));
+    page.append(projectReadOnlyBanner('模型配置'));
   }
   const [ownCard, sharedCard] = modelManagementSections(canConfigure);
   page.append(

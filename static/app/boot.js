@@ -28,9 +28,17 @@ function timestampAt(value, zone) {
 function options(select, rows, label) { const selected = select.value; while (select.options.length > 1) select.remove(1); rows.forEach(row => select.add(new Option(label(row), row.id))); if (rows.some(row => row.id === selected)) select.value = selected; }
 function renderCurrentUser() {
   const who = $('who'), role = currentRoleText();
+  if (!who || !me) return;
   const display = userDisplayName(me);
   const full = `${display} · ${role}`;
-  who.replaceChildren(); who.title = full;
+  who.replaceChildren();
+  who.title = full;
+  who.classList.add('current-user-trigger');
+  who.setAttribute('role', 'button');
+  who.setAttribute('tabindex', '0');
+  who.setAttribute('aria-haspopup', 'dialog');
+  who.setAttribute('aria-controls', 'console-role-popover');
+  if (!who.hasAttribute('aria-expanded')) who.setAttribute('aria-expanded', 'false');
   const copy = element('span', '', 'current-user-copy'), name = element('span', display, 'current-user-name');
   name.title = full; copy.append(name, element('span', role, 'current-user-role'));
   if (me.github) {
@@ -39,6 +47,7 @@ function renderCurrentUser() {
     avatar.addEventListener('error', () => avatar.remove());
     who.append(avatar, copy);
   } else who.append(copy);
+  if (typeof syncRolePopover === 'function') syncRolePopover();
 }
 // #873: the card is page-level. Signed out it also takes the login header away; a signed-in start that failed leaves the
 // session and its header alone, and only the workspace it could not fill is taken off the screen.

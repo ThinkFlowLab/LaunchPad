@@ -71,6 +71,7 @@ $('sync').addEventListener('click', async () => {
   catch (err) { notice('message', '安装列表同步失败：' + readErrorText(err) + '，还不能判断全部正常。', '', 'alert'); } finally { $('sync').disabled = false; }
 });
 $('filters').addEventListener('submit', event => { event.preventDefault(); offset = 0; render().catch(error); });
+if ($('role-filter')) $('role-filter').addEventListener('change', () => { offset = 0; render().catch(error); });
 $('hidden-filter').addEventListener('change', () => { offset = 0; render().catch(error); });
 for (const [id, delta] of [['previous', -50], ['next', 50]]) $(id).addEventListener('click', () => { offset += delta; render().catch(error); });
 document.addEventListener('DOMContentLoaded',()=>start().catch(error),{once:true});

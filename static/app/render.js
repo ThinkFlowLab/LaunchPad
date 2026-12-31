@@ -29,11 +29,11 @@ async function render(quiet = false) {
   const filtersFold = document.querySelector('[data-testid=project-filters-fold]');
   if (filtersFold) {
     filtersFold.hidden = $('filters').hidden;
-    const active = $('account-filter').value || $('owner-filter').value;
+    const active = $('account-filter').value || $('owner-filter').value || ($('role-filter') && me.role !== 'super_admin' ? $('role-filter').value : '');
     const summary = filtersFold.querySelector('summary');
     if (summary) summary.textContent = active ? t('projects.list.filters_active') : t('projects.list.filters');
     if (active) filtersFold.open = true;
-  } $('account-filter-label').hidden = me.role !== 'super_admin'; $('owner-filter').parentElement.hidden = false; $('paging').hidden = !listTabs.includes(tab);
+  } $('account-filter-label').hidden = me.role !== 'super_admin'; if ($('role-filter-label')) $('role-filter-label').hidden = me.role === 'super_admin'; $('owner-filter').parentElement.hidden = false; $('paging').hidden = !listTabs.includes(tab);
   $('rows').hidden=['costs','settings','storage','identity','preferences'].includes(tab);$('costs-panel').hidden=tab!=='costs';$('settings-panel').hidden=tab!=='settings';if($('storage-panel'))$('storage-panel').hidden=tab!=='storage';$('identity-panel').hidden=!isIdentity;$('sync').hidden=true;$('hidden-filter-label').hidden=true;
   $('filters').classList.toggle('project-filters',me.role !== 'super_admin');
   if (typeof ensureProjectsViewSwitch === 'function') ensureProjectsViewSwitch(tab === 'projects');
@@ -108,10 +108,22 @@ async function render(quiet = false) {
   if (tab === 'projects' && typeof resetProjectActivityPoll === 'function') resetProjectActivityPoll();
   // #747: the page is the first 50 rows of a 51-row probe; the row beyond the page is the "there is more" signal, and it is
   // never drawn or counted.
-  const hasMore=received.length>50, rows=received.slice(0,50);
+  const hasMore=received.length>50;
+  const roleFilterVal = tab === 'projects' && !installedView && $('role-filter') ? $('role-filter').value : '';
+  const rawRows = received.slice(0,50);
+  const rows = roleFilterVal
+    ? rawRows.filter(row => {
+        const info = typeof effectiveRoleForRepo === 'function' ? effectiveRoleForRepo(row) : null;
+        if (!info) return false;
+        if (roleFilterVal === 'admin') return info.canConfigure || ['super_admin', 'org_admin', 'project_admin'].includes(info.role);
+        if (roleFilterVal === 'member') return !info.canConfigure && (info.canWrite || info.role === 'delegated');
+        if (roleFilterVal === 'reader') return !info.canConfigure && !info.canWrite && info.role !== 'delegated';
+        return true;
+      })
+    : rawRows;
   let pendingRepositories=[];
   let pendingRepositoriesError=null;
-  const projectListFiltered=!!(params.get('repository_id')||params.get('account_id')||params.get('owner_id'));
+  const projectListFiltered=!!(params.get('repository_id')||params.get('account_id')||params.get('owner_id')||roleFilterVal);
   if(tab==='projects'&&!installedView&&!hiddenView&&!projectListFiltered){
     // Started repos come from /api/repositories. Installed-but-not-started names come from GET /api/identity;
     // the installations admin API stays closed to project users. A list filter hides the unfiltered pending group.
@@ -122,7 +134,7 @@ async function render(quiet = false) {
   }
   // The probe row is part of the signature: when the 51st row appears or goes, only `next` changes, and a quiet refresh
   // that compared the drawn rows alone would return early and leave the pager stale (#747).
-  const signature=tab+'\n'+(hiddenView?'hidden\n':'')+params+'\n'+String(hasMore)+'\n'+JSON.stringify(rows)+'\n'+JSON.stringify(pendingRepositories)+'\n'+String(!!pendingRepositoriesError);if(quiet&&signature===listSignature)return;listSignature=signature;
+  const signature=tab+'\n'+(hiddenView?'hidden\n':'')+params+'\n'+roleFilterVal+'\n'+String(hasMore)+'\n'+JSON.stringify(rows)+'\n'+JSON.stringify(pendingRepositories)+'\n'+String(!!pendingRepositoriesError);if(quiet&&signature===listSignature)return;listSignature=signature;
   const lines=[]; $('count').textContent = hiddenView ? t('projects.list.count_hidden', { count: rows.length }) : installedView ? t('projects.list.count_installed', { count: rows.length, sync: syncSummary(result.syncs) }) : tab === 'projects' ? t('projects.list.count_projects', { count: rows.length }) + (pendingRepositories.length ? t('projects.list.count_pending', { count: pendingRepositories.length }) : pendingRepositoriesError ? t('projects.list.pending_error') : '') : t('projects.list.count_records', { count: rows.length });
   const count = $('count'); if (count) count.title = count.textContent;
   $('previous').disabled = offset === 0; $('next').disabled = !hasMore; $('page-number').textContent = t('projects.list.page', { page: offset / 50 + 1 });
@@ -130,7 +142,20 @@ async function render(quiet = false) {
     const line = element('div', '', 'row'), content = element('div', '', 'row-content'), status=element('div','','row-state');line.setAttribute('role','listitem');line.dataset.key=String(row.id);rowSignatures.set(line,JSON.stringify(row));
     const name = taskTab ? `${row.kind === 'development.pr' ? '跟进 ' : ''}${objectLabel(row)} · ${row.full_name || '仓库 ' + row.repository_id}` : row.full_name || row.name || row.username || row.model_name || row.summary || row.route || '未知事件';
     const heading = element('strong', name); heading.title = name; heading.classList.add('row-title'); content.append(heading);
-    if (tab === 'projects' && !hiddenView && row.registered !== false) content.append(consoleLink(`#/projects/${row.id}/overview`, t('projects.list.overview'), t('projects.list.overview_hint')));
+    if (tab === 'projects' && !hiddenView && row.registered !== false) {
+      content.append(consoleLink(`#/projects/${row.id}/overview`, t('projects.list.overview'), t('projects.list.overview_hint')));
+      if (!installedView && typeof effectiveRoleForRepo === 'function' && typeof createProjectRoleBadge === 'function') {
+        const roleInfo = effectiveRoleForRepo(row);
+        const roleBadge = roleInfo ? createProjectRoleBadge(roleInfo, { short: false }) : null;
+        if (roleBadge) {
+          const roleLine = element('div', '', 'project-role-meta');
+          roleLine.append(roleBadge);
+          const srcText = typeof formatRoleSources === 'function' ? formatRoleSources(roleInfo.sources, roleInfo.role) : '';
+          if (srcText) roleLine.append(element('span', srcText, 'project-role-source muted'));
+          content.append(roleLine);
+        }
+      }
+    }
     // #934, #1133: a super administrator's installed list keeps 启动 in 操作; 开始接入 opens the management assistant where 项目总览 would.
     else if (tab === 'projects' && !hiddenView && row.installed) {
       const onboard = consoleLink('#/management', t('projects.list.onboard'), t('projects.list.onboard_hint'));

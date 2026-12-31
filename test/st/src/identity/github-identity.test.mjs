@@ -81,7 +81,7 @@ test('global user access matches authorized project lists, including inherited, 
     return user;
   };
   let user = await access(); assert.equal(user.github_login, 'administrator');
-  assert.deepEqual(user.access, { projects: [{ id: '101', full_name: 'fixture/project-101', sources: ['github_derived'], can_configure: true, can_write: true }], github_pending: false });
+  assert.deepEqual(user.access, { projects: [{ id: '101', full_name: 'fixture/project-101', role: 'org_admin', sources: ['github_derived'], can_configure: true, can_write: true }], github_pending: false });
   await f.admin('/api/project-admin-assignments', 'PUT', { user_id: principal, repository_ids: ['101', '201'] });
   user = await access(); assert.deepEqual(user.access.projects.map(p => p.id).sort(), ['101', '201']);
   assert.deepEqual(user.access.projects.find(p => p.id === '101').sources.sort(), ['explicit_delegation', 'github_derived']);
@@ -100,7 +100,7 @@ test('global user access matches authorized project lists, including inherited, 
   const sent = f.state.requests.length;
   await f.identity.reverify(principal); assert.equal(f.state.requests.length, sent);
   user = await access();
-  assert.deepEqual(user.access, { projects: [{ id: '201', full_name: 'other/project-201', sources: ['explicit_delegation'], can_configure: false, can_write: false }], github_pending: false });
+  assert.deepEqual(user.access, { projects: [{ id: '201', full_name: 'other/project-201', role: 'delegated', sources: ['explicit_delegation'], can_configure: false, can_write: false }], github_pending: false });
   await f.admin('/api/users/' + principal, 'PATCH', { active: false });
   user = (await f.admin('/api/users')).value.users.find(user => user.id === principal);
   assert.deepEqual(user.access.projects, []); assert.equal(user.access.github_pending, false);

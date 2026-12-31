@@ -305,3 +305,119 @@ test.describe('scope-picker-accessible-name', () => {
     } finally { await h.stop(); }
   });
 });
+
+test('非超管用户在项目切换器、全部项目列表、左下角浮层、只读公开看板页与移动端菜单看到准确的分项目角色与来源', async ({ page }) => {
+  test.setTimeout(90000);
+  const h = await harness(), errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    const { admin } = await setup(h);
+    const a = await account(admin);
+    for (const [id, name] of [['101', 'acme/admin-repo'], ['102', 'acme/member-repo'], ['103', 'acme/reader-repo']]) {
+      await repository(admin, a.id, id);
+      await seed(h.store, 'UPDATE repositories SET full_name=? WHERE id=?', name, id);
+      await seed(h.store, 'UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', name, 'acme', id);
+    }
+    const memberPassword = testPassword();
+    const created = await admin('/api/users', 'POST', {
+      username: 'mixed-user',
+      password: memberPassword,
+      role: 'project_admin',
+      repository_ids: ['101'],
+    });
+    const userId = created.value.user.id;
+    const now = Date.now();
+    const instRef = 'github.com/1/1001';
+    await seed(
+      h.store,
+      "INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at) VALUES('ext-mixed',?,'github','github.com','oauth','10','9001','mixed-user','active',?)",
+      userId, now,
+    );
+    await seed(
+      h.store,
+      "INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,status,completeness,revision,scope_pending,updated_at) VALUES(?,'github.com','1','1001',?,'10','Organization','acme','all','active','complete',1,0,?)",
+      instRef, a.id, now,
+    );
+    for (const [id, name] of [['101', 'acme/admin-repo'], ['102', 'acme/member-repo'], ['103', 'acme/reader-repo']]) {
+      await seed(
+        h.store,
+        "INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present) VALUES(?,?,?,'10','acme',0,1)",
+        instRef, id, name,
+      );
+    }
+    await seed(
+      h.store,
+      "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at,installation_ref,installation_revision) VALUES('g-mix-102',?,'github.com:10','102','project','project_member',?,'github_derived',NULL,'direct','repository_write',?,?,1)",
+      userId, JSON.stringify(['tasks.read', 'tasks.write']), now, instRef,
+    );
+    await seed(
+      h.store,
+      "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at,installation_ref,installation_revision) VALUES('g-mix-103',?,'github.com:10','103','project','project_reader',?,'github_derived',NULL,'direct','repository_read',?,?,1)",
+      userId, JSON.stringify(['tasks.read']), now, instRef,
+    );
+    await h.store.directory.refresh();
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await login(page, h, memberPassword, '#/projects', 'mixed-user');
+
+    // Bottom-left account chip displays honest cross-project summary instead of blanket 项目管理员.
+    await expect(page.locator('#who .current-user-role')).toHaveText('管理 1 / 共 3 项');
+
+    // Project list shows per-project role badges and filters by role.
+    await expect(page.locator('#rows .project-list-row')).toHaveCount(3);
+    await expect(page.locator('#rows .role-pill[data-role="project_admin"]')).toHaveText('项目管理员');
+    await expect(page.locator('#rows .role-pill[data-role="project_member"]')).toHaveText('项目成员');
+    await expect(page.locator('#rows .role-pill[data-role="project_reader"]')).toHaveText('项目读者');
+    const filtersFold = page.getByTestId('project-filters-fold');
+    await filtersFold.locator('summary').click();
+    await page.locator('#role-filter').selectOption('member');
+    await expect(page.locator('#rows .project-list-row')).toHaveCount(1);
+    await expect(page.locator('#rows .project-list-row')).toContainText('acme/member-repo');
+    await page.locator('#role-filter').selectOption('');
+    await expect(page.locator('#rows .project-list-row')).toHaveCount(3);
+
+    // Top-left scope picker dropdown shows per-project short role pills.
+    await trigger(page).click();
+    await expect(page.locator('#console-scope-list [data-project-id="101"] .console-scope-option-role')).toHaveText('管理员');
+    await expect(page.locator('#console-scope-list [data-project-id="102"] .console-scope-option-role')).toHaveText('成员');
+    await expect(page.locator('#console-scope-list [data-project-id="103"] .console-scope-option-role')).toHaveText('读者');
+    await page.locator('#console-scope-list [data-project-id="102"]').first().click();
+
+    // Navigating to project board settings as project_member displays role pill, contextual read-only banner, and bottom-left role popover.
+    await page.goto(h.admin + '/#/projects/102/integrations?tab=board');
+    const triggerRolePill = page.locator('#console-project .console-scope-role');
+    await expect(triggerRolePill).toHaveText('成员');
+    const [triggerBox, pillBox] = await Promise.all([page.locator('#console-project').boundingBox(), triggerRolePill.boundingBox()]);
+    expect(Boolean(triggerBox && pillBox && pillBox.width > 0 && pillBox.x >= triggerBox.x && (pillBox.x + pillBox.width) <= (triggerBox.x + triggerBox.width))).toBe(true);
+    const roBanner = page.getByTestId('project-board-readonly');
+    await expect(roBanner).toBeVisible();
+    await expect(roBanner).toContainText('你在 acme/member-repo 的当前角色为「项目成员」（GitHub Write / Maintain 协作者）');
+    await expect(roBanner).toContainText('公开看板配置与项目管理周报编辑为只读');
+    await expect(roBanner.locator('a[href="#/identity"]')).toBeVisible();
+
+    await page.locator('#who').click();
+    const popover = page.getByTestId('console-role-popover');
+    await expect(popover).toBeVisible();
+    await expect(popover).toContainText('普通账号（按项目授权）');
+    await expect(popover).toContainText('acme/member-repo');
+    await expect(popover).toContainText('项目成员');
+    await expect(popover).toContainText('管理员 1');
+    await expect(popover).toContainText('成员 1');
+    await expect(popover).toContainText('读者 1');
+    await expect(popover.locator('a[href="#/identity"]')).toBeVisible();
+    await noOverflow(page);
+    await page.keyboard.press('Escape');
+    await expect(popover).toBeHidden();
+
+    // Mobile 390px: scope trigger carries role pill and account menu shows account summary + current project role.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('#console-mobile-project .console-scope-role')).toHaveText('成员');
+    await page.locator('#console-account').click();
+    await expect(page.locator('#console-account-role')).toHaveText('管理 1 / 共 3 项');
+    await expect(page.locator('#console-account-project-role')).toBeVisible();
+    await expect(page.locator('#console-account-project-role')).toContainText('member-repo');
+    await expect(page.locator('#console-account-project-role')).toContainText('项目成员');
+    await noOverflow(page);
+    expect(errors).toEqual([]);
+  } finally { await h.stop(); }
+});

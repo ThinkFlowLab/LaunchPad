@@ -15,7 +15,7 @@ test('登录过期后各页显示登录已过期与重新登录，只有一条�
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(f.h.admin); await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible({ timeout: 15000 });
-    await expect(page.locator('#who')).toContainText('项目管理员');
+    await expect(page.locator('#who')).toContainText('管理 1 个项目');
     await seed(f.h.store, 'DELETE FROM sessions');
     const banner = page.locator('.session-expired-banner');
     for (const [name, hash] of [['projects', '#/projects'], ['identity', '#/identity'], ['costs', '#/costs'], ['inbox', '#/projects/101/inbox']]) {
@@ -28,7 +28,7 @@ test('登录过期后各页显示登录已过期与重新登录，只有一条�
       expect(await page.locator('main').innerText()).not.toContain('login_required');
       await expect(banner).toHaveCount(1);
       await expect(banner).toHaveText(/登录已过期，请重新登录后继续。/);
-      await expect(page.locator('#who')).not.toContainText('项目管理员');
+      await expect(page.locator('#who')).not.toContainText('管理 1 个项目');
       await expect(page.locator('#who')).toContainText('登录已过期');
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
@@ -44,7 +44,7 @@ test('登录过期后各页显示登录已过期与重新登录，只有一条�
     // 重新登录 goes through GitHub sign-in and comes back to the inbox, not to #/identity.
     await banner.getByRole('button', { name: '重新登录' }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);
-    await expect(page.locator('#who')).toContainText('项目管理员');
+    await expect(page.locator('#who')).toContainText('管理 1 个项目');
     await expect(banner).toHaveCount(0);
     await expect(page.locator('[data-session-expired]')).toHaveCount(0);
     expect(errors).toEqual([]);

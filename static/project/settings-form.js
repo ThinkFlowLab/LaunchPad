@@ -79,12 +79,45 @@ function settingsForm(title, nodes, save, { editable = true, caption = '保存',
 
 
 /** Unified read-only notice banner shared across project, system, and personal settings pages. */
-function consoleReadOnlyBanner(text, { testId = 'readonly-notice' } = {}) {
+function consoleReadOnlyBanner(text, { testId = 'readonly-notice', linkHref = '', linkText = '' } = {}) {
   const box = element('div', '', 'settings-readonly-banner');
   box.setAttribute('role', 'note');
   box.dataset.testid = testId;
-  box.append(badge('只读', ''), element('span', text));
+  box.append(badge('只读', ''), element('span', text, 'settings-readonly-text'));
+  if (linkHref && linkText) {
+    const a = element('a', linkText, 'settings-readonly-link');
+    a.href = linkHref;
+    box.append(a);
+  }
   return box;
+}
+
+/** Project-scoped read-only notice banner that explains the actor's real effective role and grant source. */
+function projectReadOnlyBanner(areaText, {
+  testId = 'readonly-notice',
+  needRole = '项目管理员或超级管理员',
+  repoName = current?.repository?.full_name || '',
+  role = current?.myRole || null,
+  sources = current?.myRoleSources || [],
+} = {}) {
+  let effectiveRole = role;
+  let effectiveSources = Array.isArray(sources) ? sources : [];
+  if (!effectiveRole && current?.id && typeof repositories !== 'undefined') {
+    const matched = repositories.find(r => String(r.id) === String(current.id));
+    if (matched?.my_role) effectiveRole = matched.my_role;
+    if (!effectiveSources.length && Array.isArray(matched?.my_role_sources)) effectiveSources = matched.my_role_sources;
+  }
+  const roleLabel = effectiveRole && typeof projectRoleMeta === 'function' ? projectRoleMeta(effectiveRole).label : '';
+  const sourceText = effectiveRole && typeof formatRoleSources === 'function' ? formatRoleSources(effectiveSources, effectiveRole) : '';
+  const prefix = roleLabel
+    ? `你在 ${repoName || '本项目'} 的当前角色为「${roleLabel}」${sourceText ? `（${sourceText}）` : ''}，`
+    : '当前账号无本项目配置权限，';
+  const text = `${prefix}${areaText}为只读；如需修改请联系${needRole}授权。`;
+  return consoleReadOnlyBanner(text, {
+    testId,
+    linkHref: '#/identity',
+    linkText: typeof t === 'function' ? t('role.readonly.view_my_access') : '查看我的权限 →',
+  });
 }
 
 /** One sticky「保存」bar for a page that hosts several settingsForm sections (#567); supports late-mounted sections via register(). */

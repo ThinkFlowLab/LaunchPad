@@ -74,7 +74,7 @@ function basicSection() {
   automationCallout.append(calloutBody);
 
   if (!editable) {
-    layout.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，以下设置为只读；如需调整自动化策略请联系项目管理员或超级管理员。'));
+    layout.append(projectReadOnlyBanner('项目基本设置与自动化策略'));
   }
   layout.append(info, permissionsForm, branchLabelsForm, automationCallout, techInfoFold, dangerCard);
   if (editable) attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);

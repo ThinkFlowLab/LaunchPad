@@ -390,6 +390,10 @@ function syncConsoleShell() {
   if (accountMenu && !accountMenu.hidden && (!signedIn || !consoleMedia.matches || accountMenuRoute !== (location.hash || '#/'))) {
     setAccountMenu(false);
   }
+  const rolePopover = $('console-role-popover');
+  if (rolePopover && !rolePopover.hidden && (!signedIn || consoleMedia.matches)) {
+    setRolePopover(false);
+  }
   document.body.classList.toggle('console-ready', signedIn);
   $('console-sidebar').hidden = !signedIn;
   $('console-mobile-nav').hidden = !signedIn;
@@ -448,6 +452,7 @@ function syncConsoleShell() {
   }
   syncDispatchBacklogWatch(true);
   // The menu names the same person the sidebar shows beside the sign-out button.
+  if (typeof renderCurrentUser === 'function') renderCurrentUser();
   $('console-account-login').textContent = userDisplayName(me);
   $('console-account-role').textContent = currentRoleText();
   // Mobile account menu shows Agent API, Personal Settings, and System Settings whenever the user has any accessible category.
@@ -457,6 +462,21 @@ function syncConsoleShell() {
   const project = projectRoute();
   syncConsoleScope();
   const consoleProject = consoleScope(), repo = repositories.find(r => String(r.id) === consoleProject);
+  const mobileProjectRole = $('console-account-project-role');
+  if (mobileProjectRole) {
+    const activeRoleInfo = repo && typeof effectiveRoleForRepo === 'function' ? effectiveRoleForRepo(repo) : null;
+    if (repo && activeRoleInfo && typeof createProjectRoleBadge === 'function') {
+      mobileProjectRole.replaceChildren(
+        element('span', `${t('role.popover.current_project')}：${scopeRepository(repo)}`, 'console-account-project-name'),
+        createProjectRoleBadge(activeRoleInfo, { short: false }),
+      );
+      mobileProjectRole.hidden = false;
+    } else {
+      mobileProjectRole.replaceChildren();
+      mobileProjectRole.hidden = true;
+    }
+  }
+  syncRolePopover();
   syncConsoleNavigation(repo);
   if (typeof syncManagementScope === 'function') syncManagementScope();
   syncScopePicker();
@@ -549,9 +569,89 @@ function setAccountMenu(open) {
   const account = $('console-account'), menu = $('console-account-menu');
   if (!account || !menu) return;
   if (open && typeof setLocaleMenu === 'function') setLocaleMenu(false);
+  if (open) setRolePopover(false);
   menu.hidden = !open; account.setAttribute('aria-expanded', open ? 'true' : 'false');
   accountMenuRoute = open ? (location.hash || '#/') : '';
   if (open) menu.querySelector('a, button')?.focus();
+}
+function syncRolePopover() {
+  const popover = $('console-role-popover');
+  if (!popover || !me) return;
+  const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+  if (expired) {
+    setRolePopover(false);
+    return;
+  }
+  const consoleProject = typeof consoleScope === 'function' ? consoleScope() : null;
+  const repo = consoleProject ? repositories.find(r => String(r.id) === String(consoleProject)) : null;
+  const activeRole = repo && typeof effectiveRoleForRepo === 'function'
+    ? effectiveRoleForRepo(repo)
+    : (current && String(current.id) === String(consoleProject) && current.myRole
+      ? { role: current.myRole, sources: current.myRoleSources || [], canConfigure: current.canConfigure === true, canWrite: current.canWriteTasks === true }
+      : null);
+  const head = element('div', '', 'role-popover-head');
+  const headCopy = element('div', '', 'role-popover-head-copy');
+  headCopy.append(
+    element('strong', userDisplayName(me), 'role-popover-user'),
+    element('p', me.role === 'super_admin' ? t('role.account.super_desc') : t('role.account.standard_desc'), 'role-popover-platform muted'),
+  );
+  head.append(headCopy, element('span', t('role.popover.badge'), 'role-pill role-pill-neutral'));
+
+  const nodes = [head];
+  if (repo && activeRole) {
+    const currentBox = element('div', '', 'role-popover-current');
+    currentBox.dataset.testid = 'role-popover-current';
+    const currentHead = element('div', '', 'role-popover-current-head');
+    currentHead.append(
+      element('span', `${t('role.popover.current_project')}：${repo.full_name}`, 'role-popover-project'),
+      createProjectRoleBadge(activeRole, { short: false }),
+    );
+    const sourceText = formatRoleSources(activeRole.sources, activeRole.role);
+    currentBox.append(currentHead);
+    if (sourceText) currentBox.append(element('p', t('role.popover.source', { source: sourceText }), 'role-popover-source muted'));
+    const cap = roleCapabilitySummary(activeRole);
+    if (cap) currentBox.append(element('p', cap, 'role-popover-cap'));
+    nodes.push(currentBox);
+  }
+
+  if (me.role === 'super_admin') {
+    nodes.push(element('p', t('role.popover.super_note'), 'role-popover-note muted'));
+  } else {
+    const counts = summarizeAccountRoles(repositories);
+    if (counts.total > 0) {
+      const summary = element('div', '', 'role-popover-summary');
+      summary.append(element('span', `${t('role.popover.all_projects')}：`, 'role-popover-summary-label muted'));
+      if (counts.admin > 0) summary.append(element('span', t('role.popover.count_admin', { count: counts.admin }), 'role-pill role-pill-brand'));
+      if (counts.member > 0) summary.append(element('span', t('role.popover.count_member', { count: counts.member }), 'role-pill role-pill-info'));
+      if (counts.delegated > 0) summary.append(element('span', t('role.popover.count_delegated', { count: counts.delegated }), 'role-pill role-pill-teal'));
+      if (counts.reader > 0) summary.append(element('span', t('role.popover.count_reader', { count: counts.reader }), 'role-pill role-pill-neutral'));
+      nodes.push(summary);
+    } else {
+      nodes.push(element('p', t('role.popover.no_projects'), 'role-popover-note muted'));
+    }
+  }
+
+  const foot = element('div', '', 'role-popover-foot');
+  const detailLink = element('a', t('role.popover.identity_link'), 'role-popover-link');
+  detailLink.href = '#/identity';
+  detailLink.addEventListener('click', () => setRolePopover(false));
+  foot.append(element('span', t('role.popover.sync_hint'), 'muted'), detailLink);
+  nodes.push(foot);
+  popover.replaceChildren(...nodes);
+}
+function setRolePopover(open) {
+  const popover = $('console-role-popover'), who = $('who');
+  if (!popover || !who) return;
+  const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+  if (open && (!me || expired || consoleMedia.matches)) return;
+  if (open) {
+    if (typeof setLocaleMenu === 'function') setLocaleMenu(false);
+    setAccountMenu(false);
+    syncRolePopover();
+  }
+  popover.hidden = !open;
+  who.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) popover.querySelector('a, button')?.focus({ preventScroll: true });
 }
 // The mobile bar carries the live assistant state while another console page is open.
 function updateConsoleAssistant() {
@@ -920,6 +1020,8 @@ function initConsoleShell() {
   const accountMenu = element('div', '', 'console-account-menu'); accountMenu.id = 'console-account-menu'; accountMenu.hidden = true;
   const accountLogin = element('p', '', 'console-account-login'), accountRole = element('p', '', 'console-account-role');
   accountLogin.id = 'console-account-login'; accountRole.id = 'console-account-role';
+  const accountProjectRole = element('div', '', 'console-account-project-role');
+  accountProjectRole.id = 'console-account-project-role'; accountProjectRole.hidden = true;
   // Mobile account menu carries Agent API, Personal Settings, System Settings (shown whenever accessible) and the Feishu
   // conversations page, which the phone bar does not carry.
   const accountLink = (href, key) => {
@@ -931,16 +1033,41 @@ function initConsoleShell() {
   const accountPrefs = accountLink('#/identity', 'nav.preferences'), accountSettings = accountLink('#/settings/access', 'nav.settings');
   const accountConversations = accountLink('#/conversations', 'nav.conversations');
   accountSettings.id = 'console-account-settings'; accountSettings.hidden = true;
-  accountMenu.append(accountLogin, accountRole, accountProfile, accountAgent, accountPrefs, accountSettings, accountConversations, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
-  identity.append(account, accountMenu);
+  accountMenu.append(accountLogin, accountRole, accountProjectRole, accountProfile, accountAgent, accountPrefs, accountSettings, accountConversations, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
+  const rolePopover = element('div', '', 'console-role-popover');
+  rolePopover.id = 'console-role-popover';
+  rolePopover.dataset.testid = 'console-role-popover';
+  rolePopover.setAttribute('role', 'dialog');
+  rolePopover.setAttribute('aria-label', t('role.popover.title'));
+  rolePopover.hidden = true;
+  identity.append(account, accountMenu, rolePopover);
+  const whoEl = $('who');
+  if (whoEl) {
+    const togglePopover = event => {
+      if (consoleMedia.matches || !me) return;
+      event.preventDefault();
+      setRolePopover(rolePopover.hidden);
+    };
+    whoEl.addEventListener('click', togglePopover);
+    whoEl.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') togglePopover(event);
+    });
+  }
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || $('console-account-menu').hidden) return;
-    event.preventDefault(); setAccountMenu(false); $('console-account').focus();
+    if (event.key !== 'Escape') return;
+    if (!$('console-account-menu').hidden) {
+      event.preventDefault(); setAccountMenu(false); $('console-account').focus();
+    } else if (!$('console-role-popover').hidden) {
+      event.preventDefault(); setRolePopover(false); $('who')?.focus();
+    }
   });
   document.addEventListener('click', event => {
     const menu = $('console-account-menu');
     if (!menu.hidden && !event.target.closest('#identity')) setAccountMenu(false);
+    const popover = $('console-role-popover');
+    if (!popover.hidden && !event.target.closest('#identity')) setRolePopover(false);
   });
+  addEventListener('hashchange', () => setRolePopover(false));
   // Defer focus transfer until click so restored mobile navigation cannot steal pointer-up.
   // Commit the editor's change before the button handler captures a command or submitted draft.
   let pressedAction = null;

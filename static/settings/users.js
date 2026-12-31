@@ -46,7 +46,7 @@ function userTable(users, intro) {
     actions.append(button('删除', () => deleteUser(user).catch(error), 'quiet destructive'));
     line.append(cell(0, name), cell(1, userLoginMethods(user)),
       cell(2, user.local_login ? (user.local_account || '未知') : '无本地登录'), cell(3, userGithubName(user)),
-      cell(4, userBindingLabel(user)), cell(5, user.role === 'super_admin' ? '管理员 · 可管理全部项目' : '项目管理员'),
+      cell(4, userBindingLabel(user)), cell(5, user.role === 'super_admin' ? '管理员 · 可管理全部项目' : '普通用户（按项目授权）'),
       cell(6, badge(user.active ? '已启用' : '已停用', user.active ? 'success' : 'warning')), cell(7, actions));
     body.append(line);
   }
@@ -67,7 +67,7 @@ function userDetail(id, users) {
     if (notice) content.append(element('p', notice, 'view-success'));
     // The same fields as the row, so the list and the detail cannot disagree about how someone signs in.
     content.append(element('h3', userDisplayName(user), 'card-sub'),
-      facts([['角色', user.role === 'super_admin' ? '管理员 · 可管理全部项目' : '项目管理员'], ['状态', user.active ? '已启用' : '已停用'],
+      facts([['角色', user.role === 'super_admin' ? '管理员 · 可管理全部项目' : '普通用户（按项目授权）'], ['状态', user.active ? '已启用' : '已停用'],
         ['账号 ID', user.id], ['登录方式', userLoginMethods(user)],
         ['本地账号', user.local_login ? (user.local_account || '未知') : '无本地登录'],
         ['GitHub 账号', userGithubName(user)], ['绑定关系', userBindingLabel(user)]]));

@@ -189,7 +189,7 @@ describe('session-expired', () => {
 
   test('concurrent 401 login_required answers raise one banner and the header stops naming a role', async () => {
     const p = page();
-    assert.equal(p.run('currentRoleText()'), '项目管理员');
+    assert.equal(p.run('currentRoleText()'), '普通账号');
     const results = await p.run(`Promise.allSettled([api('/api/repositories'), api('/api/identity'), api('/api/costs')])`);
     assert.deepEqual(JSON.parse(JSON.stringify(results.map(r => r.status))), ['rejected', 'rejected', 'rejected']);
     assert.equal(results[0].reason.code, 'login_required', 'callers still get the error');
@@ -201,7 +201,7 @@ describe('session-expired', () => {
     assert.ok(p.run('document.body.classList.contains("session-expired")'));
     assert.equal(p.run('currentRoleText()'), '登录已过期');
     assert.equal(p.$('console-account-role').textContent, '登录已过期');
-    assert.ok(!p.$('who').querySelectorAll('span').some(el => el.textContent === '项目管理员'));
+    assert.ok(!p.$('who').querySelectorAll('span').some(el => el.textContent === '普通账号'));
     // The raw toast is not added on top of the banner.
     p.run(`error(Object.assign(new Error('401 · login_required'), { status: 401, code: 'login_required' }))`);
     assert.equal(p.$('message').childElementCount, 0);

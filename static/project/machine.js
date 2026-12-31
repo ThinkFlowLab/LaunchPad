@@ -104,7 +104,7 @@ function machineComputerTab() {
   const resourceResult = machineResourceOverridesCard(isSuper);
   const page = element('div', '', 'machine-settings');
   if (!canConfigure) {
-    page.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，运行环境配置为只读；如需修改请联系项目管理员或超级管理员。'));
+    page.append(projectReadOnlyBanner('运行环境配置'));
   }
   page.append(concurrency, resourceResult.card, nodeBinding, projectTools);
   const barSections = [];
@@ -424,7 +424,7 @@ function machineBuildTab() {
   if (unread) toolbar.after(note('已保存的机器配置读取失败，不能区分项目自己的值和默认值。请重新读取配置后保存。'));
   const page = element('div', '', 'machine-settings');
   if (!canConfigure) {
-    page.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，构建与预编译配置为只读；如需修改请联系项目管理员或超级管理员。'));
+    page.append(projectReadOnlyBanner('构建与预编译配置'));
   }
   page.append(form);
   if (canEdit) {
@@ -1033,7 +1033,7 @@ function cliConfigCard(canConfigure) {
     setEditorAvailability(false);
     section.append(editor);
   } else {
-    section.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，仅可查看 CLI 配置文件状态；如需写入或删除请联系项目管理员或超级管理员。', { testId: 'cli-config-readonly' }));
+    section.append(projectReadOnlyBanner('CLI 配置文件写入与删除', { testId: 'cli-config-readonly' }));
   }
   void loadStatus();
   return section;

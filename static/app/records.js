@@ -47,7 +47,7 @@ function userAccessLines(user) {
   lines.push(element('p', grantSummary(user))); return lines;
 }
 function userLine(row) {
-  return settingsRow(userDisplayName(row), `${row.role === 'super_admin' ? '管理员 · 可管理全部项目' : '项目管理员'}`, row.role === 'project_admin' ? userAccessLines(row) : [],
+  return settingsRow(userDisplayName(row), `${row.role === 'super_admin' ? '管理员 · 可管理全部项目' : '普通用户（按项目授权）'}`, row.role === 'project_admin' ? userAccessLines(row) : [],
     [element('span', row.active ? '已启用' : '已停用', 'status' + (row.active ? ' status-success' : ''))],
     [...(row.role === 'project_admin' ? [button('修改仓库权限', () => editGrants(row))] : []), button('删除', () => deleteUser(row).catch(error), 'quiet destructive')]);
 }

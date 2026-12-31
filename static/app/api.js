@@ -19,9 +19,105 @@ function clearSessionExpired() {
   sessionExpired = false; document.body.classList.remove('session-expired');
   sessionBanner?.remove(); sessionBanner = null;
 }
+function effectiveRoleForRepo(repo) {
+  if (!repo) return null;
+  if (me?.role === 'super_admin' && !repo.my_role) {
+    return { role: 'super_admin', sources: ['platform'], canConfigure: true, canWrite: true };
+  }
+  const known = ['super_admin', 'org_admin', 'project_admin', 'project_member', 'project_reader', 'delegated'];
+  let role = typeof repo.my_role === 'string' && known.includes(repo.my_role) ? repo.my_role : null;
+  if (!role) {
+    if (repo.can_configure === true) role = 'project_admin';
+    else if (repo.can_write_tasks === true) role = 'project_member';
+    else if (repo.can_configure === false && repo.can_write_tasks === false) role = 'project_reader';
+  }
+  if (!role) return null;
+  const sources = Array.isArray(repo.my_role_sources) ? repo.my_role_sources : [];
+  const canConfigure = typeof repo.can_configure === 'boolean'
+    ? repo.can_configure
+    : ['super_admin', 'org_admin', 'project_admin'].includes(role);
+  const canWrite = typeof repo.can_write_tasks === 'boolean'
+    ? repo.can_write_tasks
+    : canConfigure || role === 'project_member';
+  return { role, sources, canConfigure, canWrite };
+}
+function projectRoleMeta(role) {
+  const tone = ['super_admin', 'org_admin', 'project_admin'].includes(role)
+    ? 'brand'
+    : role === 'project_member'
+      ? 'info'
+      : role === 'delegated'
+        ? 'teal'
+        : 'neutral';
+  const labelKey = 'role.badge.' + role;
+  const shortKey = 'role.short.' + role;
+  const label = t(labelKey) !== labelKey ? t(labelKey) : role;
+  const shortLabel = t(shortKey) !== shortKey ? t(shortKey) : label;
+  return { role, label, shortLabel, tone };
+}
+function formatRoleSources(sources, role) {
+  if (!Array.isArray(sources) || !sources.length) return '';
+  return [...new Set(sources)].map(src => {
+    if (src === 'platform') return t('role.source.platform');
+    if (src === 'github_derived') {
+      if (role === 'project_member') return t('role.source.github_member');
+      if (role === 'project_reader') return t('role.source.github_reader');
+      if (role === 'org_admin') return t('role.source.github_org');
+      return t('role.source.github_derived');
+    }
+    if (src === 'manual') return t('role.source.manual');
+    if (src === 'explicit_delegation') return t('role.source.explicit_delegation');
+    return src;
+  }).join(' · ');
+}
+function roleCapabilitySummary(info) {
+  if (!info) return '';
+  if (info.role === 'delegated') {
+    if (info.canConfigure) return t('role.capability.delegated_config');
+    return info.canWrite ? t('role.capability.delegated_write') : t('role.capability.delegated_read');
+  }
+  if (info.canConfigure) return t('role.capability.admin');
+  return info.canWrite ? t('role.capability.member') : t('role.capability.reader');
+}
+function createProjectRoleBadge(infoOrRepo, { short = false } = {}) {
+  const info = infoOrRepo && Object.hasOwn(infoOrRepo, 'role') && !Object.hasOwn(infoOrRepo, 'full_name')
+    ? infoOrRepo
+    : effectiveRoleForRepo(infoOrRepo);
+  if (!info) return null;
+  const meta = projectRoleMeta(info.role);
+  const pill = element('span', short ? meta.shortLabel : meta.label, `role-pill role-pill-${meta.tone}`);
+  pill.dataset.role = info.role;
+  const sourceText = formatRoleSources(info.sources, info.role);
+  pill.title = sourceText ? `${meta.label}（${sourceText}）` : meta.label;
+  return pill;
+}
+function summarizeAccountRoles(repoList = typeof repositories !== 'undefined' ? repositories : []) {
+  const counts = { total: 0, admin: 0, member: 0, reader: 0, delegated: 0 };
+  if (!Array.isArray(repoList)) return counts;
+  for (const repo of repoList) {
+    const info = effectiveRoleForRepo(repo);
+    counts.total += 1;
+    if (!info) continue;
+    if (info.canConfigure || ['super_admin', 'org_admin', 'project_admin'].includes(info.role)) counts.admin += 1;
+    else if (info.role === 'delegated') counts.delegated += 1;
+    else if (info.canWrite || info.role === 'project_member') counts.member += 1;
+    else counts.reader += 1;
+  }
+  return counts;
+}
 function currentRoleText() {
   if (sessionExpired) return t('session.expired_role');
-  return me?.role === 'super_admin' ? t('role.super_admin') : t('role.project_admin');
+  if (me?.role === 'super_admin') return t('role.super_admin');
+  const list = typeof repositories !== 'undefined' && Array.isArray(repositories) ? repositories : [];
+  const loaded = typeof scopePickerRepositoriesOwner !== 'undefined' && me && scopePickerRepositoriesOwner === me.id;
+  if (me?.github_verification && !list.length) return t('role.account.syncing');
+  if (!list.length) return loaded ? t('role.account.none') : t('role.account.standard');
+  const counts = summarizeAccountRoles(list);
+  if (counts.admin > 0 && counts.admin === counts.total) return t('role.account.admin_all', { total: counts.total });
+  if (counts.admin > 0) return t('role.account.admin_some', { admin: counts.admin, total: counts.total });
+  if (counts.member > 0 && counts.member === counts.total) return t('role.account.member_all', { total: counts.total });
+  if (counts.reader > 0 && counts.reader === counts.total) return t('role.account.reader_all', { total: counts.total });
+  return t('role.account.participating', { total: counts.total });
 }
 // Sign in again and come back to this address: GitHub sign-in returns to #/identity, so the hash is kept for one boot.
 function rememberSessionReturn() { try { sessionStorage.setItem(sessionReturnKey, location.hash); } catch {} }

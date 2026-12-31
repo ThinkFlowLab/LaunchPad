@@ -25,7 +25,7 @@ import { setDeliveryGates } from '../tasks/grants.js';
 import { policyView, roleBoard, roleConcurrency, roleConcurrencyValue } from '../roles/board.js';
 import { activateActions, actionsScanView } from '../actions/storage.js';
 import { requestScheduleGuardScan } from '../actions/schedule-guard-storage.js';
-import { authorize, listEffectiveProjectAccess, listEffectiveScopes } from '../identity/authorization.js';
+import { authorize, listActorProjectRoles, listEffectiveProjectAccess, listEffectiveScopes, resolveActorProjectRole } from '../identity/authorization.js';
 import { isCeiling, legacySwitchCeiling, projectCeiling, setCeiling, type Ceiling } from '../projects/ceiling.js';
 import { autoMergePolicy, directBranchWrites, isAutoMergePolicy } from '../github/merge-policy.js';
 import { checkedLabels, saveLabels, type Labels } from '../rules/service.js';
@@ -403,7 +403,22 @@ export async function management(store: Store, user: Actor, method: string, url:
           FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE ${pgScope(sql, user, 'r.id')} ORDER BY lower(r.full_name COLLATE "C"), r.id`.then(oldRows),
         projectActivity(sql, everyone ? undefined : user.repositories),
       ]);
-      return { repositories: projectListPage(rows.map(row => ({ ...row, ...activityOf(activity, String(row.id)) })), url) };
+      const roleMap = listActorProjectRoles(store, user.context?.principal_id ?? user.id, { actor: user.context, accountRole: user.role });
+      return {
+        repositories: projectListPage(rows.map(row => {
+          const roleInfo = roleMap.get(String(row.id));
+          return {
+            ...row,
+            ...activityOf(activity, String(row.id)),
+            ...(roleInfo ? {
+              my_role: roleInfo.role,
+              my_role_sources: roleInfo.sources,
+              can_configure: roleInfo.can_configure,
+              can_write_tasks: roleInfo.can_write,
+            } : {}),
+          };
+        }), url),
+      };
     }
   }
   const roleBoardMatch = /^\/api\/repositories\/([^/]+)\/role-board$/.exec(path);
@@ -431,7 +446,10 @@ export async function management(store: Store, user: Actor, method: string, url:
         ? await resolveEventTriggerActorTier(store, user.context, id).catch(() => 'read' as const)
         : (user.role === 'super_admin' ? 'merge' as const : 'read' as const);
       const canRelease = (() => { try { if (user.context) authorize(user.context, 'release.manage', { project_id: id }); return true; } catch { return false; } })();
-      return { repository: repoRow, can_release: canRelease, can_configure: configurable, can_manage_schedules: canManageSchedules, actor_write_tier: actorWriteTier, policy: (await policyView(store, await readPolicy(store, id), id))!,
+      const roleInfo = resolveActorProjectRole(store, user.context?.principal_id ?? user.id, id, { actor: user.context, accountRole: user.role });
+      return { repository: repoRow, can_release: canRelease, can_configure: configurable, can_manage_schedules: canManageSchedules, actor_write_tier: actorWriteTier,
+        ...(roleInfo ? { my_role: roleInfo.role, my_role_sources: roleInfo.sources, can_write_tasks: roleInfo.can_write } : {}),
+        policy: (await policyView(store, await readPolicy(store, id), id))!,
         actions_failures: await actionsScanView(store, id),
         ...(user.role === 'super_admin' || configurable ? {
           account: await projectAccountSummary(store, String(repoRow.account_id)),

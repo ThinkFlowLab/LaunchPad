@@ -129,6 +129,14 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
       flash.setAttribute('role', 'status');
       nodes.push(flash);
     }
+    if (!canConfigure) {
+      nodes.push(projectReadOnlyBanner('公开看板配置与项目管理周报编辑', {
+        testId: 'project-board-readonly',
+        role: data.my_role || target.myRole || null,
+        sources: Array.isArray(data.my_role_sources) ? data.my_role_sources : (target.myRoleSources || []),
+        repoName: target.repository?.full_name || '',
+      }));
+    }
 
     // Card 1: Public visibility, independent origin status, direct URL & manual collect.
     const statusCard = card('公开状态与访问入口', 'h2');

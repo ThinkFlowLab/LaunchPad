@@ -299,15 +299,115 @@ function installedFor(view: IdentityView, grantId: string, project: string): boo
   const ref = view.grant(grantId)?.installation_ref;
   return !!ref && view.present(ref, project);
 }
-export function listEffectiveProjectAccess(store: Store, principal: string): { id: string; full_name: string; sources: string[]; can_configure: boolean; can_write: boolean }[] {
+export type EffectiveProjectRole =
+  | 'super_admin'
+  | 'org_admin'
+  | 'project_admin'
+  | 'project_member'
+  | 'project_reader'
+  | 'delegated';
+
+export interface EffectiveProjectRoleSummary {
+  role: EffectiveProjectRole;
+  sources: string[];
+  can_configure: boolean;
+  can_write: boolean;
+}
+
+function classifyProjectRole(
+  readGrants: EffectiveScope[],
+  writeGrants: EffectiveScope[],
+  configGrants: EffectiveScope[],
+): EffectiveProjectRole {
+  if (configGrants.some(g => g.scope === 'platform' || g.role === 'super_admin')) return 'super_admin';
+  if (configGrants.some(g => g.scope === 'tenant' || g.role === 'org_admin')) return 'org_admin';
+  if (configGrants.some(g => g.role === 'project_admin')) return 'project_admin';
+  if (configGrants.length > 0) return 'delegated';
+  if (writeGrants.some(g => g.role === 'project_member')) return 'project_member';
+  if (writeGrants.some(g => g.role === 'delegated')) return 'delegated';
+  if (writeGrants.length > 0) return 'project_member';
+  if (readGrants.some(g => g.role === 'project_reader')) return 'project_reader';
+  if (readGrants.some(g => g.role === 'delegated')) return 'delegated';
+  return 'project_reader';
+}
+
+function summarizeProjectRoleFromScopes(
+  view: IdentityView,
+  scopes: EffectiveScope[],
+  tenantId: string | null,
+  projectId: string,
+): EffectiveProjectRoleSummary | null {
+  if (!tenantId) return null;
+  const readGrants = matchingGrants(view, scopes, 'tasks.read', tenantId, projectId);
+  const writeGrants = matchingGrants(view, scopes, 'tasks.write', tenantId, projectId);
+  const configGrants = matchingGrants(view, scopes, 'config.write', tenantId, projectId);
+  if (!readGrants.length && !writeGrants.length && !configGrants.length) return null;
+  const role = classifyProjectRole(readGrants, writeGrants, configGrants);
+  const rawSources = [...new Set([...readGrants, ...writeGrants, ...configGrants].map(g => g.source))];
+  const sources = role === 'super_admin' ? ['platform'] : rawSources;
+  return {
+    role,
+    sources,
+    can_configure: configGrants.length > 0,
+    can_write: writeGrants.length > 0,
+  };
+}
+
+export function listEffectiveProjectAccess(store: Store, principal: string): { id: string; full_name: string; role: EffectiveProjectRole; sources: string[]; can_configure: boolean; can_write: boolean }[] {
   const scopes = listEffectiveScopes(store, principal), view = store.directory;
   return view.projects().filter(project => project.tenant_id).flatMap(project => {
-    const grants = matchingGrants(view, scopes, 'tasks.read', project.tenant_id, project.id);
-    const configuration = matchingGrants(view, scopes, 'config.write', project.tenant_id, project.id);
+    const summary = summarizeProjectRoleFromScopes(view, scopes, project.tenant_id, project.id);
     // can_write: may ask and create tasks there (a GitHub Write collaborator, say, #847), whether or not they configure it.
-    return grants.length ? [{ id: project.id, full_name: project.full_name, sources: [...new Set([...grants, ...configuration].map(g => g.source))],
-      can_configure: configuration.length > 0, can_write: matchingGrants(view, scopes, 'tasks.write', project.tenant_id, project.id).length > 0 }] : [];
+    return summary ? [{ id: project.id, full_name: project.full_name, ...summary }] : [];
   });
+}
+
+/** Resolves effective per-project roles for an authenticated actor in one O(projects) in-memory pass. */
+export function listActorProjectRoles(
+  store: Store,
+  principal: string,
+  options: { actor?: ActorContext | null; accountRole?: string } = {},
+): Map<string, EffectiveProjectRoleSummary> {
+  const view = store.directory;
+  const confined = options.actor ? confinedTenants(options.actor) : null;
+  const isUnconfinedSuper = options.accountRole === 'super_admin' && !confined && !options.actor?.tenant_id;
+  if (isUnconfinedSuper) {
+    return new Map(
+      view.projects().filter(p => p.tenant_id).map(p => [
+        p.id,
+        { role: 'super_admin', sources: ['platform'], can_configure: true, can_write: true },
+      ]),
+    );
+  }
+  const scopes = confinedScopes(listEffectiveScopes(store, principal), confined ?? undefined);
+  const out = new Map<string, EffectiveProjectRoleSummary>();
+  for (const project of view.projects()) {
+    if (!project.tenant_id) continue;
+    if (options.actor?.tenant_id && options.actor.tenant_id !== project.tenant_id) continue;
+    if (options.actor?.project_id && options.actor.project_id !== project.id) continue;
+    const summary = summarizeProjectRoleFromScopes(view, scopes, project.tenant_id, project.id);
+    if (summary) out.set(project.id, summary);
+  }
+  return out;
+}
+
+/** Resolves the effective role summary for a single project from the in-memory identity directory. */
+export function resolveActorProjectRole(
+  store: Store,
+  principal: string,
+  projectId: string,
+  options: { actor?: ActorContext | null; accountRole?: string } = {},
+): EffectiveProjectRoleSummary | null {
+  const confined = options.actor ? confinedTenants(options.actor) : null;
+  if (options.accountRole === 'super_admin' && !confined && !options.actor?.tenant_id) {
+    return { role: 'super_admin', sources: ['platform'], can_configure: true, can_write: true };
+  }
+  const project = store.directory.project(projectId);
+  if (!project?.tenant_id) return null;
+  if (options.actor?.tenant_id && options.actor.tenant_id !== project.tenant_id) return null;
+  if (options.actor?.project_id && options.actor.project_id !== project.id) return null;
+  const scopes = confinedScopes(listEffectiveScopes(store, principal), confined ?? undefined);
+  return summarizeProjectRoleFromScopes(store.directory, scopes, project.tenant_id, project.id);
 }
 export function effectiveRepositories(store: Store, actor: ActorContext): string[] {
   // A visibility list, not something a request relies on: losing one of these projects must not end an unrelated write.

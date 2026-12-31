@@ -137,7 +137,19 @@ async function loadProject(id,section=current.section) {
   const availableAccounts = Array.isArray(repo.available_accounts)
     ? repo.available_accounts
     : (Array.isArray(installedRow?.available_accounts) ? installedRow.available_accounts : []);
-  Object.assign(target, { repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canManageSchedules: repo.can_manage_schedules, actorWriteTier: repo.actor_write_tier || null, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, platformConcurrency: repo.platform_task_concurrency ?? null, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
+  const roleInfo = {
+    myRole: repo.my_role || null,
+    myRoleSources: Array.isArray(repo.my_role_sources) ? repo.my_role_sources : [],
+    canWriteTasks: typeof repo.can_write_tasks === 'boolean' ? repo.can_write_tasks : undefined,
+  };
+  const listed = repositories.find(r => String(r.id) === String(id));
+  if (listed) {
+    if (roleInfo.myRole) listed.my_role = roleInfo.myRole;
+    if (roleInfo.myRoleSources.length) listed.my_role_sources = roleInfo.myRoleSources;
+    if (typeof repo.can_configure === 'boolean') listed.can_configure = repo.can_configure;
+    if (typeof roleInfo.canWriteTasks === 'boolean') listed.can_write_tasks = roleInfo.canWriteTasks;
+  }
+  Object.assign(target, { repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canManageSchedules: repo.can_manage_schedules, actorWriteTier: repo.actor_write_tier || null, canRelease: repo.can_release, ...roleInfo, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, platformConcurrency: repo.platform_task_concurrency ?? null, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
 async function reloadProject() {

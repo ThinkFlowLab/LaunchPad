@@ -108,7 +108,7 @@ test('#554 #1369 项目管理员的桌面侧栏与超管同样用线性图标，
     await page.getByLabel('密码', { exact: true }).fill(memberPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
-    await expect(page.locator('#who')).toContainText('项目管理员');
+    await expect(page.locator('#who')).toContainText('普通账号 · 暂无项目');
     const sidebar = page.locator('#console-sidebar'), entries = sidebar.locator('[data-console-nav]');
     await expect(entries).toHaveText(['工作台', '项目', '助手', '飞书会话', 'Agent API 与 Skill', '个人设置', '系统设置']);
     for (let i = 0; i < 7; i++) await expect(entries.nth(i).locator('svg.console-icon')).toHaveCount(1);

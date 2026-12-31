@@ -1,6 +1,6 @@
 import type { Row, Store } from '../storage/database.js';
 import { type Actor, repository, superAdmin } from '../app/auth.js';
-import { authorize } from '../identity/authorization.js';
+import { authorize, resolveActorProjectRole } from '../identity/authorization.js';
 import { fail, fields, type Json } from '../core/security.js';
 import {
   BOARD_CONFIG_LIMITS,
@@ -120,6 +120,7 @@ async function projectBoardView(store: Store, user: Actor, repositoryId: string)
   if (!rows) return fail(404, 'repository_not_found');
   const { installed: installedRow, job: jobRow, settings } = rows;
   const origin = boardOriginView(store);
+  const roleInfo = resolveActorProjectRole(store, user.context?.principal_id ?? user.id, repositoryId, { actor: user.context, accountRole: user.role });
 
   return {
     board: {
@@ -139,6 +140,7 @@ async function projectBoardView(store: Store, user: Actor, repositoryId: string)
     board_origin: origin,
     can_configure: canConfigureRepository(user, repositoryId),
     can_toggle_visibility: await canToggleRepositoryVisibility(store, user, repositoryId),
+    ...(roleInfo ? { my_role: roleInfo.role, my_role_sources: roleInfo.sources, can_write_tasks: roleInfo.can_write } : {}),
     limits: BOARD_CONFIG_LIMITS,
   };
 }
