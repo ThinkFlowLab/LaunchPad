@@ -141,8 +141,8 @@ function loginAccessCard(login) {
 }
 
 const boardReportWeekdayLabels = {
-  1: '周一（推荐 · 自然周切换）',
-  2: '周二',
+  1: '周一',
+  2: '周二（推荐 · 周一例会后兜底）',
   3: '周三',
   4: '周四',
   5: '周五',
@@ -182,7 +182,7 @@ function formatBoardScheduleClock(iso, tz) {
 function boardReportScheduleBody(view, redraw) {
   const s = view.reportScheduleState || {
     timezone: 'Asia/Shanghai',
-    weekday: 1,
+    weekday: 2,
     time: '00:00',
     auto_rollover: true,
     current_period_key: null,
@@ -196,7 +196,7 @@ function boardReportScheduleBody(view, redraw) {
   for (let d = 1; d <= 7; d++) {
     weekdaySelect.add(new Option(boardReportWeekdayLabels[d], String(d), d === s.weekday, d === s.weekday));
   }
-  weekdaySelect.value = String(s.weekday || 1);
+  weekdaySelect.value = String(s.weekday || 2);
   const timeInput = input('time', s.time || '00:00', { type: 'time', required: true });
   timeInput.value = s.time || '00:00';
   timeInput.dataset.testid = 'board-report-schedule-time';
@@ -219,13 +219,13 @@ function boardReportScheduleBody(view, redraw) {
   autoRollInput.checked = s.auto_rollover !== false;
   autoRollInput.dataset.testid = 'board-report-schedule-auto-rollover';
   const autoRollWrap = element('label', '', 'check');
-  autoRollWrap.append(autoRollInput, ' 到点自动封存上周并结转「下周计划」生成新周期（未完成遗留问题与质量加固任务自动延续）');
+  autoRollWrap.append(autoRollInput, ' 到点若管理员未手动启动，自动封存上周并启动新周（优先同步并锁定已筹备草稿，否则自动沿用未完结事项生成本周）');
 
   const grid = element('div', '', 'storage-windows');
   const g1 = element('div');
-  g1.append(field('次周封存日', weekdaySelect), note('上周周期在次周哪一天到达封存边界，默认次周周一。'));
+  g1.append(field('次周兜底封存日', weekdaySelect), note('若周一例会后未手动点「封存上周并启动本周」，上周将在次周这一天自动兜底封存，默认次周周二。'));
   const g2 = element('div');
-  g2.append(field('封存时间（HH:MM）', timeInput), note('24 小时制本地时间，默认 00:00 准点切周。'));
+  g2.append(field('封存时间（HH:MM）', timeInput), note('24 小时制本地时间，默认 00:00 准点兜底切换。'));
   const g3 = element('div');
   g3.append(field('时区（IANA 时区）', tzInput), note('默认 Asia/Shanghai（北京时间，UTC+8）。'));
   grid.append(g1, g2, g3);
@@ -238,9 +238,9 @@ function boardReportScheduleBody(view, redraw) {
     : '—';
 
   const summary = facts([
-    ['当前生效规则', `每期于次周${boardReportWeekdayShort[s.weekday] || '周一'} ${s.time || '00:00'}（${tzLabel}）封存${s.auto_rollover !== false ? '并自动结转新周' : '（仅封存，不自动建新周）'}`],
+    ['当前生效规则', `每期于次周${boardReportWeekdayShort[s.weekday] || '周二'} ${s.time || '00:00'}（${tzLabel}）兜底封存${s.auto_rollover !== false ? '并自动启动新周' : '（仅封存，不自动启动新周）'}`],
     ['当前活跃周期', curPeriodText],
-    ['本期封存时刻', locksText],
+    ['本期兜底封存时刻', locksText],
   ]);
 
   const form = actionForm([grid, tzList, autoRollWrap], '保存封存时间', async () => {
@@ -257,7 +257,7 @@ function boardReportScheduleBody(view, redraw) {
       throw new Error(boardReportScheduleError(err));
     }
     const next = view.reportScheduleState;
-    redraw(`已保存：每期于次周${boardReportWeekdayShort[next.weekday] || '周一'} ${next.time}（${next.timezone}）封存上周`);
+    redraw(`已保存：每期于次周${boardReportWeekdayShort[next.weekday] || '周二'} ${next.time}（${next.timezone}）兜底封存上周`);
   });
   form.dataset.testid = 'board-report-schedule-form';
 

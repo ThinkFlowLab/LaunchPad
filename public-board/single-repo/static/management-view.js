@@ -2433,6 +2433,329 @@
     return item?.locked_plan === true || Boolean(item?.origin_period_key);
   }
 
+  function renderWeeklyItemCard(item, repoUrl, opts = {}) {
+    const meta = WEEKLY_STATUS_META[item.status] || WEEKLY_STATUS_META.in_progress;
+    const prog = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
+    const refsHtml = (item.refs || []).map((r) => renderRefChip(r, repoUrl)).join('');
+    const carried = isCarriedWeeklyItem(item);
+    const originHtml = opts.hideOriginBadge
+      ? ''
+      : (carried
+          ? `<span class="mgmt-origin-tag" data-origin="carried">${item.origin_period_key ? `承接自 ${esc(item.origin_period_key)}` : '原定计划'}</span>`
+          : (opts.showAddedBadge !== false
+              ? '<span class="mgmt-origin-tag is-added" data-origin="added">临时新增</span>'
+              : ''));
+    const milestoneHtml = opts.milestoneTitle
+      ? `<span class="mgmt-origin-tag is-milestone" title="${esc(opts.milestoneTitle)}">${esc(opts.milestoneTitle)}</span>`
+      : '';
+    const updates = Array.isArray(item.progress_updates) ? item.progress_updates : [];
+    const updatesHtml = updates.length
+      ? `<ul class="mgmt-progress-log">${updates.map((u) => {
+          const ts = shortStamp(u.at);
+          return `<li>${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}<span class="mgmt-log-text">${linkifyRepoRefs(esc(u.text || ''), repoUrl)}</span></li>`;
+        }).join('')}</ul>`
+      : '';
+    const changes = Array.isArray(item.change_log) ? item.change_log : [];
+    const changesHtml = changes.length
+      ? `<ul class="mgmt-change-log">${changes.map((c) => {
+          const cm = CHANGE_ACTION_META[c.action] || CHANGE_ACTION_META.adjust;
+          const ts = shortStamp(c.at);
+          const adjTitle = c.adjusted_title ? `<span class="mgmt-change-adj">调整后：${esc(c.adjusted_title)}</span>` : '';
+          return `<li><div class="mgmt-change-head">${pill(cm.label, cm.tone)}${ts ? `<time class="mgmt-log-time num">${esc(ts)}</time>` : ''}${adjTitle}</div><div class="mgmt-change-reason">${linkifyRepoRefs(esc(c.reason || ''), repoUrl)}</div></li>`;
+        }).join('')}</ul>`
+      : '';
+    const itemCls = item.status === 'closed' ? 'mgmt-weekly-item is-closed' : 'mgmt-weekly-item';
+    const fallbackNote = !item.note && item.locked_plan && (item.original_target || item.original_owner)
+      ? [item.original_target ? `目标：${item.original_target}` : '', item.original_owner ? `负责：${item.original_owner}` : ''].filter(Boolean).join(' · ')
+      : '';
+    const displayNote = item.note || fallbackNote;
+    return `<li class="${itemCls}">
+      <div class="mgmt-weekly-top">
+        <div class="mgmt-weekly-title-wrap">
+          ${pill(meta.label, meta.tone)}
+          <strong class="mgmt-weekly-title">${esc(item.title)}</strong>
+          ${milestoneHtml}
+          ${originHtml}
+          ${refsHtml ? `<span class="mgmt-refs">${refsHtml}</span>` : ''}
+        </div>
+        <span class="mgmt-weekly-pct num">${prog}%</span>
+      </div>
+      ${displayNote ? `<p class="mgmt-weekly-note">${linkifyRepoRefs(esc(displayNote), repoUrl)}</p>` : ''}
+      ${updatesHtml}
+      ${changesHtml}
+    </li>`;
+  }
+
+  function summarizeColumnPills(items, { includeAdded = false } = {}) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return [];
+    const done = list.filter((i) => i.status === 'done').length;
+    const added = includeAdded ? list.filter((i) => !isCarriedWeeklyItem(i)).length : 0;
+    const deferred = list.filter((i) => i.status === 'adjusted').length;
+    const inProg = list.filter((i) => i.status === 'in_progress').length;
+    const out = [];
+    if (done > 0) out.push(pill(`已完成 ${done}/${list.length}`, 'good'));
+    else if (inProg > 0) out.push(pill(`进行中 ${inProg}`, 'info'));
+    if (deferred > 0) out.push(pill(`已调整 ${deferred}`, 'warn'));
+    if (added > 0) out.push(pill(`临时新增 ${added}`, 'teal'));
+    return out;
+  }
+
+  function renderSideBySideColumns({
+    prevItems,
+    currItems,
+    prevCycle,
+    report,
+    repoUrl,
+    milestoneTitleById = null,
+    isArchived = false,
+    prevHasCommitted = false,
+    currHasCommitted = false,
+  }) {
+    const hasPrev = Boolean(prevCycle);
+    const prevList = Array.isArray(prevItems) ? prevItems : [];
+    const currList = Array.isArray(currItems) ? currItems : [];
+    const prevIsSealed = prevCycle?.cycle_state === 'archived' || prevCycle?.period_locked === true;
+    const prevHeadTag = prevCycle
+      ? pill(prevCycle.period_key ? `${prevCycle.period_key} · ${prevIsSealed ? '已封存只读' : '进行中'}` : (prevIsSealed ? '已封存只读' : '进行中'), 'neutral')
+      : '';
+    const currHeadTag = isArchived
+      ? pill('已封存只读', 'neutral')
+      : pill(report?.cycle_state === 'draft' ? '筹备中' : '计划已定稿 · 周中跟踪进度', 'info');
+
+    const prevBody = prevList.length
+      ? `<ul class="mgmt-weekly-list">${prevList.map((it) => renderWeeklyItemCard(it, repoUrl, {
+          milestoneTitle: milestoneTitleById ? (milestoneTitleById.get(it.roadmap_id) || '') : '',
+          showAddedBadge: prevHasCommitted,
+        })).join('')}</ul>`
+      : `<div class="mgmt-col-empty">${hasPrev ? '上周无拆解项' : '暂无上一周期记录'}</div>`;
+
+    const currBody = currList.length
+      ? `<ul class="mgmt-weekly-list">${currList.map((it) => renderWeeklyItemCard(it, repoUrl, {
+          milestoneTitle: milestoneTitleById ? (milestoneTitleById.get(it.roadmap_id) || '') : '',
+          showAddedBadge: currHasCommitted,
+        })).join('')}</ul>`
+      : '<div class="mgmt-col-empty">本周暂无排期项</div>';
+
+    if (!hasPrev && !prevList.length) {
+      return `<div class="mgmt-rm-cols is-single">
+        <div class="mgmt-rm-col is-curr" data-testid="mgmt-col-current">
+          <div class="mgmt-rm-col-head">
+            <div class="mgmt-rm-col-title-wrap"><span class="mgmt-rm-col-title">本周计划</span>${summarizeColumnPills(currList, { includeAdded: currHasCommitted }).join('')}</div>
+            ${currHeadTag}
+          </div>
+          ${currBody}
+        </div>
+      </div>`;
+    }
+
+    return `<div class="mgmt-rm-cols">
+      <div class="mgmt-rm-col is-prev" data-testid="mgmt-col-previous">
+        <div class="mgmt-rm-col-head">
+          <div class="mgmt-rm-col-title-wrap"><span class="mgmt-rm-col-title">上周进展</span>${summarizeColumnPills(prevList, { includeAdded: prevHasCommitted }).join('')}</div>
+          ${prevHeadTag}
+        </div>
+        ${prevBody}
+      </div>
+      <div class="mgmt-rm-col is-curr" data-testid="mgmt-col-current">
+        <div class="mgmt-rm-col-head">
+          <div class="mgmt-rm-col-title-wrap"><span class="mgmt-rm-col-title">本周计划</span>${summarizeColumnPills(currList, { includeAdded: currHasCommitted }).join('')}</div>
+          ${currHeadTag}
+        </div>
+        ${currBody}
+      </div>
+    </div>`;
+  }
+
+  function renderRoadmapAndWeeklySection({ roadmapItems, report, previousCycle, repoUrl, planView = 'milestone', isArchived = false }) {
+    const milestones = Array.isArray(roadmapItems) ? roadmapItems : [];
+    const currItems = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
+    const prevItems = Array.isArray(previousCycle?.weekly_plan) ? previousCycle.weekly_plan : [];
+    if (!milestones.length && !currItems.length && !prevItems.length) return '';
+
+    const prevHasCommitted = prevItems.some(isCarriedWeeklyItem);
+    const currHasCommitted = report?.cycle_state !== 'draft'
+      && (currItems.some(isCarriedWeeklyItem) || Boolean(report?.started_at));
+
+    const mode = planView === 'weekly' ? 'weekly' : 'milestone';
+    const milestoneIds = new Set(milestones.map((m) => m.id));
+    const milestoneTitleById = new Map(milestones.map((m) => [m.id, m.title]));
+
+    const prevByRm = new Map();
+    const currByRm = new Map();
+    const unassignedPrev = [];
+    const unassignedCurr = [];
+
+    for (const it of prevItems) {
+      if (it.roadmap_id && milestoneIds.has(it.roadmap_id)) {
+        if (!prevByRm.has(it.roadmap_id)) prevByRm.set(it.roadmap_id, []);
+        prevByRm.get(it.roadmap_id).push(it);
+      } else {
+        unassignedPrev.push(it);
+      }
+    }
+    for (const it of currItems) {
+      if (it.roadmap_id && milestoneIds.has(it.roadmap_id)) {
+        if (!currByRm.has(it.roadmap_id)) currByRm.set(it.roadmap_id, []);
+        currByRm.get(it.roadmap_id).push(it);
+      } else {
+        unassignedCurr.push(it);
+      }
+    }
+
+    const activeMilestones = [];
+    const collapsedDoneMilestones = [];
+    milestones.forEach((m, origIdx) => {
+      const pCount = (prevByRm.get(m.id) || []).length;
+      const cCount = (currByRm.get(m.id) || []).length;
+      if (m.status === 'done' && pCount === 0 && cCount === 0) {
+        collapsedDoneMilestones.push(m);
+      } else {
+        activeMilestones.push({ m, origIdx });
+      }
+    });
+
+    // 1. Top compact milestone overview strip (clickable jump to card)
+    const stripHtml = milestones.length
+      ? `<div class="mgmt-rm-strip" data-testid="mgmt-roadmap-strip">${milestones.map((m, idx) => {
+          const meta = ROADMAP_STATUS_META[m.status] || ROADMAP_STATUS_META.on_track;
+          const prog = Math.max(0, Math.min(100, Math.round(Number(m.progress) || 0)));
+          const pCnt = (prevByRm.get(m.id) || []).length;
+          const cCnt = (currByRm.get(m.id) || []).length;
+          const isCollapsed = m.status === 'done' && pCnt === 0 && cCnt === 0;
+          const countLabel = isCollapsed
+            ? '已完成（已折叠）'
+            : (previousCycle
+                ? (pCnt || cCnt ? `上周 ${pCnt} 项 · 本周 ${cCnt} 项` : '本周无排期')
+                : (cCnt ? `本周 ${cCnt} 项` : '本周无排期'));
+          const jumpTarget = isCollapsed ? 'mgmt-rm-done-collapse' : `mgmt-rm-card-${idx}`;
+          return `<button type="button" class="mgmt-rm-chip is-${meta.tone}${isCollapsed ? ' is-done-collapsed' : ''}" data-mgmt-rm-jump="${esc(jumpTarget)}" data-testid="mgmt-rm-chip-${idx}">
+            <div class="mgmt-rm-chip-top">
+              <span class="mgmt-rm-chip-title"><i class="mgmt-rm-dot is-${meta.tone}"></i>${esc(m.title)}</span>
+              <span class="mgmt-rm-chip-pct num">${prog}%</span>
+            </div>
+            <div class="mgmt-prog-track"><span class="mgmt-prog-fill is-${meta.tone}" style="width:${prog}%"></span></div>
+            <div class="mgmt-rm-chip-meta">
+              <span class="num">${m.target_date ? `目标 ${esc(m.target_date)}` : '目标待定'}</span>
+              <span>${esc(countLabel)}</span>
+            </div>
+          </button>`;
+        }).join('')}</div>`
+      : '';
+
+    // 2. Body: Milestone decomposition (default) vs Flat Weekly Checklist
+    let bodyHtml = '';
+    if (mode === 'weekly' || !milestones.length) {
+      const colsHtml = renderSideBySideColumns({
+        prevItems,
+        currItems,
+        prevCycle: previousCycle,
+        report,
+        repoUrl,
+        milestoneTitleById: milestones.length ? milestoneTitleById : null,
+        isArchived,
+        prevHasCommitted,
+        currHasCommitted,
+      });
+      bodyHtml = `<article class="card mgmt-rm-card" data-testid="mgmt-weekly-flat-card">${colsHtml}</article>`;
+    } else {
+      const cards = activeMilestones.map(({ m, origIdx }, idx) => {
+        const meta = ROADMAP_STATUS_META[m.status] || ROADMAP_STATUS_META.on_track;
+        const prog = Math.max(0, Math.min(100, Math.round(Number(m.progress) || 0)));
+        const pList = prevByRm.get(m.id) || [];
+        const cList = currByRm.get(m.id) || [];
+        const colsHtml = renderSideBySideColumns({
+          prevItems: pList,
+          currItems: cList,
+          prevCycle: previousCycle,
+          report,
+          repoUrl,
+          isArchived,
+          prevHasCommitted,
+          currHasCommitted,
+        });
+        return `<article class="card mgmt-rm-card" id="mgmt-rm-card-${origIdx}" data-testid="mgmt-rm-card-${idx}">
+          <div class="mgmt-rm-card-head">
+            <div class="mgmt-rm-card-head-left">
+              <h3 class="mgmt-rm-card-title">${esc(m.title)}</h3>
+              ${pill(meta.label, meta.tone, true)}
+              ${m.target_date ? `<span class="mgmt-origin-tag num">目标 ${esc(m.target_date)}</span>` : ''}
+            </div>
+            <div class="mgmt-rm-card-prog">
+              <div class="mgmt-prog-track"><span class="mgmt-prog-fill is-${meta.tone}" style="width:${prog}%"></span></div>
+              <span class="mgmt-prog-pct num">${prog}%</span>
+            </div>
+          </div>
+          ${m.summary ? `<p class="mgmt-rm-card-scope">目标范围：${linkifyRepoRefs(esc(m.summary), repoUrl)}</p>` : ''}
+          ${colsHtml}
+        </article>`;
+      });
+
+      if (unassignedPrev.length || unassignedCurr.length) {
+        const colsHtml = renderSideBySideColumns({
+          prevItems: unassignedPrev,
+          currItems: unassignedCurr,
+          prevCycle: previousCycle,
+          report,
+          repoUrl,
+          isArchived,
+          prevHasCommitted,
+          currHasCommitted,
+        });
+        cards.push(`<article class="card mgmt-rm-card is-unassigned" id="mgmt-rm-unassigned" data-testid="mgmt-rm-unassigned">
+          <div class="mgmt-rm-card-head">
+            <div class="mgmt-rm-card-head-left">
+              <h3 class="mgmt-rm-card-title">其他日常推进（未归属里程碑）</h3>
+              <span class="sub">日常缺陷修复、运维加固与零散专项</span>
+            </div>
+          </div>
+          ${colsHtml}
+        </article>`);
+      }
+
+      if (collapsedDoneMilestones.length) {
+        const namesPreview = collapsedDoneMilestones.slice(0, 3).map((m) => `${m.title}${m.target_date ? `（目标 ${m.target_date} · 100%）` : '（100%）'}`).join(' · ');
+        const doneDetails = collapsedDoneMilestones.map((m) => `<div class="mgmt-rm-done-row">
+          <div class="mgmt-rm-done-row-head">
+            ${pill('已完成', 'good', true)}
+            <strong>${esc(m.title)}</strong>
+            ${m.target_date ? `<span class="mgmt-origin-tag num">目标 ${esc(m.target_date)}</span>` : ''}
+            <span class="num muted small">100%</span>
+          </div>
+          ${m.summary ? `<p class="mgmt-rm-card-scope">${linkifyRepoRefs(esc(m.summary), repoUrl)}</p>` : ''}
+        </div>`).join('');
+        cards.push(`<details class="card mgmt-rm-done-collapse" id="mgmt-rm-done-collapse" data-testid="mgmt-rm-done-collapse">
+          <summary class="mgmt-rm-done-summary">
+            <span class="mgmt-rm-done-summary-left"><span class="mgmt-rm-done-check">✓</span>已完成里程碑（${n(collapsedDoneMilestones.length)} 项）· <span class="muted">${esc(namesPreview)}</span></span>
+            <span class="mgmt-rm-done-toggle">展开历史拆解 ▾</span>
+          </summary>
+          <div class="mgmt-rm-done-list">${doneDetails}</div>
+        </details>`);
+      }
+
+      bodyHtml = `<div class="mgmt-rm-stack">${cards.join('')}</div>`;
+    }
+
+    const viewToggleHtml = milestones.length
+      ? `<div class="seg mgmt-plan-view-switch" role="group" aria-label="周度推进视图切换">
+          <button type="button" class="${mode === 'milestone' ? 'on' : ''}" data-mgmt-plan-view="milestone" aria-pressed="${mode === 'milestone'}">按里程碑分解</button>
+          <button type="button" class="${mode === 'weekly' ? 'on' : ''}" data-mgmt-plan-view="weekly" aria-pressed="${mode === 'weekly'}">按周汇总清单</button>
+        </div>`
+      : '';
+
+    return `<section class="mgmt-section" id="mgmt-sec-roadmap-weekly" data-board-block="mgmt-roadmap-weekly" data-testid="mgmt-sec-roadmap-weekly">
+      <div class="mgmt-sec-head mgmt-sec-head-split">
+        <div class="mgmt-sec-head-left">
+          <h2>${milestones.length ? 'Roadmap 与周度推进' : '本周计划与推进'}</h2>
+          <span class="sub">${milestones.length ? '按里程碑拆解上周进展与本周计划' : '对照上周进展跟踪本周承诺计划与实时推进'}</span>
+        </div>
+        ${viewToggleHtml}
+      </div>
+      ${stripHtml}
+      ${bodyHtml}
+    </section>`;
+  }
+
   function renderWeeklyPlanSection(report, repoUrl) {
     const weekly = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
     if (!weekly.length) return '';
@@ -2676,7 +2999,47 @@
       : '<span class="mgmt-period-empty">暂无周报归档</span>';
 
     const statusBadge = report ? pill(health.label, health.tone, true) : '';
-    const archiveBadge = isArchived ? pill('已封存 · 历史归档', 'neutral') : '';
+    const weekdayShort = { 1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日' };
+    const cutoffWeekdayLabel = weekdayShort[schedule?.weekday] || '周二';
+    const cutoffTimeLabel = schedule?.time || '00:00';
+    const weeklyList = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
+    const committedItems = weeklyList.filter((i) => isCarriedWeeklyItem(i));
+    const addedItemsCount = weeklyList.length - committedItems.length;
+    const committedDoneCount = committedItems.filter((i) => i.status === 'done').length;
+    const committedAdjCount = committedItems.filter((i) => i.status === 'adjusted').length;
+    const commitmentText = weeklyList.length
+      ? [
+          committedItems.length
+            ? `原定 ${committedItems.length} 项${committedDoneCount || committedAdjCount ? `（${[committedDoneCount ? `完成 ${committedDoneCount}` : '', committedAdjCount ? `调整/顺延 ${committedAdjCount}` : ''].filter(Boolean).join(' · ')}）` : ''}`
+            : '',
+          addedItemsCount ? `临时新增 ${addedItemsCount} 项` : '',
+        ].filter(Boolean).join(' · ')
+      : '';
+
+    const cycleBadge = isArchived
+      ? pill('已封存 · 历史归档', 'neutral')
+      : (report
+          ? pill(
+              report.cycle_state === 'draft'
+                ? '筹备中（未公开）'
+                : `本周计划已定稿（${cutoffWeekdayLabel} ${cutoffTimeLabel} 兜底封存 · 执行跟踪中）`,
+              report.cycle_state === 'draft' ? 'warn' : 'info',
+            )
+          : '');
+    const commitmentBadge = commitmentText ? `<span class="mgmt-origin-tag" data-testid="mgmt-commitment-summary">${esc(commitmentText)}</span>` : '';
+
+    let cycleStepperHtml = '';
+    if (report && !isArchived) {
+      const prevKey = reportData?.previous_cycle?.period_key || '';
+      const isDraft = report.cycle_state === 'draft';
+      cycleStepperHtml = `<div class="mgmt-cycle-stepper" data-testid="mgmt-cycle-stepper">
+        <span class="mgmt-step is-done">✓ ${prevKey ? `${esc(prevKey)} 已承接` : '上期已汇总'}</span>
+        <span class="mgmt-step ${isDraft ? 'is-current' : 'is-done'}">${isDraft ? '● 当前：例会筹备与计划制定' : `✓ 例会定稿（${cutoffWeekdayLabel} ${cutoffTimeLabel} 锁定）`}</span>
+        <span class="mgmt-step ${isDraft ? 'is-upcoming' : 'is-current'}">${isDraft ? '○ 启动后锁定基线并公开' : '● 当前：本周执行跟踪'}</span>
+        <span class="mgmt-step is-upcoming">○ 次周${esc(cutoffWeekdayLabel)} ${esc(cutoffTimeLabel)} 兜底封存并自动切换</span>
+      </div>`;
+    }
+
     let archiveBannerHtml = '';
     if (isArchived) {
       const sealedStamp = formatInTimezone(report.sealed_at || report.locks_at || report.updated_at, tz);
@@ -2715,7 +3078,8 @@
           <h2 class="mgmt-briefing-title">项目周报与进度汇报</h2>
           ${periodControl}
           ${statusBadge}
-          ${archiveBadge}
+          ${cycleBadge}
+          ${commitmentBadge}
           ${opts.reportLoading ? '<span class="muted small">读取中…</span>' : ''}
         </div>
         <div class="mgmt-briefing-right">
@@ -2726,6 +3090,7 @@
           </div>
         </div>
       </div>
+      ${cycleStepperHtml}
       ${archiveBannerHtml}
       ${summaryHtml}
       ${tocHtml}
@@ -2758,6 +3123,8 @@
           extension_summaries: Array.isArray(archive?.extension_summaries) ? archive.extension_summaries : [],
         }
       : reportData;
+    const previousCycle = reportData?.previous_cycle || null;
+    const prevWeeklyItems = Array.isArray(previousCycle?.weekly_plan) ? previousCycle.weekly_plan : [];
     const weeklyItems = Array.isArray(report?.weekly_plan) ? report.weekly_plan : [];
     const nextWeekItems = Array.isArray(report?.next_week_plan) ? report.next_week_plan : [];
     const qualityTasks = Array.isArray(report?.quality_tasks) ? report.quality_tasks : [];
@@ -2777,10 +3144,10 @@
       : (Array.isArray(reportData?.defaults?.embedded_widgets) ? reportData.defaults.embedded_widgets : []);
     const sectionWidgets = activeWidgets.filter((w) => w && w.placement !== 'replace_scheduled_ci');
 
+    const hasRoadmapOrWeekly = roadmapItems.length > 0 || weeklyItems.length > 0 || prevWeeklyItems.length > 0;
     const anchors = [];
     if (legacyIssues.length) anchors.push({ id: 'mgmt-sec-legacy', label: '遗留问题' });
-    if (roadmapItems.length) anchors.push({ id: 'mgmt-sec-roadmap', label: 'Roadmap' });
-    if (weeklyItems.length) anchors.push({ id: 'mgmt-sec-weekly', label: '本周计划' });
+    if (hasRoadmapOrWeekly) anchors.push({ id: 'mgmt-sec-roadmap-weekly', label: roadmapItems.length ? 'Roadmap 与周度推进' : '本周计划' });
     if (nextWeekItems.length) anchors.push({ id: 'mgmt-sec-next-week', label: '下周计划' });
     anchors.push(
       { id: 'mgmt-sec-quality', label: '质量加固任务' },
@@ -2803,7 +3170,7 @@
     parts.push(renderBriefingStrip(reportData, { ...opts, window: win, repoUrl, anchors }));
 
     // Ordered vertical sections:
-    // 1. 遗留问题 → 2. Roadmap → 3. 本周计划 → 4. 下周计划 → 5. 质量加固任务（常驻）→ 6. 生态与客户进展（常驻）
+    // 1. 遗留问题 → 2. Roadmap 与周度推进（上周进展 | 本周计划一体化视图）→ [兼容旧下周计划] → 3. 质量加固任务（常驻）→ 4. 生态与客户进展（常驻）
     if (legacyIssues.length) {
       parts.push(renderTaskListSection({
         id: 'mgmt-sec-legacy',
@@ -2814,11 +3181,15 @@
         repoUrl,
       }));
     }
-    if (roadmapItems.length) {
-      parts.push(renderRoadmapSection(roadmapItems, repoUrl));
-    }
-    if (weeklyItems.length) {
-      parts.push(renderWeeklyPlanSection(report, repoUrl));
+    if (hasRoadmapOrWeekly) {
+      parts.push(renderRoadmapAndWeeklySection({
+        roadmapItems,
+        report,
+        previousCycle,
+        repoUrl,
+        planView: opts.planView || 'milestone',
+        isArchived,
+      }));
     }
     if (nextWeekItems.length) {
       parts.push(renderNextWeekPlanSection(report, repoUrl));
@@ -2834,7 +3205,7 @@
     }));
     parts.push(renderEcosystemSection(ecosystemSection, repoUrl));
 
-    const hasAnyEditable = legacyIssues.length || roadmapItems.length || weeklyItems.length || nextWeekItems.length || qualityTasks.length || hasEcosystem || visibleSections.length;
+    const hasAnyEditable = legacyIssues.length || roadmapItems.length || weeklyItems.length || prevWeeklyItems.length || nextWeekItems.length || qualityTasks.length || hasEcosystem || visibleSections.length;
     if (!hasAnyEditable && !opts.reportLoading && !opts.reportError) {
       parts.push(`<div class="card mgmt-empty-card" data-testid="mgmt-empty-state">
         <p class="mgmt-empty-title">当前暂未发布项目里程碑与周期汇报</p>
@@ -2878,6 +3249,7 @@
 
   window.GSBManagementView = {
     render,
+    renderRoadmapAndWeeklySection,
     renderPulseCards,
     renderPrModule,
     renderPrGateSummaryBlock,

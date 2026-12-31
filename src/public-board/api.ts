@@ -87,6 +87,8 @@ import {
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
   saveBoardReportSchedule,
+  startBoardReportCycle,
+  syncBoardReportDraftInherited,
 } from './reports.js';
 import { saveBoardReportAsset } from './report-assets.js';
 
@@ -532,8 +534,8 @@ export async function publicBoardApi(
     return saved as unknown as Json;
   }
 
-  // 2g. Project management board reports: /api/repositories/:id/board/reports[/roadmap|/:periodKey[/rollover]]
-  const reportBaseMatch = /^\/api\/repositories\/([^/]+)\/board\/reports(?:\/([^/]+)(?:\/(rollover))?)?$/.exec(url.pathname);
+  // 2g. Project management board reports: /api/repositories/:id/board/reports[/roadmap|/:periodKey[/rollover|/start|/sync-inherited]]
+  const reportBaseMatch = /^\/api\/repositories\/([^/]+)\/board\/reports(?:\/([^/]+)(?:\/(rollover|start|sync-inherited))?)?$/.exec(url.pathname);
   if (reportBaseMatch) {
     const repoId = reportBaseMatch[1]!;
     const rawSegment = reportBaseMatch[2];
@@ -553,8 +555,9 @@ export async function publicBoardApi(
       if (method !== 'GET') return fail(405, 'method_not_allowed');
       const periodParam = url.searchParams.get('period') || undefined;
       const activePath = await resolveActivePath();
+      const canConfigure = canConfigureRepository(user, repoId);
       const [bundle, live, availableWidgets] = await Promise.all([
-        readBoardReportBundle(store, repoId, periodParam),
+        readBoardReportBundle(store, repoId, periodParam, { includeDrafts: canConfigure }),
         boardStatus(store, repoId),
         listAvailableBoardWidgets(store, repoId, activePath),
       ]);
@@ -563,12 +566,14 @@ export async function publicBoardApi(
         settings: bundle.settings as unknown as Json,
         periods: bundle.periods as unknown as Json,
         selected_period_key: bundle.selected_period_key,
+        draft_period_key: bundle.draft_period_key,
         ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
         report: bundle.report as unknown as Json,
+        previous_cycle: bundle.previous_cycle as unknown as Json,
         available_widgets: availableWidgets as unknown as Json,
         board_url: live.url ? `${live.url}#management` : null,
         board_enabled: live.enabled,
-        can_configure: canConfigureRepository(user, repoId),
+        can_configure: canConfigure,
         limits: BOARD_REPORT_LIMITS as unknown as Json,
       };
     }
@@ -592,6 +597,24 @@ export async function publicBoardApi(
         boardDirectory: boards?.directory,
       });
       return rolled as unknown as Json;
+    }
+
+    if (subAction === 'start') {
+      if (method !== 'POST') return fail(405, 'method_not_allowed');
+      await assertBoardScriptsAccess(store, user, repoId);
+      const activePath = await resolveActivePath();
+      const started = await startBoardReportCycle(store, repoId, segment, input, user.id, {
+        activePath,
+        boardDirectory: boards?.directory,
+      });
+      return started as unknown as Json;
+    }
+
+    if (subAction === 'sync-inherited') {
+      if (method !== 'POST') return fail(405, 'method_not_allowed');
+      await assertBoardScriptsAccess(store, user, repoId);
+      const synced = await syncBoardReportDraftInherited(store, repoId, segment, input, user.id);
+      return synced as unknown as Json;
     }
 
     if (!subAction) {

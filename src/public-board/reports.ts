@@ -45,7 +45,7 @@ export interface BoardReportScheduleView extends BoardReportSchedule {
 
 export const DEFAULT_BOARD_REPORT_SCHEDULE: BoardReportSchedule = {
   timezone: 'Asia/Shanghai',
-  weekday: 1,
+  weekday: 2,
   time: '00:00',
   auto_rollover: true,
 };
@@ -57,6 +57,9 @@ export const DEFAULT_BOARD_REPORT_SCHEDULE: BoardReportSchedule = {
  * fabricating current live metrics onto historical weeks.
  */
 export const BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS = 6 * 60 * 60 * 1000;
+
+export const BOARD_REPORT_CYCLE_STATES = ['draft', 'active', 'archived'] as const;
+export type BoardReportCycleState = (typeof BOARD_REPORT_CYCLE_STATES)[number];
 
 export type PeriodLockReason = 'sealed' | 'period_elapsed' | 'superseded_by_newer_period' | null;
 
@@ -134,6 +137,7 @@ export const BOARD_REPORT_LIMITS = {
 export const ISO_WEEK_PERIOD_RE = /^[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
 export const BOARD_REPORT_PERIOD_KEY_RE = /^(?:[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])|[A-Za-z0-9][A-Za-z0-9._-]{1,23})$/;
 
+const CYCLE_STATE_SET = new Set<string>(BOARD_REPORT_CYCLE_STATES);
 const HEALTH_SET = new Set<string>(BOARD_REPORT_HEALTH_STATUSES);
 const ROADMAP_STATUS_SET = new Set<string>(BOARD_REPORT_ROADMAP_STATUSES);
 const WEEKLY_STATUS_SET = new Set<string>(BOARD_REPORT_WEEKLY_STATUSES);
@@ -177,6 +181,8 @@ export interface BoardReportEcosystemSection {
   badges: BoardReportBadge[];
   items: BoardReportCustomItem[];
   markdown: string;
+  inherited_from?: string | null;
+  inherited_untouched?: boolean;
 }
 
 export const EMPTY_ECOSYSTEM_SECTION: BoardReportEcosystemSection = {
@@ -213,6 +219,9 @@ export interface BoardReportTaskItem {
   owner: string;
   note: string;
   refs: string[];
+  lineage_id?: string | null;
+  inherited_from?: string | null;
+  inherited_untouched?: boolean;
 }
 
 export interface BoardReportSettingsView {
@@ -251,6 +260,7 @@ export interface BoardReportWeeklyItem {
   progress: number;
   note: string;
   refs: string[];
+  roadmap_id?: string | null;
   locked_plan?: boolean;
   origin_period_key?: string | null;
   origin_item_id?: string | null;
@@ -281,6 +291,10 @@ export interface BoardReportCustomItem {
   detail: string;
   owner: string;
   url: string | null;
+  closed?: boolean;
+  lineage_id?: string | null;
+  inherited_from?: string | null;
+  inherited_untouched?: boolean;
 }
 
 export interface BoardReportCustomSection {
@@ -289,6 +303,10 @@ export interface BoardReportCustomSection {
   subtitle: string;
   enabled: boolean;
   layout: BoardReportSectionLayout;
+  carry_forward?: boolean;
+  lineage_id?: string | null;
+  inherited_from?: string | null;
+  inherited_untouched?: boolean;
   badges: BoardReportBadge[];
   items: BoardReportCustomItem[];
   markdown: string;
@@ -310,6 +328,8 @@ export interface BoardReportPeriodSummary {
   period_key: string;
   period_label: string;
   health_status: BoardReportHealthStatus;
+  cycle_state: BoardReportCycleState;
+  started_at: string | null;
   revision: number;
   updated_at: string;
   sealed_at: string | null;
@@ -318,11 +338,24 @@ export interface BoardReportPeriodSummary {
   has_archive_snapshot: boolean;
 }
 
+export interface BoardReportPreviousCycleView {
+  period_key: string;
+  period_label: string;
+  health_status: BoardReportHealthStatus;
+  cycle_state: BoardReportCycleState;
+  sealed_at: string | null;
+  executive_summary?: string;
+  weekly_plan: BoardReportWeeklyItem[];
+}
+
 export interface BoardReportPeriodView {
   repository_id: string;
   period_key: string;
   period_label: string;
   health_status: BoardReportHealthStatus;
+  cycle_state: BoardReportCycleState;
+  started_at: string | null;
+  started_by: string | null;
   executive_summary: string;
   highlights: BoardReportHighlights;
   legacy_issues: BoardReportTaskItem[];
@@ -397,7 +430,8 @@ export interface PublicBoardReportPayload {
   periods: BoardReportPeriodSummary[];
   selected_period_key: string | null;
   requested_period_missing?: boolean;
-  report: Omit<BoardReportPeriodView, 'repository_id' | 'updated_by' | 'sealed_by'> | null;
+  report: Omit<BoardReportPeriodView, 'repository_id' | 'updated_by' | 'sealed_by' | 'started_by'> | null;
+  previous_cycle: Omit<BoardReportPreviousCycleView, 'executive_summary'> | null;
   extension_summaries: BoardExtensionSummaryItem[];
   available_widgets: BoardAvailableWidgetItem[];
 }
@@ -754,15 +788,26 @@ export function isWithinArchiveCaptureWindow(
   return nowMs <= sealMs + BOARD_REPORT_ARCHIVE_CAPTURE_GRACE_MS;
 }
 
+/** Returns a compact Monday–Sunday date span label (e.g. `1/4 – 1/10`) for an ISO week key. */
+export function isoWeekDateSpanLabel(periodKey: string): string {
+  const monday = isoWeekMondayDate(periodKey);
+  if (!monday) return '';
+  const sunday = new Date(monday.getTime() + 6 * 86_400_000);
+  const fmt = (dt: Date) => `${dt.getUTCMonth() + 1}/${dt.getUTCDate()}`;
+  return `${fmt(monday)} – ${fmt(sunday)}`;
+}
+
 /**
  * Determines whether a period is frozen read-only because it has elapsed past the configured
- * seal cutoff, has been superseded by a newer period, or was explicitly sealed.
+ * seal cutoff, has been superseded by a newer non-draft period, or was explicitly sealed.
+ * `draft` cycles are always freely editable until explicitly started (or auto-promoted at fallback).
  */
 export function computePeriodLock(
   periodKey: string,
   options: {
     hasNewerPeriod: boolean;
     sealedAt?: string | null;
+    cycleState?: BoardReportCycleState;
     nowMs?: number;
     schedule?: BoardReportSchedule;
   },
@@ -770,6 +815,9 @@ export function computePeriodLock(
   const schedule = options.schedule ?? DEFAULT_BOARD_REPORT_SCHEDULE;
   const sealMs = isoWeekEndUtcMs(periodKey, schedule);
   const locks_at = sealMs !== null ? new Date(sealMs).toISOString() : null;
+  if (options.cycleState === 'draft') {
+    return { locked: false, reason: null, locks_at };
+  }
   if (options.hasNewerPeriod) {
     return { locked: true, reason: 'superseded_by_newer_period', locks_at };
   }
@@ -777,7 +825,7 @@ export function computePeriodLock(
   if (sealMs !== null && nowMs >= sealMs) {
     return { locked: true, reason: 'period_elapsed', locks_at };
   }
-  if (options.sealedAt) {
+  if (options.sealedAt || options.cycleState === 'archived') {
     return { locked: true, reason: 'sealed', locks_at };
   }
   return { locked: false, reason: null, locks_at };
@@ -785,11 +833,17 @@ export function computePeriodLock(
 
 /**
  * Legacy helper retained for callers/tests inspecting next-week-plan lock state; delegates to
- * `computePeriodLock` under the configured global schedule (default: Beijing Monday 00:00).
+ * `computePeriodLock` under the configured global schedule (default: Beijing Tuesday 00:00).
  */
 export function computeNextWeekPlanLock(
   periodKey: string,
-  options: { hasNewerPeriod: boolean; sealedAt?: string | null; nowMs?: number; schedule?: BoardReportSchedule },
+  options: {
+    hasNewerPeriod: boolean;
+    sealedAt?: string | null;
+    cycleState?: BoardReportCycleState;
+    nowMs?: number;
+    schedule?: BoardReportSchedule;
+  },
 ): { locked: boolean; reason: NextWeekPlanLockReason } {
   const lock = computePeriodLock(periodKey, options);
   const legacyReason: NextWeekPlanLockReason = lock.reason === 'sealed' ? 'superseded_by_newer_period' : lock.reason;
@@ -870,7 +924,22 @@ function parseChangeLogInput(raw: unknown, field: string, nowIso: string): Board
 function assertWeeklyPlanGovernance(
   existing: BoardReportWeeklyItem[] | null,
   incoming: BoardReportWeeklyItem[],
+  cycleState: BoardReportCycleState = 'active',
 ): void {
+  // Draft cycles are freely editable until explicitly started (or auto-promoted at fallback cutoff):
+  // items may carry `origin_period_key` when deferred from last week, but cannot forge `locked_plan: true`.
+  if (cycleState === 'draft') {
+    for (const item of incoming) {
+      if (item.locked_plan === true) {
+        return fail(400, 'invalid_board_report_field', 'weekly_plan', {
+          item_id: item.id,
+          reason: 'draft_cannot_lock_plan',
+        });
+      }
+    }
+    return;
+  }
+
   const prevById = new Map((existing ?? []).map(it => [it.id, it]));
   for (const item of incoming) {
     const prev = prevById.get(item.id);
@@ -1132,6 +1201,7 @@ export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan', nowIso
       'progress',
       'note',
       'refs',
+      'roadmap_id',
       'locked_plan',
       'origin_period_key',
       'origin_item_id',
@@ -1176,6 +1246,9 @@ export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan', nowIso
         }
       }
     }
+    const roadmap_id = item.roadmap_id === undefined || item.roadmap_id === null || item.roadmap_id === ''
+      ? null
+      : parseItemId(item.roadmap_id, 'rm', `${field}[${idx}].roadmap_id`);
     const locked_plan = item.locked_plan === true;
     const origin_period_key = item.origin_period_key === undefined || item.origin_period_key === null || item.origin_period_key === ''
       ? null
@@ -1203,6 +1276,7 @@ export function parseWeeklyPlanInput(raw: unknown, field = 'weekly_plan', nowIso
       progress,
       note,
       refs,
+      ...(roadmap_id ? { roadmap_id } : {}),
       ...(locked_plan ? {
         locked_plan: true,
         origin_period_key,
@@ -1257,7 +1331,7 @@ export function parseTaskItemsInput(
   const seen = new Set<string>();
   return raw.map((entry, idx) => {
     const item = object(entry);
-    fields(item, ['id', 'title', 'status', 'progress', 'owner', 'note', 'refs']);
+    fields(item, ['id', 'title', 'status', 'progress', 'owner', 'note', 'refs', 'lineage_id', 'inherited_from', 'inherited_untouched']);
     let id = parseItemId(item.id, prefix, `${field}[${idx}].id`);
     while (seen.has(id)) id = `${prefix}_${randomId().slice(0, 12)}`;
     seen.add(id);
@@ -1296,7 +1370,25 @@ export function parseTaskItemsInput(
         }
       }
     }
-    return { id, title, status, progress, owner, note, refs };
+    const lineage_id = item.lineage_id === undefined || item.lineage_id === null || item.lineage_id === ''
+      ? null
+      : parseItemId(item.lineage_id, prefix, `${field}[${idx}].lineage_id`);
+    const inherited_from = item.inherited_from === undefined || item.inherited_from === null || item.inherited_from === ''
+      ? null
+      : validatePeriodKey(item.inherited_from, `${field}[${idx}].inherited_from`);
+    const inherited_untouched = item.inherited_untouched === true;
+    return {
+      id,
+      title,
+      status,
+      progress,
+      owner,
+      note,
+      refs,
+      ...(lineage_id ? { lineage_id } : {}),
+      ...(inherited_from ? { inherited_from } : {}),
+      ...(inherited_untouched ? { inherited_untouched: true } : {}),
+    };
   });
 }
 
@@ -1440,7 +1532,7 @@ function parseCustomItemsInput(raw: unknown, field: string): BoardReportCustomIt
   const seen = new Set<string>();
   return raw.map((entry, idx) => {
     const item = object(entry);
-    fields(item, ['id', 'title', 'status_label', 'tone', 'detail', 'owner', 'url']);
+    fields(item, ['id', 'title', 'status_label', 'tone', 'detail', 'owner', 'url', 'closed', 'lineage_id', 'inherited_from', 'inherited_untouched']);
     let id = parseItemId(item.id, 'ci', `${field}[${idx}].id`);
     while (seen.has(id)) id = `ci_${randomId().slice(0, 12)}`;
     seen.add(id);
@@ -1461,7 +1553,27 @@ function parseCustomItemsInput(raw: unknown, field: string): BoardReportCustomIt
       maxLength: BOARD_REPORT_LIMITS.max_owner_length,
     });
     const url = parseSafePublicUrl(item.url, `${field}[${idx}].url`);
-    return { id, title, status_label, tone: toneRaw as BoardReportBadgeTone, detail, owner, url };
+    const closed = item.closed === true;
+    const lineage_id = item.lineage_id === undefined || item.lineage_id === null || item.lineage_id === ''
+      ? null
+      : parseItemId(item.lineage_id, 'ci', `${field}[${idx}].lineage_id`);
+    const inherited_from = item.inherited_from === undefined || item.inherited_from === null || item.inherited_from === ''
+      ? null
+      : validatePeriodKey(item.inherited_from, `${field}[${idx}].inherited_from`);
+    const inherited_untouched = item.inherited_untouched === true;
+    return {
+      id,
+      title,
+      status_label,
+      tone: toneRaw as BoardReportBadgeTone,
+      detail,
+      owner,
+      url,
+      ...(closed ? { closed: true } : {}),
+      ...(lineage_id ? { lineage_id } : {}),
+      ...(inherited_from ? { inherited_from } : {}),
+      ...(inherited_untouched ? { inherited_untouched: true } : {}),
+    };
   });
 }
 
@@ -1470,7 +1582,7 @@ export function parseEcosystemSectionInput(raw: unknown, field = 'ecosystem_sect
     return { layout: 'items', badges: [], items: [], markdown: '' };
   }
   const sec = object(raw);
-  fields(sec, ['layout', 'badges', 'items', 'markdown']);
+  fields(sec, ['layout', 'badges', 'items', 'markdown', 'inherited_from', 'inherited_untouched']);
   const layoutRaw = sec.layout === undefined ? 'items' : sec.layout;
   if (typeof layoutRaw !== 'string' || !LAYOUT_SET.has(layoutRaw)) {
     return fail(400, 'invalid_board_report_field', `${field}.layout`);
@@ -1482,7 +1594,18 @@ export function parseEcosystemSectionInput(raw: unknown, field = 'ecosystem_sect
     maxLength: BOARD_REPORT_LIMITS.max_markdown_length,
     allowNewlines: true,
   });
-  return { layout, badges, items, markdown };
+  const inherited_from = sec.inherited_from === undefined || sec.inherited_from === null || sec.inherited_from === ''
+    ? null
+    : validatePeriodKey(sec.inherited_from, `${field}.inherited_from`);
+  const inherited_untouched = sec.inherited_untouched === true;
+  return {
+    layout,
+    badges,
+    items,
+    markdown,
+    ...(inherited_from ? { inherited_from } : {}),
+    ...(inherited_untouched ? { inherited_untouched: true } : {}),
+  };
 }
 
 export function parseCustomSectionsInput(raw: unknown, field = 'custom_sections'): BoardReportCustomSection[] {
@@ -1492,7 +1615,7 @@ export function parseCustomSectionsInput(raw: unknown, field = 'custom_sections'
   const seen = new Set<string>();
   return raw.map((entry, idx) => {
     const sec = object(entry);
-    fields(sec, ['id', 'title', 'subtitle', 'enabled', 'layout', 'badges', 'items', 'markdown']);
+    fields(sec, ['id', 'title', 'subtitle', 'enabled', 'layout', 'carry_forward', 'lineage_id', 'inherited_from', 'inherited_untouched', 'badges', 'items', 'markdown']);
     let id = parseItemId(sec.id, 'sec', `${field}[${idx}].id`);
     while (seen.has(id)) id = `sec_${randomId().slice(0, 12)}`;
     seen.add(id);
@@ -1511,13 +1634,36 @@ export function parseCustomSectionsInput(raw: unknown, field = 'custom_sections'
       return fail(400, 'invalid_board_report_field', `${field}[${idx}].layout`);
     }
     const layout = layoutRaw as BoardReportSectionLayout;
+    const carry_forward = sec.carry_forward === undefined
+      ? true
+      : (typeof sec.carry_forward === 'boolean' ? sec.carry_forward : fail(400, 'invalid_board_report_field', `${field}[${idx}].carry_forward`));
+    const lineage_id = sec.lineage_id === undefined || sec.lineage_id === null || sec.lineage_id === ''
+      ? null
+      : parseItemId(sec.lineage_id, 'sec', `${field}[${idx}].lineage_id`);
+    const inherited_from = sec.inherited_from === undefined || sec.inherited_from === null || sec.inherited_from === ''
+      ? null
+      : validatePeriodKey(sec.inherited_from, `${field}[${idx}].inherited_from`);
+    const inherited_untouched = sec.inherited_untouched === true;
     const badges = parseBadgesInput(sec.badges, `${field}[${idx}].badges`);
     const items = parseCustomItemsInput(sec.items, `${field}[${idx}].items`);
     const markdown = parseTextField(sec.markdown, `${field}[${idx}].markdown`, {
       maxLength: BOARD_REPORT_LIMITS.max_markdown_length,
       allowNewlines: true,
     });
-    return { id, title, subtitle, enabled, layout, badges, items, markdown };
+    return {
+      id,
+      title,
+      subtitle,
+      enabled,
+      layout,
+      ...(carry_forward === false ? { carry_forward: false } : { carry_forward: true }),
+      ...(lineage_id ? { lineage_id } : {}),
+      ...(inherited_from ? { inherited_from } : {}),
+      ...(inherited_untouched ? { inherited_untouched: true } : {}),
+      badges,
+      items,
+      markdown,
+    };
   });
 }
 
@@ -1641,6 +1787,9 @@ function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
     const refs = Array.isArray(o.refs)
       ? o.refs.filter((r): r is string => typeof r === 'string' && REF_TOKEN_RE.test(r.trim())).map(r => r.trim()).slice(0, BOARD_REPORT_LIMITS.max_refs_per_item)
       : [];
+    const roadmap_id = typeof o.roadmap_id === 'string' && ITEM_ID_RE.test(o.roadmap_id.trim())
+      ? o.roadmap_id.trim()
+      : null;
     const locked_plan = o.locked_plan === true;
     const origin_period_key = typeof o.origin_period_key === 'string' && BOARD_REPORT_PERIOD_KEY_RE.test(o.origin_period_key.trim())
       ? o.origin_period_key.trim()
@@ -1695,6 +1844,7 @@ function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
       progress: safeProgress(o.progress),
       note: safeStr(o.note, BOARD_REPORT_LIMITS.max_note_length),
       refs,
+      ...(roadmap_id ? { roadmap_id } : {}),
       ...(locked_plan ? {
         locked_plan: true,
         origin_period_key,
@@ -1702,7 +1852,10 @@ function normalizeWeeklyPlanSafe(raw: unknown): BoardReportWeeklyItem[] {
         original_title,
         original_target,
         original_owner,
-      } : {}),
+      } : {
+        ...(origin_period_key ? { origin_period_key } : {}),
+        ...(origin_item_id ? { origin_item_id } : {}),
+      }),
       ...(progress_updates.length ? { progress_updates } : {}),
       ...(change_log.length ? { change_log } : {}),
     });
@@ -1745,6 +1898,26 @@ function normalizeSafeUrl(raw: unknown): string | null {
   }
 }
 
+function normalizeCustomItemSafe(it: Record<string, unknown>, prefix: string, idx: number): BoardReportCustomItem {
+  const lineage_id = typeof it.lineage_id === 'string' && ITEM_ID_RE.test(it.lineage_id.trim()) ? it.lineage_id.trim() : null;
+  const inherited_from = typeof it.inherited_from === 'string' && BOARD_REPORT_PERIOD_KEY_RE.test(it.inherited_from.trim())
+    ? it.inherited_from.trim()
+    : null;
+  return {
+    id: safeStr(it.id, 64) || `${prefix}_${idx + 1}`,
+    title: safeStr(it.title, BOARD_REPORT_LIMITS.max_title_length),
+    status_label: safeStr(it.status_label, 40),
+    tone: safeTone(it.tone),
+    detail: safeStr(it.detail, BOARD_REPORT_LIMITS.max_note_length),
+    owner: safeStr(it.owner, BOARD_REPORT_LIMITS.max_owner_length),
+    url: normalizeSafeUrl(it.url),
+    ...(it.closed === true ? { closed: true } : {}),
+    ...(lineage_id ? { lineage_id } : {}),
+    ...(inherited_from ? { inherited_from } : {}),
+    ...(it.inherited_untouched === true ? { inherited_untouched: true } : {}),
+  };
+}
+
 function normalizeEcosystemSectionSafe(raw: unknown): BoardReportEcosystemSection {
   const objVal = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : safeJsonParse(raw);
   if (!objVal || typeof objVal !== 'object' || Array.isArray(objVal)) {
@@ -1764,20 +1937,22 @@ function normalizeEcosystemSectionSafe(raw: unknown): BoardReportEcosystemSectio
   const items: BoardReportCustomItem[] = Array.isArray(o.items)
     ? o.items
         .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object' && !Array.isArray(it)))
-        .map((it, idx) => ({
-          id: safeStr(it.id, 64) || `eco_${idx + 1}`,
-          title: safeStr(it.title, BOARD_REPORT_LIMITS.max_title_length),
-          status_label: safeStr(it.status_label, 40),
-          tone: safeTone(it.tone),
-          detail: safeStr(it.detail, BOARD_REPORT_LIMITS.max_note_length),
-          owner: safeStr(it.owner, BOARD_REPORT_LIMITS.max_owner_length),
-          url: normalizeSafeUrl(it.url),
-        }))
+        .map((it, idx) => normalizeCustomItemSafe(it, 'eco', idx))
         .filter(it => it.title.length > 0)
         .slice(0, BOARD_REPORT_LIMITS.max_custom_section_items)
     : [];
   const markdown = typeof o.markdown === 'string' ? o.markdown.trim().slice(0, BOARD_REPORT_LIMITS.max_markdown_length) : '';
-  return { layout, badges, items, markdown };
+  const inherited_from = typeof o.inherited_from === 'string' && BOARD_REPORT_PERIOD_KEY_RE.test(o.inherited_from.trim())
+    ? o.inherited_from.trim()
+    : null;
+  return {
+    layout,
+    badges,
+    items,
+    markdown,
+    ...(inherited_from ? { inherited_from } : {}),
+    ...(o.inherited_untouched === true ? { inherited_untouched: true } : {}),
+  };
 }
 
 function normalizeCustomSectionsSafe(raw: unknown): BoardReportCustomSection[] {
@@ -1803,24 +1978,24 @@ function normalizeCustomSectionsSafe(raw: unknown): BoardReportCustomSection[] {
     const items: BoardReportCustomItem[] = Array.isArray(o.items)
       ? o.items
           .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object' && !Array.isArray(it)))
-          .map((it, idx) => ({
-            id: safeStr(it.id, 64) || `ci_${idx + 1}`,
-            title: safeStr(it.title, BOARD_REPORT_LIMITS.max_title_length),
-            status_label: safeStr(it.status_label, 40),
-            tone: safeTone(it.tone),
-            detail: safeStr(it.detail, BOARD_REPORT_LIMITS.max_note_length),
-            owner: safeStr(it.owner, BOARD_REPORT_LIMITS.max_owner_length),
-            url: normalizeSafeUrl(it.url),
-          }))
+          .map((it, idx) => normalizeCustomItemSafe(it, 'ci', idx))
           .filter(it => it.title.length > 0)
           .slice(0, BOARD_REPORT_LIMITS.max_custom_section_items)
       : [];
+    const lineage_id = typeof o.lineage_id === 'string' && ITEM_ID_RE.test(o.lineage_id.trim()) ? o.lineage_id.trim() : null;
+    const inherited_from = typeof o.inherited_from === 'string' && BOARD_REPORT_PERIOD_KEY_RE.test(o.inherited_from.trim())
+      ? o.inherited_from.trim()
+      : null;
     out.push({
       id: safeStr(o.id, 64) || `sec_${out.length + 1}`,
       title,
       subtitle: safeStr(o.subtitle, BOARD_REPORT_LIMITS.max_subtitle_length),
       enabled: o.enabled !== false,
       layout,
+      carry_forward: o.carry_forward !== false,
+      ...(lineage_id ? { lineage_id } : {}),
+      ...(inherited_from ? { inherited_from } : {}),
+      ...(o.inherited_untouched === true ? { inherited_untouched: true } : {}),
       badges,
       items,
       markdown: typeof o.markdown === 'string' ? o.markdown.trim().slice(0, BOARD_REPORT_LIMITS.max_markdown_length) : '',
@@ -1845,6 +2020,10 @@ function normalizeTaskItemsSafe(raw: unknown, prefix: string, maxItems: number):
     const refs = Array.isArray(o.refs)
       ? o.refs.filter((r): r is string => typeof r === 'string' && REF_TOKEN_RE.test(r.trim())).map(r => r.trim()).slice(0, BOARD_REPORT_LIMITS.max_refs_per_item)
       : [];
+    const lineage_id = typeof o.lineage_id === 'string' && ITEM_ID_RE.test(o.lineage_id.trim()) ? o.lineage_id.trim() : null;
+    const inherited_from = typeof o.inherited_from === 'string' && BOARD_REPORT_PERIOD_KEY_RE.test(o.inherited_from.trim())
+      ? o.inherited_from.trim()
+      : null;
     out.push({
       id: safeStr(o.id, 64) || `${prefix}_${out.length + 1}`,
       title,
@@ -1853,6 +2032,9 @@ function normalizeTaskItemsSafe(raw: unknown, prefix: string, maxItems: number):
       owner: safeStr(o.owner, BOARD_REPORT_LIMITS.max_owner_length),
       note: safeStr(o.note, BOARD_REPORT_LIMITS.max_note_length),
       refs,
+      ...(lineage_id ? { lineage_id } : {}),
+      ...(inherited_from ? { inherited_from } : {}),
+      ...(o.inherited_untouched === true ? { inherited_untouched: true } : {}),
     });
   }
   return out;
@@ -1977,6 +2159,15 @@ function normalizeArchiveSnapshotSafe(raw: unknown): BoardReportArchiveSnapshot 
   };
 }
 
+function parseStoredCycleState(raw: unknown, sealedAt: string | null): BoardReportCycleState {
+  if (typeof raw === 'string' && CYCLE_STATE_SET.has(raw)) {
+    if (raw === 'draft') return 'draft';
+    if (sealedAt) return 'archived';
+    return raw as BoardReportCycleState;
+  }
+  return sealedAt ? 'archived' : 'active';
+}
+
 function projectReportRow(
   row: Row,
   lockOpts: { hasNewerPeriod?: boolean; nowMs?: number; schedule?: BoardReportSchedule } = {},
@@ -1991,18 +2182,28 @@ function projectReportRow(
   const archive_snapshot = normalizeArchiveSnapshotSafe(row.archive_snapshot_json);
   const sealed_at = typeof row.sealed_at === 'string' && row.sealed_at.trim() ? row.sealed_at : null;
   const sealed_by = typeof row.sealed_by === 'string' && row.sealed_by.trim() ? row.sealed_by : null;
+  const started_at = typeof row.started_at === 'string' && row.started_at.trim() ? row.started_at : null;
+  const started_by = typeof row.started_by === 'string' && row.started_by.trim() ? row.started_by : null;
+  const rawState = parseStoredCycleState(row.cycle_state, sealed_at);
   const lock = computePeriodLock(period_key, {
-    hasNewerPeriod: Boolean(lockOpts.hasNewerPeriod),
+    hasNewerPeriod: rawState !== 'draft' && Boolean(lockOpts.hasNewerPeriod),
     sealedAt: sealed_at,
+    cycleState: rawState,
     nowMs: lockOpts.nowMs,
     schedule: lockOpts.schedule,
   });
+  const cycle_state: BoardReportCycleState = rawState === 'draft'
+    ? 'draft'
+    : (lock.locked ? 'archived' : 'active');
   const legacyLockReason: NextWeekPlanLockReason = lock.reason === 'sealed' ? 'superseded_by_newer_period' : lock.reason;
   return {
     repository_id: String(row.repository_id),
     period_key,
     period_label: typeof row.period_label === 'string' ? row.period_label : '',
     health_status,
+    cycle_state,
+    started_at,
+    started_by,
     executive_summary: typeof row.executive_summary === 'string' ? row.executive_summary : '',
     highlights: normalizeHighlightsSafe(row.highlights_json),
     legacy_issues: normalizeTaskItemsSafe(row.legacy_issues_json, 'leg', BOARD_REPORT_LIMITS.max_legacy_issues),
@@ -2034,22 +2235,50 @@ function projectPeriodSummaryRow(
   const period_key = String(row.period_key);
   const healthRaw = String(row.health_status || 'on_track');
   const sealed_at = typeof row.sealed_at === 'string' && row.sealed_at.trim() ? row.sealed_at : null;
+  const started_at = typeof row.started_at === 'string' && row.started_at.trim() ? row.started_at : null;
+  const rawState = parseStoredCycleState(row.cycle_state, sealed_at);
   const lock = computePeriodLock(period_key, {
-    hasNewerPeriod: lockOpts.hasNewerPeriod,
+    hasNewerPeriod: rawState !== 'draft' && lockOpts.hasNewerPeriod,
     sealedAt: sealed_at,
+    cycleState: rawState,
     nowMs: lockOpts.nowMs,
     schedule: lockOpts.schedule,
   });
+  const cycle_state: BoardReportCycleState = rawState === 'draft'
+    ? 'draft'
+    : (lock.locked ? 'archived' : 'active');
   return {
     period_key,
     period_label: typeof row.period_label === 'string' ? row.period_label : '',
     health_status: HEALTH_SET.has(healthRaw) ? (healthRaw as BoardReportHealthStatus) : 'on_track',
+    cycle_state,
+    started_at,
     revision: Number.isSafeInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
     updated_at: String(row.updated_at),
     sealed_at,
     period_locked: lock.locked,
     period_lock_reason: lock.reason,
     has_archive_snapshot: Boolean(row.has_archive_snapshot),
+  };
+}
+
+function projectPreviousCycleRow(
+  row: Row,
+  options: { includeExecutiveSummary?: boolean; hasNewerPeriod?: boolean; nowMs?: number; schedule?: BoardReportSchedule } = {},
+): BoardReportPreviousCycleView {
+  const projected = projectReportRow(row, {
+    hasNewerPeriod: options.hasNewerPeriod ?? true,
+    nowMs: options.nowMs,
+    schedule: options.schedule,
+  });
+  return {
+    period_key: projected.period_key,
+    period_label: projected.period_label,
+    health_status: projected.health_status,
+    cycle_state: projected.cycle_state,
+    sealed_at: projected.sealed_at,
+    ...(options.includeExecutiveSummary ? { executive_summary: projected.executive_summary } : {}),
+    weekly_plan: projected.weekly_plan,
   };
 }
 
@@ -2066,20 +2295,30 @@ export async function readBoardReportSettings(store: Store, repositoryId: string
 export async function listBoardReportPeriods(
   store: Store,
   repositoryId: string,
-  options: { nowMs?: number; schedule?: BoardReportSchedule } = {},
+  options: { includeDrafts?: boolean; nowMs?: number; schedule?: BoardReportSchedule } = {},
 ): Promise<BoardReportPeriodSummary[]> {
   const schedule = options.schedule ?? readBoardReportSchedule(store);
   const nowMs = options.nowMs ?? Date.now();
-  const rows = oldRows(await store.pg.sql`
-    SELECT period_key, period_label, health_status, revision, updated_at, sealed_at,
-           (archive_snapshot_json IS NOT NULL AND archive_snapshot_json <> '') AS has_archive_snapshot
-      FROM public_board_reports
-     WHERE repository_id=${repositoryId}
-     ORDER BY period_key DESC
-     LIMIT ${BOARD_REPORT_LIMITS.max_periods_per_repo}`) as Row[];
-  const maxKey = rows[0] ? String(rows[0].period_key) : null;
+  const includeDrafts = options.includeDrafts !== false;
+  const rows = oldRows(includeDrafts
+    ? await store.pg.sql`
+        SELECT period_key, period_label, health_status, cycle_state, started_at, revision, updated_at, sealed_at,
+               (archive_snapshot_json IS NOT NULL AND archive_snapshot_json <> '') AS has_archive_snapshot
+          FROM public_board_reports
+         WHERE repository_id=${repositoryId}
+         ORDER BY period_key DESC
+         LIMIT ${BOARD_REPORT_LIMITS.max_periods_per_repo}`
+    : await store.pg.sql`
+        SELECT period_key, period_label, health_status, cycle_state, started_at, revision, updated_at, sealed_at,
+               (archive_snapshot_json IS NOT NULL AND archive_snapshot_json <> '') AS has_archive_snapshot
+          FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND cycle_state <> 'draft'
+         ORDER BY period_key DESC
+         LIMIT ${BOARD_REPORT_LIMITS.max_periods_per_repo}`) as Row[];
+  const maxNonDraftRow = rows.find(r => String(r.cycle_state || 'active') !== 'draft');
+  const maxNonDraftKey = maxNonDraftRow ? String(maxNonDraftRow.period_key) : null;
   return rows.map(r => projectPeriodSummaryRow(r, {
-    hasNewerPeriod: maxKey !== null && String(r.period_key) < maxKey,
+    hasNewerPeriod: String(r.cycle_state || 'active') !== 'draft' && maxNonDraftKey !== null && String(r.period_key) < maxNonDraftKey,
     nowMs,
     schedule,
   }));
@@ -2089,7 +2328,7 @@ export async function readBoardReportPeriod(
   store: Store,
   repositoryId: string,
   periodKey: string,
-  options: { hasNewerPeriod?: boolean; nowMs?: number; schedule?: BoardReportSchedule } = {},
+  options: { includeDrafts?: boolean; hasNewerPeriod?: boolean; nowMs?: number; schedule?: BoardReportSchedule } = {},
 ): Promise<BoardReportPeriodView | null> {
   const cleanKey = validatePeriodKey(periodKey);
   const schedule = options.schedule ?? readBoardReportSchedule(store);
@@ -2097,37 +2336,82 @@ export async function readBoardReportPeriod(
     SELECT * FROM public_board_reports
      WHERE repository_id=${repositoryId} AND period_key=${cleanKey}`;
   if (!row) return null;
+  const oldR = oldRow(row) as Row;
+  const rawState = parseStoredCycleState(oldR.cycle_state, typeof oldR.sealed_at === 'string' ? oldR.sealed_at : null);
+  if (options.includeDrafts === false && rawState === 'draft') return null;
   let hasNewer = options.hasNewerPeriod;
   if (hasNewer === undefined) {
-    const [newer] = await store.pg.sql`
-      SELECT 1 AS hit FROM public_board_reports
-       WHERE repository_id=${repositoryId} AND period_key > ${cleanKey}
-       LIMIT 1`;
-    hasNewer = Boolean(newer);
+    if (rawState === 'draft') {
+      hasNewer = false;
+    } else {
+      const [newer] = await store.pg.sql`
+        SELECT 1 AS hit FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND period_key > ${cleanKey} AND cycle_state <> 'draft'
+         LIMIT 1`;
+      hasNewer = Boolean(newer);
+    }
   }
-  return projectReportRow(oldRow(row) as Row, { hasNewerPeriod: hasNewer, nowMs: options.nowMs, schedule });
+  return projectReportRow(oldR, { hasNewerPeriod: hasNewer, nowMs: options.nowMs, schedule });
+}
+
+async function readPreviousNonDraftCycle(
+  store: Store,
+  repositoryId: string,
+  beforePeriodKey: string,
+  options: { includeExecutiveSummary?: boolean; latestNonDraftKey?: string | null; nowMs?: number; schedule?: BoardReportSchedule } = {},
+): Promise<BoardReportPreviousCycleView | null> {
+  const [row] = await store.pg.sql`
+    SELECT * FROM public_board_reports
+     WHERE repository_id=${repositoryId}
+       AND period_key < ${beforePeriodKey}
+       AND cycle_state <> 'draft'
+     ORDER BY period_key DESC
+     LIMIT 1`;
+  if (!row) return null;
+  const oldR = oldRow(row) as Row;
+  const prevKey = String(oldR.period_key);
+  const hasNewerPeriod = options.latestNonDraftKey !== undefined
+    ? (options.latestNonDraftKey !== null && prevKey < options.latestNonDraftKey)
+    : true;
+  return projectPreviousCycleRow(oldR, {
+    includeExecutiveSummary: options.includeExecutiveSummary,
+    hasNewerPeriod,
+    nowMs: options.nowMs,
+    schedule: options.schedule,
+  });
 }
 
 export async function readBoardReportBundle(
   store: Store,
   repositoryId: string,
   requestedPeriodKey?: string | null,
-  options: { nowMs?: number } = {},
+  options: { includeDrafts?: boolean; nowMs?: number } = {},
 ): Promise<{
   schedule: BoardReportScheduleView;
   settings: BoardReportSettingsView;
   periods: BoardReportPeriodSummary[];
   selected_period_key: string | null;
+  draft_period_key: string | null;
   requested_period_missing: boolean;
   report: BoardReportPeriodView | null;
+  previous_cycle: BoardReportPreviousCycleView | null;
 }> {
+  const includeDrafts = options.includeDrafts !== false;
   const schedule = readBoardReportSchedule(store);
   const nowMs = options.nowMs ?? Date.now();
   const scheduleView = buildBoardReportScheduleView(schedule, nowMs);
   const [settings, periods] = await Promise.all([
     readBoardReportSettings(store, repositoryId),
-    listBoardReportPeriods(store, repositoryId, { nowMs, schedule }),
+    listBoardReportPeriods(store, repositoryId, { includeDrafts, nowMs, schedule }),
   ]);
+  const latestNonDraftKey = periods.find(p => p.cycle_state !== 'draft')?.period_key ?? null;
+  const draftPeriodKey = includeDrafts
+    ? (periods.find(p => p.cycle_state === 'draft')?.period_key ?? null)
+    : null;
+  const defaultPeriod = periods.find(p => p.cycle_state === 'active')
+    || (includeDrafts ? periods.find(p => p.cycle_state === 'draft') : null)
+    || periods[0]
+    || null;
   const cleanRequested = typeof requestedPeriodKey === 'string' && requestedPeriodKey.trim()
     ? requestedPeriodKey.trim()
     : null;
@@ -2137,37 +2421,68 @@ export async function readBoardReportBundle(
         schedule: scheduleView,
         settings,
         periods,
-        selected_period_key: periods[0]?.period_key ?? null,
+        selected_period_key: defaultPeriod?.period_key ?? null,
+        draft_period_key: draftPeriodKey,
         requested_period_missing: true,
         report: null,
+        previous_cycle: null,
       };
     }
-    const hasNewer = periods.some(p => p.period_key > cleanRequested);
+    const hasNewer = periods.some(p => p.cycle_state !== 'draft' && p.period_key > cleanRequested);
     const found = await readBoardReportPeriod(store, repositoryId, cleanRequested, {
+      includeDrafts,
       hasNewerPeriod: hasNewer,
       nowMs,
       schedule,
     });
+    const previous_cycle = found
+      ? await readPreviousNonDraftCycle(store, repositoryId, found.period_key, {
+          includeExecutiveSummary: includeDrafts,
+          latestNonDraftKey,
+          nowMs,
+          schedule,
+        })
+      : null;
     return {
       schedule: scheduleView,
       settings,
       periods,
-      selected_period_key: found ? found.period_key : (periods[0]?.period_key ?? null),
+      selected_period_key: found ? found.period_key : (defaultPeriod?.period_key ?? null),
+      draft_period_key: draftPeriodKey,
       requested_period_missing: !found,
       report: found,
+      previous_cycle,
     };
   }
-  const latestKey = periods[0]?.period_key ?? null;
-  const report = latestKey
-    ? await readBoardReportPeriod(store, repositoryId, latestKey, { hasNewerPeriod: false, nowMs, schedule })
+  const selectedKey = defaultPeriod?.period_key ?? null;
+  const hasNewerForSelected = selectedKey
+    ? periods.some(p => p.cycle_state !== 'draft' && p.period_key > selectedKey)
+    : false;
+  const report = selectedKey
+    ? await readBoardReportPeriod(store, repositoryId, selectedKey, {
+        includeDrafts,
+        hasNewerPeriod: hasNewerForSelected,
+        nowMs,
+        schedule,
+      })
+    : null;
+  const previous_cycle = report
+    ? await readPreviousNonDraftCycle(store, repositoryId, report.period_key, {
+        includeExecutiveSummary: includeDrafts,
+        latestNonDraftKey,
+        nowMs,
+        schedule,
+      })
     : null;
   return {
     schedule: scheduleView,
     settings,
     periods,
-    selected_period_key: latestKey,
+    selected_period_key: selectedKey,
+    draft_period_key: draftPeriodKey,
     requested_period_missing: false,
     report,
+    previous_cycle,
   };
 }
 
@@ -2273,7 +2588,7 @@ async function prepareSupersededPeriodSnapshot(
            (roadmap_snapshot_json IS NULL) AS missing_roadmap,
            (archive_snapshot_json IS NULL OR archive_snapshot_json = '') AS missing_archive
       FROM public_board_reports
-     WHERE repository_id=${repositoryId} AND period_key < ${newPeriodKey}
+     WHERE repository_id=${repositoryId} AND period_key < ${newPeriodKey} AND cycle_state <> 'draft'
      ORDER BY period_key DESC
      LIMIT 1`;
   if (!priorMeta) return null;
@@ -2283,6 +2598,7 @@ async function prepareSupersededPeriodSnapshot(
      WHERE repository_id=${repositoryId}
        AND period_key > ${priorKey}
        AND period_key <> ${newPeriodKey}
+       AND cycle_state <> 'draft'
      LIMIT 1`;
   if (
     newerThanPrior
@@ -2316,11 +2632,11 @@ async function sealSupersededPriorPeriodTx(
   },
 ): Promise<{ priorKey: string; wroteArchive: boolean } | null> {
   const [priorRow] = await sql`
-    SELECT period_key, sealed_at,
+    SELECT period_key, sealed_at, cycle_state,
            (roadmap_snapshot_json IS NULL) AS missing_roadmap,
            (archive_snapshot_json IS NULL OR archive_snapshot_json = '') AS missing_archive
       FROM public_board_reports
-     WHERE repository_id=${repositoryId} AND period_key < ${newPeriodKey}
+     WHERE repository_id=${repositoryId} AND period_key < ${newPeriodKey} AND cycle_state <> 'draft'
      ORDER BY period_key DESC
      LIMIT 1
      FOR UPDATE`;
@@ -2331,10 +2647,16 @@ async function sealSupersededPriorPeriodTx(
      WHERE repository_id=${repositoryId}
        AND period_key > ${priorKey}
        AND period_key <> ${newPeriodKey}
+       AND cycle_state <> 'draft'
      LIMIT 1`;
   if (newerThanPrior) return null;
   let wroteArchive = false;
-  if (!priorRow.sealed_at || Boolean(priorRow.missing_roadmap) || Boolean(priorRow.missing_archive)) {
+  if (
+    !priorRow.sealed_at
+    || String(priorRow.cycle_state || '') !== 'archived'
+    || Boolean(priorRow.missing_roadmap)
+    || Boolean(priorRow.missing_archive)
+  ) {
     const canFreezePrior = isWithinArchiveCaptureWindow(priorKey, nowMs, schedule);
     let priorRoadmapFreezeJson: string | null = null;
     if (canFreezePrior && Boolean(priorRow.missing_roadmap)) {
@@ -2357,7 +2679,8 @@ async function sealSupersededPriorPeriodTx(
     wroteArchive = priorArchiveFreezeJson !== null;
     await sql`
       UPDATE public_board_reports
-         SET sealed_at = COALESCE(sealed_at, ${now}),
+         SET cycle_state = 'archived',
+             sealed_at = COALESCE(sealed_at, ${now}),
              sealed_by = COALESCE(sealed_by, ${options.sealedBy}),
              roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${priorRoadmapFreezeJson}),
              archive_snapshot_json = COALESCE(archive_snapshot_json, ${priorArchiveFreezeJson})
@@ -2378,6 +2701,7 @@ export async function saveBoardReportPeriod(
   const input = object(rawInput);
   fields(input, [
     'expected_revision',
+    'cycle_state',
     'period_label',
     'health_status',
     'executive_summary',
@@ -2397,18 +2721,25 @@ export async function saveBoardReportPeriod(
     }
     expectedRevision = input.expected_revision;
   }
+  let requestedCycleState: 'draft' | 'active' | undefined;
+  if (input.cycle_state !== undefined) {
+    if (input.cycle_state !== 'draft' && input.cycle_state !== 'active') {
+      return fail(400, 'invalid_board_report_field', 'cycle_state');
+    }
+    requestedCycleState = input.cycle_state;
+  }
 
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const schedule = readBoardReportSchedule(store);
 
-  // If this save creates a brand-new period that supersedes the current latest prior period within
-  // its capture window, capture the prior period's Roadmap & R&D/test snapshot outside the tx lock.
+  // If this save creates a brand-new non-draft period that supersedes the current latest prior
+  // non-draft period within its capture window, capture the prior period's snapshots outside the tx lock.
   const [preExisting] = await store.pg.sql`
     SELECT 1 AS hit FROM public_board_reports
      WHERE repository_id=${repositoryId} AND period_key=${periodKey}
      LIMIT 1`;
-  const preCapturedPrior = !preExisting
+  const preCapturedPrior = !preExisting && requestedCycleState !== 'draft'
     ? await prepareSupersededPeriodSnapshot(store, repositoryId, periodKey, nowMs, schedule, options.activePath, options.boardDirectory)
     : null;
 
@@ -2424,11 +2755,12 @@ export async function saveBoardReportPeriod(
        FOR UPDATE`) as Row[];
     const [newerRow] = await sql`
       SELECT 1 AS hit FROM public_board_reports
-       WHERE repository_id=${repositoryId} AND period_key > ${periodKey}
+       WHERE repository_id=${repositoryId} AND period_key > ${periodKey} AND cycle_state <> 'draft'
        LIMIT 1`;
     const hasNewerPeriod = Boolean(newerRow);
     const current = existingRow ? projectReportRow(existingRow, { hasNewerPeriod, nowMs, schedule }) : null;
 
+    let effectiveCycleState: 'draft' | 'active';
     if (current) {
       if (current.period_locked) {
         return fail(400, 'board_report_period_locked', 'period_key', {
@@ -2442,6 +2774,13 @@ export async function saveBoardReportPeriod(
           current_revision: current.revision,
         });
       }
+      if (current.cycle_state === 'draft' && requestedCycleState === 'active') {
+        return fail(400, 'board_report_use_cycle_start', 'cycle_state');
+      }
+      if (current.cycle_state === 'active' && requestedCycleState === 'draft') {
+        return fail(400, 'invalid_board_report_field', 'cycle_state');
+      }
+      effectiveCycleState = current.cycle_state === 'draft' ? 'draft' : 'active';
     } else {
       if (expectedRevision !== undefined && expectedRevision !== 0) {
         return fail(409, 'board_report_revision_conflict', 'expected_revision', {
@@ -2454,6 +2793,7 @@ export async function saveBoardReportPeriod(
           limit: BOARD_REPORT_LIMITS.max_periods_per_repo,
         });
       }
+      effectiveCycleState = requestedCycleState ?? 'active';
     }
 
     const keepExisting = Boolean(current && options.partial);
@@ -2483,8 +2823,8 @@ export async function saveBoardReportPeriod(
       ? parseWeeklyPlanInput(input.weekly_plan, 'weekly_plan', nowIso)
       : (keepExisting ? current!.weekly_plan : []);
 
-    // Enforce plan commitment & adjustment audit trail governance
-    assertWeeklyPlanGovernance(current ? current.weekly_plan : null, weekly_plan);
+    // Enforce plan commitment & adjustment audit trail governance (free editing while `draft`).
+    assertWeeklyPlanGovernance(current ? current.weekly_plan : null, weekly_plan, effectiveCycleState);
 
     const next_week_plan = input.next_week_plan !== undefined
       ? parseNextWeekPlanInput(input.next_week_plan, 'next_week_plan')
@@ -2522,25 +2862,32 @@ export async function saveBoardReportPeriod(
 
     const now = new Date(nowMs);
     let supersededPrior: { priorKey: string; wroteArchive: boolean } | null = null;
-    if (!current) {
+    if (!current && effectiveCycleState !== 'draft') {
       supersededPrior = await sealSupersededPriorPeriodTx(sql, repositoryId, periodKey, now, nowMs, schedule, {
         sealedBy: 'system:superseded',
         preCaptured: preCapturedPrior,
       });
     }
 
-    const initialLock = !current ? computePeriodLock(periodKey, { hasNewerPeriod, nowMs, schedule }) : null;
+    const initialLock = !current
+      ? computePeriodLock(periodKey, { hasNewerPeriod, cycleState: effectiveCycleState, nowMs, schedule })
+      : null;
+    const cycleStateOnInsert: BoardReportCycleState = effectiveCycleState === 'draft'
+      ? 'draft'
+      : (initialLock?.locked ? 'archived' : 'active');
     const sealedAtOnInsert = initialLock?.locked ? now : null;
     const sealedByOnInsert = initialLock?.locked ? actorId : null;
+    const startedAtOnInsert = cycleStateOnInsert === 'active' ? now : null;
+    const startedByOnInsert = cycleStateOnInsert === 'active' ? actorId : null;
     const nextRevision = current ? current.revision + 1 : 1;
     const snapshotJson = roadmap_snapshot ? JSON.stringify(roadmap_snapshot) : null;
     const [written] = await sql`
       INSERT INTO public_board_reports
-        (repository_id, period_key, period_label, health_status, executive_summary,
+        (repository_id, period_key, period_label, health_status, cycle_state, started_at, started_by, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
          ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, sealed_at, sealed_by, revision, created_at, updated_at, updated_by)
       VALUES
-        (${repositoryId}, ${periodKey}, ${period_label}, ${health_status}, ${executive_summary},
+        (${repositoryId}, ${periodKey}, ${period_label}, ${health_status}, ${cycleStateOnInsert}, ${startedAtOnInsert}, ${startedByOnInsert}, ${executive_summary},
          ${JSON.stringify(highlights)}, ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)},
          ${JSON.stringify(next_week_plan)}, ${JSON.stringify(quality_tasks)},
          ${JSON.stringify(ecosystem_section)}, ${JSON.stringify(custom_sections)}, ${snapshotJson}, ${sealedAtOnInsert}, ${sealedByOnInsert}, ${nextRevision}, ${now}, ${now}, ${actorId})
@@ -3070,10 +3417,8 @@ function mergeArchivedWidgets(
   }
   let improved = false;
   const newlyArchivedSlugs = new Set<string>();
-  const seenExistingSlugs = new Set<string>();
   const merged: BoardArchivedWidgetRecord[] = existingList.map(ew => {
     const slug = String(ew.slug || '').trim().toLowerCase();
-    seenExistingSlugs.add(slug);
     if (ew.status === 'archived') return ew;
     const upgraded = freshArchivedBySlug.get(slug);
     if (upgraded) {
@@ -3090,16 +3435,6 @@ function mergeArchivedWidgets(
     }
     return ew;
   });
-  for (const fw of freshList) {
-    const slug = String(fw.slug || '').trim().toLowerCase();
-    if (seenExistingSlugs.has(slug)) continue;
-    seenExistingSlugs.add(slug);
-    if (fw.status === 'archived') {
-      improved = true;
-      newlyArchivedSlugs.add(slug);
-      merged.push(fw);
-    }
-  }
   return { widgets: merged.length ? merged : undefined, improved, newlyArchivedSlugs };
 }
 
@@ -3223,6 +3558,282 @@ function fitRolloverPayloadWithinLimit(input: {
   return { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields };
 }
 
+const CLOSED_CUSTOM_STATUS_RE = /^(?:已完成|已关闭|已取消|已毕业|已终止|done|closed|completed|cancelled)$/i;
+
+function isClosedCustomItem(item: BoardReportCustomItem): boolean {
+  return item.closed === true || CLOSED_CUSTOM_STATUS_RE.test(String(item.status_label || '').trim());
+}
+
+function buildInheritedDraftContent(
+  source: BoardReportPeriodView,
+  options: { clearSectionContent?: boolean; markUntouched?: boolean } = {},
+): {
+  legacy_issues: BoardReportTaskItem[];
+  quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
+  custom_sections: BoardReportCustomSection[];
+} {
+  const clear = options.clearSectionContent === true;
+  const markUntouched = options.markUntouched !== false;
+  const srcKey = source.period_key;
+
+  const legacy_issues: BoardReportTaskItem[] = clear
+    ? []
+    : source.legacy_issues
+        .filter(it => it.status !== 'done' && it.status !== 'closed')
+        .map(it => ({
+          id: it.id,
+          title: it.title,
+          status: it.status,
+          progress: it.progress,
+          owner: it.owner,
+          note: it.note,
+          refs: [...it.refs],
+          lineage_id: it.lineage_id || it.id,
+          inherited_from: srcKey,
+          ...(markUntouched ? { inherited_untouched: true } : {}),
+        }));
+
+  const quality_tasks: BoardReportTaskItem[] = clear
+    ? []
+    : source.quality_tasks
+        .filter(it => it.status !== 'done' && it.status !== 'closed')
+        .map(it => ({
+          id: it.id,
+          title: it.title,
+          status: it.status,
+          progress: it.progress,
+          owner: it.owner,
+          note: it.note,
+          refs: [...it.refs],
+          lineage_id: it.lineage_id || it.id,
+          inherited_from: srcKey,
+          ...(markUntouched ? { inherited_untouched: true } : {}),
+        }));
+
+  const ecoItems: BoardReportCustomItem[] = clear
+    ? []
+    : source.ecosystem_section.items
+        .filter(it => !isClosedCustomItem(it))
+        .map(it => ({
+          id: it.id,
+          title: it.title,
+          status_label: it.status_label,
+          tone: it.tone,
+          detail: it.detail,
+          owner: it.owner,
+          url: it.url,
+          lineage_id: it.lineage_id || it.id,
+          inherited_from: srcKey,
+          ...(markUntouched ? { inherited_untouched: true } : {}),
+        }));
+  const ecoMarkdown = clear ? '' : source.ecosystem_section.markdown;
+  const ecoHasDraft = source.ecosystem_section.layout === 'markdown' ? ecoMarkdown.trim().length > 0 : ecoItems.length > 0;
+  const ecosystem_section: BoardReportEcosystemSection = {
+    layout: source.ecosystem_section.layout,
+    badges: clear ? [] : source.ecosystem_section.badges.map(b => ({ ...b })),
+    items: ecoItems,
+    markdown: ecoMarkdown,
+    ...(ecoHasDraft ? { inherited_from: srcKey, ...(markUntouched ? { inherited_untouched: true } : {}) } : {}),
+  };
+
+  const custom_sections: BoardReportCustomSection[] = source.custom_sections.map(sec => {
+    const cf = sec.carry_forward !== false;
+    const lineage_id = sec.lineage_id || sec.id;
+    if (clear || !cf) {
+      return {
+        id: sec.id,
+        title: sec.title,
+        subtitle: sec.subtitle,
+        enabled: sec.enabled,
+        layout: sec.layout,
+        carry_forward: cf,
+        lineage_id,
+        badges: [],
+        items: [],
+        markdown: '',
+      };
+    }
+    const items: BoardReportCustomItem[] = sec.items
+      .filter(it => !isClosedCustomItem(it))
+      .map(it => ({
+        id: it.id,
+        title: it.title,
+        status_label: it.status_label,
+        tone: it.tone,
+        detail: it.detail,
+        owner: it.owner,
+        url: it.url,
+        lineage_id: it.lineage_id || it.id,
+        inherited_from: srcKey,
+        ...(markUntouched ? { inherited_untouched: true } : {}),
+      }));
+    const hasDraft = sec.layout === 'markdown' ? sec.markdown.trim().length > 0 : items.length > 0;
+    return {
+      id: sec.id,
+      title: sec.title,
+      subtitle: sec.subtitle,
+      enabled: sec.enabled,
+      layout: sec.layout,
+      carry_forward: true,
+      lineage_id,
+      ...(hasDraft ? { inherited_from: srcKey, ...(markUntouched ? { inherited_untouched: true } : {}) } : {}),
+      badges: sec.badges.map(b => ({ ...b })),
+      items,
+      markdown: sec.markdown,
+    };
+  });
+
+  return { legacy_issues, quality_tasks, ecosystem_section, custom_sections };
+}
+
+function clearUntouchedFlags(content: {
+  legacy_issues: BoardReportTaskItem[];
+  quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
+  custom_sections: BoardReportCustomSection[];
+}): {
+  legacy_issues: BoardReportTaskItem[];
+  quality_tasks: BoardReportTaskItem[];
+  ecosystem_section: BoardReportEcosystemSection;
+  custom_sections: BoardReportCustomSection[];
+} {
+  const cleanTask = (it: BoardReportTaskItem): BoardReportTaskItem => {
+    const { inherited_untouched: _u, ...rest } = it;
+    return rest;
+  };
+  const cleanCustomItem = (it: BoardReportCustomItem): BoardReportCustomItem => {
+    const { inherited_untouched: _u, ...rest } = it;
+    return rest;
+  };
+  const { inherited_untouched: _eu, ...ecoRest } = content.ecosystem_section;
+  return {
+    legacy_issues: content.legacy_issues.map(cleanTask),
+    quality_tasks: content.quality_tasks.map(cleanTask),
+    ecosystem_section: {
+      ...ecoRest,
+      items: content.ecosystem_section.items.map(cleanCustomItem),
+    },
+    custom_sections: content.custom_sections.map(sec => {
+      const { inherited_untouched: _su, ...secRest } = sec;
+      return {
+        ...secRest,
+        items: sec.items.map(cleanCustomItem),
+      };
+    }),
+  };
+}
+
+function stripEditorOnlyFieldsForPublic(report: BoardReportPeriodView): Omit<BoardReportPeriodView, 'repository_id' | 'updated_by' | 'sealed_by' | 'started_by'> {
+  const stripTask = (it: BoardReportTaskItem): BoardReportTaskItem => {
+    const { lineage_id: _l, inherited_from: _f, inherited_untouched: _u, ...rest } = it;
+    return rest;
+  };
+  const stripCustomItem = (it: BoardReportCustomItem): BoardReportCustomItem => {
+    const { lineage_id: _l, inherited_from: _f, inherited_untouched: _u, ...rest } = it;
+    return rest;
+  };
+  const { inherited_from: _ef, inherited_untouched: _eu, ...ecoRest } = report.ecosystem_section;
+  return {
+    period_key: report.period_key,
+    period_label: report.period_label,
+    health_status: report.health_status,
+    cycle_state: report.cycle_state,
+    started_at: report.started_at,
+    executive_summary: report.executive_summary,
+    highlights: report.highlights,
+    legacy_issues: report.legacy_issues.map(stripTask),
+    weekly_plan: report.weekly_plan,
+    next_week_plan: report.next_week_plan,
+    quality_tasks: report.quality_tasks.map(stripTask),
+    ecosystem_section: {
+      ...ecoRest,
+      items: report.ecosystem_section.items.map(stripCustomItem),
+    },
+    custom_sections: report.custom_sections
+      .filter(sec => sec.enabled !== false)
+      .map(sec => {
+        const { carry_forward: _cf, lineage_id: _l, inherited_from: _f, inherited_untouched: _u, ...secRest } = sec;
+        return {
+          ...secRest,
+          items: sec.items.map(stripCustomItem),
+        };
+      }),
+    roadmap_snapshot: report.roadmap_snapshot,
+    archive_snapshot: report.archive_snapshot,
+    period_locked: report.period_locked,
+    period_lock_reason: report.period_lock_reason,
+    locks_at: report.locks_at,
+    sealed_at: report.sealed_at,
+    next_week_plan_locked: report.next_week_plan_locked,
+    next_week_plan_lock_reason: report.next_week_plan_lock_reason,
+    revision: report.revision,
+    created_at: report.created_at,
+    updated_at: report.updated_at,
+  };
+}
+
+async function provisionNextDraftTx(
+  sql: Parameters<Parameters<Store['pg']['transaction']>[0]>[0],
+  store: Store,
+  repositoryId: string,
+  source: BoardReportPeriodView,
+  now: Date,
+  actorId: string,
+): Promise<{ periodKey: string | null; created: boolean }> {
+  const nextKey = nextIsoWeekKey(source.period_key);
+  if (!nextKey) return { periodKey: null, created: false };
+  const [exists] = await sql`
+    SELECT 1 AS hit FROM public_board_reports
+     WHERE repository_id=${repositoryId} AND period_key=${nextKey}
+     LIMIT 1`;
+  if (exists) return { periodKey: nextKey, created: false };
+  const [counted] = await sql`SELECT count(*)::int AS count FROM public_board_reports WHERE repository_id=${repositoryId}`;
+  if (Number(counted?.count ?? 0) >= BOARD_REPORT_LIMITS.max_periods_per_repo) {
+    return { periodKey: null, created: false };
+  }
+  const nextLabel = isoWeekDateSpanLabel(nextKey);
+  const inherited = buildInheritedDraftContent(source, { markUntouched: true });
+  const fitted = fitRolloverPayloadWithinLimit({
+    period_key: nextKey,
+    period_label: nextLabel,
+    legacy_issues: inherited.legacy_issues,
+    weekly_plan: [],
+    quality_tasks: inherited.quality_tasks,
+    ecosystem_section: inherited.ecosystem_section,
+    custom_sections: inherited.custom_sections,
+  });
+  try {
+    assertCleanPayload(store, repositoryId, {
+      period_key: nextKey,
+      period_label: nextLabel,
+      health_status: 'on_track',
+      executive_summary: '',
+      highlights: { prs: [], issues: [] },
+      legacy_issues: fitted.legacy_issues,
+      weekly_plan: [],
+      next_week_plan: [],
+      quality_tasks: fitted.quality_tasks,
+      ecosystem_section: fitted.ecosystem_section,
+      custom_sections: fitted.custom_sections,
+    });
+  } catch {
+    return { periodKey: null, created: false };
+  }
+  await sql`
+    INSERT INTO public_board_reports
+      (repository_id, period_key, period_label, health_status, cycle_state, executive_summary,
+       highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
+       ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+    VALUES
+      (${repositoryId}, ${nextKey}, ${nextLabel}, 'on_track', 'draft', '',
+       '{"prs":[],"issues":[]}', ${JSON.stringify(fitted.legacy_issues)}, '[]', '[]',
+       ${JSON.stringify(fitted.quality_tasks)}, ${JSON.stringify(fitted.ecosystem_section)},
+       ${JSON.stringify(fitted.custom_sections)}, NULL, 1, ${now}, ${now}, ${actorId})
+    ON CONFLICT (repository_id, period_key) DO NOTHING`;
+  return { periodKey: nextKey, created: true };
+}
+
 export async function rolloverBoardReportPeriod(
   store: Store,
   repositoryId: string,
@@ -3258,8 +3869,7 @@ export async function rolloverBoardReportPeriod(
 
   const nowMs = options.nowMs ?? Date.now();
   const schedule = readBoardReportSchedule(store);
-  // Always prepare snapshot for the immediately preceding latest period superseded by targetPeriodKey,
-  // even when rollover explicitly picks an older source (e.g. rolling W51 -> W53 supersedes W52).
+  // Always prepare snapshot for the immediately preceding latest non-draft period superseded by targetPeriodKey.
   const preCapturedPrior = await prepareSupersededPeriodSnapshot(
     store,
     repositoryId,
@@ -3293,7 +3903,7 @@ export async function rolloverBoardReportPeriod(
       }
       const [newerThanTarget] = await sql`
         SELECT 1 AS hit FROM public_board_reports
-         WHERE repository_id=${repositoryId} AND period_key > ${targetPeriodKey}
+         WHERE repository_id=${repositoryId} AND period_key > ${targetPeriodKey} AND cycle_state <> 'draft'
          LIMIT 1`;
       const existingProjected = projectReportRow(existingTarget, {
         hasNewerPeriod: Boolean(newerThanTarget),
@@ -3331,10 +3941,10 @@ export async function rolloverBoardReportPeriod(
       if (!found) return fail(404, 'board_report_source_not_found', 'source_period_key');
       sourceRow = found;
     } else {
-      // Only pick a period strictly earlier than targetPeriodKey; never pick/seal a newer period.
+      // Only pick a non-draft period strictly earlier than targetPeriodKey.
       const [earlier] = oldRows(await sql`
         SELECT * FROM public_board_reports
-         WHERE repository_id=${repositoryId} AND period_key < ${targetPeriodKey}
+         WHERE repository_id=${repositoryId} AND period_key < ${targetPeriodKey} AND cycle_state <> 'draft'
          ORDER BY period_key DESC
          LIMIT 1
          FOR UPDATE`) as Row[];
@@ -3344,7 +3954,7 @@ export async function rolloverBoardReportPeriod(
     const source = sourceRow ? projectReportRow(sourceRow, { hasNewerPeriod: true, nowMs, schedule }) : null;
     const now = new Date(nowMs);
 
-    // 1. Always seal & freeze the immediately preceding latest period superseded by targetPeriodKey
+    // 1. Always seal & freeze the immediately preceding latest non-draft period superseded by targetPeriodKey
     //    (covers both normal W52->W53 and explicit older-source W51->W53 superseding W52).
     const supersededPrior = await sealSupersededPriorPeriodTx(sql, repositoryId, targetPeriodKey, now, nowMs, schedule, {
       sealedBy: 'system:superseded',
@@ -3352,12 +3962,12 @@ export async function rolloverBoardReportPeriod(
     });
     const supersededPriorKey = supersededPrior?.priorKey ?? null;
 
-    // 2. Mark the explicit rollover source as explicitly sealed by actorId (upgrading system:superseded
-    //    when source === supersededPriorKey so an explicit rollover cannot be undone by delete).
-    if (source && (!source.sealed_at || (source.period_key === supersededPriorKey && (!source.sealed_by || source.sealed_by === 'system:superseded')))) {
+    // 2. Mark the explicit rollover source as explicitly sealed & archived by actorId.
+    if (source && (!source.sealed_at || source.cycle_state !== 'archived' || (source.period_key === supersededPriorKey && (!source.sealed_by || source.sealed_by === 'system:superseded')))) {
       await sql`
         UPDATE public_board_reports
-           SET sealed_at = COALESCE(sealed_at, ${now}),
+           SET cycle_state = 'archived',
+               sealed_at = COALESCE(sealed_at, ${now}),
                sealed_by = CASE
                  WHEN sealed_by IS NULL OR sealed_by = 'system:superseded' THEN ${actorId}
                  ELSE sealed_by
@@ -3387,48 +3997,23 @@ export async function rolloverBoardReportPeriod(
         })
       : [];
 
-    const rawLegacyIssues: BoardReportTaskItem[] = source && !clearSectionContent
-      ? source.legacy_issues
-          .filter(it => it.status !== 'done' && it.status !== 'closed')
-          .map(it => ({ ...it, refs: [...it.refs] }))
-      : [];
-
-    const rawQualityTasks: BoardReportTaskItem[] = source && !clearSectionContent
-      ? source.quality_tasks
-          .filter(it => it.status !== 'done' && it.status !== 'closed')
-          .map(it => ({ ...it, refs: [...it.refs] }))
-      : [];
-
-    const rawEcosystemSection: BoardReportEcosystemSection = source
-      ? {
-          layout: source.ecosystem_section.layout,
-          badges: clearSectionContent ? [] : source.ecosystem_section.badges.map(b => ({ ...b })),
-          items: clearSectionContent ? [] : source.ecosystem_section.items.map(it => ({ ...it })),
-          markdown: clearSectionContent ? '' : source.ecosystem_section.markdown,
-        }
-      : { layout: 'items', badges: [], items: [], markdown: '' };
-
-    const rawCustomSections: BoardReportCustomSection[] = source
-      ? source.custom_sections.map(sec => ({
-          id: sec.id,
-          title: sec.title,
-          subtitle: sec.subtitle,
-          enabled: sec.enabled,
-          layout: sec.layout,
-          badges: clearSectionContent ? [] : sec.badges.map(b => ({ ...b })),
-          items: clearSectionContent ? [] : sec.items.map(it => ({ ...it })),
-          markdown: clearSectionContent ? '' : sec.markdown,
-        }))
-      : [];
+    const inherited = source
+      ? buildInheritedDraftContent(source, { clearSectionContent, markUntouched: false })
+      : {
+          legacy_issues: [],
+          quality_tasks: [],
+          ecosystem_section: { layout: 'items' as const, badges: [], items: [], markdown: '' },
+          custom_sections: [],
+        };
 
     const { legacy_issues, weekly_plan, quality_tasks, ecosystem_section, custom_sections, trimmed_fields } = fitRolloverPayloadWithinLimit({
       period_key: targetPeriodKey,
       period_label: periodLabel,
-      legacy_issues: rawLegacyIssues,
+      legacy_issues: inherited.legacy_issues,
       weekly_plan: rawWeeklyPlan,
-      quality_tasks: rawQualityTasks,
-      ecosystem_section: rawEcosystemSection,
-      custom_sections: rawCustomSections,
+      quality_tasks: inherited.quality_tasks,
+      ecosystem_section: inherited.ecosystem_section,
+      custom_sections: inherited.custom_sections,
     });
 
     assertCleanPayload(store, repositoryId, {
@@ -3448,16 +4033,19 @@ export async function rolloverBoardReportPeriod(
     const nextRevision = existingTarget ? Number(existingTarget.revision || 1) + 1 : 1;
     const [written] = await sql`
       INSERT INTO public_board_reports
-        (repository_id, period_key, period_label, health_status, executive_summary,
+        (repository_id, period_key, period_label, health_status, cycle_state, started_at, started_by, executive_summary,
          highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
          ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
       VALUES
-        (${repositoryId}, ${targetPeriodKey}, ${periodLabel}, 'on_track', '',
+        (${repositoryId}, ${targetPeriodKey}, ${periodLabel}, 'on_track', 'active', ${now}, ${actorId}, '',
          '{"prs":[],"issues":[]}', ${JSON.stringify(legacy_issues)}, ${JSON.stringify(weekly_plan)}, '[]',
          ${JSON.stringify(quality_tasks)}, ${JSON.stringify(ecosystem_section)}, ${JSON.stringify(custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
       ON CONFLICT (repository_id, period_key) DO UPDATE SET
         period_label = excluded.period_label,
         health_status = excluded.health_status,
+        cycle_state = 'active',
+        started_at = COALESCE(public_board_reports.started_at, excluded.started_at),
+        started_by = COALESCE(public_board_reports.started_by, excluded.started_by),
         executive_summary = excluded.executive_summary,
         highlights_json = excluded.highlights_json,
         legacy_issues_json = excluded.legacy_issues_json,
@@ -3477,7 +4065,7 @@ export async function rolloverBoardReportPeriod(
     store.audit(actorId, 'repository.board.report_period_rolled_over', `${repositoryId}/${targetPeriodKey}`, repositoryId);
     const [newerRow] = await sql`
       SELECT 1 AS hit FROM public_board_reports
-       WHERE repository_id=${repositoryId} AND period_key > ${targetPeriodKey}
+       WHERE repository_id=${repositoryId} AND period_key > ${targetPeriodKey} AND cycle_state <> 'draft'
        LIMIT 1`;
     return {
       report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod: Boolean(newerRow), nowMs, schedule }),
@@ -3496,11 +4084,673 @@ export async function rolloverBoardReportPeriod(
 }
 
 /**
- * Periodically seals elapsed weekly reports under the global schedule (capturing frozen Roadmap,
- * filter-group, R&D/test snapshot and extension summaries when within the bounded capture grace
- * window, retrying partial/failed captures inside that window), and when `auto_rollover` is enabled
- * automatically rolls the immediately preceding ISO week's `next_week_plan` into the new ISO week.
- * Each repository is isolated so one failing repository never blocks sealing/rollover for others.
+ * Atomically starts a weekly Cycle (`draft` -> `active`, or initializes & starts a new active cycle):
+ * 1) Seals the immediately preceding active/non-draft cycle to `archived` with frozen Roadmap,
+ *    R&D/test metrics, extension summaries and mounted custom widget snapshots;
+ * 2) Transitions target `periodKey` to `active`, locking all initial `weekly_plan` items as
+ *    committed baseline items (`locked_plan: true`) and clearing editor-only untouched hints;
+ * 3) Auto-provisions the following ISO week as a `draft` cycle inheriting unfinished legacy issues,
+ *    quality tasks, ecosystem entries, and `carry_forward !== false` custom sections.
+ */
+export async function startBoardReportCycle(
+  store: Store,
+  repositoryId: string,
+  rawPeriodKey: string,
+  rawInput: unknown,
+  actorId: string,
+  options: { activePath?: string | null; boardDirectory?: string; nowMs?: number } = {},
+): Promise<{
+  report: BoardReportPeriodView;
+  sealed_period_key: string | null;
+  next_draft_period_key: string | null;
+  next_draft_created: boolean;
+  locked_items: number;
+  trimmed_fields?: string[];
+}> {
+  const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
+  const input = object(rawInput ?? {});
+  fields(input, ['period_label', 'provision_next_draft']);
+  const explicitLabel = input.period_label !== undefined
+    ? parseTextField(input.period_label, 'period_label', { maxLength: BOARD_REPORT_LIMITS.max_period_label_length })
+    : undefined;
+  const provisionNextDraft = input.provision_next_draft !== false;
+
+  const nowMs = options.nowMs ?? Date.now();
+  const schedule = readBoardReportSchedule(store);
+  const preCapturedPrior = await prepareSupersededPeriodSnapshot(
+    store,
+    repositoryId,
+    periodKey,
+    nowMs,
+    schedule,
+    options.activePath,
+    options.boardDirectory,
+  );
+
+  let started: {
+    report: BoardReportPeriodView;
+    sealed_period_key: string | null;
+    next_draft_period_key: string | null;
+    next_draft_created: boolean;
+    locked_items: number;
+    trimmed_fields?: string[];
+  };
+  try {
+    started = await store.pg.transaction(async sql => {
+    const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
+    if (!repo) return fail(404, 'repository_not_found');
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repositoryId}, 0))`;
+
+    const [existingRow] = oldRows(await sql`
+      SELECT * FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key=${periodKey}
+       FOR UPDATE`) as Row[];
+    const [newerRow] = await sql`
+      SELECT 1 AS hit FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key > ${periodKey} AND cycle_state <> 'draft'
+       LIMIT 1`;
+    const hasNewerNonDraft = Boolean(newerRow);
+    const current = existingRow ? projectReportRow(existingRow, { hasNewerPeriod: hasNewerNonDraft, nowMs, schedule }) : null;
+
+    if (current) {
+      if (current.period_locked || current.cycle_state === 'archived') {
+        return fail(409, 'board_report_period_locked', 'period_key', {
+          reason: current.period_lock_reason,
+          sealed_at: current.sealed_at,
+        });
+      }
+      if (current.cycle_state === 'active') {
+        return fail(409, 'board_report_cycle_already_active', 'period_key');
+      }
+    } else {
+      const [counted] = await sql`SELECT count(*)::int AS count FROM public_board_reports WHERE repository_id=${repositoryId}`;
+      if (Number(counted?.count ?? 0) >= BOARD_REPORT_LIMITS.max_periods_per_repo) {
+        return fail(400, 'board_report_period_limit_reached', 'period_key', {
+          limit: BOARD_REPORT_LIMITS.max_periods_per_repo,
+        });
+      }
+    }
+
+    const now = new Date(nowMs);
+    const [priorRow] = oldRows(await sql`
+      SELECT * FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key < ${periodKey} AND cycle_state <> 'draft'
+       ORDER BY period_key DESC
+       LIMIT 1
+       FOR UPDATE`) as Row[];
+    const prior = priorRow ? projectReportRow(priorRow, { hasNewerPeriod: true, nowMs, schedule }) : null;
+
+    const sealedPrior = await sealSupersededPriorPeriodTx(sql, repositoryId, periodKey, now, nowMs, schedule, {
+      sealedBy: actorId,
+      preCaptured: preCapturedPrior,
+    });
+    if (prior && (!prior.sealed_by || prior.sealed_by === 'system:superseded')) {
+      await sql`
+        UPDATE public_board_reports
+           SET cycle_state = 'archived',
+               sealed_at = COALESCE(sealed_at, ${now}),
+               sealed_by = CASE WHEN sealed_by IS NULL OR sealed_by = 'system:superseded' THEN ${actorId} ELSE sealed_by END
+         WHERE repository_id=${repositoryId} AND period_key=${prior.period_key}`;
+    }
+
+    let periodLabel: string;
+    let healthStatus: BoardReportHealthStatus;
+    let executiveSummary: string;
+    let highlights: BoardReportHighlights;
+    let legacyIssues: BoardReportTaskItem[];
+    let weeklyPlan: BoardReportWeeklyItem[];
+    let nextWeekPlan: BoardReportNextWeekItem[];
+    let qualityTasks: BoardReportTaskItem[];
+    let ecosystemSection: BoardReportEcosystemSection;
+    let customSections: BoardReportCustomSection[];
+    let trimmedFields: string[] = [];
+
+    if (current) {
+      periodLabel = explicitLabel !== undefined ? explicitLabel : (current.period_label || isoWeekDateSpanLabel(periodKey));
+      healthStatus = current.health_status;
+      executiveSummary = current.executive_summary;
+      highlights = current.highlights;
+      const cleaned = clearUntouchedFlags({
+        legacy_issues: current.legacy_issues,
+        quality_tasks: current.quality_tasks,
+        ecosystem_section: current.ecosystem_section,
+        custom_sections: current.custom_sections,
+      });
+      legacyIssues = cleaned.legacy_issues;
+      qualityTasks = cleaned.quality_tasks;
+      ecosystemSection = cleaned.ecosystem_section;
+      customSections = cleaned.custom_sections;
+      nextWeekPlan = current.next_week_plan;
+      weeklyPlan = current.weekly_plan.map(it => ({
+        ...it,
+        locked_plan: true,
+        origin_period_key: it.origin_period_key ?? null,
+        origin_item_id: it.origin_item_id ?? null,
+        original_title: it.original_title || it.title,
+        original_target: it.original_target || '',
+        original_owner: it.original_owner || '',
+      }));
+    } else {
+      periodLabel = explicitLabel !== undefined ? explicitLabel : isoWeekDateSpanLabel(periodKey);
+      healthStatus = 'on_track';
+      executiveSummary = '';
+      highlights = { prs: [], issues: [] };
+      const inherited = prior
+        ? buildInheritedDraftContent(prior, { markUntouched: false })
+        : {
+            legacy_issues: [],
+            quality_tasks: [],
+            ecosystem_section: { layout: 'items' as const, badges: [], items: [], markdown: '' },
+            custom_sections: [],
+          };
+      const rawWeekly: BoardReportWeeklyItem[] = prior
+        ? prior.next_week_plan.map(item => ({
+            id: `wp_${randomId().slice(0, 12)}`,
+            title: item.title,
+            status: 'in_progress' as const,
+            progress: 0,
+            note: [item.target ? `目标：${item.target}` : '', item.owner ? `负责：${item.owner}` : ''].filter(Boolean).join(' · ').slice(0, BOARD_REPORT_LIMITS.max_note_length),
+            refs: [],
+            locked_plan: true,
+            origin_period_key: prior.period_key,
+            origin_item_id: item.id,
+            original_title: item.title,
+            original_target: item.target,
+            original_owner: item.owner,
+          }))
+        : [];
+      const fitted = fitRolloverPayloadWithinLimit({
+        period_key: periodKey,
+        period_label: periodLabel,
+        legacy_issues: inherited.legacy_issues,
+        weekly_plan: rawWeekly,
+        quality_tasks: inherited.quality_tasks,
+        ecosystem_section: inherited.ecosystem_section,
+        custom_sections: inherited.custom_sections,
+      });
+      legacyIssues = fitted.legacy_issues;
+      weeklyPlan = fitted.weekly_plan;
+      qualityTasks = fitted.quality_tasks;
+      ecosystemSection = fitted.ecosystem_section;
+      customSections = fitted.custom_sections;
+      nextWeekPlan = [];
+      trimmedFields = fitted.trimmed_fields;
+    }
+
+    assertCleanPayload(store, repositoryId, {
+      period_key: periodKey,
+      period_label: periodLabel,
+      health_status: healthStatus,
+      executive_summary: executiveSummary,
+      highlights,
+      legacy_issues: legacyIssues,
+      weekly_plan: weeklyPlan,
+      next_week_plan: nextWeekPlan,
+      quality_tasks: qualityTasks,
+      ecosystem_section: ecosystemSection,
+      custom_sections: customSections,
+    });
+
+    const nextRevision = current ? current.revision + 1 : 1;
+    const [written] = await sql`
+      INSERT INTO public_board_reports
+        (repository_id, period_key, period_label, health_status, cycle_state, started_at, started_by, executive_summary,
+         highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
+         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+      VALUES
+        (${repositoryId}, ${periodKey}, ${periodLabel}, ${healthStatus}, 'active', ${now}, ${actorId}, ${executiveSummary},
+         ${JSON.stringify(highlights)}, ${JSON.stringify(legacyIssues)}, ${JSON.stringify(weeklyPlan)},
+         ${JSON.stringify(nextWeekPlan)}, ${JSON.stringify(qualityTasks)}, ${JSON.stringify(ecosystemSection)},
+         ${JSON.stringify(customSections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
+      ON CONFLICT (repository_id, period_key) DO UPDATE SET
+        period_label = excluded.period_label,
+        health_status = excluded.health_status,
+        cycle_state = 'active',
+        started_at = excluded.started_at,
+        started_by = excluded.started_by,
+        executive_summary = excluded.executive_summary,
+        highlights_json = excluded.highlights_json,
+        legacy_issues_json = excluded.legacy_issues_json,
+        weekly_plan_json = excluded.weekly_plan_json,
+        next_week_plan_json = excluded.next_week_plan_json,
+        quality_tasks_json = excluded.quality_tasks_json,
+        ecosystem_section_json = excluded.ecosystem_section_json,
+        custom_sections_json = excluded.custom_sections_json,
+        revision = excluded.revision,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by
+      RETURNING *`;
+    const startedReport = projectReportRow(oldRow(written!) as Row, { hasNewerPeriod: hasNewerNonDraft, nowMs, schedule });
+
+    let nextDraftKey: string | null = null;
+    let nextDraftCreated = false;
+    if (provisionNextDraft && !startedReport.period_locked) {
+      const prov = await provisionNextDraftTx(sql, store, repositoryId, startedReport, now, actorId);
+      nextDraftKey = prov.periodKey;
+      nextDraftCreated = prov.created;
+    }
+
+    if (sealedPrior?.wroteArchive && preCapturedPrior?.staged.length) {
+      await publishStagedWidgetArchives(preCapturedPrior.staged);
+    }
+
+    store.audit(actorId, 'repository.board.report_cycle_started', `${repositoryId}/${periodKey}`, repositoryId);
+    return {
+      report: startedReport,
+      sealed_period_key: sealedPrior?.priorKey ?? prior?.period_key ?? null,
+      next_draft_period_key: nextDraftKey,
+      next_draft_created: nextDraftCreated,
+      locked_items: weeklyPlan.length,
+      ...(trimmedFields.length ? { trimmed_fields: trimmedFields } : {}),
+    };
+    });
+  } finally {
+    await cleanupStagedWidgetArchives(preCapturedPrior?.staged);
+  }
+
+  invalidateBoardReportCache(store, repositoryId);
+  return started;
+}
+
+/**
+ * Creates (if missing) or incrementally synchronizes a `draft` cycle from the immediately preceding
+ * non-draft cycle by `lineage_id` without overwriting hand-edited entries in the draft.
+ * Also supports 1-click deferring unfinished `weekly_plan` items into the draft preserving `roadmap_id`.
+ */
+export async function syncBoardReportDraftInherited(
+  store: Store,
+  repositoryId: string,
+  rawPeriodKey: string,
+  rawInput: unknown,
+  actorId: string,
+  options: { nowMs?: number } = {},
+): Promise<{
+  report: BoardReportPeriodView;
+  created: boolean;
+  source_period_key: string | null;
+  added_count: number;
+  updated_count: number;
+  graduated_count: number;
+  deferred_count: number;
+}> {
+  const periodKey = validatePeriodKey(rawPeriodKey, 'period_key');
+  const input = object(rawInput ?? {});
+  fields(input, ['source_period_key', 'period_label', 'include_defer_weekly_ids']);
+  const requestedSource = input.source_period_key === undefined || input.source_period_key === null || input.source_period_key === ''
+    ? null
+    : validatePeriodKey(input.source_period_key, 'source_period_key');
+  const explicitLabel = input.period_label !== undefined
+    ? parseTextField(input.period_label, 'period_label', { maxLength: BOARD_REPORT_LIMITS.max_period_label_length })
+    : undefined;
+  let deferIds: string[] = [];
+  if (input.include_defer_weekly_ids !== undefined) {
+    if (!Array.isArray(input.include_defer_weekly_ids) || input.include_defer_weekly_ids.length > BOARD_REPORT_LIMITS.max_weekly_plan_items) {
+      return fail(400, 'invalid_board_report_field', 'include_defer_weekly_ids');
+    }
+    deferIds = input.include_defer_weekly_ids.map((id, idx) => parseItemId(id, 'wp', `include_defer_weekly_ids[${idx}]`));
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const schedule = readBoardReportSchedule(store);
+
+  const synced = await store.pg.transaction(async sql => {
+    const [repo] = await sql`SELECT id FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
+    if (!repo) return fail(404, 'repository_not_found');
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repositoryId}, 0))`;
+
+    const [existingRow] = oldRows(await sql`
+      SELECT * FROM public_board_reports
+       WHERE repository_id=${repositoryId} AND period_key=${periodKey}
+       FOR UPDATE`) as Row[];
+    const current = existingRow ? projectReportRow(existingRow, { hasNewerPeriod: false, nowMs, schedule }) : null;
+    if (current && current.cycle_state !== 'draft') {
+      return fail(400, 'board_report_sync_draft_only', 'period_key');
+    }
+    if (!current) {
+      const [counted] = await sql`SELECT count(*)::int AS count FROM public_board_reports WHERE repository_id=${repositoryId}`;
+      if (Number(counted?.count ?? 0) >= BOARD_REPORT_LIMITS.max_periods_per_repo) {
+        return fail(400, 'board_report_period_limit_reached', 'period_key', {
+          limit: BOARD_REPORT_LIMITS.max_periods_per_repo,
+        });
+      }
+    }
+
+    let sourceRow: Row | undefined;
+    if (requestedSource) {
+      const [found] = oldRows(await sql`
+        SELECT * FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND period_key=${requestedSource} AND cycle_state <> 'draft'
+         LIMIT 1`) as Row[];
+      if (!found) return fail(404, 'board_report_source_not_found', 'source_period_key');
+      sourceRow = found;
+    } else {
+      const [earlier] = oldRows(await sql`
+        SELECT * FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND period_key < ${periodKey} AND cycle_state <> 'draft'
+         ORDER BY period_key DESC
+         LIMIT 1`) as Row[];
+      sourceRow = earlier;
+    }
+    const source = sourceRow ? projectReportRow(sourceRow, { hasNewerPeriod: false, nowMs, schedule }) : null;
+    const now = new Date(nowMs);
+
+    let added_count = 0;
+    let updated_count = 0;
+    let graduated_count = 0;
+    let deferred_count = 0;
+
+    const mergeTaskList = (existingList: BoardReportTaskItem[], srcList: BoardReportTaskItem[], srcKey: string): BoardReportTaskItem[] => {
+      const result = existingList.map(it => ({ ...it, refs: [...it.refs] }));
+      const idxByLineage = new Map<string, number>();
+      result.forEach((it, idx) => idxByLineage.set(it.lineage_id || it.id, idx));
+      const srcByLineage = new Map<string, BoardReportTaskItem>();
+      for (const s of srcList) srcByLineage.set(s.lineage_id || s.id, s);
+
+      // Refresh untouched copies or graduate newly completed ones
+      for (let i = result.length - 1; i >= 0; i--) {
+        const cur = result[i]!;
+        if (cur.inherited_untouched !== true) continue;
+        const lin = cur.lineage_id || cur.id;
+        const srcMatch = srcByLineage.get(lin);
+        if (!srcMatch || srcMatch.status === 'done' || srcMatch.status === 'closed') {
+          result.splice(i, 1);
+          graduated_count++;
+          continue;
+        }
+        const changed = cur.title !== srcMatch.title
+          || cur.status !== srcMatch.status
+          || cur.progress !== srcMatch.progress
+          || cur.owner !== srcMatch.owner
+          || cur.note !== srcMatch.note
+          || JSON.stringify(cur.refs) !== JSON.stringify(srcMatch.refs);
+        if (changed) {
+          result[i] = {
+            ...cur,
+            title: srcMatch.title,
+            status: srcMatch.status,
+            progress: srcMatch.progress,
+            owner: srcMatch.owner,
+            note: srcMatch.note,
+            refs: [...srcMatch.refs],
+            inherited_from: srcKey,
+            inherited_untouched: true,
+          };
+          updated_count++;
+        }
+      }
+
+      // Append new unfinished items from source not yet in draft
+      const present = new Set(result.map(it => it.lineage_id || it.id));
+      for (const s of srcList) {
+        if (s.status === 'done' || s.status === 'closed') continue;
+        const lin = s.lineage_id || s.id;
+        if (present.has(lin)) continue;
+        if (result.length >= BOARD_REPORT_LIMITS.max_legacy_issues) break;
+        result.push({
+          id: s.id,
+          title: s.title,
+          status: s.status,
+          progress: s.progress,
+          owner: s.owner,
+          note: s.note,
+          refs: [...s.refs],
+          lineage_id: lin,
+          inherited_from: srcKey,
+          inherited_untouched: true,
+        });
+        present.add(lin);
+        added_count++;
+      }
+      return result;
+    };
+
+    const mergeCustomItemList = (existingList: BoardReportCustomItem[], srcList: BoardReportCustomItem[], srcKey: string): BoardReportCustomItem[] => {
+      const result = existingList.map(it => ({ ...it }));
+      const srcByLineage = new Map<string, BoardReportCustomItem>();
+      for (const s of srcList) srcByLineage.set(s.lineage_id || s.id, s);
+
+      for (let i = result.length - 1; i >= 0; i--) {
+        const cur = result[i]!;
+        if (cur.inherited_untouched !== true) continue;
+        const lin = cur.lineage_id || cur.id;
+        const srcMatch = srcByLineage.get(lin);
+        if (!srcMatch || isClosedCustomItem(srcMatch)) {
+          result.splice(i, 1);
+          graduated_count++;
+          continue;
+        }
+        const changed = cur.title !== srcMatch.title
+          || cur.status_label !== srcMatch.status_label
+          || cur.tone !== srcMatch.tone
+          || cur.detail !== srcMatch.detail
+          || cur.owner !== srcMatch.owner
+          || cur.url !== srcMatch.url;
+        if (changed) {
+          result[i] = {
+            ...cur,
+            title: srcMatch.title,
+            status_label: srcMatch.status_label,
+            tone: srcMatch.tone,
+            detail: srcMatch.detail,
+            owner: srcMatch.owner,
+            url: srcMatch.url,
+            inherited_from: srcKey,
+            inherited_untouched: true,
+          };
+          updated_count++;
+        }
+      }
+
+      const present = new Set(result.map(it => it.lineage_id || it.id));
+      for (const s of srcList) {
+        if (isClosedCustomItem(s)) continue;
+        const lin = s.lineage_id || s.id;
+        if (present.has(lin)) continue;
+        if (result.length >= BOARD_REPORT_LIMITS.max_custom_section_items) break;
+        result.push({
+          id: s.id,
+          title: s.title,
+          status_label: s.status_label,
+          tone: s.tone,
+          detail: s.detail,
+          owner: s.owner,
+          url: s.url,
+          lineage_id: lin,
+          inherited_from: srcKey,
+          inherited_untouched: true,
+        });
+        present.add(lin);
+        added_count++;
+      }
+      return result;
+    };
+
+    let periodLabel = explicitLabel !== undefined ? explicitLabel : (current?.period_label || isoWeekDateSpanLabel(periodKey));
+    let healthStatus: BoardReportHealthStatus = current?.health_status || 'on_track';
+    let executiveSummary = current?.executive_summary || '';
+    let highlights: BoardReportHighlights = current?.highlights || { prs: [], issues: [] };
+    let weeklyPlan: BoardReportWeeklyItem[] = current ? current.weekly_plan.map(it => ({ ...it, refs: [...it.refs] })) : [];
+    let nextWeekPlan: BoardReportNextWeekItem[] = current ? current.next_week_plan.map(it => ({ ...it })) : [];
+    let legacyIssues: BoardReportTaskItem[];
+    let qualityTasks: BoardReportTaskItem[];
+    let ecosystemSection: BoardReportEcosystemSection;
+    let customSections: BoardReportCustomSection[];
+
+    if (!current) {
+      const inherited = source
+        ? buildInheritedDraftContent(source, { markUntouched: true })
+        : {
+            legacy_issues: [],
+            quality_tasks: [],
+            ecosystem_section: { layout: 'items' as const, badges: [], items: [], markdown: '' },
+            custom_sections: [],
+          };
+      legacyIssues = inherited.legacy_issues;
+      qualityTasks = inherited.quality_tasks;
+      ecosystemSection = inherited.ecosystem_section;
+      customSections = inherited.custom_sections;
+      added_count = legacyIssues.length + qualityTasks.length + ecosystemSection.items.length
+        + customSections.reduce((a, s) => a + s.items.length, 0);
+    } else if (source) {
+      legacyIssues = mergeTaskList(current.legacy_issues, source.legacy_issues, source.period_key);
+      qualityTasks = mergeTaskList(current.quality_tasks, source.quality_tasks, source.period_key);
+      if (current.ecosystem_section.layout === 'markdown' && source.ecosystem_section.layout === 'markdown') {
+        if (current.ecosystem_section.inherited_untouched === true && current.ecosystem_section.markdown !== source.ecosystem_section.markdown) {
+          ecosystemSection = {
+            ...current.ecosystem_section,
+            badges: source.ecosystem_section.badges.map(b => ({ ...b })),
+            markdown: source.ecosystem_section.markdown,
+            inherited_from: source.period_key,
+            inherited_untouched: Boolean(source.ecosystem_section.markdown.trim()),
+          };
+          updated_count++;
+        } else {
+          ecosystemSection = current.ecosystem_section;
+        }
+      } else if (current.ecosystem_section.layout === 'items' && source.ecosystem_section.layout === 'items') {
+        const mergedEcoItems = mergeCustomItemList(current.ecosystem_section.items, source.ecosystem_section.items, source.period_key);
+        ecosystemSection = {
+          ...current.ecosystem_section,
+          items: mergedEcoItems,
+        };
+      } else {
+        ecosystemSection = current.ecosystem_section;
+      }
+
+      const nextSecs = current.custom_sections.map(sec => ({ ...sec, badges: sec.badges.map(b => ({ ...b })), items: sec.items.map(it => ({ ...it })) }));
+      const secByLin = new Map<string, number>();
+      nextSecs.forEach((s, idx) => secByLin.set(s.lineage_id || s.id, idx));
+      for (const srcSec of source.custom_sections) {
+        if (srcSec.carry_forward === false) continue;
+        const lin = srcSec.lineage_id || srcSec.id;
+        const hitIdx = secByLin.get(lin);
+        if (hitIdx === undefined) {
+          if (nextSecs.length >= BOARD_REPORT_LIMITS.max_custom_sections) continue;
+          const built = buildInheritedDraftContent({ ...source, custom_sections: [srcSec] }, { markUntouched: true }).custom_sections[0];
+          if (built) {
+            nextSecs.push(built);
+            secByLin.set(lin, nextSecs.length - 1);
+            added_count += Math.max(1, built.items.length);
+          }
+          continue;
+        }
+        const curSec = nextSecs[hitIdx]!;
+        if (curSec.carry_forward === false) continue;
+        if (curSec.layout === 'markdown' && srcSec.layout === 'markdown') {
+          if (curSec.inherited_untouched === true && curSec.markdown !== srcSec.markdown) {
+            curSec.markdown = srcSec.markdown;
+            curSec.badges = srcSec.badges.map(b => ({ ...b }));
+            curSec.inherited_from = source.period_key;
+            curSec.inherited_untouched = Boolean(srcSec.markdown.trim());
+            updated_count++;
+          }
+        } else if (curSec.layout === 'items' && srcSec.layout === 'items') {
+          curSec.items = mergeCustomItemList(curSec.items, srcSec.items, source.period_key);
+        }
+      }
+      customSections = nextSecs;
+    } else {
+      legacyIssues = current.legacy_issues;
+      qualityTasks = current.quality_tasks;
+      ecosystemSection = current.ecosystem_section;
+      customSections = current.custom_sections;
+    }
+
+    // Optional 1-click deferring of unfinished weekly_plan items from source into draft
+    if (source && deferIds.length) {
+      const alreadyDeferred = new Set(
+        weeklyPlan
+          .filter(it => it.origin_period_key === source.period_key && it.origin_item_id)
+          .map(it => it.origin_item_id!),
+      );
+      const srcById = new Map(source.weekly_plan.map(it => [it.id, it]));
+      for (const defId of deferIds) {
+        if (alreadyDeferred.has(defId) || weeklyPlan.length >= BOARD_REPORT_LIMITS.max_weekly_plan_items) continue;
+        const srcIt = srcById.get(defId);
+        if (!srcIt || srcIt.status === 'done' || srcIt.status === 'closed') continue;
+        weeklyPlan.push({
+          id: `wp_${randomId().slice(0, 12)}`,
+          title: srcIt.title,
+          status: 'not_started',
+          progress: 0,
+          note: srcIt.note || srcIt.original_target || '',
+          refs: [...srcIt.refs],
+          ...(srcIt.roadmap_id ? { roadmap_id: srcIt.roadmap_id } : {}),
+          origin_period_key: source.period_key,
+          origin_item_id: srcIt.id,
+        });
+        alreadyDeferred.add(defId);
+        deferred_count++;
+      }
+    }
+
+    const fitted = fitRolloverPayloadWithinLimit({
+      period_key: periodKey,
+      period_label: periodLabel,
+      legacy_issues: legacyIssues,
+      weekly_plan: weeklyPlan,
+      quality_tasks: qualityTasks,
+      ecosystem_section: ecosystemSection,
+      custom_sections: customSections,
+    });
+
+    assertCleanPayload(store, repositoryId, {
+      period_key: periodKey,
+      period_label: periodLabel,
+      health_status: healthStatus,
+      executive_summary: executiveSummary,
+      highlights,
+      legacy_issues: fitted.legacy_issues,
+      weekly_plan: fitted.weekly_plan,
+      next_week_plan: nextWeekPlan,
+      quality_tasks: fitted.quality_tasks,
+      ecosystem_section: fitted.ecosystem_section,
+      custom_sections: fitted.custom_sections,
+    });
+
+    const nextRevision = current ? current.revision + 1 : 1;
+    const [written] = await sql`
+      INSERT INTO public_board_reports
+        (repository_id, period_key, period_label, health_status, cycle_state, executive_summary,
+         highlights_json, legacy_issues_json, weekly_plan_json, next_week_plan_json, quality_tasks_json,
+         ecosystem_section_json, custom_sections_json, roadmap_snapshot_json, revision, created_at, updated_at, updated_by)
+      VALUES
+        (${repositoryId}, ${periodKey}, ${periodLabel}, ${healthStatus}, 'draft', ${executiveSummary},
+         ${JSON.stringify(highlights)}, ${JSON.stringify(fitted.legacy_issues)}, ${JSON.stringify(fitted.weekly_plan)},
+         ${JSON.stringify(nextWeekPlan)}, ${JSON.stringify(fitted.quality_tasks)}, ${JSON.stringify(fitted.ecosystem_section)},
+         ${JSON.stringify(fitted.custom_sections)}, NULL, ${nextRevision}, ${now}, ${now}, ${actorId})
+      ON CONFLICT (repository_id, period_key) DO UPDATE SET
+        period_label = excluded.period_label,
+        legacy_issues_json = excluded.legacy_issues_json,
+        weekly_plan_json = excluded.weekly_plan_json,
+        quality_tasks_json = excluded.quality_tasks_json,
+        ecosystem_section_json = excluded.ecosystem_section_json,
+        custom_sections_json = excluded.custom_sections_json,
+        revision = excluded.revision,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by
+      RETURNING *`;
+    store.audit(actorId, 'repository.board.report_draft_synced', `${repositoryId}/${periodKey}`, repositoryId);
+    return {
+      report: projectReportRow(oldRow(written!) as Row, { hasNewerPeriod: false, nowMs, schedule }),
+      created: !current,
+      source_period_key: source?.period_key ?? null,
+      added_count,
+      updated_count,
+      graduated_count,
+      deferred_count,
+    };
+  });
+
+  invalidateBoardReportCache(store, repositoryId);
+  return synced;
+}
+
+/**
+ * Periodically seals elapsed weekly reports under the global schedule (default: Tuesday 00:00
+ * Asia/Shanghai fallback), capturing frozen snapshots within the bounded grace window, and when
+ * `auto_rollover` is enabled promotes any pre-prepared `draft` cycle to `active` (or rolls over
+ * the immediately preceding ISO week into the new ISO week) and auto-provisions the following draft.
  */
 export async function reconcileDueBoardReportPeriods(
   store: Store,
@@ -3514,18 +4764,20 @@ export async function reconcileDueBoardReportPeriods(
   let retried = 0;
   let errors = 0;
 
-  // 1. Backfill-seal genuinely pre-archival superseded rows (created prior to migration 0117 / direct SQL)
-  // without fabricating current live metrics onto historical rows.
+  // 1. Backfill-seal genuinely pre-archival superseded non-draft rows without fabricating live metrics.
   try {
     const supersededSealed = await store.pg.sql`
       UPDATE public_board_reports r
-         SET sealed_at = COALESCE(r.sealed_at, r.updated_at, ${new Date(nowMs)}),
+         SET cycle_state = 'archived',
+             sealed_at = COALESCE(r.sealed_at, r.updated_at, ${new Date(nowMs)}),
              sealed_by = COALESCE(r.sealed_by, 'system:legacy-seal')
        WHERE r.sealed_at IS NULL
+         AND r.cycle_state <> 'draft'
          AND EXISTS (
            SELECT 1 FROM public_board_reports newer
             WHERE newer.repository_id = r.repository_id
               AND newer.period_key > r.period_key
+              AND newer.cycle_state <> 'draft'
          )
        RETURNING r.repository_id`;
     if (supersededSealed.length) {
@@ -3539,12 +4791,13 @@ export async function reconcileDueBoardReportPeriods(
     console.error('[public-board] legacy superseded backfill failed:', err);
   }
 
-  // 2. Inspect each repository's latest period (lightweight columns only — never read 1 MiB snapshot blobs).
+  // 2. Inspect each repository's latest non-draft period (lightweight columns only).
   const attemptedInStep2 = new Set<string>();
   const latestRows = oldRows(await store.pg.sql`
     SELECT DISTINCT ON (repository_id)
-           repository_id, period_key, sealed_at
+           repository_id, period_key, sealed_at, cycle_state
       FROM public_board_reports
+     WHERE cycle_state <> 'draft'
      ORDER BY repository_id, period_key DESC`) as Row[];
 
   for (const row of latestRows) {
@@ -3556,7 +4809,7 @@ export async function reconcileDueBoardReportPeriods(
 
       const withinCaptureWindow = isWithinArchiveCaptureWindow(periodKey, nowMs, schedule);
 
-      if (!row.sealed_at) {
+      if (!row.sealed_at || String(row.cycle_state || '') !== 'archived') {
         let roadmapFreezeJson: string | null = null;
         let archiveFreezeJson: string | null = null;
         let stagedWidgets: StagedWidgetArchive[] = [];
@@ -3584,15 +4837,24 @@ export async function reconcileDueBoardReportPeriods(
         try {
           updated = await store.pg.transaction(async sql => {
             await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-reports:' + repoId}, 0))`;
+            const [locked] = await sql`
+              SELECT sealed_at, cycle_state,
+                     (archive_snapshot_json IS NULL OR archive_snapshot_json = '') AS missing_archive
+                FROM public_board_reports
+               WHERE repository_id=${repoId} AND period_key=${periodKey}
+               FOR UPDATE`;
+            if (!locked || (locked.sealed_at && String(locked.cycle_state || '') === 'archived')) return false;
+            const willWriteArchive = Boolean(locked.missing_archive) && archiveFreezeJson !== null;
             const [res] = await sql`
               UPDATE public_board_reports
-                 SET sealed_at = COALESCE(sealed_at, ${now}),
+                 SET cycle_state = 'archived',
+                     sealed_at = COALESCE(sealed_at, ${now}),
                      sealed_by = COALESCE(sealed_by, 'system:auto-rollover'),
                      roadmap_snapshot_json = COALESCE(roadmap_snapshot_json, ${roadmapFreezeJson}),
                      archive_snapshot_json = COALESCE(archive_snapshot_json, ${archiveFreezeJson})
-               WHERE repository_id=${repoId} AND period_key=${periodKey} AND sealed_at IS NULL
+               WHERE repository_id=${repoId} AND period_key=${periodKey} AND (sealed_at IS NULL OR cycle_state <> 'archived')
                RETURNING period_key`;
-            if (res && archiveFreezeJson !== null && stagedWidgets.length) {
+            if (res && willWriteArchive && stagedWidgets.length) {
               await publishStagedWidgetArchives(stagedWidgets);
             }
             return Boolean(res);
@@ -3607,25 +4869,48 @@ export async function reconcileDueBoardReportPeriods(
         }
       }
 
-      // Only auto-rollover the immediately preceding ISO week into the current ISO week so dormant
-      // multi-week-old plans are never resurrected as locked commitments in the current week.
+      // Only auto-start / auto-rollover the immediately preceding ISO week into the current ISO week.
       if (schedule.auto_rollover && nextIsoWeekKey(periodKey) === currentPeriod.period_key) {
         try {
-          await rolloverBoardReportPeriod(
-            store,
-            repoId,
-            currentPeriod.period_key,
-            {
-              source_period_key: periodKey,
-              period_label: currentPeriod.period_label,
-            },
-            'system:auto-rollover',
-            { nowMs, boardDirectory: options.boardDirectory },
-          );
-          rolled_over++;
+          const [existingNext] = await store.pg.sql`
+            SELECT cycle_state FROM public_board_reports
+             WHERE repository_id=${repoId} AND period_key=${currentPeriod.period_key}
+             LIMIT 1`;
+          if (existingNext && String(existingNext.cycle_state || '') === 'draft') {
+            await syncBoardReportDraftInherited(
+              store,
+              repoId,
+              currentPeriod.period_key,
+              { source_period_key: periodKey },
+              'system:auto-rollover',
+              { nowMs },
+            );
+            await startBoardReportCycle(
+              store,
+              repoId,
+              currentPeriod.period_key,
+              { provision_next_draft: false },
+              'system:auto-rollover',
+              { nowMs, boardDirectory: options.boardDirectory },
+            );
+            rolled_over++;
+          } else if (!existingNext) {
+            await rolloverBoardReportPeriod(
+              store,
+              repoId,
+              currentPeriod.period_key,
+              {
+                source_period_key: periodKey,
+                period_label: currentPeriod.period_label,
+              },
+              'system:auto-rollover',
+              { nowMs, boardDirectory: options.boardDirectory },
+            );
+            rolled_over++;
+          }
         } catch (err) {
           const code = (err as { code?: string })?.code;
-          if (code !== 'board_report_period_exists') throw err;
+          if (code !== 'board_report_period_exists' && code !== 'board_report_cycle_already_active') throw err;
         }
       }
     } catch (err) {
@@ -3672,15 +4957,24 @@ export async function reconcileDueBoardReportPeriods(
         const missingRoadmap = Boolean(row.missing_roadmap);
         const existingArchive = normalizeArchiveSnapshotSafe(row.archive_snapshot_json);
         const settings = await readBoardReportSettings(store, repoId);
-        const existingArchivedSlugs = new Set(
-          (existingArchive?.archived_widgets ?? [])
-            .filter(rec => rec && rec.status === 'archived')
-            .map(rec => String(rec.slug || '').trim().toLowerCase()),
-        );
         const configuredWidgets = settings.defaults.embedded_widgets ?? [];
-        const hasPendingWidgets = configuredWidgets.some(
-          w => !existingArchivedSlugs.has(String(w.slug || '').trim().toLowerCase()),
-        );
+        const retryWidgets: BoardReportEmbeddedWidget[] = !existingArchive
+          ? configuredWidgets
+          : (existingArchive.archived_widgets ?? [])
+              .filter(rec => rec && rec.status !== 'archived')
+              .map(rec => {
+                const cleanSlug = String(rec.slug || '').trim().toLowerCase();
+                const liveCfg = configuredWidgets.find(w => String(w.slug || '').trim().toLowerCase() === cleanSlug);
+                return liveCfg ?? {
+                  id: rec.id,
+                  slug: cleanSlug,
+                  title: rec.title,
+                  entry: rec.entry,
+                  placement: rec.placement,
+                  ...(rec.height !== undefined ? { height: rec.height } : {}),
+                };
+              });
+        const hasPendingWidgets = retryWidgets.length > 0;
         const needsArchive = !existingArchive
           || existingArchive.snapshot_slice === null
           || existingArchive.delivery_7d === null
@@ -3697,7 +4991,7 @@ export async function reconcileDueBoardReportPeriods(
               boardDirectory: options.boardDirectory,
               periodKey,
               filterGroups: existingArchive?.filter_groups ?? settings.filter_groups,
-              embeddedWidgets: hasPendingWidgets ? configuredWidgets : [],
+              embeddedWidgets: hasPendingWidgets ? retryWidgets : [],
               existingArchivedWidgets: existingArchive?.archived_widgets,
               nowMs,
               skipDelivery: hasDeliveryAlready,
@@ -3748,14 +5042,9 @@ export async function reconcileDueBoardReportPeriods(
             retried++;
             invalidateBoardReportCache(store, repoId);
           }
-          const finalArchivedSlugs = new Set(
-            (txResult.merged?.archived_widgets ?? [])
-              .filter(rec => rec && rec.status === 'archived')
-              .map(rec => String(rec.slug || '').trim().toLowerCase()),
-          );
-          const remainingWidgets = configuredWidgets.some(
-            w => !finalArchivedSlugs.has(String(w.slug || '').trim().toLowerCase()),
-          );
+          const remainingWidgets = !txResult.merged
+            ? configuredWidgets.length > 0
+            : (txResult.merged.archived_widgets ?? []).some(rec => rec && rec.status !== 'archived');
           const nowComplete = Boolean(
             txResult.merged?.snapshot_slice
             && txResult.merged?.delivery_7d
@@ -3803,13 +5092,20 @@ export async function deleteBoardReportPeriod(
     if (!existingRow) return fail(404, 'board_report_not_found');
     const [newerRow] = await sql`
       SELECT 1 AS hit FROM public_board_reports
-       WHERE repository_id=${repositoryId} AND period_key > ${periodKey}
+       WHERE repository_id=${repositoryId} AND period_key > ${periodKey} AND cycle_state <> 'draft'
        LIMIT 1`;
     const projected = projectReportRow(existingRow, {
       hasNewerPeriod: Boolean(newerRow),
       nowMs,
       schedule,
     });
+    if (projected.cycle_state === 'draft') {
+      await sql`
+        DELETE FROM public_board_reports
+         WHERE repository_id=${repositoryId} AND period_key=${periodKey}`;
+      store.audit(actorId, 'repository.board.report_period_deleted', `${repositoryId}/${periodKey}`, repositoryId);
+      return { deleted: true as const, period_key: periodKey };
+    }
     if (projected.period_locked) {
       return fail(400, 'board_report_period_delete_forbidden', 'period_key', {
         reason: projected.period_lock_reason,
@@ -3828,12 +5124,11 @@ export async function deleteBoardReportPeriod(
       DELETE FROM public_board_reports
        WHERE repository_id=${repositoryId} AND period_key=${periodKey}`;
 
-    // If deleting a mistaken unsealed blank newer draft exposes the previous week while its own
-    // cutoff has not yet elapsed AND it was only auto-sealed by that superseded draft (not explicitly
-    // rolled over or elapsed), restore the still-running week to active editable state.
+    // If deleting a mistaken unsealed blank newer non-draft exposes the previous week while its own
+    // cutoff has not yet elapsed AND it was only auto-sealed by that superseded period, restore it to active.
     const [newLatest] = await sql`
       SELECT period_key, sealed_by FROM public_board_reports
-       WHERE repository_id=${repositoryId}
+       WHERE repository_id=${repositoryId} AND cycle_state <> 'draft'
        ORDER BY period_key DESC
        LIMIT 1
        FOR UPDATE`;
@@ -3843,7 +5138,8 @@ export async function deleteBoardReportPeriod(
       if (prevSealMs === null || nowMs < prevSealMs) {
         await sql`
           UPDATE public_board_reports
-             SET sealed_at = NULL,
+             SET cycle_state = 'active',
+                 sealed_at = NULL,
                  sealed_by = NULL,
                  roadmap_snapshot_json = NULL,
                  archive_snapshot_json = NULL
@@ -4029,35 +5325,20 @@ export async function buildPublicBoardReportPayload(
   requestedPeriodKey?: string | null,
 ): Promise<PublicBoardReportPayload> {
   const [bundle, liveExtensionSummaries, availableWidgets] = await Promise.all([
-    readBoardReportBundle(store, repositoryId, requestedPeriodKey),
+    readBoardReportBundle(store, repositoryId, requestedPeriodKey, { includeDrafts: false }),
     readPublishedExtensionSummaries(store, repositoryId, activePath),
     listAvailableBoardWidgets(store, repositoryId, activePath),
   ]);
   const archiveSnap = bundle.report?.archive_snapshot ?? null;
-  const publicReport = bundle.report
+  const publicReport = bundle.report ? stripEditorOnlyFieldsForPublic(bundle.report) : null;
+  const publicPreviousCycle = bundle.previous_cycle
     ? {
-        period_key: bundle.report.period_key,
-        period_label: bundle.report.period_label,
-        health_status: bundle.report.health_status,
-        executive_summary: bundle.report.executive_summary,
-        highlights: bundle.report.highlights,
-        legacy_issues: bundle.report.legacy_issues,
-        weekly_plan: bundle.report.weekly_plan,
-        next_week_plan: bundle.report.next_week_plan,
-        quality_tasks: bundle.report.quality_tasks,
-        ecosystem_section: bundle.report.ecosystem_section,
-        custom_sections: bundle.report.custom_sections.filter(sec => sec.enabled !== false),
-        roadmap_snapshot: bundle.report.roadmap_snapshot,
-        archive_snapshot: archiveSnap,
-        period_locked: bundle.report.period_locked,
-        period_lock_reason: bundle.report.period_lock_reason,
-        locks_at: bundle.report.locks_at,
-        sealed_at: bundle.report.sealed_at,
-        next_week_plan_locked: bundle.report.next_week_plan_locked,
-        next_week_plan_lock_reason: bundle.report.next_week_plan_lock_reason,
-        revision: bundle.report.revision,
-        created_at: bundle.report.created_at,
-        updated_at: bundle.report.updated_at,
+        period_key: bundle.previous_cycle.period_key,
+        period_label: bundle.previous_cycle.period_label,
+        health_status: bundle.previous_cycle.health_status,
+        cycle_state: bundle.previous_cycle.cycle_state,
+        sealed_at: bundle.previous_cycle.sealed_at,
+        weekly_plan: bundle.previous_cycle.weekly_plan,
       }
     : null;
   const isArchived = Boolean(bundle.report?.period_locked);
@@ -4076,6 +5357,7 @@ export async function buildPublicBoardReportPayload(
     selected_period_key: bundle.selected_period_key,
     ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
     report: publicReport,
+    previous_cycle: publicPreviousCycle,
     extension_summaries: archiveSnap
       ? archiveSnap.extension_summaries
       : (isArchived ? [] : liveExtensionSummaries),

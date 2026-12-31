@@ -163,17 +163,16 @@ test('GSBManagementView.render outputs full one-page briefing with zero admin/cu
   assert.match(html, /代码交付 · PR 状况/);
   assert.match(html, /98\.2%/);
   assert.match(html, /href="#nightly"/);
-  assert.match(html, /Roadmap 里程碑/);
-  assert.match(html, /本周计划与完成情况/);
+  assert.match(html, /Roadmap 与周度推进/);
+  assert.match(html, /本周计划/);
   assert.match(html, /下周计划/);
   assert.match(html, /<h2>生态建设<\/h2>/);
   assert.match(html, /<h2>客户情况介绍<\/h2>/);
   assert.match(html, /data-mgmt-jump="mgmt-sec-block-0">生态建设/);
   assert.match(html, /data-mgmt-jump="mgmt-sec-block-1">客户情况介绍/);
 
-  // Verify sequential vertical order: Roadmap -> 本周计划 -> 下周计划 -> 质量加固任务 -> 生态与客户进展 -> PR(含门禁) -> Issue -> 定时 CI 与测试 -> 通栏板块
-  const idxRm = html.indexOf('id="mgmt-sec-roadmap"');
-  const idxWeekly = html.indexOf('id="mgmt-sec-weekly"');
+  // Verify sequential vertical order: Roadmap与周度推进 -> 下周计划(历史兼容) -> 质量加固任务 -> 生态与客户进展 -> PR(含门禁) -> Issue -> 定时 CI 与测试 -> 通栏板块
+  const idxRm = html.indexOf('id="mgmt-sec-roadmap-weekly"');
   const idxNext = html.indexOf('id="mgmt-sec-next-week"');
   const idxQual = html.indexOf('id="mgmt-sec-quality"');
   const idxEco = html.indexOf('id="mgmt-sec-ecosystem"');
@@ -181,7 +180,7 @@ test('GSBManagementView.render outputs full one-page briefing with zero admin/cu
   const idxIss = html.indexOf('id="mgmt-sec-issues"');
   const idxTests = html.indexOf('id="mgmt-sec-tests"');
   const idxBlock0 = html.indexOf('id="mgmt-sec-block-0"');
-  assert.ok(idxRm > 0 && idxRm < idxWeekly && idxWeekly < idxNext && idxNext < idxQual && idxQual < idxEco && idxEco < idxPrs && idxPrs < idxIss && idxIss < idxTests && idxTests < idxBlock0);
+  assert.ok(idxRm > 0 && idxRm < idxNext && idxNext < idxQual && idxQual < idxEco && idxEco < idxPrs && idxPrs < idxIss && idxIss < idxTests && idxTests < idxBlock0);
   // Fixed sections render clean heading skeletons when empty (zero empty-card noise)
   assert.match(html, /id="mgmt-sec-quality"[^>]*data-empty="true"/);
   assert.match(html, /id="mgmt-sec-ecosystem"[^>]*data-empty="true"/);
@@ -644,9 +643,8 @@ test('GSBManagementView renders committed plan origin tags, append-only progress
 
   const html = M.render(snap, null, reportData, { window: '7d' });
   assert.match(html, /已调整 1/);
-  assert.match(html, /已关闭 1/);
   assert.match(html, /data-origin="carried">承接自 2026-W52<\/span>/);
-  assert.doesNotMatch(html, /本周新增/);
+  assert.doesNotMatch(html, /临时新增/);
   assert.match(html, /RC2 已全量通过/);
   assert.match(html, /順延处理|顺延处理/);
   assert.match(html, /调整后：1\/2 正式发版/);
@@ -655,7 +653,7 @@ test('GSBManagementView renders committed plan origin tags, append-only progress
   assert.match(html, /已并入自动 Nightly 流水线/);
   assert.match(html, /计划已定稿/);
 
-  // Adding ad-hoc weekly items not planned last week clearly tags them as「本周新增」alongside carried items
+  // Adding ad-hoc weekly items not planned last week clearly tags them as「临时新增」alongside carried items
   const withAdhoc = {
     ...reportData,
     report: {
@@ -674,8 +672,8 @@ test('GSBManagementView renders committed plan origin tags, append-only progress
     },
   };
   const htmlWithAdhoc = M.render(snap, null, withAdhoc, { window: '7d' });
-  assert.match(htmlWithAdhoc, /mgmt-pill is-teal">本周新增 1<\/span>/);
-  assert.match(htmlWithAdhoc, /mgmt-origin-tag is-added" data-origin="added">本周新增<\/span>/);
+  assert.match(htmlWithAdhoc, /mgmt-pill is-teal">临时新增 1<\/span>/);
+  assert.match(htmlWithAdhoc, /mgmt-origin-tag is-added" data-origin="added">临时新增<\/span>/);
   assert.match(htmlWithAdhoc, /data-origin="carried">承接自 2026-W52<\/span>/);
 
   for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块']) {
@@ -829,8 +827,7 @@ test('GSBManagementView renders legacy issues, quality hardening tasks, PR 4-sta
   // Verify exact top-to-bottom vertical section order
   const order = [
     'id="mgmt-sec-legacy"',
-    'id="mgmt-sec-roadmap"',
-    'id="mgmt-sec-weekly"',
+    'id="mgmt-sec-roadmap-weekly"',
     'id="mgmt-sec-next-week"',
     'id="mgmt-sec-quality"',
     'id="mgmt-sec-ecosystem"',
@@ -1482,4 +1479,79 @@ test('PR B review regressions: renderSafeMarkdown never hangs on spaced/punctuat
   const unrunHtml = M.renderScheduledTestsModule(unrunSnap, null, { extension_summaries: [] });
   assert.match(unrunHtml, /1 条定时 CI 待运行/);
   assert.doesNotMatch(unrunHtml, /1 条定时 CI 正常运行/);
+});
+
+test('PR C: unified Roadmap 与周度推进 renders milestone decomposition & flat weekly toggle, side-by-side 上周进展 | 本周计划, unassigned daily group, collapsed done milestones, and zero admin labels', () => {
+  const M = loadManagementView();
+  const snap = { repo: 'acme/alpha', repo_url: 'https://github.com/acme/alpha', sections: {} };
+  const reportData = {
+    repository: 'acme/alpha',
+    schedule: { timezone: 'Asia/Shanghai', weekday: 2, time: '00:00', auto_rollover: true },
+    roadmap: [
+      { id: 'rm_m1', title: 'M1 · 统一调度引擎上线', target_date: '2027-01', status: 'on_track', progress: 75, summary: '完成多节点高可用压测' },
+      { id: 'rm_m0', title: 'M0 · 基础数据底座', target_date: '2026-11', status: 'done', progress: 100, summary: '全量合入主干' },
+    ],
+    defaults: { show_roadmap: true },
+    periods: [
+      { period_key: '2027-W01', period_label: '1/4 – 1/10', health_status: 'on_track', cycle_state: 'active', period_locked: false },
+      { period_key: '2026-W53', period_label: '12/28 – 1/3', health_status: 'on_track', cycle_state: 'archived', period_locked: true },
+    ],
+    selected_period_key: '2027-W01',
+    previous_cycle: {
+      period_key: '2026-W53',
+      period_label: '12/28 – 1/3',
+      health_status: 'on_track',
+      cycle_state: 'archived',
+      sealed_at: '2027-01-04T02:00:00Z',
+      weekly_plan: [
+        { id: 'wp_p1', roadmap_id: 'rm_m1', title: '完成调度核心状态机单测', status: 'done', progress: 100, note: '覆盖 98%', refs: ['#410'] },
+        { id: 'wp_p2', roadmap_id: null, title: '清理历史日志归档', status: 'done', progress: 100, note: '释放 18GB', refs: [] },
+      ],
+    },
+    report: {
+      period_key: '2027-W01',
+      period_label: '1/4 – 1/10',
+      health_status: 'on_track',
+      cycle_state: 'active',
+      started_at: '2027-01-04T02:00:00Z',
+      executive_summary: '聚焦 M1 压测收口。',
+      weekly_plan: [
+        { id: 'wp_c1', roadmap_id: 'rm_m1', title: '32 节点集群 24h 压测验收', status: 'in_progress', progress: 40, note: '已跑 10h 无抖动', refs: ['#422'], locked_plan: true, origin_period_key: '2026-W53' },
+        { id: 'wp_c2', roadmap_id: null, title: '修复网关健康检查超时', status: 'in_progress', progress: 60, note: '周中紧急插入', refs: ['#425'] },
+      ],
+      next_week_plan: [],
+      custom_sections: [],
+    },
+    extension_summaries: [],
+  };
+
+  // Default milestone decomposition view
+  const htmlMilestone = M.render(snap, null, reportData, { window: '7d', planView: 'milestone' });
+  assert.match(htmlMilestone, /data-testid="mgmt-cycle-stepper"/);
+  assert.match(htmlMilestone, /data-testid="mgmt-sec-roadmap-weekly"/);
+  assert.match(htmlMilestone, /data-testid="mgmt-roadmap-strip"/);
+  assert.match(htmlMilestone, /data-testid="mgmt-rm-card-0"/);
+  assert.match(htmlMilestone, /M1 · 统一调度引擎上线/);
+  assert.match(htmlMilestone, /data-testid="mgmt-col-previous"/);
+  assert.match(htmlMilestone, /data-testid="mgmt-col-current"/);
+  assert.match(htmlMilestone, /上周进展/);
+  assert.match(htmlMilestone, /完成调度核心状态机单测/);
+  assert.match(htmlMilestone, /32 节点集群 24h 压测验收/);
+  assert.match(htmlMilestone, /data-testid="mgmt-rm-unassigned"/);
+  assert.match(htmlMilestone, /其他日常推进（未归属里程碑）/);
+  assert.match(htmlMilestone, /修复网关健康检查超时/);
+  assert.match(htmlMilestone, /data-testid="mgmt-rm-done-collapse"/);
+  assert.match(htmlMilestone, /已完成里程碑（1 项）/);
+  assert.match(htmlMilestone, /M0 · 基础数据底座/);
+
+  // Flat weekly checklist toggle
+  const htmlWeekly = M.render(snap, null, reportData, { window: '7d', planView: 'weekly' });
+  assert.match(htmlWeekly, /data-testid="mgmt-weekly-flat-card"/);
+  assert.match(htmlWeekly, /完成调度核心状态机单测/);
+  assert.match(htmlWeekly, /32 节点集群 24h 压测验收/);
+
+  for (const forbidden of ['自定义', '可编辑', '自动采集', '扩展板块', '固定板块', '待确认']) {
+    assert.equal(htmlMilestone.includes(forbidden), false, `milestone view must not contain "${forbidden}"`);
+    assert.equal(htmlWeekly.includes(forbidden), false, `weekly view must not contain "${forbidden}"`);
+  }
 });

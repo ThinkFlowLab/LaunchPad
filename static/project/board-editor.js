@@ -246,6 +246,8 @@ function boardEditorSection() {
       validationError: null,
       saving: false,
       rollingOver: false,
+      startingCycle: false,
+      syncingInherited: false,
       deleting: false,
     },
   };
@@ -375,33 +377,35 @@ function boardEditorSection() {
     await loadMgmtBundle(periodKey);
   }
 
-  async function saveMgmtAll() {
-    if (!state.data?.can_configure || state.mgmt.saving) return;
+  async function saveMgmtAll({ silentFlash = false, reloadAfter = true } = {}) {
+    if (!state.data?.can_configure || state.mgmt.saving) return false;
     if (!state.mgmt.isDraftNewPeriod && state.mgmt.bundle?.report?.period_locked) {
       setFlash('该历史周期已封存只读，不可再修改或保存。', 'error');
-      return;
+      return false;
     }
     if (state.mgmt.validationError) {
       setFlash(state.mgmt.validationError, 'error');
-      return;
+      return false;
     }
     if (!state.mgmt.roadmapDirty && !state.mgmt.periodDirty) {
-      setFlash('当前没有需要保存的改动。', 'info');
-      return;
+      if (!silentFlash) setFlash('当前没有需要保存的改动。', 'info');
+      return true;
     }
     const targetPeriodKey = String(state.mgmt.periodKey || state.mgmt.draftPeriodKey || state.mgmt.selectedPeriodKey || '').trim();
     if (state.mgmt.periodDirty && !targetPeriodKey) {
       setFlash('请填写汇报周期标识（例如 2026-W53）。', 'error');
-      return;
+      return false;
     }
     const savedPeriod = Boolean(state.mgmt.periodDirty && state.mgmt.periodPayload);
     const savedRoadmap = Boolean(state.mgmt.roadmapDirty && state.mgmt.roadmapPayload);
+    const isDraftSave = state.mgmt.periodPayload?.cycle_state === 'draft'
+      || (!state.mgmt.isDraftNewPeriod && state.mgmt.bundle?.report?.cycle_state === 'draft');
     state.mgmt.saving = true;
     renderToolbar();
     try {
       if (savedRoadmap) {
         await api(`/api/repositories/${encodeURIComponent(projectId)}/board/reports/roadmap`, 'PUT', state.mgmt.roadmapPayload);
-        if (!live()) return;
+        if (!live()) return false;
       }
       if (savedPeriod) {
         await api(
@@ -409,39 +413,178 @@ function boardEditorSection() {
           'PUT',
           state.mgmt.periodPayload,
         );
-        if (!live()) return;
+        if (!live()) return false;
       }
       state.mgmt.saving = false;
-      await loadMgmtBundle(savedPeriod ? targetPeriodKey : state.mgmt.selectedPeriodKey, { silent: true });
-      if (!live()) return;
-      renderToolbar();
-      setFlash(
-        savedPeriod
-          ? `已保存并发布 ${targetPeriodKey} 项目管理汇报，公开看板已即时生效！`
-          : '已保存并发布项目管理配置（Roadmap / 标签筛选分组），公开看板已即时生效！',
-        'success',
-      );
+      if (reloadAfter) {
+        await loadMgmtBundle(savedPeriod ? targetPeriodKey : state.mgmt.selectedPeriodKey, { silent: true });
+        if (!live()) return false;
+        renderToolbar();
+      }
+      if (!silentFlash) {
+        setFlash(
+          savedPeriod
+            ? (isDraftSave
+                ? `已保存 ${targetPeriodKey} 筹备草稿（尚未对公开看板生效，点击「封存上周并启动本周」后正式发布）。`
+                : `已保存并发布 ${targetPeriodKey} 项目管理汇报，公开看板已即时生效！`)
+            : '已保存并发布项目管理配置（Roadmap / 标签筛选分组），公开看板已即时生效！',
+          'success',
+        );
+      }
+      return true;
     } catch (err) {
-      if (!live()) return;
+      if (!live()) return false;
       state.mgmt.saving = false;
       renderToolbar();
       const msg = typeof projectBoardReportErrorMessage === 'function'
         ? projectBoardReportErrorMessage(err)
         : boardEditorErrorText(err);
       setFlash('保存失败：' + msg, 'error');
+      return false;
     }
+  }
+
+  async function startMgmtCycle() {
+    if (!state.data?.can_configure || state.mgmt.startingCycle || state.mgmt.saving) return;
+    const currentRep = !state.mgmt.isDraftNewPeriod ? state.mgmt.bundle?.report : null;
+    const targetKey = String(state.mgmt.periodKey || currentRep?.period_key || state.mgmt.draftPeriodKey || '').trim();
+    if (!targetKey) {
+      setFlash('请先填写周期标识后再启动本周周期。', 'error');
+      return;
+    }
+    if (state.mgmt.validationError) {
+      setFlash(state.mgmt.validationError, 'error');
+      return;
+    }
+    const prevKey = state.mgmt.bundle?.previous_cycle?.period_key
+      || (Array.isArray(state.mgmt.bundle?.periods)
+        ? state.mgmt.bundle.periods.find(p => p.cycle_state === 'active' && p.period_key < targetKey)?.period_key
+        : null);
+    const bodyLines = [
+      prevKey
+        ? `1. 将上一周期 ${prevKey} 立即封存为永久只读归档（同步冻结 Roadmap、研发/测试态势与嵌入组件快照）。`
+        : '1. 若存在前序进行中周期，将自动封存为永久只读归档。',
+      `2. 将 ${targetKey} 正式公开为「进行中」周期，当前所有「本周计划」将定稿锁定为原定承诺（周中仅可追加进展或留痕调整/关闭）。`,
+      '3. 自动按沿用规则预建下周筹备草稿（未公开）。',
+    ];
+    if (!await askConfirm({
+      title: `封存上周并启动 ${targetKey} 周期？`,
+      body: bodyLines,
+      action: '封存上周并启动本周',
+    })) return;
+
+    if (state.mgmt.dirty) {
+      const ok = await saveMgmtAll({ silentFlash: true, reloadAfter: false });
+      if (!ok || !live()) return;
+    }
+    state.mgmt.startingCycle = true;
+    renderToolbar();
+    try {
+      const res = await api(
+        `/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(targetKey)}/start`,
+        'POST',
+        { provision_next_draft: true },
+      );
+      if (!live()) return;
+      state.mgmt.startingCycle = false;
+      await loadMgmtBundle(res.report?.period_key || targetKey);
+      if (!live()) return;
+      const parts = [`已正式启动 ${targetKey} 周期（${res.locked_items ?? 0} 项计划已定稿锁定）`];
+      if (res.sealed_period_key) parts.push(`已封存 ${res.sealed_period_key}`);
+      if (res.next_draft_period_key) parts.push(`已预建下周筹备 ${res.next_draft_period_key}`);
+      const trimNotice = boardEditorRolloverTrimNotice(res.trimmed_fields);
+      setFlash(`${parts.join('，')}${trimNotice}！`, trimNotice ? 'warn' : 'success');
+    } catch (err) {
+      if (!live()) return;
+      state.mgmt.startingCycle = false;
+      renderToolbar();
+      const msg = typeof projectBoardReportErrorMessage === 'function'
+        ? projectBoardReportErrorMessage(err)
+        : boardEditorErrorText(err);
+      setFlash('启动本周周期失败：' + msg, 'error');
+    }
+  }
+
+  async function syncMgmtInherited({ targetKey = '', includeDeferWeeklyIds = [] } = {}) {
+    if (!state.data?.can_configure || state.mgmt.syncingInherited || state.mgmt.saving) return;
+    const key = String(targetKey || state.mgmt.selectedPeriodKey || state.mgmt.periodKey || '').trim();
+    if (!key) return;
+    if (state.mgmt.dirty && !targetKey) {
+      if (state.mgmt.validationError) {
+        setFlash(state.mgmt.validationError, 'error');
+        return;
+      }
+      const ok = await saveMgmtAll({ silentFlash: true, reloadAfter: false });
+      if (!ok || !live()) return;
+    }
+    state.mgmt.syncingInherited = true;
+    renderToolbar();
+    try {
+      const payload = includeDeferWeeklyIds.length
+        ? { include_defer_weekly_ids: includeDeferWeeklyIds }
+        : {};
+      const res = await api(
+        `/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(key)}/sync-inherited`,
+        'POST',
+        payload,
+      );
+      if (!live()) return;
+      state.mgmt.syncingInherited = false;
+      await loadMgmtBundle(res.report?.period_key || key);
+      if (!live()) return;
+      if (res.created) {
+        setFlash(`已创建下周筹备草稿 ${key}（未公开，已自动沿用 ${res.added_count ?? 0} 项未完结事项）。`, 'success');
+      } else {
+        const changes = [];
+        if (res.added_count) changes.push(`新增 ${res.added_count} 项`);
+        if (res.updated_count) changes.push(`更新 ${res.updated_count} 项`);
+        if (res.graduated_count) changes.push(`移除已完结 ${res.graduated_count} 项`);
+        if (res.deferred_count) changes.push(`顺延计划 ${res.deferred_count} 项`);
+        setFlash(
+          changes.length
+            ? `已从 ${res.source_period_key || '上周'} 同步最新变动（${changes.join(' · ')}），手改内容已完整保留。`
+            : `已核对 ${res.source_period_key || '上周'} 变动，当前筹备草稿已是最新状态。`,
+          'success',
+        );
+      }
+    } catch (err) {
+      if (!live()) return;
+      state.mgmt.syncingInherited = false;
+      renderToolbar();
+      const msg = typeof projectBoardReportErrorMessage === 'function'
+        ? projectBoardReportErrorMessage(err)
+        : boardEditorErrorText(err);
+      setFlash('同步上周变动失败：' + msg, 'error');
+    }
+  }
+
+  async function prepareNextDraftCycle() {
+    if (!state.data?.can_configure || state.mgmt.syncingInherited || state.mgmt.saving) return;
+    const existingDraft = state.mgmt.bundle?.draft_period_key;
+    if (existingDraft) {
+      await switchMgmtPeriod(existingDraft);
+      return;
+    }
+    if (!(await confirmDiscardMgmtDirty('筹备下周计划'))) return;
+    const suggested = suggestNextUnusedPeriod();
+    await syncMgmtInherited({ targetKey: suggested.periodKey });
   }
 
   function suggestNextUnusedPeriod() {
     const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
     const existing = new Set(periods.map(p => p.period_key));
+    const latestNonDraft = periods.find(p => p.cycle_state !== 'draft') || periods[0] || null;
     const sched = state.mgmt.bundle?.schedule;
     const tz = sched?.timezone || 'Asia/Shanghai';
     const cur = sched?.current_period_key
       ? { periodKey: sched.current_period_key, periodLabel: sched.current_period_label || '' }
       : (typeof defaultIsoWeekPeriod === 'function' ? defaultIsoWeekPeriod(new Date(), tz) : { periodKey: '2026-W53', periodLabel: '' });
-    if (!existing.has(cur.periodKey)) return cur;
-    let candidate = periods[0]?.period_key || cur.periodKey;
+    if (!existing.has(cur.periodKey) && (!latestNonDraft || cur.periodKey > latestNonDraft.period_key)) {
+      return cur;
+    }
+    let candidate = (latestNonDraft && latestNonDraft.period_key >= cur.periodKey)
+      ? latestNonDraft.period_key
+      : (periods[0]?.period_key || cur.periodKey);
     for (let i = 0; i < 6; i++) {
       const next = typeof nextIsoWeekFromKey === 'function' ? nextIsoWeekFromKey(candidate, tz) : cur;
       if (!existing.has(next.periodKey)) return next;
@@ -532,26 +675,24 @@ function boardEditorSection() {
     if (!(await confirmDiscardMgmtDirty('新建周期'))) return;
     const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
     const suggested = suggestNextUnusedPeriod();
-    const latest = periods[0] || null;
+    const latestNonDraft = periods.find(p => p.cycle_state !== 'draft') || null;
 
     openDialog('新建汇报周期', (body, dlg) => {
       dlg.dataset.testid = 'board-mgmt-new-period-dialog';
-      const keyInp = input('new_period_key', suggested.periodKey, { maxLength: 24, placeholder: '例如 2026-W53' });
+      const keyInp = input('new_period_key', suggested.periodKey, { maxLength: 24, placeholder: '例如 2027-W01' });
       keyInp.dataset.testid = 'board-mgmt-new-key';
-      const lblInp = input('new_period_label', suggested.periodLabel, { maxLength: 64, placeholder: '例如 12/28 – 1/3' });
+      const lblInp = input('new_period_label', suggested.periodLabel, { maxLength: 64, placeholder: '例如 1/4 – 1/10' });
       lblInp.dataset.testid = 'board-mgmt-new-label';
-      let carryChk = null;
-      body.append(field('周期标识', keyInp), field('日期范围标签', lblInp));
-      if (latest) {
-        const carryWrap = checkbox(
-          'new_period_rollover',
-          true,
-          `从最近周期 ${latest.period_key} 自动结转「下周计划」为本期「本周计划」（锁定原定承诺）`,
-        );
-        carryChk = carryWrap.querySelector('input');
-        carryChk.dataset.testid = 'board-mgmt-new-carry-checkbox';
-        body.append(carryWrap);
-      }
+      const draftWrap = checkbox(
+        'new_period_as_draft',
+        true,
+        latestNonDraft
+          ? `作为「筹备中（未公开）」草稿创建，并从 ${latestNonDraft.period_key} 自动沿用未完结遗留/质量/生态/跨周板块`
+          : '作为「筹备中（未公开）」草稿创建（例会确认后再点「封存上周并启动本周」公开）',
+      );
+      const draftChk = draftWrap.querySelector('input');
+      draftChk.dataset.testid = 'board-mgmt-new-draft-checkbox';
+      body.append(field('周期标识', keyInp), field('日期范围标签', lblInp), draftWrap);
       const errP = element('p', '', 'view-error');
       errP.hidden = true;
       body.append(errP);
@@ -560,7 +701,7 @@ function boardEditorSection() {
         const nextKey = keyInp.value.trim();
         const nextLabel = lblInp.value.trim();
         if (!nextKey) {
-          errP.textContent = '请填写周期标识（如 2026-W53）。';
+          errP.textContent = '请填写周期标识（如 2027-W01）。';
           errP.hidden = false;
           return;
         }
@@ -569,18 +710,25 @@ function boardEditorSection() {
           errP.hidden = false;
           return;
         }
-        if (latest && carryChk?.checked) {
+        if (draftChk?.checked) {
           try {
             const res = await api(
-              `/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(nextKey)}/rollover`,
+              `/api/repositories/${encodeURIComponent(projectId)}/board/reports/${encodeURIComponent(nextKey)}/sync-inherited`,
               'POST',
-              { source_period_key: latest.period_key, period_label: nextLabel, overwrite: false },
+              {
+                ...(latestNonDraft ? { source_period_key: latestNonDraft.period_key } : {}),
+                ...(nextLabel ? { period_label: nextLabel } : {}),
+              },
             );
             if (!live()) return;
             dlg.close();
             await loadMgmtBundle(nextKey);
-            const trimNotice = boardEditorRolloverTrimNotice(res.trimmed_fields);
-            setFlash(`已新建 ${nextKey} 并从 ${latest.period_key} 结转 ${res.carried_items ?? 0} 项计划${trimNotice}。`, trimNotice ? 'warn' : 'success');
+            setFlash(
+              latestNonDraft
+                ? `已创建筹备草稿 ${nextKey}（未公开），自动沿用 ${res.added_count ?? 0} 项未完结事项；确认排期后点右上角「封存上周并启动本周」。`
+                : `已创建筹备草稿 ${nextKey}（未公开）；编辑完成后可保存草稿或点击「封存上周并启动本周」。`,
+              'success',
+            );
           } catch (err) {
             if (!live()) return;
             errP.textContent = typeof projectBoardReportErrorMessage === 'function'
@@ -611,10 +759,13 @@ function boardEditorSection() {
   async function deleteMgmtCurrentPeriod() {
     if (!state.data?.can_configure || state.mgmt.deleting || state.mgmt.isDraftNewPeriod || !state.mgmt.selectedPeriodKey) return;
     const key = state.mgmt.selectedPeriodKey;
+    const isDraft = state.mgmt.bundle?.report?.cycle_state === 'draft';
     if (!await askConfirm({
-      title: `删除 ${key} 周期汇报？`,
-      body: ['删除后将立即从公开看板「项目管理」页签移除该期归档，且无法恢复。'],
-      action: '删除该期汇报',
+      title: isDraft ? `删除筹备草稿 ${key}？` : `删除 ${key} 周期汇报？`,
+      body: isDraft
+        ? ['该周期处于筹备中（尚未公开），删除草稿不会影响线上已公开的周期记录。']
+        : ['删除后将立即从公开看板「项目管理」页签移除该期归档，且无法恢复。'],
+      action: isDraft ? '删除筹备草稿' : '删除该期汇报',
       destructive: true,
     })) return;
     state.mgmt.deleting = true;
@@ -624,7 +775,7 @@ function boardEditorSection() {
       if (!live()) return;
       state.mgmt.deleting = false;
       await loadMgmtBundle('');
-      setFlash(`已删除周期 ${key} 的汇报归档。`, 'success');
+      setFlash(isDraft ? `已删除筹备草稿 ${key}。` : `已删除周期 ${key} 的汇报归档。`, 'success');
     } catch (err) {
       if (!live()) return;
       state.mgmt.deleting = false;
@@ -677,6 +828,12 @@ function boardEditorSection() {
       if (isMgmtCanvasActive()) renderToolbar();
     } else if (msg.type === 'launchpad:mgmt-editor:request-save') {
       void saveMgmtAll();
+    } else if (msg.type === 'launchpad:mgmt-editor:start-cycle') {
+      void startMgmtCycle();
+    } else if (msg.type === 'launchpad:mgmt-editor:sync-inherited') {
+      void syncMgmtInherited({
+        includeDeferWeeklyIds: Array.isArray(msg.includeDeferWeeklyIds) ? msg.includeDeferWeeklyIds : [],
+      });
     } else if (msg.type === 'launchpad:mgmt-editor:request-period' && typeof msg.periodKey === 'string') {
       void switchMgmtPeriod(msg.periodKey);
     } else if (msg.type === 'launchpad:mgmt-editor:upload-asset' && typeof msg.reqId === 'string' && typeof msg.contentBase64 === 'string') {
@@ -1767,13 +1924,15 @@ function boardEditorSection() {
 
       const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
       const currentRep = !state.mgmt.isDraftNewPeriod ? state.mgmt.bundle?.report : null;
+      const isDraftCycle = Boolean(currentRep?.cycle_state === 'draft');
       const isPeriodLocked = Boolean(currentRep?.period_locked);
       const hasProtectedTrail = Boolean(
-        Array.isArray(currentRep?.weekly_plan) && currentRep.weekly_plan.some(
+        !isDraftCycle && Array.isArray(currentRep?.weekly_plan) && currentRep.weekly_plan.some(
           it => it && (it.locked_plan || (it.progress_updates?.length ?? 0) > 0 || (it.change_log?.length ?? 0) > 0),
         ),
       );
-      const latestUnlockedPeriod = periods.find(p => !p.period_locked) || null;
+      const latestActivePeriod = periods.find(p => p.cycle_state === 'active') || periods.find(p => !p.period_locked) || null;
+      const draftPeriodKey = state.mgmt.bundle?.draft_period_key || periods.find(p => p.cycle_state === 'draft')?.period_key || null;
       const periodSel = document.createElement('select');
       periodSel.className = 'board-mgmt-period-select';
       periodSel.setAttribute('aria-label', '切换汇报周期');
@@ -1785,10 +1944,12 @@ function boardEditorSection() {
         draftOpt.selected = true;
         periodSel.append(draftOpt);
       }
-      periods.forEach((p, idx) => {
+      periods.forEach((p) => {
         const opt = document.createElement('option');
         opt.value = p.period_key;
-        const statusTag = p.period_locked ? '已封存' : (idx === 0 ? '当前' : '');
+        const statusTag = p.cycle_state === 'draft'
+          ? '筹备中 · 未公开'
+          : (p.period_locked || p.cycle_state === 'archived' ? '已封存' : '进行中');
         const parts = [p.period_label, statusTag].filter(Boolean);
         const suffix = parts.length ? `（${parts.join(' · ')}）` : '';
         opt.textContent = `${p.period_key}${suffix}`;
@@ -1801,7 +1962,7 @@ function boardEditorSection() {
         opt.textContent = state.mgmt.loading ? '读取周期中…' : '暂无周期';
         periodSel.append(opt);
       }
-      periodSel.disabled = state.mgmt.loading || state.mgmt.saving;
+      periodSel.disabled = state.mgmt.loading || state.mgmt.saving || state.mgmt.startingCycle;
       periodSel.addEventListener('change', () => {
         if (periodSel.value && periodSel.value !== '__new__') {
           void switchMgmtPeriod(periodSel.value);
@@ -1810,14 +1971,27 @@ function boardEditorSection() {
       left.append(periodSel);
 
       if (canConfigure) {
-        const rollBtn = button(state.mgmt.rollingOver ? '结转中…' : '↻ 从上周结转', () => { void openMgmtRolloverModal(); }, 'quiet');
-        rollBtn.disabled = state.mgmt.rollingOver || state.mgmt.saving || !periods.length;
-        rollBtn.title = periods.length ? '封存来源周期并把「下周计划」结转为新周期的「本周计划」' : '请先保存至少一期周报';
-        rollBtn.dataset.testid = 'board-mgmt-rollover-btn';
-
-        const newBtn = button('+ 新建周期', () => { void openMgmtNewPeriodModal(); }, 'quiet');
-        newBtn.disabled = state.mgmt.saving || state.mgmt.rollingOver;
-        newBtn.dataset.testid = 'board-mgmt-new-period-btn';
+        const busy = state.mgmt.saving || state.mgmt.rollingOver || state.mgmt.startingCycle || state.mgmt.syncingInherited;
+        if (isDraftCycle) {
+          const syncBtn = button(state.mgmt.syncingInherited ? '同步中…' : '↻ 同步上周变动', () => { void syncMgmtInherited(); }, 'quiet');
+          syncBtn.disabled = busy;
+          syncBtn.title = '从上一周期增量同步新增或已完结的遗留/质量/生态/沿用板块条目（不覆盖草稿中已手改内容）';
+          syncBtn.dataset.testid = 'board-mgmt-sync-inherited-btn';
+          left.append(syncBtn);
+        } else if (periods.length > 0 && !state.mgmt.isDraftNewPeriod) {
+          const nextLabelKey = draftPeriodKey || suggestNextUnusedPeriod().periodKey;
+          const prepBtn = button(
+            state.mgmt.syncingInherited ? '准备中…' : `筹备下周 ${nextLabelKey} ▸`,
+            () => { void prepareNextDraftCycle(); },
+            'quiet',
+          );
+          prepBtn.disabled = busy;
+          prepBtn.title = draftPeriodKey
+            ? `切换到筹备草稿 ${draftPeriodKey}（未公开）编排下周计划`
+            : `预建下周筹备草稿 ${nextLabelKey}（未公开）并自动沿用未完结事项`;
+          prepBtn.dataset.testid = 'board-mgmt-prepare-next-btn';
+          left.append(prepBtn);
+        }
 
         const moreDetails = document.createElement('details');
         moreDetails.className = 'board-mgmt-more';
@@ -1825,17 +1999,41 @@ function boardEditorSection() {
         moreSum.setAttribute('aria-label', '更多操作');
         moreSum.dataset.testid = 'board-mgmt-more-btn';
         const moreMenu = element('div', '', 'board-mgmt-more-menu');
-        if (!state.mgmt.isDraftNewPeriod && state.mgmt.selectedPeriodKey && !isPeriodLocked && !hasProtectedTrail) {
-          const delBtn = button(state.mgmt.deleting ? '删除中…' : `删除 ${state.mgmt.selectedPeriodKey}`, () => {
+
+        const newBtn = button('+ 新建周期', () => {
+          moreDetails.open = false;
+          void openMgmtNewPeriodModal();
+        }, 'quiet');
+        newBtn.disabled = busy;
+        newBtn.dataset.testid = 'board-mgmt-new-period-btn';
+        moreMenu.append(newBtn);
+
+        if (periods.length) {
+          const rollBtn = button(state.mgmt.rollingOver ? '结转中…' : '↻ 传统结转（旧下周计划）', () => {
             moreDetails.open = false;
-            void deleteMgmtCurrentPeriod();
-          }, 'quiet destructive');
-          delBtn.disabled = state.mgmt.deleting || state.mgmt.saving;
+            void openMgmtRolloverModal();
+          }, 'quiet');
+          rollBtn.disabled = busy;
+          rollBtn.title = '兼容传统模式：从历史周期的「下周计划」结转至新周期';
+          rollBtn.dataset.testid = 'board-mgmt-rollover-btn';
+          moreMenu.append(rollBtn);
+        }
+
+        if (!state.mgmt.isDraftNewPeriod && state.mgmt.selectedPeriodKey && (isDraftCycle || (!isPeriodLocked && !hasProtectedTrail))) {
+          const delBtn = button(
+            state.mgmt.deleting ? '删除中…' : (isDraftCycle ? `删除草稿 ${state.mgmt.selectedPeriodKey}` : `删除 ${state.mgmt.selectedPeriodKey}`),
+            () => {
+              moreDetails.open = false;
+              void deleteMgmtCurrentPeriod();
+            },
+            'quiet destructive',
+          );
+          delBtn.disabled = state.mgmt.deleting || busy;
           delBtn.dataset.testid = 'board-mgmt-delete-period-btn';
           moreMenu.append(delBtn);
         }
         if (typeof isSuperAdminUser === 'function' && isSuperAdminUser()) {
-          const schedLink = element('a', '全局封存时间设置 ↗', 'button-link quiet');
+          const schedLink = element('a', '全局兜底封存时间 ↗', 'button-link quiet');
           schedLink.href = '#/settings/access';
           schedLink.dataset.testid = 'board-mgmt-schedule-settings-link';
           moreMenu.append(schedLink);
@@ -1855,7 +2053,6 @@ function boardEditorSection() {
           moreMenu.append(openLive);
         }
         moreDetails.append(moreSum, moreMenu);
-        left.append(rollBtn, newBtn);
         if (moreMenu.childElementCount > 0) left.append(moreDetails);
       } else {
         const roPill = element('span', '只读模式', 'board-editor-pill is-info');
@@ -1946,18 +2143,36 @@ function boardEditorSection() {
           const discardBtn = button('放弃', () => {
             postToPreviewFrame({ type: 'launchpad:mgmt-editor:discard' });
           }, 'quiet');
-          discardBtn.disabled = state.mgmt.saving;
+          discardBtn.disabled = state.mgmt.saving || state.mgmt.startingCycle;
           discardBtn.dataset.testid = 'board-mgmt-discard-btn';
           right.append(dirtyPill, discardBtn);
         }
-        const saveBtn = button(state.mgmt.saving ? '保存中…' : '保存并发布', () => { void saveMgmtAll(); }, 'btn-primary');
-        saveBtn.disabled = state.mgmt.saving || (!state.mgmt.dirty && !state.mgmt.isDraftNewPeriod);
-        saveBtn.title = '保存 Roadmap 与本期汇报并即时发布到公开看板（Ctrl/Cmd+S）';
+        const saveBtn = button(
+          state.mgmt.saving ? '保存中…' : (isDraftCycle ? '保存草稿' : '保存并发布'),
+          () => { void saveMgmtAll(); },
+          isDraftCycle ? 'btn-secondary' : 'btn-primary',
+        );
+        saveBtn.disabled = state.mgmt.saving || state.mgmt.startingCycle || (!state.mgmt.dirty && !state.mgmt.isDraftNewPeriod);
+        saveBtn.title = isDraftCycle
+          ? '保存当前筹备草稿（未公开，Ctrl/Cmd+S）'
+          : '保存 Roadmap 与本期汇报并即时发布到公开看板（Ctrl/Cmd+S）';
         saveBtn.dataset.testid = 'board-mgmt-save-btn';
         right.append(saveBtn);
-      } else if (isPeriodLocked && latestUnlockedPeriod) {
-        const backCurBtn = button(`回到当前 ${latestUnlockedPeriod.period_key}`, () => {
-          void switchMgmtPeriod(latestUnlockedPeriod.period_key);
+
+        if (isDraftCycle) {
+          const startBtn = button(
+            state.mgmt.startingCycle ? '启动中…' : '封存上周并启动本周',
+            () => { void startMgmtCycle(); },
+            'btn-primary',
+          );
+          startBtn.disabled = state.mgmt.saving || state.mgmt.startingCycle || Boolean(state.mgmt.validationError);
+          startBtn.title = '封存上一周期为只读归档，公开并锁定本周计划基线，同时预建下周筹备草稿';
+          startBtn.dataset.testid = 'board-mgmt-start-cycle-btn';
+          right.append(startBtn);
+        }
+      } else if (isPeriodLocked && latestActivePeriod) {
+        const backCurBtn = button(`回到当前 ${latestActivePeriod.period_key}`, () => {
+          void switchMgmtPeriod(latestActivePeriod.period_key);
         }, 'btn-primary');
         backCurBtn.dataset.testid = 'board-mgmt-back-current-btn';
         right.append(backCurBtn);

@@ -47,6 +47,8 @@ export const BOARD_MANAGEMENT_COMMANDS = [
   'board.report.period.save',
   'board.report.period.rollover',
   'board.report.period.delete',
+  'board.report.cycle.start',
+  'board.report.cycle.sync_inherited',
 ] as const;
 
 export const BOARD_MANAGEMENT_QUERY_SET = new Set<string>(BOARD_MANAGEMENT_QUERIES);

@@ -108,6 +108,7 @@ const boardReportWeeklyItemSchema = obj({
   progress: { type: 'integer', minimum: 0, maximum: 100 },
   note: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
   refs: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_refs_per_item, items: { ...str, maxLength: 64 } },
+  roadmap_id: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
   locked_plan: bool,
   origin_period_key: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
   origin_item_id: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
@@ -133,6 +134,9 @@ const boardReportTaskItemSchema = obj({
   owner: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_owner_length },
   note: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
   refs: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_refs_per_item, items: { ...str, maxLength: 64 } },
+  lineage_id: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
+  inherited_from: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
+  inherited_untouched: bool,
 }, ['title']);
 
 const boardReportLabelRuleSchema: Json = obj({
@@ -176,6 +180,10 @@ const boardReportCustomItemSchema = obj({
   detail: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_note_length },
   owner: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_owner_length },
   url: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_url_length }, { type: 'null' }] },
+  closed: bool,
+  lineage_id: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
+  inherited_from: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
+  inherited_untouched: bool,
 }, ['title']);
 
 const boardReportEmbeddedWidgetSchema = obj({
@@ -192,6 +200,8 @@ const boardReportEcosystemSectionSchema = obj({
   badges: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_badges, items: boardReportBadgeSchema },
   items: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_items, items: boardReportCustomItemSchema },
   markdown: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_markdown_length },
+  inherited_from: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
+  inherited_untouched: bool,
 });
 
 const boardReportCustomSectionSchema = obj({
@@ -200,6 +210,10 @@ const boardReportCustomSectionSchema = obj({
   subtitle: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_subtitle_length },
   enabled: bool,
   layout: { type: 'string', enum: [...BOARD_REPORT_SECTION_LAYOUTS] },
+  carry_forward: bool,
+  lineage_id: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
+  inherited_from: { anyOf: [{ type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
+  inherited_untouched: bool,
   badges: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_badges, items: boardReportBadgeSchema },
   items: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_custom_section_items, items: boardReportCustomItemSchema },
   markdown: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_markdown_length },
@@ -355,6 +369,7 @@ export const boardCommands = {
     capability: 'config.write',
     arguments: obj({
       period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
+      cycle_state: { type: 'string', enum: ['draft', 'active'] },
       period_label: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_label_length },
       health_status: { type: 'string', enum: [...BOARD_REPORT_HEALTH_STATUSES] },
       executive_summary: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_executive_summary_length },
@@ -372,7 +387,7 @@ export const boardCommands = {
         ],
       },
     }, ['period_key']),
-    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab (overall health, rich Markdown executive summary with optional uploaded bitmap images, legacy issues, weekly plan progress, next week plan, fixed quality hardening tasks and ecosystem/customer progress section, highlights, and 0..N generic full-width custom_sections in items or safe Markdown mode). Ad-hoc weekly_plan items not planned in the previous period may be added freely during an active period (with locked_plan omitted/false and no origin_period_key) and are displayed on the board as newly added; locked_plan=true and origin_period_key are reserved for items rolled over from an earlier period\'s next_week_plan. Committed weekly_plan items carried over from an earlier period (locked_plan=true) cannot be silently edited or deleted: append progress_updates to log progress, or record an explicit change_log entry with action (adjust/defer/close) and reason when adjusting or closing. Once a period has passed the global seal cutoff (default: Monday 00:00 Asia/Shanghai), has been superseded by a newer period, or was sealed, the entire historical period is permanently read-only and rejects edits. Omitted fields preserve existing values when updating an active period; fails closed on secret detection and updates data/report.json immediately.',
+    description: 'Create or update a weekly/periodic report for the public board Management (#management) tab. Supports 3-state cycles (`draft` for freely editable unpublished preparation before Monday\'s meeting, `active` for the live running week with baseline commitment locks, and permanently read-only `archived` weeks). Weekly plan items may bind an optional `roadmap_id` to render under the unified Roadmap & Weekly Progress view, while legacy issues, quality tasks, ecosystem progress, and `carry_forward !== false` custom sections carry forward automatically across weeks. Default automatic fallback seal/promotion runs at Tuesday 00:00 Asia/Shanghai.',
   },
   'board.report.period.rollover': {
     capability: 'config.write',
@@ -383,14 +398,33 @@ export const boardCommands = {
       overwrite: bool,
       clear_section_content: bool,
     }, ['period_key']),
-    description: 'Create a new management report period by rolling over an earlier period: atomically seals the source period with frozen Roadmap, filter-group, R&D/test metrics and extension summaries, carries over previous next_week_plan items into this period\'s locked weekly_plan, carries over unfinished legacy_issues and quality_tasks, and preserves custom_sections ordering and structure.',
+    description: 'Create a new active management report period by rolling over an earlier period: atomically seals the source period with frozen Roadmap, filter-group, R&D/test metrics, extension summaries, and mounted widget archives, carries over previous next_week_plan items into this period\'s locked weekly_plan, carries over unfinished legacy_issues, quality_tasks, ecosystem items, and carry_forward custom_sections.',
   },
   'board.report.period.delete': {
     capability: 'config.write',
     arguments: obj({
       period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
     }, ['period_key']),
-    description: 'Delete an active, unsealed draft management report period without committed or recorded history from the public board Management (#management) tab. Sealed, elapsed, superseded, or audited historical periods cannot be deleted.',
+    description: 'Delete an unpublished `draft` cycle or an unsealed active period without committed or recorded history from the public board Management (#management) tab. Sealed, elapsed, superseded, or audited historical periods cannot be deleted.',
+  },
+  'board.report.cycle.start': {
+    capability: 'config.write',
+    arguments: obj({
+      period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
+      period_label: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_label_length },
+      provision_next_draft: bool,
+    }, ['period_key']),
+    description: 'Atomically seal the previous active weekly cycle (freezing Roadmap, R&D/test metrics, extension summaries, and mounted static widgets), promote the prepared `draft` cycle `period_key` to `active` locking all initial `weekly_plan` items as baseline commitments, and auto-provision the following ISO week as a `draft` cycle inheriting unfinished items.',
+  },
+  'board.report.cycle.sync_inherited': {
+    capability: 'config.write',
+    arguments: obj({
+      period_key: { ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length },
+      source_period_key: { anyOf: [{ ...str, maxLength: BOARD_REPORT_LIMITS.max_period_key_length }, { type: 'null' }] },
+      period_label: { type: 'string', maxLength: BOARD_REPORT_LIMITS.max_period_label_length },
+      include_defer_weekly_ids: { type: 'array', maxItems: BOARD_REPORT_LIMITS.max_weekly_plan_items, items: { ...str, maxLength: 64 } },
+    }, ['period_key']),
+    description: 'Create (if missing) or incrementally synchronize a `draft` cycle from the immediately preceding non-draft cycle by `lineage_id` without overwriting hand-edited draft items, optionally deferring unfinished `weekly_plan` items into the draft while preserving their `roadmap_id` and `origin_period_key`.',
   },
 } satisfies Record<(typeof BOARD_MANAGEMENT_COMMANDS)[number], {
   capability: 'config.write';

@@ -1270,12 +1270,11 @@ test('public board Management (#management) tab renders one-page report, extensi
     await expect(mgmtPanel).toContainText('试点客户 A');
     await expect(mgmtPanel).not.toContainText('隐藏板块草稿');
 
-    // Verify top-to-bottom sequential vertical ordering (no 2x2 pulse grid, no side-by-side weekly/next-week).
+    // Verify top-to-bottom sequential vertical ordering (unified Roadmap & Weekly section + sequential R&D modules).
     const sectionOrderOk = await page.evaluate(() => {
       const ids = [
         'mgmt-sec-legacy',
-        'mgmt-sec-roadmap',
-        'mgmt-sec-weekly',
+        'mgmt-sec-roadmap-weekly',
         'mgmt-sec-next-week',
         'mgmt-sec-quality',
         'mgmt-sec-ecosystem',

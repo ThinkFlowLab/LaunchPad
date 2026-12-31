@@ -1380,6 +1380,7 @@
       if (window.GSBManagementView?.render) {
         panel.innerHTML = window.GSBManagementView.render(mgmtSnap, dh, STATE.report, {
           window: win,
+          planView: STATE.mgmtPlanView === 'weekly' ? 'weekly' : 'milestone',
           enabledTabs: enabledSet,
           independentOrigin,
           reportLoading: STATE.reportLoading,
@@ -1748,6 +1749,27 @@
     const mgmtWinBtn = ev.target.closest('[data-mgmt-window]');
     if (mgmtWinBtn) {
       void loadDeliveryWindow(mgmtWinBtn.dataset.mgmtWindow);
+      return;
+    }
+    const mgmtPlanViewBtn = ev.target.closest('[data-mgmt-plan-view]');
+    if (mgmtPlanViewBtn) {
+      const nextMode = mgmtPlanViewBtn.dataset.mgmtPlanView === 'weekly' ? 'weekly' : 'milestone';
+      if (STATE.mgmtPlanView !== nextMode) {
+        STATE.mgmtPlanView = nextMode;
+        renderManagementTab();
+      }
+      return;
+    }
+    const mgmtRmJumpBtn = ev.target.closest('[data-mgmt-rm-jump]');
+    if (mgmtRmJumpBtn) {
+      const targetId = mgmtRmJumpBtn.dataset.mgmtRmJump;
+      const targetEl = targetId ? document.getElementById(targetId) : null;
+      if (targetEl) {
+        if (targetEl.tagName === 'DETAILS') targetEl.open = true;
+        if (typeof targetEl.scrollIntoView === 'function') {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
       return;
     }
     const mgmtJumpBtn = ev.target.closest('[data-mgmt-jump]');

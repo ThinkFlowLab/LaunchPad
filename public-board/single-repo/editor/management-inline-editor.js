@@ -239,6 +239,9 @@
       owner: String(it.owner || ''),
       note: String(it.note || ''),
       refs: Array.isArray(it.refs) ? [...it.refs] : [],
+      lineage_id: it.lineage_id || null,
+      inherited_from: it.inherited_from || null,
+      inherited_untouched: it.inherited_untouched === true,
     }));
   }
 
@@ -292,6 +295,8 @@
     const src = raw && typeof raw === 'object' ? raw : {};
     return {
       layout: src.layout === 'markdown' ? 'markdown' : 'items',
+      inherited_from: src.inherited_from || null,
+      inherited_untouched: src.inherited_untouched === true,
       badges: Array.isArray(src.badges) ? src.badges.map((b) => ({ text: String(b.text || ''), tone: String(b.tone || 'neutral') })) : [],
       items: Array.isArray(src.items) ? src.items.map((it) => ({
         id: it.id || genId('ci'),
@@ -301,6 +306,10 @@
         detail: String(it.detail || ''),
         owner: String(it.owner || ''),
         url: it.url ? String(it.url) : '',
+        closed: it.closed === true,
+        lineage_id: it.lineage_id || null,
+        inherited_from: it.inherited_from || null,
+        inherited_untouched: it.inherited_untouched === true,
       })) : [],
       markdown: String(src.markdown || ''),
     };
@@ -312,6 +321,9 @@
         period_key: fallbackKey,
         period_label: fallbackLabel,
         health_status: 'on_track',
+        cycle_state: 'active',
+        started_at: null,
+        started_by: null,
         executive_summary: '',
         highlights: { prs: [], issues: [] },
         legacy_issues: [],
@@ -329,6 +341,9 @@
       period_key: String(rep.period_key || fallbackKey),
       period_label: String(rep.period_label || ''),
       health_status: String(rep.health_status || 'on_track'),
+      cycle_state: rep.cycle_state === 'draft' ? 'draft' : (rep.cycle_state === 'archived' || rep.period_locked ? 'archived' : 'active'),
+      started_at: rep.started_at || null,
+      started_by: rep.started_by || null,
       executive_summary: String(rep.executive_summary || ''),
       highlights: {
         prs: Array.isArray(rep.highlights?.prs) ? [...rep.highlights.prs] : [],
@@ -342,6 +357,7 @@
         progress: Math.max(0, Math.min(100, Math.round(Number(it.progress) || 0))),
         note: String(it.note || ''),
         refs: Array.isArray(it.refs) ? [...it.refs] : [],
+        roadmap_id: it.roadmap_id || null,
         locked_plan: it.locked_plan === true,
         origin_period_key: it.origin_period_key || null,
         origin_item_id: it.origin_item_id || null,
@@ -365,6 +381,10 @@
         subtitle: String(sec.subtitle || ''),
         enabled: sec.enabled !== false,
         layout: sec.layout === 'markdown' ? 'markdown' : 'items',
+        carry_forward: sec.carry_forward !== false,
+        lineage_id: sec.lineage_id || null,
+        inherited_from: sec.inherited_from || null,
+        inherited_untouched: sec.inherited_untouched === true,
         badges: Array.isArray(sec.badges) ? sec.badges.map((b) => ({ text: String(b.text || ''), tone: String(b.tone || 'neutral') })) : [],
         items: Array.isArray(sec.items) ? sec.items.map((it) => ({
           id: it.id || genId('ci'),
@@ -374,6 +394,10 @@
           detail: String(it.detail || ''),
           owner: String(it.owner || ''),
           url: it.url ? String(it.url) : '',
+          closed: it.closed === true,
+          lineage_id: it.lineage_id || null,
+          inherited_from: it.inherited_from || null,
+          inherited_untouched: it.inherited_untouched === true,
         })) : [],
         markdown: String(sec.markdown || ''),
       })),
@@ -393,6 +417,22 @@
     return Boolean(!st.isDraftNewPeriod && st.period?.period_locked);
   }
 
+  function isDraftCycle() {
+    return Boolean(st.period?.cycle_state === 'draft');
+  }
+
+  function touchInherited(obj) {
+    if (obj && obj.inherited_untouched) obj.inherited_untouched = false;
+  }
+
+  function clearMarkdownKeepHeader(markdown) {
+    const parsed = parsePureGfmTable(markdown);
+    if (parsed && parsed.headers.length) {
+      return serializeGfmTable(parsed.headers, [parsed.headers.map(() => '')]);
+    }
+    return '';
+  }
+
   const st = {
     initialized: false,
     canConfigure: false,
@@ -406,6 +446,8 @@
     availableWidgets: [],
     filterGroups: { prs: [], issues: [] },
     period: null,
+    previousCycle: null,
+    planView: 'milestone',
     baselineRoadmapJson: '',
     baselinePeriodJson: '',
     lastCtx: null,
@@ -613,14 +655,35 @@
       owner: String(it.owner || '').trim(),
       note: String(it.note || '').trim(),
       refs: Array.isArray(it.refs) ? it.refs : [],
+      ...(it.lineage_id ? { lineage_id: it.lineage_id } : {}),
+      ...(it.inherited_from ? { inherited_from: it.inherited_from } : {}),
+      ...(it.inherited_untouched ? { inherited_untouched: true } : {}),
+    }));
+  }
+
+  function serializeCustomItems(list) {
+    return (Array.isArray(list) ? list : []).map((it) => ({
+      ...(it.id ? { id: it.id } : {}),
+      title: String(it.title || '').trim(),
+      status_label: String(it.status_label || '').trim(),
+      tone: it.tone || 'neutral',
+      detail: String(it.detail || '').trim(),
+      owner: String(it.owner || '').trim(),
+      url: String(it.url || '').trim() || null,
+      ...(it.closed ? { closed: true } : {}),
+      ...(it.lineage_id ? { lineage_id: it.lineage_id } : {}),
+      ...(it.inherited_from ? { inherited_from: it.inherited_from } : {}),
+      ...(it.inherited_untouched ? { inherited_untouched: true } : {}),
     }));
   }
 
   function buildPeriodPayload() {
     const p = st.period;
     if (!p) return null;
+    const isDraft = p.cycle_state === 'draft';
     return {
       expected_revision: st.isDraftNewPeriod ? 0 : (p.revision || 1),
+      ...(isDraft ? { cycle_state: 'draft' } : {}),
       period_label: String(p.period_label || '').trim(),
       health_status: p.health_status || 'on_track',
       executive_summary: String(p.executive_summary || '').trim(),
@@ -636,14 +699,18 @@
         progress: Math.max(0, Math.min(100, Math.round(Number(it.progress) || 0))),
         note: String(it.note || '').trim(),
         refs: Array.isArray(it.refs) ? it.refs : [],
-        ...(it.locked_plan ? {
+        ...(it.roadmap_id ? { roadmap_id: it.roadmap_id } : {}),
+        ...(!isDraft && it.locked_plan ? {
           locked_plan: true,
           origin_period_key: it.origin_period_key || null,
           origin_item_id: it.origin_item_id || null,
           original_title: it.original_title || String(it.title || '').trim(),
           original_target: it.original_target || '',
           original_owner: it.original_owner || '',
-        } : {}),
+        } : {
+          ...(isDraft && it.origin_period_key ? { origin_period_key: it.origin_period_key } : {}),
+          ...(isDraft && it.origin_item_id ? { origin_item_id: it.origin_item_id } : {}),
+        }),
         ...(Array.isArray(it.progress_updates) && it.progress_updates.length ? { progress_updates: it.progress_updates } : {}),
         ...(Array.isArray(it.change_log) && it.change_log.length ? { change_log: it.change_log } : {}),
       })),
@@ -658,19 +725,13 @@
         const eco = p.ecosystem_section || cloneEcosystemSection(null);
         return {
           layout: eco.layout === 'markdown' ? 'markdown' : 'items',
+          ...(eco.inherited_from ? { inherited_from: eco.inherited_from } : {}),
+          ...(eco.inherited_untouched ? { inherited_untouched: true } : {}),
           badges: (eco.badges || []).filter((b) => String(b.text || '').trim()).map((b) => ({
             text: String(b.text).trim(),
             tone: b.tone || 'neutral',
           })),
-          items: (eco.items || []).map((it) => ({
-            ...(it.id ? { id: it.id } : {}),
-            title: String(it.title || '').trim(),
-            status_label: String(it.status_label || '').trim(),
-            tone: it.tone || 'neutral',
-            detail: String(it.detail || '').trim(),
-            owner: String(it.owner || '').trim(),
-            url: String(it.url || '').trim() || null,
-          })),
+          items: serializeCustomItems(eco.items),
           markdown: String(eco.markdown || '').trim(),
         };
       })(),
@@ -680,19 +741,15 @@
         subtitle: String(sec.subtitle || '').trim(),
         enabled: sec.enabled !== false,
         layout: sec.layout === 'markdown' ? 'markdown' : 'items',
+        carry_forward: sec.carry_forward !== false,
+        ...(sec.lineage_id ? { lineage_id: sec.lineage_id } : {}),
+        ...(sec.inherited_from ? { inherited_from: sec.inherited_from } : {}),
+        ...(sec.inherited_untouched ? { inherited_untouched: true } : {}),
         badges: (sec.badges || []).filter((b) => String(b.text || '').trim()).map((b) => ({
           text: String(b.text).trim(),
           tone: b.tone || 'neutral',
         })),
-        items: (sec.items || []).map((it) => ({
-          ...(it.id ? { id: it.id } : {}),
-          title: String(it.title || '').trim(),
-          status_label: String(it.status_label || '').trim(),
-          tone: it.tone || 'neutral',
-          detail: String(it.detail || '').trim(),
-          owner: String(it.owner || '').trim(),
-          url: String(it.url || '').trim() || null,
-        })),
+        items: serializeCustomItems(sec.items),
         markdown: String(sec.markdown || '').trim(),
       })),
     };
@@ -780,6 +837,7 @@
     st.availableWidgets = Array.isArray(bundle.available_widgets) ? bundle.available_widgets : [];
     st.filterGroups = cloneFilterGroups(bundle.settings?.filter_groups);
     st.isDraftNewPeriod = Boolean(msg.isDraftNewPeriod || !bundle.report);
+    st.previousCycle = bundle.previous_cycle || null;
     st.period = clonePeriod(
       msg.isDraftNewPeriod ? null : bundle.report,
       msg.draftPeriodKey || bundle.selected_period_key || '',
@@ -840,6 +898,7 @@
         ...st.period,
         custom_sections: (st.period.custom_sections || []).filter((s) => s.enabled !== false && String(s.title || '').trim()),
       } : null,
+      previous_cycle: st.previousCycle || liveReport?.previous_cycle || null,
       extension_summaries: extSummaries,
       available_widgets: st.availableWidgets.length ? st.availableWidgets : (Array.isArray(liveReport?.available_widgets) ? liveReport.available_widgets : []),
     };
@@ -1039,12 +1098,32 @@
     });
   }
 
+  function makeInheritedPill(obj, testId = '') {
+    if (!obj || obj.inherited_untouched !== true || !obj.inherited_from) return null;
+    const wrap = el('span', 'ie-inherited-pill');
+    if (testId) wrap.dataset.testid = testId;
+    wrap.append(el('span', '', `沿用自 ${obj.inherited_from}（待确认）`));
+    const okBtn = el('button', 'ie-inherited-confirm', '✓ 确认无变化');
+    okBtn.type = 'button';
+    if (testId) okBtn.dataset.testid = `${testId}-confirm`;
+    okBtn.title = '确认该条本周无变化，清除待确认提示';
+    okBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      obj.inherited_untouched = false;
+      emitDraft();
+      rerender();
+    });
+    wrap.append(okBtn);
+    return wrap;
+  }
+
   function buildBriefingSection(ctx, anchors) {
     const p = st.period;
+    const isDraft = isDraftCycle();
     const hOpt = HEALTH_OPTIONS.find((o) => o.key === p.health_status) || HEALTH_OPTIONS[0];
     const hCls = p.health_status === 'at_risk' ? 'is-at-risk' : p.health_status === 'attention' ? 'is-attention' : 'is-on-track';
 
-    const sec = el('section', `card mgmt-briefing ${hCls}`);
+    const sec = el('section', `card mgmt-briefing ${hCls}${isDraft ? ' is-draft-cycle' : ''}`);
     sec.dataset.testid = 'ie-briefing-card';
 
     const top = el('div', 'mgmt-briefing-top');
@@ -1084,6 +1163,14 @@
     });
     meta.append(lblInp);
 
+    const statePill = el(
+      'span',
+      `ie-cycle-pill ${isDraft ? 'is-draft' : 'is-active'}`,
+      isDraft ? '筹备中 · 未公开（自由编排）' : '进行中 · 计划基线已锁',
+    );
+    statePill.dataset.testid = 'ie-cycle-state-pill';
+    meta.append(statePill);
+
     meta.append(makePillButton(hOpt.label, hOpt.tone, (btn) => {
       openOptionsPopover(btn, HEALTH_OPTIONS, p.health_status, (nextKey) => {
         p.health_status = nextKey;
@@ -1092,11 +1179,15 @@
       });
     }, 'ie-health-pill'));
     const sched = st.bundle?.schedule || null;
-    if (p.locks_at || sched) {
+    if (isDraft) {
+      const draftHint = el('span', 'mgmt-origin-tag ie-meta-hint', '仅后台管理员可见，点击顶栏「封存上周并启动本周」后公开');
+      draftHint.dataset.testid = 'ie-draft-visibility-hint';
+      meta.append(draftHint);
+    } else if (p.locks_at || sched) {
       const tz = sched?.timezone || 'Asia/Shanghai';
       const tzLabel = tz === 'Asia/Shanghai' ? '北京时间' : tz;
       const weekdays = { 1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日' };
-      let text = `每期于次周${weekdays[sched?.weekday] || '周一'} ${sched?.time || '00:00'}（${tzLabel}）封存`;
+      let text = `兜底于次周${weekdays[sched?.weekday] || '周二'} ${sched?.time || '00:00'}（${tzLabel}）自动封存`;
       if (p.locks_at) {
         try {
           const formatted = new Intl.DateTimeFormat('zh-CN', {
@@ -1107,10 +1198,10 @@
             minute: '2-digit',
             hour12: false,
           }).format(new Date(p.locks_at));
-          text = `将于 ${tzLabel} ${formatted} 自动封存`;
+          text = `兜底于 ${tzLabel} ${formatted} 自动封存`;
         } catch { /* fallback to rule text */ }
       }
-      const cutoffTag = el('span', 'mgmt-origin-tag', text);
+      const cutoffTag = el('span', 'mgmt-origin-tag ie-meta-hint', text);
       cutoffTag.dataset.testid = 'ie-period-cutoff-hint';
       meta.append(cutoffTag);
     }
@@ -1231,6 +1322,18 @@
     });
 
     if (!st.summaryPreview) {
+      if (!String(p.executive_summary || '').trim() && String(st.previousCycle?.executive_summary || '').trim()) {
+        const loadPrevBtn = el('button', 'ie-btn is-active', `载入 ${st.previousCycle.period_key} 总评模板`);
+        loadPrevBtn.type = 'button';
+        loadPrevBtn.dataset.testid = 'ie-load-prev-summary';
+        loadPrevBtn.addEventListener('click', () => {
+          p.executive_summary = String(st.previousCycle.executive_summary || '');
+          emitDraft();
+          rerender();
+        });
+        sumLeft.append(loadPrevBtn);
+      }
+
       const uploadBtn = el('button', 'ie-btn', '上传图片');
       uploadBtn.type = 'button';
       uploadBtn.dataset.testid = 'ie-summary-upload-img';
@@ -1345,15 +1448,25 @@
     }
 
     items.forEach((item, idx) => {
-      const row = el('div', `ie-weekly-row${item.status === 'closed' ? ' is-closed' : ''}`);
+      const row = el('div', `ie-weekly-row${item.status === 'closed' ? ' is-closed' : ''}${item.inherited_untouched ? ' is-inherited-untouched' : ''}`);
       row.dataset.testid = `ie-${testPrefix}-item-${idx}`;
 
       const top = el('div', 'ie-weekly-row-top');
+      const inhPill = makeInheritedPill(item, `ie-${testPrefix}-inherited-${idx}`);
+      const clearUntouchedInline = () => {
+        if (item.inherited_untouched) {
+          item.inherited_untouched = false;
+          inhPill?.remove();
+          row.classList.remove('is-inherited-untouched');
+        }
+      };
+
       const sOpt = TASK_STATUS_OPTIONS.find((o) => o.key === item.status) || TASK_STATUS_OPTIONS[0];
       top.append(makePillButton(sOpt.label, sOpt.tone, (btn) => {
         openOptionsPopover(btn, TASK_STATUS_OPTIONS, item.status, (nextKey) => {
           item.status = nextKey;
           if (nextKey === 'done' && Number(item.progress) < 100) item.progress = 100;
+          touchInherited(item);
           emitDraft();
           rerender();
         });
@@ -1367,8 +1480,9 @@
       tInp.value = item.title || '';
       tInp.style.fontWeight = '600';
       tInp.dataset.testid = `ie-${testPrefix}-title-${idx}`;
-      tInp.addEventListener('input', () => { item.title = tInp.value; emitDraft(); });
+      tInp.addEventListener('input', () => { item.title = tInp.value; clearUntouchedInline(); emitDraft(); });
       titleSlot.append(tInp);
+      if (inhPill) titleSlot.append(inhPill);
       top.append(titleSlot);
 
       const progWrap = el('div', 'ie-prog-editor');
@@ -1383,6 +1497,7 @@
       slider.addEventListener('input', () => {
         item.progress = Number(slider.value) || 0;
         pctSpan.textContent = `${item.progress}%`;
+        clearUntouchedInline();
         emitDraft();
       });
       progWrap.append(slider, pctSpan);
@@ -1396,7 +1511,7 @@
       noteTa.value = item.note || '';
       noteTa.style.fontSize = '13px';
       noteTa.dataset.testid = `ie-${testPrefix}-note-${idx}`;
-      noteTa.addEventListener('input', () => { item.note = noteTa.value; emitDraft(); });
+      noteTa.addEventListener('input', () => { item.note = noteTa.value; clearUntouchedInline(); emitDraft(); });
       row.append(noteTa);
 
       const foot = el('div', 'ie-weekly-row-actions');
@@ -1408,14 +1523,14 @@
       owInp.value = item.owner || '';
       owInp.style.width = '112px';
       owInp.dataset.testid = `ie-${testPrefix}-owner-${idx}`;
-      owInp.addEventListener('input', () => { item.owner = owInp.value; emitDraft(); });
+      owInp.addEventListener('input', () => { item.owner = owInp.value; clearUntouchedInline(); emitDraft(); });
 
       const refsInp = el('input', 'ie-inline-input is-compact ie-refs-input');
       refsInp.type = 'text';
       refsInp.placeholder = '关联 #123, v2.4';
       refsInp.value = (item.refs || []).join(', ');
       refsInp.setAttribute('aria-label', '关联 PR 或 Issue 编号');
-      refsInp.addEventListener('input', () => { item.refs = parseRefs(refsInp.value); emitDraft(); });
+      refsInp.addEventListener('input', () => { item.refs = parseRefs(refsInp.value); clearUntouchedInline(); emitDraft(); });
       leftActs.append(owInp, refsInp);
 
       const rightActs = el('div', 'ie-action-group');
@@ -2066,167 +2181,6 @@
     return sec;
   }
 
-  function buildRoadmapSection() {
-    const sec = el('section', 'mgmt-section');
-    sec.id = 'mgmt-sec-roadmap';
-    sec.dataset.testid = 'ie-roadmap-section';
-
-    const head = el('div', 'mgmt-sec-head mgmt-sec-head-split');
-    const hLeft = el('div', 'mgmt-sec-head-left');
-    hLeft.append(el('h2', '', 'Roadmap 里程碑'), el('span', 'sub', '项目级跨周延续，所有周期共享'));
-
-    const tools = el('div', 'ie-sec-head-tools');
-    const toggleLbl = el('label', 'ie-toggle-label');
-    const chk = document.createElement('input');
-    chk.type = 'checkbox';
-    chk.checked = st.showRoadmap;
-    chk.dataset.testid = 'ie-roadmap-toggle';
-    chk.addEventListener('change', () => {
-      st.showRoadmap = chk.checked;
-      emitDraft();
-      rerender();
-    });
-    toggleLbl.append(chk, document.createTextNode('公开展示'));
-    const addBtn = el('button', 'ie-btn', '+ 添加里程碑');
-    addBtn.type = 'button';
-    addBtn.disabled = st.roadmap.length >= currentLimits().maxRoadmap;
-    addBtn.dataset.testid = 'ie-add-roadmap';
-    addBtn.addEventListener('click', () => {
-      st.roadmap.push({
-        id: genId('rm'),
-        title: '',
-        target_date: '',
-        status: 'on_track',
-        progress: 0,
-        summary: '',
-      });
-      st.showRoadmap = true;
-      emitDraft();
-      rerender();
-      setTimeout(() => {
-        const inputs = sec.parentElement?.querySelectorAll('[data-testid^="ie-rm-title-"]');
-        inputs?.[inputs.length - 1]?.focus();
-      }, 0);
-    });
-    tools.append(toggleLbl, addBtn);
-    head.append(hLeft, tools);
-    sec.append(head);
-
-    if (!st.showRoadmap) {
-      const banner = el('div', 'ie-hidden-banner');
-      banner.append(el('span', '', `Roadmap 当前已对公开看板隐藏（保留 ${st.roadmap.length} 条里程碑数据），勾选右上角「公开展示」可立即恢复显示。`));
-      sec.append(banner);
-      return sec;
-    }
-
-    const card = el('div', 'card mgmt-table-card');
-    if (!st.roadmap.length) {
-      const empty = el('div', 'empty', '尚未添加项目里程碑，点击右上角「+ 添加里程碑」直接在表格中填写。');
-      card.append(empty);
-      sec.append(card);
-      return sec;
-    }
-
-    const wrap = el('div', 'table-wrap');
-    const tbl = el('table', 'mgmt-roadmap-table ie-roadmap-table');
-    const thead = document.createElement('thead');
-    thead.innerHTML = '<tr><th>里程碑 / 阶段目标</th><th>目标时间</th><th>状态</th><th>当前进度</th><th>关键进展与说明</th><th></th></tr>';
-    const tbody = document.createElement('tbody');
-
-    st.roadmap.forEach((m, idx) => {
-      const tr = document.createElement('tr');
-      tr.dataset.rmIndex = String(idx);
-
-      const tdTitle = el('td', 'mgmt-rm-title');
-      const tInp = el('input', 'ie-inline-input');
-      tInp.type = 'text';
-      tInp.maxLength = 160;
-      tInp.placeholder = '例如：M1 · 统一调度引擎上线';
-      tInp.value = m.title || '';
-      tInp.dataset.testid = `ie-rm-title-${idx}`;
-      tInp.addEventListener('input', () => { m.title = tInp.value; emitDraft(); });
-      tdTitle.append(tInp);
-
-      const tdDate = el('td', 'mgmt-rm-date');
-      const dInp = el('input', 'ie-inline-input num');
-      dInp.type = 'text';
-      dInp.maxLength = 40;
-      dInp.placeholder = '如 2027-01 上旬';
-      dInp.value = m.target_date || '';
-      dInp.dataset.testid = `ie-rm-date-${idx}`;
-      dInp.addEventListener('input', () => { m.target_date = dInp.value; emitDraft(); });
-      tdDate.append(dInp);
-
-      const tdStatus = el('td', 'mgmt-rm-status');
-      const sOpt = ROADMAP_STATUS_OPTIONS.find((o) => o.key === m.status) || ROADMAP_STATUS_OPTIONS[1];
-      tdStatus.append(makePillButton(sOpt.label, sOpt.tone, (btn) => {
-        openOptionsPopover(btn, ROADMAP_STATUS_OPTIONS, m.status, (nextKey) => {
-          m.status = nextKey;
-          if (nextKey === 'done' && Number(m.progress) < 100) m.progress = 100;
-          emitDraft();
-          rerender();
-        });
-      }, `ie-rm-status-${idx}`));
-
-      const tdProg = el('td', 'mgmt-rm-prog');
-      const progWrap = el('div', 'ie-prog-editor');
-      const slider = el('input', 'ie-prog-slider');
-      slider.type = 'range';
-      slider.min = '0';
-      slider.max = '100';
-      slider.step = '5';
-      slider.value = String(m.progress ?? 0);
-      slider.setAttribute('aria-label', `里程碑进度 ${idx + 1}`);
-      slider.dataset.testid = `ie-rm-prog-${idx}`;
-      const numLbl = el('span', 'ie-prog-num num', `${m.progress ?? 0}%`);
-      slider.addEventListener('input', () => {
-        m.progress = Number(slider.value) || 0;
-        numLbl.textContent = `${m.progress}%`;
-        emitDraft();
-      });
-      progWrap.append(slider, numLbl);
-      tdProg.append(progWrap);
-
-      const tdSum = el('td', 'mgmt-rm-summary');
-      const sTa = autoGrowTextarea(el('textarea', 'ie-inline-textarea'));
-      sTa.rows = 1;
-      sTa.maxLength = 1000;
-      sTa.placeholder = '关键进展、风险或验证说明…';
-      sTa.value = m.summary || '';
-      sTa.dataset.testid = `ie-rm-summary-${idx}`;
-      sTa.addEventListener('input', () => { m.summary = sTa.value; emitDraft(); });
-      tdSum.append(sTa);
-
-      const tdAct = el('td', 'ie-rm-actions');
-      tdAct.append(
-        makeIconBtn('↑', '上移里程碑', () => {
-          [st.roadmap[idx - 1], st.roadmap[idx]] = [st.roadmap[idx], st.roadmap[idx - 1]];
-          emitDraft();
-          rerender();
-        }, { disabled: idx === 0 }),
-        makeIconBtn('↓', '下移里程碑', () => {
-          [st.roadmap[idx], st.roadmap[idx + 1]] = [st.roadmap[idx + 1], st.roadmap[idx]];
-          emitDraft();
-          rerender();
-        }, { disabled: idx === st.roadmap.length - 1 }),
-        makeIconBtn('', '删除里程碑', () => {
-          st.roadmap.splice(idx, 1);
-          emitDraft();
-          rerender();
-        }, { danger: true, svg: 'trash' }),
-      );
-
-      tr.append(tdTitle, tdDate, tdStatus, tdProg, tdSum, tdAct);
-      tbody.append(tr);
-    });
-
-    tbl.append(thead, tbody);
-    wrap.append(tbl);
-    card.append(wrap);
-    sec.append(card);
-    return sec;
-  }
-
   function buildGovComposer(item, idx, kind) {
     const box = el('div', `ie-gov-composer${kind === 'progress' ? '' : ' is-warn'}`);
     box.dataset.testid = `ie-gov-composer-${kind}-${idx}`;
@@ -2327,31 +2281,385 @@
     return box;
   }
 
-  function buildWeeklyAndNextSections() {
+  function renderEditableWeeklyRow(item, globalIdx, milestones) {
+    const weekly = st.period.weekly_plan;
+    const isDraft = isDraftCycle();
+    const isLocked = !isDraft && item.locked_plan === true;
+    const isAdded = !isDraft && !isLocked && !item.origin_period_key;
+    const row = el('div', `ie-weekly-row${isLocked ? ' is-locked' : isAdded ? ' is-added' : ''}${item.status === 'closed' ? ' is-closed' : ''}`);
+    row.dataset.testid = `ie-weekly-item-${globalIdx}`;
+    if (isLocked) row.dataset.lockedPlan = 'true';
+    if (isAdded) row.dataset.addedPlan = 'true';
+
+    const top = el('div', 'ie-weekly-row-top');
+    const meta = WEEKLY_ALL_META[item.status] || WEEKLY_ALL_META.in_progress;
+    top.append(makePillButton(meta.label, meta.tone, (btn) => {
+      openOptionsPopover(btn, WEEKLY_STATUS_OPTIONS, item.status, (nextKey) => {
+        item.status = nextKey;
+        if (nextKey === 'done' && Number(item.progress) < 100) item.progress = 100;
+        emitDraft();
+        rerender();
+      });
+    }, `ie-wp-status-${globalIdx}`));
+
+    const titleSlot = el('div', 'ie-weekly-title-slot');
+    if (isLocked) {
+      const titleSpan = el('strong', 'ie-locked-title', item.title);
+      titleSpan.dataset.testid = `ie-wp-locked-title-${globalIdx}`;
+      const badge = el('span', 'ie-lock-badge');
+      badge.append(iconSpan('lock'), document.createTextNode(item.origin_period_key ? `承接自 ${item.origin_period_key}` : '承诺计划'));
+      badge.title = '该条已锁定为本周承诺计划，原定计划不可静默改写或删除；可增加进展或记录调整/关闭原因。';
+      titleSlot.append(titleSpan, badge);
+    } else {
+      const tInp = el('input', 'ie-inline-input');
+      tInp.type = 'text';
+      tInp.maxLength = 160;
+      tInp.placeholder = isDraft ? '输入本周排期事项标题…' : '输入本周临时新增事项标题…';
+      tInp.value = item.title || '';
+      tInp.style.fontWeight = '600';
+      tInp.dataset.testid = `ie-wp-title-${globalIdx}`;
+      tInp.addEventListener('input', () => { item.title = tInp.value; emitDraft(); });
+      titleSlot.append(tInp);
+      if (isDraft && item.origin_period_key) {
+        const draftOrig = el('span', 'ie-origin-draft-badge', `顺延自 ${item.origin_period_key}`);
+        draftOrig.dataset.testid = `ie-wp-deferred-badge-${globalIdx}`;
+        titleSlot.append(draftOrig);
+      } else if (isAdded) {
+        const addedBadge = el('span', 'ie-added-badge', '临时新增');
+        addedBadge.dataset.testid = `ie-wp-added-badge-${globalIdx}`;
+        addedBadge.title = '周中临时新增事项（非启动基线计划），公开看板将标注「临时新增」；周期封存前可编辑或删除。';
+        titleSlot.append(addedBadge);
+      }
+    }
+    top.append(titleSlot);
+
+    const progWrap = el('div', 'ie-prog-editor');
+    const slider = el('input', 'ie-prog-slider');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '100';
+    slider.step = '5';
+    slider.value = String(item.progress ?? 0);
+    slider.dataset.testid = `ie-wp-prog-${globalIdx}`;
+    const pctSpan = el('span', 'ie-prog-num num', `${item.progress ?? 0}%`);
+    slider.addEventListener('input', () => {
+      item.progress = Number(slider.value) || 0;
+      pctSpan.textContent = `${item.progress}%`;
+      emitDraft();
+    });
+    progWrap.append(slider, pctSpan);
+    top.append(progWrap);
+    row.append(top);
+
+    if (isLocked && (item.original_target || item.original_owner)) {
+      const parts = [];
+      if (item.original_target) parts.push(`原定目标：${item.original_target}`);
+      if (item.original_owner) parts.push(`原负责：${item.original_owner}`);
+      row.append(el('div', 'ie-baseline-meta', parts.join(' · ')));
+    }
+
+    const noteTa = autoGrowTextarea(el('textarea', 'ie-inline-textarea'));
+    noteTa.rows = 1;
+    noteTa.maxLength = 1000;
+    noteTa.placeholder = '进展摘要、验收标准或当前阻塞说明（支持 #PR / #Issue 编号）…';
+    noteTa.value = item.note || '';
+    noteTa.style.fontSize = '13px';
+    noteTa.dataset.testid = `ie-wp-note-${globalIdx}`;
+    noteTa.addEventListener('input', () => { item.note = noteTa.value; emitDraft(); });
+    row.append(noteTa);
+
+    if (Array.isArray(item.progress_updates) && item.progress_updates.length) {
+      const ul = el('ul', 'mgmt-progress-log');
+      for (const u of item.progress_updates) {
+        const li = document.createElement('li');
+        const ts = shortStamp(u.at);
+        if (ts) li.append(el('time', 'mgmt-log-time num', ts));
+        li.append(el('span', 'mgmt-log-text', u.text || ''));
+        ul.append(li);
+      }
+      row.append(ul);
+    }
+
+    if (Array.isArray(item.change_log) && item.change_log.length) {
+      const ul = el('ul', 'mgmt-change-log');
+      for (const c of item.change_log) {
+        const li = document.createElement('li');
+        const cm = CHANGE_ACTION_META[c.action] || CHANGE_ACTION_META.adjust;
+        const cHead = el('div', 'mgmt-change-head');
+        cHead.append(el('span', `mgmt-pill is-${cm.tone}`, cm.label));
+        const ts = shortStamp(c.at);
+        if (ts) cHead.append(el('time', 'mgmt-log-time num', ts));
+        if (c.adjusted_title) cHead.append(el('span', 'mgmt-change-adj', `调整后：${c.adjusted_title}`));
+        li.append(cHead, el('div', 'mgmt-change-reason', c.reason || ''));
+        ul.append(li);
+      }
+      row.append(ul);
+    }
+
+    const rowFoot = el('div', 'ie-weekly-row-actions');
+    const leftActs = el('div', 'ie-action-group');
+
+    if (milestones.length) {
+      const rmSel = document.createElement('select');
+      rmSel.className = 'ie-roadmap-select';
+      rmSel.setAttribute('aria-label', '归属里程碑');
+      rmSel.dataset.testid = `ie-wp-roadmap-${globalIdx}`;
+      const noneOpt = document.createElement('option');
+      noneOpt.value = '';
+      noneOpt.textContent = '归属：其他日常推进';
+      if (!item.roadmap_id) noneOpt.selected = true;
+      rmSel.append(noneOpt);
+      for (const m of milestones) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = `归属：${m.title || '未命名里程碑'}`;
+        if (item.roadmap_id === m.id) opt.selected = true;
+        rmSel.append(opt);
+      }
+      rmSel.addEventListener('change', () => {
+        item.roadmap_id = rmSel.value || null;
+        emitDraft();
+        rerender();
+      });
+      leftActs.append(rmSel);
+    }
+
+    if (!isDraft) {
+      const progBtn = el('button', 'ie-btn is-ghost', '+ 增加进展');
+      progBtn.type = 'button';
+      progBtn.dataset.testid = `ie-weekly-add-progress-${globalIdx}`;
+      progBtn.addEventListener('click', () => {
+        st.openComposer = st.openComposer?.itemIdx === globalIdx && st.openComposer?.kind === 'progress'
+          ? null
+          : { itemIdx: globalIdx, kind: 'progress' };
+        rerender();
+      });
+      leftActs.append(progBtn);
+
+      const adjBtn = el('button', 'ie-btn is-ghost', '记录调整 / 顺延');
+      adjBtn.type = 'button';
+      adjBtn.dataset.testid = `ie-weekly-adjust-${globalIdx}`;
+      adjBtn.addEventListener('click', () => {
+        st.openComposer = st.openComposer?.itemIdx === globalIdx && st.openComposer?.kind === 'adjust'
+          ? null
+          : { itemIdx: globalIdx, kind: 'adjust' };
+        rerender();
+      });
+      leftActs.append(adjBtn);
+
+      const closeBtn = el('button', 'ie-btn is-ghost', '关闭事项');
+      closeBtn.type = 'button';
+      closeBtn.dataset.testid = `ie-weekly-close-${globalIdx}`;
+      closeBtn.addEventListener('click', () => {
+        st.openComposer = st.openComposer?.itemIdx === globalIdx && st.openComposer?.kind === 'close'
+          ? null
+          : { itemIdx: globalIdx, kind: 'close' };
+        rerender();
+      });
+      leftActs.append(closeBtn);
+    }
+
+    const refsInp = el('input', 'ie-inline-input is-compact ie-refs-input');
+    refsInp.type = 'text';
+    refsInp.placeholder = '关联 #412, v2.4';
+    refsInp.value = (item.refs || []).join(', ');
+    refsInp.setAttribute('aria-label', '关联 PR 或版本标签');
+    refsInp.addEventListener('input', () => { item.refs = parseRefs(refsInp.value); emitDraft(); });
+    leftActs.append(refsInp);
+
+    const rightActs = el('div', 'ie-action-group');
+    rightActs.append(
+      makeIconBtn('↑', '上移事项', () => {
+        [weekly[globalIdx - 1], weekly[globalIdx]] = [weekly[globalIdx], weekly[globalIdx - 1]];
+        emitDraft();
+        rerender();
+      }, { disabled: globalIdx === 0 }),
+      makeIconBtn('↓', '下移事项', () => {
+        [weekly[globalIdx], weekly[globalIdx + 1]] = [weekly[globalIdx + 1], weekly[globalIdx]];
+        emitDraft();
+        rerender();
+      }, { disabled: globalIdx === weekly.length - 1 }),
+    );
+    if (!isLocked) {
+      rightActs.append(makeIconBtn('', isDraft ? '删除筹备事项' : '删除临时新增事项', () => {
+        weekly.splice(globalIdx, 1);
+        emitDraft();
+        rerender();
+      }, { danger: true, svg: 'trash', testId: `ie-weekly-del-${globalIdx}` }));
+    }
+
+    rowFoot.append(leftActs, rightActs);
+    row.append(rowFoot);
+
+    if (!isDraft && st.openComposer && st.openComposer.itemIdx === globalIdx) {
+      row.append(buildGovComposer(item, globalIdx, st.openComposer.kind));
+    }
+
+    return row;
+  }
+
+  function renderPreviousCycleColumn(prevItems, prevCycle, milestonesById, targetRoadmapId) {
+    const col = el('div', 'mgmt-rm-col is-prev');
+    col.dataset.testid = targetRoadmapId ? `ie-prev-col-${targetRoadmapId}` : 'ie-prev-col-all';
+    const colHead = el('div', 'mgmt-rm-col-head');
+    const titleWrap = el('div', 'mgmt-rm-col-title-wrap');
+    titleWrap.append(el('span', 'mgmt-rm-col-title', `上周进展（${prevItems.length}）`));
+    colHead.append(titleWrap);
+    if (prevCycle?.period_key) {
+      const prevBadge = (prevCycle.cycle_state === 'archived' || prevCycle.period_locked)
+        ? `${prevCycle.period_key} · 已封存只读`
+        : `${prevCycle.period_key} · 进行中（参照）`;
+      colHead.append(el('span', 'mgmt-pill is-neutral', prevBadge));
+    }
+    col.append(colHead);
+
+    if (!prevItems.length) {
+      col.append(el('div', 'mgmt-col-empty', prevCycle ? '上周无拆解项' : '暂无上一周期记录'));
+      return col;
+    }
+
+    const isDraft = isDraftCycle();
+    const weekly = st.period.weekly_plan;
+    const listWrap = el('div', 'ie-weekly-card');
+    for (const prevItem of prevItems) {
+      const card = el('div', 'ie-rm-prev-item');
+      const top = el('div', 'ie-rm-prev-top');
+      const meta = WEEKLY_ALL_META[prevItem.status] || WEEKLY_ALL_META.in_progress;
+      const tWrap = el('div', 'ie-rm-prev-title-wrap');
+      tWrap.append(
+        el('span', `mgmt-pill is-${meta.tone}`, meta.label),
+        el('strong', 'ie-rm-prev-title', prevItem.title || ''),
+      );
+      if (!targetRoadmapId && prevItem.roadmap_id && milestonesById?.has(prevItem.roadmap_id)) {
+        tWrap.append(el('span', 'mgmt-origin-tag is-milestone', milestonesById.get(prevItem.roadmap_id)));
+      }
+      top.append(tWrap, el('span', 'mgmt-weekly-pct num', `${Math.max(0, Math.min(100, Math.round(Number(prevItem.progress) || 0)))}%`));
+      card.append(top);
+      if (prevItem.note) {
+        card.append(el('div', 'ie-baseline-meta', prevItem.note));
+      }
+      const unfinished = prevItem.status !== 'done' && prevItem.status !== 'closed';
+      if (isDraft && unfinished && prevCycle?.period_key) {
+        const foot = el('div', 'ie-rm-prev-foot');
+        const alreadyDeferred = weekly.some((w) => w.origin_item_id && w.origin_item_id === prevItem.id);
+        if (alreadyDeferred) {
+          const doneTag = el('span', 'ie-deferred-done', '✓ 已顺延到本周');
+          doneTag.dataset.testid = `ie-deferred-done-${prevItem.id}`;
+          foot.append(doneTag);
+        } else {
+          const deferBtn = el('button', 'ie-btn is-active', '顺延到本周 →');
+          deferBtn.type = 'button';
+          deferBtn.disabled = weekly.length >= currentLimits().maxWeekly;
+          deferBtn.dataset.testid = `ie-defer-prev-${prevItem.id}`;
+          deferBtn.addEventListener('click', () => {
+            if (weekly.length >= currentLimits().maxWeekly) return;
+            weekly.push({
+              id: genId('wp'),
+              title: String(prevItem.title || ''),
+              status: 'in_progress',
+              progress: Math.max(0, Math.min(100, Math.round(Number(prevItem.progress) || 0))),
+              note: String(prevItem.note || ''),
+              refs: Array.isArray(prevItem.refs) ? [...prevItem.refs] : [],
+              roadmap_id: prevItem.roadmap_id || null,
+              locked_plan: false,
+              origin_period_key: prevCycle.period_key,
+              origin_item_id: prevItem.id,
+              original_title: String(prevItem.title || ''),
+              original_target: '',
+              original_owner: '',
+              progress_updates: [],
+              change_log: [],
+            });
+            emitDraft();
+            rerender();
+          });
+          foot.append(deferBtn);
+        }
+        card.append(foot);
+      }
+      listWrap.append(card);
+    }
+    col.append(listWrap);
+    return col;
+  }
+
+  function buildRoadmapAndWeeklySection() {
     const p = st.period;
     const weekly = p.weekly_plan;
-    const nextWeek = p.next_week_plan;
-    const nextLocked = p.next_week_plan_locked === true;
+    const prevCycle = st.previousCycle || null;
+    const prevItems = Array.isArray(prevCycle?.weekly_plan) ? prevCycle.weekly_plan : [];
+    const milestones = st.roadmap;
+    const isDraft = isDraftCycle();
+    const lim = currentLimits();
 
-    // -------- Section A: Weekly Plan (full-width standalone, commitment-aware)
-    const weeklySec = el('section', 'mgmt-section');
-    weeklySec.id = 'mgmt-sec-weekly';
-    weeklySec.dataset.testid = 'ie-weekly-section';
-    const wSecHead = el('div', 'mgmt-sec-head mgmt-sec-head-split');
-    const wSecLeft = el('div', 'mgmt-sec-head-left');
-    const addedWeeklyCount = weekly.filter((i) => i.locked_plan !== true && !i.origin_period_key).length;
-    wSecLeft.append(
-      el('h2', '', `本周计划与完成情况（${weekly.length}）`),
-      el('span', 'sub', addedWeeklyCount > 0
-        ? `含本周新增 ${addedWeeklyCount} 项 · 上周结转自动锁定原定承诺`
-        : '上周结转自动锁定原定承诺；本周临时新增会标注「本周新增」'),
+    const sec = el('section', 'mgmt-section');
+    sec.id = 'mgmt-sec-roadmap-weekly';
+    sec.dataset.testid = 'ie-roadmap-weekly-section';
+
+    const head = el('div', 'mgmt-sec-head mgmt-sec-head-split');
+    const hLeft = el('div', 'mgmt-sec-head-left');
+    hLeft.append(
+      el('h2', '', 'Roadmap 与周度推进'),
+      el('span', 'sub', isDraft
+        ? '筹备中可自由增删本周排期、按里程碑拆解任务或一键顺延上周未完项；启动本周后自动锁定原定基线'
+        : '按里程碑对照上周进展与本周承诺推进；启动基线不可静默改写，周中可追加进展或留痕调整/关闭'),
     );
-    const leftHeadTools = el('div', 'ie-sec-head-tools');
-    const addWpBtn = el('button', 'ie-btn', '+ 新增本周事项');
-    addWpBtn.type = 'button';
-    addWpBtn.disabled = weekly.length >= currentLimits().maxWeekly;
-    addWpBtn.dataset.testid = 'ie-add-weekly';
-    addWpBtn.addEventListener('click', () => {
+
+    const tools = el('div', 'ie-sec-head-tools');
+    if (milestones.length) {
+      const modeSeg = el('div', 'seg mgmt-plan-view-switch');
+      for (const [key, lbl] of [['milestone', '按里程碑分解'], ['weekly', '按周汇总清单']]) {
+        const b = el('button', st.planView === key ? 'on' : '', lbl);
+        b.type = 'button';
+        b.dataset.testid = `ie-plan-view-${key}`;
+        b.setAttribute('aria-pressed', st.planView === key ? 'true' : 'false');
+        b.addEventListener('click', () => {
+          if (st.planView === key) return;
+          st.planView = key;
+          rerender();
+        });
+        modeSeg.append(b);
+      }
+      tools.append(modeSeg);
+    }
+
+    const toggleLbl = el('label', 'ie-toggle-label');
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = st.showRoadmap;
+    chk.dataset.testid = 'ie-roadmap-toggle';
+    chk.addEventListener('change', () => {
+      st.showRoadmap = chk.checked;
+      emitDraft();
+      rerender();
+    });
+    toggleLbl.append(chk, document.createTextNode('公开展示里程碑'));
+
+    const addRmBtn = el('button', 'ie-btn', '+ 添加里程碑');
+    addRmBtn.type = 'button';
+    addRmBtn.disabled = milestones.length >= lim.maxRoadmap;
+    addRmBtn.dataset.testid = 'ie-add-roadmap';
+    addRmBtn.addEventListener('click', () => {
+      milestones.push({
+        id: genId('rm'),
+        title: '',
+        target_date: '',
+        status: 'on_track',
+        progress: 0,
+        summary: '',
+      });
+      st.showRoadmap = true;
+      st.planView = 'milestone';
+      emitDraft();
+      rerender();
+      setTimeout(() => {
+        const inputs = document.querySelectorAll('[data-testid^="ie-rm-title-"]');
+        inputs[inputs.length - 1]?.focus();
+      }, 0);
+    });
+
+    const addWeeklyItem = (roadmapId = null) => {
+      if (weekly.length >= lim.maxWeekly) return;
       weekly.push({
         id: genId('wp'),
         title: '',
@@ -2359,344 +2667,233 @@
         progress: 0,
         note: '',
         refs: [],
+        roadmap_id: roadmapId,
         locked_plan: false,
         progress_updates: [],
         change_log: [],
       });
+      const createdIdx = weekly.length - 1;
       emitDraft();
       rerender();
       setTimeout(() => {
-        const inputs = leftCard.querySelectorAll('[data-testid^="ie-wp-title-"]');
-        inputs[inputs.length - 1]?.focus();
+        document.querySelector(`[data-testid="ie-wp-title-${createdIdx}"]`)?.focus();
       }, 0);
-    });
-    leftHeadTools.append(addWpBtn);
-    wSecHead.append(wSecLeft, leftHeadTools);
-    weeklySec.append(wSecHead);
+    };
 
-    const leftCard = el('article', 'card mgmt-plan-card ie-weekly-card');
-    leftCard.dataset.testid = 'ie-weekly-card';
-    weeklySec.append(leftCard);
+    const addWpBtn = el('button', 'ie-btn', '+ 新增本周事项');
+    addWpBtn.type = 'button';
+    addWpBtn.disabled = weekly.length >= lim.maxWeekly;
+    addWpBtn.dataset.testid = 'ie-add-weekly';
+    addWpBtn.addEventListener('click', () => addWeeklyItem(null));
 
-    if (!weekly.length) {
-      leftCard.append(el('div', 'empty', '尚未填写本周计划。点击上方「+ 新增本周事项」直接添加，或使用顶栏「↻ 从上周结转」。'));
+    tools.append(toggleLbl, addRmBtn, addWpBtn);
+    head.append(hLeft, tools);
+    sec.append(head);
+
+    if (!st.showRoadmap && milestones.length) {
+      const banner = el('div', 'ie-hidden-banner');
+      banner.append(el('span', '', `Roadmap 里程碑当前已对公开看板隐藏（保留 ${milestones.length} 条），勾选上方「公开展示里程碑」可恢复展示。`));
+      sec.append(banner);
+    }
+
+    const milestonesById = new Map(milestones.map((m) => [m.id, m.title || '未命名里程碑']));
+    const indexedWeekly = weekly.map((item, idx) => ({ item, idx }));
+    const prevByRm = new Map();
+    const currByRm = new Map();
+    const unassignedPrev = [];
+    const unassignedCurr = [];
+    for (const it of prevItems) {
+      if (it.roadmap_id && milestonesById.has(it.roadmap_id)) {
+        if (!prevByRm.has(it.roadmap_id)) prevByRm.set(it.roadmap_id, []);
+        prevByRm.get(it.roadmap_id).push(it);
+      } else {
+        unassignedPrev.push(it);
+      }
+    }
+    for (const pair of indexedWeekly) {
+      if (pair.item.roadmap_id && milestonesById.has(pair.item.roadmap_id)) {
+        if (!currByRm.has(pair.item.roadmap_id)) currByRm.set(pair.item.roadmap_id, []);
+        currByRm.get(pair.item.roadmap_id).push(pair);
+      } else {
+        unassignedCurr.push(pair);
+      }
+    }
+
+    const stack = el('div', 'mgmt-rm-stack');
+
+    const buildColsForGroup = (pList, cPairs, addRoadmapId, addLabel, addTestId) => {
+      const cols = el('div', `mgmt-rm-cols${prevCycle ? '' : ' is-single'}`);
+      if (prevCycle) {
+        cols.append(renderPreviousCycleColumn(pList, prevCycle, milestonesById, addRoadmapId));
+      }
+      const currCol = el('div', 'mgmt-rm-col is-curr');
+      const colHead = el('div', 'mgmt-rm-col-head');
+      const titleWrap = el('div', 'mgmt-rm-col-title-wrap');
+      titleWrap.append(el('span', 'mgmt-rm-col-title', `本周计划（${cPairs.length}）`));
+      colHead.append(titleWrap);
+      const addTaskBtn = el('button', 'ie-btn is-ghost', addLabel);
+      addTaskBtn.type = 'button';
+      addTaskBtn.disabled = weekly.length >= lim.maxWeekly;
+      if (addTestId) addTaskBtn.dataset.testid = addTestId;
+      addTaskBtn.addEventListener('click', () => addWeeklyItem(addRoadmapId));
+      colHead.append(addTaskBtn);
+      currCol.append(colHead);
+
+      if (!cPairs.length) {
+        currCol.append(el('div', 'mgmt-col-empty', '本周暂无排期项，点击右上角添加。'));
+      } else {
+        const listEl = el('div', 'ie-weekly-card');
+        for (const pair of cPairs) {
+          listEl.append(renderEditableWeeklyRow(pair.item, pair.idx, milestones));
+        }
+        currCol.append(listEl);
+      }
+      cols.append(currCol);
+      return cols;
+    };
+
+    if (st.planView === 'weekly' || !milestones.length) {
+      const card = el('article', 'card mgmt-rm-card');
+      card.dataset.testid = 'ie-weekly-card';
+      card.append(buildColsForGroup(prevItems, indexedWeekly, null, '+ 新增本周事项', ''));
+      stack.append(card);
     } else {
-      weekly.forEach((item, idx) => {
-        const isLocked = item.locked_plan === true;
-        const isAdded = !isLocked && !item.origin_period_key;
-        const row = el('div', `ie-weekly-row${isLocked ? ' is-locked' : isAdded ? ' is-added' : ''}${item.status === 'closed' ? ' is-closed' : ''}`);
-        row.dataset.testid = `ie-weekly-item-${idx}`;
-        if (isLocked) row.dataset.lockedPlan = 'true';
-        if (isAdded) row.dataset.addedPlan = 'true';
+      milestones.forEach((m, idx) => {
+        const card = el('article', 'card mgmt-rm-card');
+        card.id = `ie-rm-card-${idx}`;
+        card.dataset.testid = `ie-rm-card-${idx}`;
 
-        const top = el('div', 'ie-weekly-row-top');
-        const meta = WEEKLY_ALL_META[item.status] || WEEKLY_ALL_META.in_progress;
-        top.append(makePillButton(meta.label, meta.tone, (btn) => {
-          openOptionsPopover(btn, WEEKLY_STATUS_OPTIONS, item.status, (nextKey) => {
-            item.status = nextKey;
-            if (nextKey === 'done' && Number(item.progress) < 100) item.progress = 100;
+        const mHead = el('div', 'ie-rm-card-edit-head');
+        const mLeft = el('div', 'ie-rm-card-edit-left');
+
+        const sOpt = ROADMAP_STATUS_OPTIONS.find((o) => o.key === m.status) || ROADMAP_STATUS_OPTIONS[1];
+        mLeft.append(makePillButton(sOpt.label, sOpt.tone, (btn) => {
+          openOptionsPopover(btn, ROADMAP_STATUS_OPTIONS, m.status, (nextKey) => {
+            m.status = nextKey;
+            if (nextKey === 'done' && Number(m.progress) < 100) m.progress = 100;
             emitDraft();
             rerender();
           });
-        }, `ie-wp-status-${idx}`));
+        }, `ie-rm-status-${idx}`));
 
-        const titleSlot = el('div', 'ie-weekly-title-slot');
-        if (isLocked) {
-          const titleSpan = el('strong', 'ie-locked-title', item.title);
-          titleSpan.dataset.testid = `ie-wp-locked-title-${idx}`;
-          const badge = el('span', 'ie-lock-badge');
-          badge.append(iconSpan('lock'), document.createTextNode(item.origin_period_key ? `承接自 ${item.origin_period_key}` : '承诺计划'));
-          badge.title = '结转自上期下周计划，原定计划不可静默改写或删除；可增加进展或记录调整/关闭原因。';
-          titleSlot.append(titleSpan, badge);
-        } else {
-          const tInp = el('input', 'ie-inline-input');
-          tInp.type = 'text';
-          tInp.maxLength = 160;
-          tInp.placeholder = '输入本周新增事项标题…';
-          tInp.value = item.title || '';
-          tInp.style.fontWeight = '600';
-          tInp.dataset.testid = `ie-wp-title-${idx}`;
-          tInp.addEventListener('input', () => { item.title = tInp.value; emitDraft(); });
-          titleSlot.append(tInp);
-          if (isAdded) {
-            const addedBadge = el('span', 'ie-added-badge', '本周新增');
-            addedBadge.dataset.testid = `ie-wp-added-badge-${idx}`;
-            addedBadge.title = '本周临时新增事项（非上周计划结转），公开看板将标注「本周新增」；周期封存前可编辑或删除。';
-            titleSlot.append(addedBadge);
-          }
-        }
-        top.append(titleSlot);
+        const tInp = el('input', 'ie-inline-input ie-rm-card-title-input');
+        tInp.type = 'text';
+        tInp.maxLength = 160;
+        tInp.placeholder = '输入里程碑标题（如：M1 · 统一调度引擎上线）';
+        tInp.value = m.title || '';
+        tInp.dataset.testid = `ie-rm-title-${idx}`;
+        tInp.addEventListener('input', () => { m.title = tInp.value; emitDraft(); });
 
+        const dInp = el('input', 'ie-inline-input is-compact num ie-rm-card-date-input');
+        dInp.type = 'text';
+        dInp.maxLength = 40;
+        dInp.placeholder = '目标如 2027-01';
+        dInp.value = m.target_date || '';
+        dInp.dataset.testid = `ie-rm-date-${idx}`;
+        dInp.addEventListener('input', () => { m.target_date = dInp.value; emitDraft(); });
+        mLeft.append(tInp, dInp);
+
+        const mRight = el('div', 'ie-rm-card-edit-right');
         const progWrap = el('div', 'ie-prog-editor');
         const slider = el('input', 'ie-prog-slider');
         slider.type = 'range';
         slider.min = '0';
         slider.max = '100';
         slider.step = '5';
-        slider.value = String(item.progress ?? 0);
-        slider.dataset.testid = `ie-wp-prog-${idx}`;
-        const pctSpan = el('span', 'ie-prog-num num', `${item.progress ?? 0}%`);
+        slider.value = String(m.progress ?? 0);
+        slider.setAttribute('aria-label', `里程碑进度 ${idx + 1}`);
+        slider.dataset.testid = `ie-rm-prog-${idx}`;
+        const numLbl = el('span', 'ie-prog-num num', `${m.progress ?? 0}%`);
         slider.addEventListener('input', () => {
-          item.progress = Number(slider.value) || 0;
-          pctSpan.textContent = `${item.progress}%`;
+          m.progress = Number(slider.value) || 0;
+          numLbl.textContent = `${m.progress}%`;
           emitDraft();
         });
-        progWrap.append(slider, pctSpan);
-        top.append(progWrap);
-        row.append(top);
-
-        if (isLocked && (item.original_target || item.original_owner)) {
-          const parts = [];
-          if (item.original_target) parts.push(`原定目标：${item.original_target}`);
-          if (item.original_owner) parts.push(`原负责：${item.original_owner}`);
-          row.append(el('div', 'ie-baseline-meta', parts.join(' · ')));
-        }
-
-        const noteTa = autoGrowTextarea(el('textarea', 'ie-inline-textarea'));
-        noteTa.rows = 1;
-        noteTa.maxLength = 1000;
-        noteTa.placeholder = '进展摘要或当前阻塞说明（支持 #PR / #Issue 编号）…';
-        noteTa.value = item.note || '';
-        noteTa.style.fontSize = '13px';
-        noteTa.dataset.testid = `ie-wp-note-${idx}`;
-        noteTa.addEventListener('input', () => { item.note = noteTa.value; emitDraft(); });
-        row.append(noteTa);
-
-        // Append-only progress updates timeline
-        if (Array.isArray(item.progress_updates) && item.progress_updates.length) {
-          const ul = el('ul', 'mgmt-progress-log');
-          for (const u of item.progress_updates) {
-            const li = document.createElement('li');
-            const ts = shortStamp(u.at);
-            if (ts) li.append(el('time', 'mgmt-log-time num', ts));
-            li.append(el('span', 'mgmt-log-text', u.text || ''));
-            ul.append(li);
-          }
-          row.append(ul);
-        }
-
-        // Append-only adjustment/closure change log
-        if (Array.isArray(item.change_log) && item.change_log.length) {
-          const ul = el('ul', 'mgmt-change-log');
-          for (const c of item.change_log) {
-            const li = document.createElement('li');
-            const cm = CHANGE_ACTION_META[c.action] || CHANGE_ACTION_META.adjust;
-            const cHead = el('div', 'mgmt-change-head');
-            cHead.append(el('span', `mgmt-pill is-${cm.tone}`, cm.label));
-            const ts = shortStamp(c.at);
-            if (ts) cHead.append(el('time', 'mgmt-log-time num', ts));
-            if (c.adjusted_title) cHead.append(el('span', 'mgmt-change-adj', `调整后：${c.adjusted_title}`));
-            li.append(cHead, el('div', 'mgmt-change-reason', c.reason || ''));
-            ul.append(li);
-          }
-          row.append(ul);
-        }
-
-        // Row bottom action bar
-        const rowFoot = el('div', 'ie-weekly-row-actions');
-        const leftActs = el('div', 'ie-action-group');
-
-        const progBtn = el('button', 'ie-btn is-ghost', '+ 增加进展');
-        progBtn.type = 'button';
-        progBtn.dataset.testid = `ie-weekly-add-progress-${idx}`;
-        progBtn.addEventListener('click', () => {
-          st.openComposer = st.openComposer?.itemIdx === idx && st.openComposer?.kind === 'progress'
-            ? null
-            : { itemIdx: idx, kind: 'progress' };
-          rerender();
-        });
-        leftActs.append(progBtn);
-
-        const adjBtn = el('button', 'ie-btn is-ghost', '记录调整 / 顺延');
-        adjBtn.type = 'button';
-        adjBtn.dataset.testid = `ie-weekly-adjust-${idx}`;
-        adjBtn.addEventListener('click', () => {
-          st.openComposer = st.openComposer?.itemIdx === idx && st.openComposer?.kind === 'adjust'
-            ? null
-            : { itemIdx: idx, kind: 'adjust' };
-          rerender();
-        });
-        leftActs.append(adjBtn);
-
-        const closeBtn = el('button', 'ie-btn is-ghost', '关闭事项');
-        closeBtn.type = 'button';
-        closeBtn.dataset.testid = `ie-weekly-close-${idx}`;
-        closeBtn.addEventListener('click', () => {
-          st.openComposer = st.openComposer?.itemIdx === idx && st.openComposer?.kind === 'close'
-            ? null
-            : { itemIdx: idx, kind: 'close' };
-          rerender();
-        });
-        leftActs.append(closeBtn);
-
-        const refsInp = el('input', 'ie-inline-input is-compact ie-refs-input');
-        refsInp.type = 'text';
-        refsInp.placeholder = '关联 #412, v2.4';
-        refsInp.value = (item.refs || []).join(', ');
-        refsInp.setAttribute('aria-label', '关联 PR 或版本标签');
-        refsInp.addEventListener('input', () => { item.refs = parseRefs(refsInp.value); emitDraft(); });
-        leftActs.append(refsInp);
-
-        const rightActs = el('div', 'ie-action-group');
-        rightActs.append(
-          makeIconBtn('↑', '上移事项', () => {
-            [weekly[idx - 1], weekly[idx]] = [weekly[idx], weekly[idx - 1]];
+        progWrap.append(slider, numLbl);
+        mRight.append(
+          progWrap,
+          makeIconBtn('↑', '上移里程碑', () => {
+            [milestones[idx - 1], milestones[idx]] = [milestones[idx], milestones[idx - 1]];
             emitDraft();
             rerender();
           }, { disabled: idx === 0 }),
-          makeIconBtn('↓', '下移事项', () => {
-            [weekly[idx], weekly[idx + 1]] = [weekly[idx + 1], weekly[idx]];
+          makeIconBtn('↓', '下移里程碑', () => {
+            [milestones[idx], milestones[idx + 1]] = [milestones[idx + 1], milestones[idx]];
             emitDraft();
             rerender();
-          }, { disabled: idx === weekly.length - 1 }),
+          }, { disabled: idx === milestones.length - 1 }),
+          makeIconBtn('', '删除里程碑', () => {
+            const removedId = m.id;
+            milestones.splice(idx, 1);
+            weekly.forEach((w) => { if (w.roadmap_id === removedId) w.roadmap_id = null; });
+            emitDraft();
+            rerender();
+          }, { danger: true, svg: 'trash', testId: `ie-rm-del-${idx}` }),
         );
-        if (!isLocked) {
-          rightActs.append(makeIconBtn('', '删除临时新增事项', () => {
-            weekly.splice(idx, 1);
-            emitDraft();
-            rerender();
-          }, { danger: true, svg: 'trash', testId: `ie-weekly-del-${idx}` }));
-        }
 
-        rowFoot.append(leftActs, rightActs);
-        row.append(rowFoot);
+        mHead.append(mLeft, mRight);
+        card.append(mHead);
 
-        if (st.openComposer && st.openComposer.itemIdx === idx) {
-          row.append(buildGovComposer(item, idx, st.openComposer.kind));
-        }
+        const sTa = autoGrowTextarea(el('textarea', 'ie-inline-textarea ie-rm-scope-ta'));
+        sTa.rows = 1;
+        sTa.maxLength = 1000;
+        sTa.placeholder = '目标范围、关键验收指标或风险说明…';
+        sTa.value = m.summary || '';
+        sTa.dataset.testid = `ie-rm-summary-${idx}`;
+        sTa.addEventListener('input', () => { m.summary = sTa.value; emitDraft(); });
+        card.append(sTa);
 
-        leftCard.append(row);
+        card.append(buildColsForGroup(
+          prevByRm.get(m.id) || [],
+          currByRm.get(m.id) || [],
+          m.id,
+          '+ 拆解本周任务',
+          `ie-rm-add-task-${idx}`,
+        ));
+        stack.append(card);
       });
+
+      const unCard = el('article', 'card mgmt-rm-card is-unassigned');
+      unCard.dataset.testid = 'ie-rm-unassigned';
+      const uHead = el('div', 'mgmt-rm-card-head');
+      const uLeft = el('div', 'mgmt-rm-card-head-left');
+      uLeft.append(
+        el('h3', 'mgmt-rm-card-title', '其他日常推进（未归属里程碑）'),
+        el('span', 'sub', '日常缺陷修复、运维加固与零散专项'),
+      );
+      uHead.append(uLeft);
+      unCard.append(uHead);
+      unCard.append(buildColsForGroup(unassignedPrev, unassignedCurr, null, '+ 添加日常事项', 'ie-rm-add-unassigned'));
+      stack.append(unCard);
     }
 
-    // -------- Section B: Next Week Plan (full-width standalone, frozen when elapsed or superseded)
-    const nextSec = el('section', 'mgmt-section');
-    nextSec.id = 'mgmt-sec-next-week';
-    nextSec.dataset.testid = 'ie-next-week-section';
-    const nSecHead = el('div', 'mgmt-sec-head mgmt-sec-head-split');
-    const nSecLeft = el('div', 'mgmt-sec-head-left');
-    nSecLeft.append(el('h2', '', `下周计划（${nextWeek.length}）`));
-    const rightTools = el('div', 'ie-sec-head-tools');
+    sec.append(stack);
 
-    if (nextLocked) {
-      const lockBadge = el('span', 'ie-lock-badge is-frozen');
-      lockBadge.append(iconSpan('lock'), document.createTextNode('计划已定稿锁定'));
-      lockBadge.dataset.testid = 'ie-next-week-locked-badge';
-      rightTools.append(lockBadge);
-    } else {
-      const addNwBtn = el('button', 'ie-btn', '+ 添加下周重点');
-      addNwBtn.type = 'button';
-      addNwBtn.disabled = nextWeek.length >= currentLimits().maxNextWeek;
-      addNwBtn.dataset.testid = 'ie-add-next-week';
-      addNwBtn.addEventListener('click', () => {
-        nextWeek.push({ id: genId('nw'), title: '', target: '', owner: '' });
-        emitDraft();
-        rerender();
-        setTimeout(() => {
-          const inputs = rightCard.querySelectorAll('[data-testid^="ie-nw-title-"]');
-          inputs[inputs.length - 1]?.focus();
-        }, 0);
-      });
-      rightTools.append(addNwBtn);
-    }
-    nSecHead.append(nSecLeft, rightTools);
-    nextSec.append(nSecHead);
-
-    const rightCard = el('article', 'card mgmt-plan-card ie-next-card');
-    rightCard.dataset.testid = 'ie-next-week-card';
-    nextSec.append(rightCard);
-
-    if (nextLocked) {
-      const lockMsg = p.next_week_plan_lock_reason === 'superseded_by_newer_period'
-        ? '已存在更新的汇报周期，本期的下周计划已定稿锁定不可静默修改；如需增加进展、调整或关闭，请前往对应下期的「本周计划」中留痕处理。'
-        : '该周期时间已过，本期的下周计划已定稿锁定不可静默修改；可通过顶栏「↻ 从上周结转」将其承接为新周期的本周计划后增加进展或记录调整/关闭。';
-      const notice = el('div', 'ie-lock-notice', lockMsg);
-      notice.dataset.testid = 'ie-next-week-lock-notice';
-      rightCard.append(notice);
-
-      if (!nextWeek.length) {
-        rightCard.append(el('div', 'empty', '本期未记录下周计划。'));
-      } else {
-        const ol = el('ol', 'mgmt-next-list');
-        nextWeek.forEach((item, idx) => {
-          const li = el('li', 'mgmt-next-item');
-          li.append(el('span', 'mgmt-next-idx num', String(idx + 1)));
-          const body = el('div', 'mgmt-next-body');
-          body.append(el('strong', 'mgmt-next-title', item.title));
-          const metaParts = [];
-          if (item.target) metaParts.push(`目标：${item.target}`);
-          if (item.owner) metaParts.push(`负责：${item.owner}`);
-          if (metaParts.length) body.append(el('div', 'mgmt-next-meta', metaParts.join(' · ')));
-          li.append(body);
-          ol.append(li);
-        });
-        rightCard.append(ol);
-      }
-    } else if (!nextWeek.length) {
-      rightCard.append(el('div', 'empty', '尚未填写下周计划。点击右上角「+ 添加下周重点」，下周将自动结转为本周承诺进展。'));
-    } else {
+    // Preserve legacy next_week_plan records in a compact collapsible card only if non-empty
+    const nextWeek = Array.isArray(p.next_week_plan) ? p.next_week_plan : [];
+    if (nextWeek.length > 0) {
+      const legacyDet = document.createElement('details');
+      legacyDet.className = 'card ie-legacy-next-details';
+      legacyDet.dataset.testid = 'ie-next-week-section';
+      legacyDet.append(el('summary', '', `历史字段：下周计划（${nextWeek.length} 条 · 新版请通过顶栏「筹备下周」编排）`));
+      const ol = el('ol', 'mgmt-next-list');
       nextWeek.forEach((item, idx) => {
-        const row = el('div', 'ie-next-row');
-        row.dataset.testid = `ie-next-item-${idx}`;
-        row.append(el('span', 'mgmt-next-idx num', String(idx + 1)));
-
-        const fields = el('div', 'ie-next-fields');
-        const tInp = el('input', 'ie-inline-input');
-        tInp.type = 'text';
-        tInp.maxLength = 160;
-        tInp.placeholder = '下周重点事项标题…';
-        tInp.value = item.title || '';
-        tInp.style.fontWeight = '600';
-        tInp.dataset.testid = `ie-nw-title-${idx}`;
-        tInp.addEventListener('input', () => { item.title = tInp.value; emitDraft(); });
-
-        const sub = el('div', 'ie-next-subrow');
-        const tgInp = el('input', 'ie-inline-input');
-        tgInp.type = 'text';
-        tgInp.maxLength = 1000;
-        tgInp.placeholder = '预期目标 / 验收标准';
-        tgInp.value = item.target || '';
-        tgInp.style.fontSize = '12.5px';
-        tgInp.dataset.testid = `ie-nw-target-${idx}`;
-        tgInp.addEventListener('input', () => { item.target = tgInp.value; emitDraft(); });
-
-        const owInp = el('input', 'ie-inline-input');
-        owInp.type = 'text';
-        owInp.maxLength = 64;
-        owInp.placeholder = '负责人';
-        owInp.value = item.owner || '';
-        owInp.style.fontSize = '12.5px';
-        owInp.dataset.testid = `ie-nw-owner-${idx}`;
-        owInp.addEventListener('input', () => { item.owner = owInp.value; emitDraft(); });
-
-        sub.append(tgInp, owInp);
-        fields.append(tInp, sub);
-        row.append(fields);
-
-        const acts = el('div', 'ie-action-group');
-        acts.append(
-          makeIconBtn('↑', '上移', () => {
-            [nextWeek[idx - 1], nextWeek[idx]] = [nextWeek[idx], nextWeek[idx - 1]];
-            emitDraft();
-            rerender();
-          }, { disabled: idx === 0 }),
-          makeIconBtn('↓', '下移', () => {
-            [nextWeek[idx], nextWeek[idx + 1]] = [nextWeek[idx + 1], nextWeek[idx]];
-            emitDraft();
-            rerender();
-          }, { disabled: idx === nextWeek.length - 1 }),
-          makeIconBtn('', '删除下周事项', () => {
-            nextWeek.splice(idx, 1);
-            emitDraft();
-            rerender();
-          }, { danger: true, svg: 'trash' }),
-        );
-        row.append(acts);
-        rightCard.append(row);
+        const li = el('li', 'mgmt-next-item');
+        li.append(el('span', 'mgmt-next-idx num', String(idx + 1)));
+        const body = el('div', 'mgmt-next-body');
+        body.append(el('strong', 'mgmt-next-title', item.title));
+        const metaParts = [];
+        if (item.target) metaParts.push(`目标：${item.target}`);
+        if (item.owner) metaParts.push(`负责：${item.owner}`);
+        if (metaParts.length) body.append(el('div', 'mgmt-next-meta', metaParts.join(' · ')));
+        li.append(body);
+        ol.append(li);
       });
+      legacyDet.append(ol);
+      sec.append(legacyDet);
     }
 
-    return [weeklySec, nextSec];
+    return sec;
   }
 
   function buildMarkdownModuleBody(sec, sIdx, repoUrl) {
@@ -2707,9 +2904,27 @@
     const toolbar = el('div', 'ie-md-toolbar');
     const leftGroup = el('div', 'ie-action-group');
     const rightGroup = el('div', 'ie-action-group');
+    const mdInhPill = makeInheritedPill(sec, `ie-sec-md-inherited-${sIdx}`);
+    const clearMdUntouchedInline = () => {
+      if (sec.inherited_untouched) {
+        sec.inherited_untouched = false;
+        mdInhPill?.remove();
+      }
+    };
+    if (mdInhPill) leftGroup.append(mdInhPill);
 
     if (currentMode === 'table' && parsedTable) {
       leftGroup.append(el('span', 'muted small', '直接点击表格单元格编辑'));
+      const clearTblBtn = el('button', 'ie-btn is-ghost', '仅留表头');
+      clearTblBtn.type = 'button';
+      clearTblBtn.title = '保留表头并清空数据行，便于本周重填';
+      clearTblBtn.dataset.testid = `ie-sec-md-clear-${sIdx}`;
+      clearTblBtn.addEventListener('click', () => {
+        sec.markdown = clearMarkdownKeepHeader(sec.markdown);
+        touchInherited(sec);
+        emitDraft();
+        rerender();
+      });
       const toSrcBtn = el('button', 'ie-btn', '</> Markdown 源码');
       toSrcBtn.type = 'button';
       toSrcBtn.dataset.testid = `ie-sec-md-source-toggle-${sIdx}`;
@@ -2717,7 +2932,7 @@
         st.sectionMdMode[sec.id] = 'source';
         rerender();
       });
-      rightGroup.append(toSrcBtn);
+      rightGroup.append(clearTblBtn, toSrcBtn);
       toolbar.append(leftGroup, rightGroup);
       body.append(toolbar);
 
@@ -2730,6 +2945,7 @@
       const rows = parsedTable.rows.map((r) => r.slice());
       const syncTable = () => {
         sec.markdown = serializeGfmTable(headers, rows);
+        clearMdUntouchedInline();
         emitDraft();
       };
 
@@ -2824,12 +3040,14 @@
     ta.dataset.testid = `ie-sec-md-${sIdx}`;
     ta.addEventListener('input', () => {
       sec.markdown = ta.value;
+      clearMdUntouchedInline();
       emitDraft();
     });
 
     const insertSnippet = (snippet) => {
       const cur = sec.markdown || '';
       sec.markdown = cur ? `${cur.trimEnd()}\n\n${snippet}` : snippet;
+      touchInherited(sec);
       emitDraft();
       rerender();
     };
@@ -2875,6 +3093,18 @@
         rerender();
       });
       rightGroup.append(toTableBtn);
+    }
+    if (String(sec.markdown || '').trim()) {
+      const clearMdBtn = el('button', 'ie-btn is-ghost', parsedTable ? '仅留表头' : '清空内容');
+      clearMdBtn.type = 'button';
+      clearMdBtn.dataset.testid = `ie-sec-md-clear-${sIdx}`;
+      clearMdBtn.addEventListener('click', () => {
+        sec.markdown = clearMarkdownKeepHeader(sec.markdown);
+        touchInherited(sec);
+        emitDraft();
+        rerender();
+      });
+      rightGroup.append(clearMdBtn);
     }
     const prevToggle = el('button', `ie-btn${isPreview ? ' is-active' : ''}`);
     prevToggle.type = 'button';
@@ -2979,6 +3209,19 @@
     });
     tools.append(layoutBtn);
 
+    const carryBtn = el('button', `ie-btn${sec.carry_forward !== false ? ' is-active' : ''}`, sec.carry_forward !== false ? '跨周沿用' : '每周留空');
+    carryBtn.type = 'button';
+    carryBtn.title = sec.carry_forward !== false
+      ? '下周预建草稿时自动沿用本板块内容（点此切为每周留空）'
+      : '下周预建草稿时不沿用本板块（点此切为跨周沿用）';
+    carryBtn.dataset.testid = `ie-sec-carry-${sIdx}`;
+    carryBtn.addEventListener('click', () => {
+      sec.carry_forward = sec.carry_forward === false;
+      emitDraft();
+      rerender();
+    });
+    tools.append(carryBtn);
+
     const visBtn = el('button', `ie-btn${sec.enabled === false ? '' : ' is-active'}`, sec.enabled === false ? '已隐藏' : '公开显示');
     visBtn.type = 'button';
     visBtn.title = sec.enabled === false ? '当前在公开看板隐藏，点击恢复显示' : '当前在公开看板显示，点击暂隐';
@@ -3020,9 +3263,18 @@
         card.append(el('div', 'empty', '暂无条目，点击下方「+ 添加条目」。'));
       } else {
         items.forEach((it, iIdx) => {
-          const row = el('div', 'ie-ext-item-row');
+          const row = el('div', `ie-ext-item-row${it.closed ? ' is-closed' : ''}${it.inherited_untouched ? ' is-inherited-untouched' : ''}`);
           row.dataset.testid = `ie-sec-${sIdx}-item-${iIdx}`;
+          const itInhPill = makeInheritedPill(it, `ie-sec-${sIdx}-it-inherited-${iIdx}`);
+          const clearItUntouched = () => {
+            if (it.inherited_untouched) {
+              it.inherited_untouched = false;
+              itInhPill?.remove();
+              row.classList.remove('is-inherited-untouched');
+            }
+          };
 
+          const titleWrap = el('div', '');
           const tInp = el('input', 'ie-inline-input');
           tInp.type = 'text';
           tInp.maxLength = 160;
@@ -3030,17 +3282,21 @@
           tInp.value = it.title || '';
           tInp.style.fontWeight = '600';
           tInp.dataset.testid = `ie-sec-${sIdx}-it-title-${iIdx}`;
-          tInp.addEventListener('input', () => { it.title = tInp.value; emitDraft(); });
+          tInp.addEventListener('input', () => { it.title = tInp.value; clearItUntouched(); emitDraft(); });
+          titleWrap.append(tInp);
+          if (itInhPill) titleWrap.append(itInhPill);
 
           const statusBtn = makePillButton(it.status_label || '状态标签', it.tone || 'neutral', (btn) => {
             openBadgeEditorPopover(btn, { text: it.status_label || '', tone: it.tone || 'neutral' }, (text, tone) => {
               it.status_label = text;
               it.tone = tone;
+              touchInherited(it);
               emitDraft();
               rerender();
             }, () => {
               it.status_label = '';
               it.tone = 'neutral';
+              touchInherited(it);
               emitDraft();
               rerender();
             });
@@ -3053,7 +3309,7 @@
           dTa.value = it.detail || '';
           dTa.style.fontSize = '13px';
           dTa.dataset.testid = `ie-sec-${sIdx}-it-detail-${iIdx}`;
-          dTa.addEventListener('input', () => { it.detail = dTa.value; emitDraft(); });
+          dTa.addEventListener('input', () => { it.detail = dTa.value; clearItUntouched(); emitDraft(); });
 
           const owInp = el('input', 'ie-inline-input');
           owInp.type = 'text';
@@ -3062,14 +3318,25 @@
           owInp.value = it.owner || '';
           owInp.style.fontSize = '12.5px';
           owInp.dataset.testid = `ie-sec-${sIdx}-it-owner-${iIdx}`;
-          owInp.addEventListener('input', () => { it.owner = owInp.value; emitDraft(); });
+          owInp.addEventListener('input', () => { it.owner = owInp.value; clearItUntouched(); emitDraft(); });
 
           const acts = el('div', 'ie-action-group');
+          const closedBtn = el('button', `ie-btn is-ghost${it.closed ? ' is-active' : ''}`, it.closed ? '已完结' : '完结');
+          closedBtn.type = 'button';
+          closedBtn.title = it.closed ? '已完结（下周不再自动沿用）· 点此恢复进行中' : '标记为已完结（下周筹备时不再自动沿用）';
+          closedBtn.dataset.testid = `ie-sec-${sIdx}-it-closed-${iIdx}`;
+          closedBtn.addEventListener('click', () => {
+            it.closed = !it.closed;
+            touchInherited(it);
+            emitDraft();
+            rerender();
+          });
           const urlBtn = makeIconBtn('', it.url ? `已设链接：${it.url}` : '设置公开链接', (btn) => {
             openUrlPopover(btn, it);
           }, { svg: 'link' });
           if (it.url) urlBtn.style.color = '#2a78d6';
           acts.append(
+            closedBtn,
             urlBtn,
             makeIconBtn('↑', '上移条目', () => {
               [items[iIdx - 1], items[iIdx]] = [items[iIdx], items[iIdx - 1]];
@@ -3088,7 +3355,7 @@
             }, { danger: true, svg: 'trash' }),
           );
 
-          row.append(tInp, statusBtn, dTa, owInp, acts);
+          row.append(titleWrap, statusBtn, dTa, owInp, acts);
           card.append(row);
         });
       }
@@ -3120,6 +3387,10 @@
       set layout(v) { eco.layout = v; },
       get markdown() { return eco.markdown; },
       set markdown(v) { eco.markdown = v; },
+      get inherited_from() { return eco.inherited_from; },
+      set inherited_from(v) { eco.inherited_from = v; },
+      get inherited_untouched() { return eco.inherited_untouched; },
+      set inherited_untouched(v) { eco.inherited_untouched = v; },
     };
 
     const node = el('section', 'mgmt-section');
@@ -3193,9 +3464,18 @@
         card.append(el('div', 'empty', '暂未填写生态与客户进展（留空时公开看板仅保留板块标题，不展示空卡片）。'));
       } else {
         items.forEach((it, iIdx) => {
-          const row = el('div', 'ie-ext-item-row');
+          const row = el('div', `ie-ext-item-row${it.closed ? ' is-closed' : ''}${it.inherited_untouched ? ' is-inherited-untouched' : ''}`);
           row.dataset.testid = `ie-eco-item-${iIdx}`;
+          const ecoInhPill = makeInheritedPill(it, `ie-eco-it-inherited-${iIdx}`);
+          const clearEcoUntouched = () => {
+            if (it.inherited_untouched) {
+              it.inherited_untouched = false;
+              ecoInhPill?.remove();
+              row.classList.remove('is-inherited-untouched');
+            }
+          };
 
+          const titleWrap = el('div', '');
           const tInp = el('input', 'ie-inline-input');
           tInp.type = 'text';
           tInp.maxLength = 160;
@@ -3203,17 +3483,21 @@
           tInp.value = it.title || '';
           tInp.style.fontWeight = '600';
           tInp.dataset.testid = `ie-eco-it-title-${iIdx}`;
-          tInp.addEventListener('input', () => { it.title = tInp.value; emitDraft(); });
+          tInp.addEventListener('input', () => { it.title = tInp.value; clearEcoUntouched(); emitDraft(); });
+          titleWrap.append(tInp);
+          if (ecoInhPill) titleWrap.append(ecoInhPill);
 
           const statusBtn = makePillButton(it.status_label || '状态标签', it.tone || 'neutral', (btn) => {
             openBadgeEditorPopover(btn, { text: it.status_label || '', tone: it.tone || 'neutral' }, (text, tone) => {
               it.status_label = text;
               it.tone = tone;
+              touchInherited(it);
               emitDraft();
               rerender();
             }, () => {
               it.status_label = '';
               it.tone = 'neutral';
+              touchInherited(it);
               emitDraft();
               rerender();
             });
@@ -3226,7 +3510,7 @@
           dTa.value = it.detail || '';
           dTa.style.fontSize = '13px';
           dTa.dataset.testid = `ie-eco-it-detail-${iIdx}`;
-          dTa.addEventListener('input', () => { it.detail = dTa.value; emitDraft(); });
+          dTa.addEventListener('input', () => { it.detail = dTa.value; clearEcoUntouched(); emitDraft(); });
 
           const owInp = el('input', 'ie-inline-input');
           owInp.type = 'text';
@@ -3235,14 +3519,25 @@
           owInp.value = it.owner || '';
           owInp.style.fontSize = '12.5px';
           owInp.dataset.testid = `ie-eco-it-owner-${iIdx}`;
-          owInp.addEventListener('input', () => { it.owner = owInp.value; emitDraft(); });
+          owInp.addEventListener('input', () => { it.owner = owInp.value; clearEcoUntouched(); emitDraft(); });
 
           const acts = el('div', 'ie-action-group');
+          const closedBtn = el('button', `ie-btn is-ghost${it.closed ? ' is-active' : ''}`, it.closed ? '已完结' : '完结');
+          closedBtn.type = 'button';
+          closedBtn.title = it.closed ? '已完结（下周不再自动沿用）· 点此恢复进行中' : '标记为已完结（下周筹备时不再自动沿用）';
+          closedBtn.dataset.testid = `ie-eco-it-closed-${iIdx}`;
+          closedBtn.addEventListener('click', () => {
+            it.closed = !it.closed;
+            touchInherited(it);
+            emitDraft();
+            rerender();
+          });
           const urlBtn = makeIconBtn('', it.url ? `已设链接：${it.url}` : '设置公开链接', (btn) => {
             openUrlPopover(btn, it);
           }, { svg: 'link' });
           if (it.url) urlBtn.style.color = '#2a78d6';
           acts.append(
+            closedBtn,
             urlBtn,
             makeIconBtn('↑', '上移条目', () => {
               [items[iIdx - 1], items[iIdx]] = [items[iIdx], items[iIdx - 1]];
@@ -3261,7 +3556,7 @@
             }, { danger: true, svg: 'trash', testId: `ie-eco-it-del-${iIdx}` }),
           );
 
-          row.append(tInp, statusBtn, dTa, owInp, acts);
+          row.append(titleWrap, statusBtn, dTa, owInp, acts);
           card.append(row);
         });
       }
@@ -3440,9 +3735,7 @@
     const lim = currentLimits();
     const anchors = [
       { id: 'mgmt-sec-legacy', label: '遗留问题' },
-      { id: 'mgmt-sec-roadmap', label: 'Roadmap' },
-      { id: 'mgmt-sec-weekly', label: '本周计划' },
-      { id: 'mgmt-sec-next-week', label: '下周计划' },
+      { id: 'mgmt-sec-roadmap-weekly', label: 'Roadmap 与周度推进' },
       { id: 'mgmt-sec-quality', label: '质量加固任务' },
       { id: 'mgmt-sec-ecosystem', label: '生态与客户进展' },
       { id: 'mgmt-sec-prs', label: 'PR 状况与门禁' },
@@ -3455,7 +3748,7 @@
 
     const page = el('div', 'mgmt-page ie-page');
     page.dataset.testid = 'mgmt-inline-editor-canvas';
-    const [weeklySec, nextSec] = buildWeeklyAndNextSections();
+    const roadmapWeeklySec = buildRoadmapAndWeeklySection();
     const pulseSections = buildPulseModuleElements(ctx);
     page.append(
       buildBriefingSection(ctx, anchors),
@@ -3464,15 +3757,13 @@
         id: 'mgmt-sec-legacy',
         testPrefix: 'legacy',
         title: '遗留问题',
-        subtitle: '跨周期持续跟进的历史遗留与待解决阻塞事项（未完成项结转时自动延续）',
+        subtitle: '跨周期持续跟进的历史遗留与待解决阻塞事项（未完成项预建下周草稿时自动沿用）',
         addLabel: '+ 添加遗留问题',
         emptyText: '当前暂无遗留问题。点击右上角「+ 添加遗留问题」记录需跨周期追踪的历史遗留或阻塞项。',
         prefix: 'leg',
         maxItems: lim.maxLegacy,
       }),
-      buildRoadmapSection(),
-      weeklySec,
-      nextSec,
+      roadmapWeeklySec,
       buildTaskListSection({
         key: 'quality_tasks',
         id: 'mgmt-sec-quality',

@@ -18,6 +18,9 @@ const BOARD_REPORT_ERROR_HINTS = {
   board_report_period_exists: '目标周期已存在，请切换至该周期查看或更换新周期标识。',
   board_report_period_locked: '该周期已过封存时间或已结转至新周期，整期已进入永久只读归档，不可再修改。如需跟进，请在当前活跃周期中记录。',
   board_report_period_delete_forbidden: '已封存历史周期或含承诺/进展留痕的周报不允许删除，以确保历史数据不丢失。',
+  board_report_use_cycle_start: '请点击「封存上周并启动本周」来启动筹备中周期，确保上周自动封存且本周基线计划锁定。',
+  board_report_cycle_already_active: '该周迭代已处于进行中状态，无需重复启动。',
+  board_report_sync_draft_only: '仅「筹备中（未公开）」周期支持增量同步上周变动。',
   board_report_not_found: '指定汇报周期不存在或已被删除。',
   board_report_source_not_found: '结转来源周期不存在，请刷新后重新选择。',
   board_report_next_week_plan_locked: '该周期时间已过或已结转至新周期，原本的下周计划已定稿不可静默编辑；如需增加进展、调整或关闭，请在对应下期的「本周计划」中操作并写明原因。',
@@ -183,15 +186,18 @@ function projectBoardReportSection({
       const qualityCount = Array.isArray(report.quality_tasks) ? report.quality_tasks.length : 0;
       const fgPrs = Array.isArray(st.data?.settings?.filter_groups?.prs) ? st.data.settings.filter_groups.prs.length : 0;
       const fgIss = Array.isArray(st.data?.settings?.filter_groups?.issues) ? st.data.settings.filter_groups.issues.length : 0;
+      const draftKey = st.data?.draft_period_key || null;
+      const publicPeriodsCount = periods.filter(p => p.cycle_state !== 'draft').length;
       const chips = [
         ...(legacyCount ? [`遗留问题 ${legacyCount} 项`] : []),
         `Roadmap ${roadmap.length} 项`,
         `本周计划 ${(report.weekly_plan || []).length} 项`,
-        `下周计划 ${(report.next_week_plan || []).length} 项`,
+        ...(draftKey ? [`筹备草稿 ${draftKey}（未公开）`] : []),
+        ...((report.next_week_plan || []).length ? [`下周计划 ${report.next_week_plan.length} 项`] : []),
         ...(qualityCount ? [`质量加固 ${qualityCount} 项`] : []),
         ...(fgPrs + fgIss ? [`标签筛选组 ${fgPrs + fgIss} 组`] : []),
         `附加模块 ${secCount} 个`,
-        `历史归档 ${periods.length} 期`,
+        `公开周期 ${publicPeriodsCount} 期`,
       ];
       if (report.updated_at) {
         chips.push(`更新于 ${new Date(report.updated_at).toLocaleString('zh-CN', { hour12: false })}`);

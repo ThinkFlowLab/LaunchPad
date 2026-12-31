@@ -92,9 +92,26 @@ test('board report schemas validate filter_groups, embedded_widgets, legacy_issu
   });
   validate(periodSchema, {
     period_key: '2026-W53',
+    cycle_state: 'draft',
+    weekly_plan: [{ title: '拆解自里程碑任务', roadmap_id: 'rm_m1', status: 'in_progress', progress: 20 }],
     ecosystem_section: {
       layout: 'markdown',
       markdown: '| 客户 | 阶段 |\n| --- | --- |\n| 试点 A | 已上线 |',
     },
+    custom_sections: [{
+      title: '专项矩阵',
+      carry_forward: false,
+      layout: 'markdown',
+      markdown: '- 仅本期',
+    }],
   });
+
+  // Cycle start & incremental inherited sync schemas
+  const startSchema = commands['board.report.cycle.start'].arguments;
+  validate(startSchema, { period_key: '2027-W01', provision_next_draft: true });
+  assert.throws(() => validate(startSchema, { period_key: '2027-W01', unknown_key: 1 }), { code: 'unexpected_management_field' });
+
+  const syncSchema = commands['board.report.cycle.sync_inherited'].arguments;
+  validate(syncSchema, { period_key: '2027-W02', source_period_key: '2027-W01', include_defer_weekly_ids: ['wp_1'] });
+  assert.throws(() => validate(syncSchema, { period_key: '2027-W02', bad_field: true }), { code: 'unexpected_management_field' });
 });

@@ -217,16 +217,17 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await expect(page.getByTestId('board-editor-split')).toHaveClass(/is-mgmt-canvas/);
     await expect(previewFrame.getByTestId('mgmt-inline-editor-canvas')).toBeVisible({ timeout: 15000 });
 
-    // Edit an elapsed period (2026-W52) directly on the board canvas: summary, legacy issue, next-week commitment, quality task, Issue label filter group, and full-width custom module.
-    await previewFrame.getByTestId('ie-period-key').fill('2026-W52');
-    await previewFrame.getByTestId('ie-period-label').fill('12/21 – 12/27');
-    await previewFrame.getByTestId('ie-exec-summary').fill('本周完成看板页面直接编辑与承诺留痕闭环。');
+    // Edit an active period (2099-W01) directly on the board canvas: summary + uploaded PNG, legacy issue, Roadmap milestone + decomposed weekly task, quality task, ecosystem item, Issue label filter group, and carry-forward custom module.
+    await previewFrame.getByTestId('ie-period-key').fill('2099-W01');
+    await previewFrame.getByTestId('ie-period-label').fill('1/1 – 1/7');
+    await previewFrame.getByTestId('ie-exec-summary').fill('本周完成看板页面直接编辑与周期承诺闭环。');
     await previewFrame.getByTestId('ie-add-legacy').click();
     await previewFrame.getByTestId('ie-legacy-title-0').fill('历史遗留队列超时排查');
-    await previewFrame.getByTestId('ie-add-next-week').click();
-    await previewFrame.getByTestId('ie-nw-title-0').fill('完成全链路性能回归');
-    await previewFrame.getByTestId('ie-nw-target-0').fill('吞吐不降级');
-    await previewFrame.getByTestId('ie-nw-owner-0').fill('核心研发组');
+    await previewFrame.getByTestId('ie-add-roadmap').click();
+    await previewFrame.getByTestId('ie-rm-title-0').fill('M1 · 统一调度引擎上线');
+    await previewFrame.getByTestId('ie-rm-date-0').fill('2099-02');
+    await previewFrame.getByTestId('ie-rm-add-task-0').click();
+    await previewFrame.getByTestId('ie-wp-title-0').fill('完成全链路性能回归');
     await previewFrame.getByTestId('ie-add-quality').click();
     await previewFrame.getByTestId('ie-quality-title-0').fill('补齐 Nightly 稳定性压测用例');
     await previewFrame.getByTestId('ie-eco-add-item').click();
@@ -251,69 +252,79 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await previewFrame.getByTestId('ie-sec-0-it-title-0').fill('开源文档');
     await previewFrame.getByTestId('ie-sec-0-it-detail-0').fill('同步最新架构文档');
 
-    // Unified save & publish from the slim top toolbar.
+    // Unified save & publish from the slim top toolbar -> 2099-W01 is now active!
     await expect(page.getByTestId('board-mgmt-dirty-pill')).toBeVisible();
     await page.getByTestId('board-mgmt-save-btn').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2026-W52 项目管理汇报', { timeout: 15000 });
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2099-W01 项目管理汇报', { timeout: 15000 });
 
-    // Elapsed period 2026-W52 immediately switches to immutable read-only archive mode (no save, no delete, archive banner visible).
-    await expect(page.getByTestId('board-mgmt-period-locked-pill')).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('board-mgmt-save-btn')).toHaveCount(0);
-    await expect(previewFrame.getByTestId('mgmt-archive-banner')).toBeVisible({ timeout: 15000 });
-    await expect(previewFrame.getByTestId('ie-add-next-week')).toHaveCount(0);
+    // 1-click「筹备下周 2099-W02 ▸」creates private draft inheriting unfinished items, supports 1-click defer from 上周进展 & 载入上周总评模板!
+    await page.getByTestId('board-mgmt-prepare-next-btn').click();
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已创建下周筹备草稿 2099-W02', { timeout: 15000 });
+    await expect(previewFrame.getByTestId('ie-cycle-state-pill')).toContainText('筹备中 · 未公开', { timeout: 15000 });
+    await expect(previewFrame.getByTestId('ie-legacy-inherited-0')).toContainText('沿用自 2099-W01（待确认）');
+    await previewFrame.getByTestId('ie-legacy-inherited-0-confirm').click();
+    await expect(previewFrame.getByTestId('ie-legacy-inherited-0')).toHaveCount(0);
+    await previewFrame.getByTestId('ie-load-prev-summary').click();
+    await expect(previewFrame.getByTestId('ie-exec-summary')).toHaveValue(/本周完成看板页面直接编辑与周期承诺闭环/);
+    // 1-click defer unfinished W01 task directly into W02 draft preserving milestone binding!
+    await previewFrame.locator('[data-testid^="ie-defer-prev-"]').first().click();
+    await expect(previewFrame.locator('[data-testid^="ie-deferred-done-"]').first()).toContainText('已顺延到本周');
+    await expect(previewFrame.getByTestId('ie-wp-title-0')).toHaveValue('完成全链路性能回归');
 
-    // Rollover 2026-W52 -> active future week 2099-W01: carried item is locked with origin tag, no delete button, supports progress & audited adjust!
-    await page.getByTestId('board-mgmt-rollover-btn').click();
-    const rollDlg = page.getByTestId('board-mgmt-rollover-dialog');
-    await expect(rollDlg).toBeVisible();
-    await rollDlg.getByTestId('board-mgmt-rollover-target').fill('2099-W01');
-    await rollDlg.getByTestId('board-mgmt-rollover-label').fill('1/1 – 1/7');
-    await rollDlg.getByTestId('board-mgmt-rollover-confirm').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已从 2026-W52 结转至 2099-W01', { timeout: 15000 });
+    // Start Cycle「封存上周并启动本周」: seals 2099-W01 -> locks 2099-W02 baseline -> auto-provisions 2099-W03 draft!
+    await page.getByTestId('board-mgmt-start-cycle-btn').click();
+    await page.getByRole('dialog').getByRole('button', { name: '封存上周并启动本周', exact: true }).click();
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已正式启动 2099-W02 周期', { timeout: 15000 });
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已封存 2099-W01');
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已预建下周筹备 2099-W03');
 
     const carriedRow = previewFrame.getByTestId('ie-weekly-item-0');
     await expect(carriedRow).toHaveAttribute('data-locked-plan', 'true', { timeout: 15000 });
     await expect(previewFrame.getByTestId('ie-wp-locked-title-0')).toContainText('完成全链路性能回归');
     await expect(previewFrame.getByTestId('ie-weekly-del-0')).toHaveCount(0);
 
-    // Append progress update + record explicit adjustment with reason, plus add an ad-hoc weekly item marked「本周新增」, then save.
+    // Append progress update + record explicit adjustment with reason, plus add an ad-hoc weekly item marked「临时新增」, then save.
     await previewFrame.getByTestId('ie-weekly-add-progress-0').click();
     await previewFrame.getByTestId('ie-gov-text-0').fill('已完成 80% 集群压测验证');
     await previewFrame.getByTestId('ie-gov-submit-progress-0').click();
     await previewFrame.getByTestId('ie-weekly-adjust-0').click();
-    await previewFrame.getByTestId('ie-gov-adj-title-0').fill('1/2 完成全链路性能回归');
+    await previewFrame.getByTestId('ie-gov-adj-title-0').fill('1/10 完成全链路性能回归');
     await previewFrame.getByTestId('ie-gov-text-0').fill('配合外部压测机维护窗口顺延两天');
     await previewFrame.getByTestId('ie-gov-submit-adjust-0').click();
     await previewFrame.getByTestId('ie-add-weekly').click();
     const addedRow = previewFrame.getByTestId('ie-weekly-item-1');
     await expect(addedRow).toHaveAttribute('data-added-plan', 'true', { timeout: 15000 });
-    await expect(previewFrame.getByTestId('ie-wp-added-badge-1')).toContainText('本周新增');
+    await expect(previewFrame.getByTestId('ie-wp-added-badge-1')).toContainText('临时新增');
     await previewFrame.getByTestId('ie-wp-title-1').fill('紧急修复网关超时问题');
     await previewFrame.getByTestId('ie-wp-note-1').fill('上周未规划，本周临时插入并推进排查');
     await page.getByTestId('board-mgmt-save-btn').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2099-W01 项目管理汇报', { timeout: 15000 });
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存并发布 2099-W02 项目管理汇报', { timeout: 15000 });
 
-    // Historical playback inside editor: switch back to archived 2026-W52 -> read-only archive + quick return CTA to 2099-W01.
-    await page.getByTestId('board-mgmt-period-select').selectOption('2026-W52');
+    // Historical playback inside editor: switch back to archived 2099-W01 -> read-only archive + quick return CTA to 2099-W02.
+    await page.getByTestId('board-mgmt-period-select').selectOption('2099-W01');
     await expect(page.getByTestId('board-mgmt-period-locked-pill')).toBeVisible({ timeout: 15000 });
     await expect(previewFrame.getByTestId('mgmt-archive-banner')).toBeVisible({ timeout: 15000 });
     await page.getByTestId('board-mgmt-back-current-btn').click();
     await expect(page.getByTestId('board-mgmt-mode-preview')).toBeVisible({ timeout: 15000 });
 
-    // Switch to read-only preview mode -> pure public board rendering with transparent audit log, ad-hoc「本周新增」badge, carried legacy/quality items, filter group & zero admin labels!
+    // Switch to read-only preview mode -> pure public board rendering with unified Roadmap & Weekly side-by-side columns, audit log, ad-hoc「临时新增」badge, carried legacy/quality items, filter group & zero admin labels!
     await page.getByTestId('board-mgmt-mode-preview').click();
     await expect(previewFrame.locator('#tab-management')).toContainText('历史遗留队列超时排查', { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-management')).toContainText('Roadmap 与周度推进');
+    await expect(previewFrame.locator('#tab-management')).toContainText('M1 · 统一调度引擎上线');
+    await expect(previewFrame.locator('#tab-management')).toContainText('上周进展');
     await expect(previewFrame.locator('#tab-management')).toContainText('补齐 Nightly 稳定性压测用例');
     await expect(previewFrame.locator('#tab-management')).toContainText('金融客户试点验收');
     await expect(previewFrame.locator('#tab-management')).toContainText('待关注非排除 Issue');
-    await expect(previewFrame.locator('#tab-management')).toContainText('承接自 2026-W52');
-    await expect(previewFrame.locator('#tab-management')).toContainText('本周新增 1');
+    await expect(previewFrame.locator('#tab-management')).toContainText('承接自 2099-W01');
+    await expect(previewFrame.locator('#tab-management')).toContainText('临时新增 1');
     await expect(previewFrame.locator('#tab-management')).toContainText('紧急修复网关超时问题');
-    await expect(previewFrame.locator('#tab-management [data-origin="added"]')).toContainText('本周新增');
+    await expect(previewFrame.locator('#tab-management [data-origin="added"]')).toContainText('临时新增');
     await expect(previewFrame.locator('#tab-management')).toContainText('已完成 80% 集群压测验证');
     await expect(previewFrame.locator('#tab-management')).toContainText('配合外部压测机维护窗口顺延两天');
     await expect(previewFrame.locator('#tab-management')).toContainText('生态建设');
     await expect(previewFrame.locator('#tab-management')).not.toContainText('自定义');
+    await expect(previewFrame.locator('#tab-management')).not.toContainText('待确认');
 
     // On-demand AI assistant slide-over drawer opens and closes cleanly.
     await page.getByTestId('board-mgmt-ai-toggle').click();
@@ -723,21 +734,21 @@ await writeFile(join(out, 'index.html'), html, 'utf8');
     await thirdCard.getByTestId('board-patch-apply-btn').click();
     await expect(thirdCard).toContainText('版本冲突', { timeout: 15000 });
 
-    // Global weekly management-report archive & rollover schedule in System Settings -> Access (#/settings/access)
+    // Global weekly management-report fallback archive & rollover schedule in System Settings -> Access (#/settings/access)
     await page.evaluate(() => { location.hash = '#/settings/access'; });
     const schedCard = page.getByTestId('settings-board-report-schedule-card');
     await expect(schedCard).toBeVisible({ timeout: 15000 });
     await expect(schedCard.getByTestId('board-report-schedule-timezone')).toHaveValue('Asia/Shanghai');
-    await expect(schedCard.getByTestId('board-report-schedule-weekday')).toHaveValue('1');
+    await expect(schedCard.getByTestId('board-report-schedule-weekday')).toHaveValue('2');
     await expect(schedCard.getByTestId('board-report-schedule-time')).toHaveValue('00:00');
     await expect(schedCard.getByTestId('board-report-schedule-auto-rollover')).toBeChecked();
     await schedCard.getByTestId('board-report-schedule-time').fill('09:30');
     await schedCard.getByRole('button', { name: '保存封存时间', exact: true }).click();
-    await expect(schedCard).toContainText('已保存：每期于次周周一 09:30（Asia/Shanghai）封存上周', { timeout: 15000 });
-    // Restore default Beijing Monday 00:00
+    await expect(schedCard).toContainText('已保存：每期于次周周二 09:30（Asia/Shanghai）兜底封存上周', { timeout: 15000 });
+    // Restore default Beijing Tuesday 00:00
     await schedCard.getByTestId('board-report-schedule-time').fill('00:00');
     await schedCard.getByRole('button', { name: '保存封存时间', exact: true }).click();
-    await expect(schedCard).toContainText('已保存：每期于次周周一 00:00（Asia/Shanghai）封存上周', { timeout: 15000 });
+    await expect(schedCard).toContainText('已保存：每期于次周周二 00:00（Asia/Shanghai）兜底封存上周', { timeout: 15000 });
 
     // 6. Read-only (tasks.read) collaborator sees read-only banner and has no save/publish/create controls.
     const viewerPassword = testPassword();

@@ -76,6 +76,8 @@ import {
   rolloverBoardReportPeriod,
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
+  startBoardReportCycle,
+  syncBoardReportDraftInherited,
   type BoardReportPeriodView,
 } from './reports.js';
 import { resolveRepositoryBoardLocation } from './editor-preview.js';
@@ -226,8 +228,9 @@ export async function runBoardManagementQuery(
         activePath = null;
       }
     }
+    const canConfigure = canConfigureBoard(actor, projectId);
     const [bundle, live, availableWidgets] = await Promise.all([
-      readBoardReportBundle(store, projectId, periodKey),
+      readBoardReportBundle(store, projectId, periodKey, { includeDrafts: canConfigure }),
       boardStatus(store, projectId),
       listAvailableBoardWidgets(store, projectId, activePath),
     ]);
@@ -243,10 +246,12 @@ export async function runBoardManagementQuery(
       roadmap_updated_at: bundle.settings.updated_at,
       periods: bundle.periods,
       selected_period_key: bundle.selected_period_key,
+      draft_period_key: bundle.draft_period_key,
       ...(bundle.requested_period_missing ? { requested_period_missing: true } : {}),
       report: compactReportForAssistant(bundle.report),
+      previous_cycle: bundle.previous_cycle,
       available_widgets: availableWidgets,
-      can_configure: canConfigureBoard(actor, projectId),
+      can_configure: canConfigure,
       board_url: live.url ? `${live.url}#management` : null,
       limits: BOARD_REPORT_LIMITS,
       console_path: `#/projects/${projectId}/board-editor?tab=management`,
@@ -714,6 +719,47 @@ export async function executeBoardManagementCommand(
       project_id: projectId,
       configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
     };
+  }
+
+  if (operation === 'board.report.cycle.start') {
+    const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
+    if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
+    const { period_key: _ignoredPeriodKey, ...rest } = args;
+    let activePath: string | null = null;
+    if (boards) {
+      try {
+        activePath = (await resolveRepositoryBoardLocation(store, boards.directory, projectId))?.activePath ?? null;
+      } catch {
+        activePath = null;
+      }
+    }
+    const started = await startBoardReportCycle(store, projectId, periodKey, rest, user.id, {
+      activePath,
+      boardDirectory: boards?.directory,
+    });
+    const live = await boardStatus(store, projectId);
+    return {
+      started: true,
+      project_id: projectId,
+      ...started,
+      report: compactReportForAssistant(started.report),
+      board_url: live.url ? `${live.url}#management` : null,
+      configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
+    } as unknown as Json;
+  }
+
+  if (operation === 'board.report.cycle.sync_inherited') {
+    const periodKey = typeof args.period_key === 'string' ? args.period_key.trim() : '';
+    if (!periodKey) return fail(400, 'invalid_board_report_period_key', 'period_key');
+    const { period_key: _ignoredPeriodKey, ...rest } = args;
+    const synced = await syncBoardReportDraftInherited(store, projectId, periodKey, rest, user.id);
+    return {
+      synced: true,
+      project_id: projectId,
+      ...synced,
+      report: compactReportForAssistant(synced.report),
+      configuration_url: `#/projects/${projectId}/board-editor?tab=management`,
+    } as unknown as Json;
   }
 
   return fail(409, operation.replaceAll('.', '_') + '_not_registered');

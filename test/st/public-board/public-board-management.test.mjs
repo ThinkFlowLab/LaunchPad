@@ -672,10 +672,47 @@ test('ManagementService supports board config, independent scripts, static-site 
   assert.equal(delRep.state, 'succeeded');
   assert.equal(delRep.result.deleted, true);
 
+  // Cycle start & incremental inherited sync via ManagementService
+  const rep5b = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
+  const syncCmd = await service.submit(adminActor, {
+    operation: 'board.report.cycle.sync_inherited',
+    target: { project_id: '101' },
+    arguments: { period_key: '2099-W13', period_label: '3/23 – 3/29' },
+    expected_revision: rep5b.revision,
+    idempotency_key: 'report-cycle-sync-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r6b',
+  });
+  assert.equal(syncCmd.state, 'succeeded');
+  assert.equal(syncCmd.result.created, true);
+  assert.equal(syncCmd.result.report.cycle_state, 'draft');
+
+  const rep5c = await service.query(adminActor, { operation: 'get_board_report', target: { project_id: '101' }, arguments: {} });
+  assert.equal(rep5c.draft_period_key, '2099-W13');
+  // Non-admin collaborator MUST NOT see unpublished draft cycles via REST API
+  const restCollab = { id: 'u-collab', username: 'collab', role: 'project_member', repositories: ['101'], context: collabActor };
+  const collabRead = await publicBoardApi(store, restCollab, 'GET', new URL('http://local/api/repositories/101/board/reports?period=2099-W13'), {}, boards);
+  assert.equal(collabRead.draft_period_key, null);
+  assert.equal(collabRead.periods.some(p => p.period_key === '2099-W13'), false, 'non-admin must not see draft in periods list');
+  assert.notEqual(collabRead.report?.period_key, '2099-W13', 'non-admin requesting draft falls back to active period');
+
+  const startCmd = await service.submit(adminActor, {
+    operation: 'board.report.cycle.start',
+    target: { project_id: '101' },
+    arguments: { period_key: '2099-W13', provision_next_draft: true },
+    expected_revision: rep5c.revision,
+    idempotency_key: 'report-cycle-start-1',
+    source_conversation: 'c-1',
+    source_message: 'm-r6c',
+  });
+  assert.equal(startCmd.state, 'succeeded');
+  assert.equal(startCmd.result.report.cycle_state, 'active');
+  assert.equal(startCmd.result.next_draft_period_key, '2099-W14');
+
   // Global /api/public-board/report-schedule: readable by authenticated project admin, writable only by super_admin.
   const schedRead = await publicBoardApi(store, restAdmin, 'GET', new URL('http://local/api/public-board/report-schedule'), {}, boards);
   assert.equal(schedRead.schedule.timezone, 'Asia/Shanghai');
-  assert.equal(schedRead.schedule.weekday, 1);
+  assert.equal(schedRead.schedule.weekday, 2);
   assert.equal(schedRead.schedule.time, '00:00');
   assert.equal(schedRead.can_configure, false);
   await assert.rejects(
@@ -685,7 +722,7 @@ test('ManagementService supports board config, independent scripts, static-site 
   const superUser = { id: 'u-super', username: 'super', role: 'super_admin', repositories: ['101'] };
   const schedUpdated = await publicBoardApi(store, superUser, 'PUT', new URL('http://local/api/public-board/report-schedule'), {
     timezone: 'Asia/Shanghai',
-    weekday: 1,
+    weekday: 2,
     time: '00:00',
     auto_rollover: true,
   }, boards);

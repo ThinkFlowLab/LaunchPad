@@ -29,6 +29,8 @@ import {
   saveBoardReportPeriod,
   saveBoardReportRoadmap,
   saveBoardReportSchedule,
+  startBoardReportCycle,
+  syncBoardReportDraftInherited,
 } from '../../../../dist/public-board/reports.js';
 import {
   clearEditorPreviewSessions,
@@ -444,9 +446,9 @@ test('servePublishedBoard serves GET /boards/<owner>/<repo>/data/report.json wit
 test('plan commitment governance freezes elapsed/superseded next_week_plan and enforces append-only progress & audited adjustment/closure', async t => {
   const store = await setupRepoFixture(t);
 
-  // 1. ISO week seal boundary defaults to Beijing Monday 00:00 (Asia/Shanghai = Sunday 16:00 UTC)
+  // 1. ISO week seal fallback boundary defaults to Beijing Tuesday 00:00 (Asia/Shanghai = Monday 16:00 UTC)
   const w52End = isoWeekEndUtcMs('2026-W52');
-  assert.equal(w52End, Date.UTC(2026, 11, 27, 16, 0, 0));
+  assert.equal(w52End, Date.UTC(2026, 11, 28, 16, 0, 0));
   assert.deepEqual(computeNextWeekPlanLock('2026-W52', { hasNewerPeriod: false, nowMs: w52End - 1000 }), {
     locked: false,
     reason: null,
@@ -897,18 +899,21 @@ test('board reports persist legacy_issues, quality_tasks, and project-level bool
   assert.deepEqual(pub.report?.quality_tasks.map(i => i.id), ['qt_active']);
 });
 
-test('global report seal schedule (default Beijing Monday 00:00), archival snapshot playback, and automatic weekly rollover', async t => {
+test('global report seal schedule (default Beijing Tuesday 00:00 fallback), archival snapshot playback, and automatic weekly rollover', async t => {
   const store = await setupRepoFixture(t);
   assert.ok(BOARD_REPORT_LIMITS.max_periods_per_repo >= 5000, 'period ceiling supports multi-year history without loss');
 
-  // 1. Default global schedule is Beijing Monday 00:00 (Asia/Shanghai, weekday 1, 00:00, auto_rollover=true)
+  // 1. Default global fallback schedule is Beijing Tuesday 00:00 (Asia/Shanghai, weekday 2, 00:00, auto_rollover=true)
   assert.deepEqual(readBoardReportSchedule(store), DEFAULT_BOARD_REPORT_SCHEDULE);
+  assert.equal(DEFAULT_BOARD_REPORT_SCHEDULE.weekday, 2);
   const w52BeijingCutoff = isoWeekEndUtcMs('2026-W52', DEFAULT_BOARD_REPORT_SCHEDULE);
-  assert.equal(w52BeijingCutoff, Date.UTC(2026, 11, 27, 16, 0, 0));
+  // 2026-W52 starts Mon 2026-12-21; next week Tue 2026-12-29 00:00 CST == Mon 2026-12-28 16:00 UTC
+  assert.equal(w52BeijingCutoff, Date.UTC(2026, 11, 28, 16, 0, 0));
 
   // Local calendar ISO week switches right at Beijing Monday 00:00 (Sunday 16:00 UTC)
-  assert.equal(currentIsoWeekPeriod(w52BeijingCutoff - 1000, DEFAULT_BOARD_REPORT_SCHEDULE).period_key, '2026-W52');
-  assert.equal(currentIsoWeekPeriod(w52BeijingCutoff, DEFAULT_BOARD_REPORT_SCHEDULE).period_key, '2026-W53');
+  const w52MondayCutoff = Date.UTC(2026, 11, 27, 16, 0, 0);
+  assert.equal(currentIsoWeekPeriod(w52MondayCutoff - 1000, DEFAULT_BOARD_REPORT_SCHEDULE).period_key, '2026-W52');
+  assert.equal(currentIsoWeekPeriod(w52MondayCutoff, DEFAULT_BOARD_REPORT_SCHEDULE).period_key, '2026-W53');
 
   // 2. Global schedule validation & customization
   await assert.rejects(
@@ -1679,10 +1684,43 @@ test('PR B: report bitmap image hosting (magic-byte PNG/GIF/WebP/JPEG, SVG/overs
   assert.equal(w26PerfFile.kind, 'file');
   assert.deepEqual(JSON.parse(readFileSync(w26PerfFile.filePath, 'utf8')), { p99: 42 });
 
+  // Regression D: a widget mounted AFTER 2099-W26 was sealed MUST NOT be retroactively appended during grace-window retry.
+  await seed(
+    store,
+    `INSERT INTO public_board_extensions(id,repository_id,slug,title,sort_order,enabled,command,routing_mode,triggers_json,runtime_json,revision,created_by,updated_by,created_at,updated_at)
+     VALUES('ext_late','101','late-widget','事后挂载组件',3,1,'echo ok','static','{}','{}',1,'u-admin','u-admin',?,?)`,
+    nowIso, nowIso,
+  );
+  const lateAppDir = join(partialActiveDir, 'board/apps/late-widget');
+  mkdirSync(lateAppDir, { recursive: true });
+  writeFileSync(join(lateAppDir, 'index.html'), '<html><body>Late</body></html>');
+  await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 3,
+    defaults: {
+      show_roadmap: true,
+      embedded_widgets: [
+        { id: 'ew_ci', slug: 'ci-health', title: '定制 CI 矩阵', entry: 'widget.html', placement: 'replace_scheduled_ci', height: 500 },
+        { id: 'ew_perf', slug: 'perf-matrix', title: '性能趋势', entry: 'index.html', placement: 'section', height: 420 },
+        { id: 'ew_late', slug: 'late-widget', title: '事后挂载组件', entry: 'index.html', placement: 'section', height: 360 },
+      ],
+    },
+  }, 'u-admin', { requireExpectedRevision: true });
+  await reconcileDueBoardReportPeriods(store, { nowMs: w26Cutoff + 30 * 60_000, boardDirectory: boardDir });
+  const w26AfterLateWidget = await readBoardReportBundle(store, '101', '2099-W26', { nowMs: w26Cutoff + 30 * 60_000 + 5_000 });
+  assert.equal(
+    (w26AfterLateWidget.report?.archive_snapshot?.archived_widgets ?? []).some(w => w.slug === 'late-widget'),
+    false,
+    'post-seal newly mounted widget must never be retroactively appended to an already-sealed period',
+  );
+  const lateResolved = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W26', slug: 'late-widget', rawSubpath: 'index.html', routingMode: 'static',
+  });
+  assert.equal(lateResolved.kind, 'not_found');
+
   // Entry path up to 240 chars is accepted consistently across schema & parser
   const longEntry = `${'a'.repeat(180)}/widget.html`;
   await saveBoardReportRoadmap(store, '101', {
-    expected_revision: 3,
+    expected_revision: 4,
     defaults: {
       show_roadmap: true,
       embedded_widgets: [
@@ -1695,4 +1733,220 @@ test('PR B: report bitmap image hosting (magic-byte PNG/GIF/WebP/JPEG, SVG/overs
   await removeProjectReportAssets(boardDir, '101');
   await removeProjectWidgetArchives(boardDir, '101');
   assert.equal(await readBoardReportAsset(boardDir, '101', `${saved1.sha256}.png`, []), null);
+});
+
+test('PR C: 3-state Cycle engine (draft isolation, atomic startBoardReportCycle, Tuesday 00:00 fallback promotion, cross-week lineage sync & defer, public stripping)', async t => {
+  const store = await setupRepoFixture(t);
+  const dir = mkdtempSync(join(tmpdir(), 'board-reports-prc-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const boardDir = join(dir, 'boards');
+  const activeDir = join(dir, 'snap-live');
+  const widgetDir = join(activeDir, 'board/apps/ci-health');
+  mkdirSync(join(activeDir, 'board/data'), { recursive: true });
+  mkdirSync(widgetDir, { recursive: true });
+  writeFileSync(join(activeDir, 'board/data/snapshot.json'), JSON.stringify({
+    repo: 'acme/alpha',
+    generated_at: '2099-03-08T12:00:00Z',
+    sections: { prs: { data: { open_count: 6 } }, issues: { data: { open_count: 9 } } },
+  }));
+  writeFileSync(join(widgetDir, 'index.html'), '<html><body>W10 Widget</body></html>');
+  writeFileSync(join(widgetDir, 'data.json'), JSON.stringify({ period: '2099-W10' }));
+  const nowIso = new Date().toISOString();
+  await seed(
+    store,
+    `INSERT INTO public_board_extensions(id,repository_id,slug,title,sort_order,enabled,command,routing_mode,triggers_json,runtime_json,revision,created_by,updated_by,created_at,updated_at)
+     VALUES('ext_prc_ci','101','ci-health','CI 矩阵',1,1,'echo ok','static','{}','{}',1,'u-admin','u-admin',?,?)`,
+    nowIso, nowIso,
+  );
+  await store.pg.sql`
+    INSERT INTO public_board_jobs (account_id, repository_id, generation, collected_generation, active_path, next_attempt, last_collected_at, dirty_scopes)
+    VALUES ('acc1', '101', 1, 1, ${activeDir}, 0, ${Date.now()}, 'all')
+    ON CONFLICT (account_id, repository_id) DO UPDATE SET active_path = excluded.active_path`;
+
+  await saveBoardReportRoadmap(store, '101', {
+    expected_revision: 1,
+    roadmap: [
+      { id: 'rm_m1', title: 'M1 · 核心调度引擎', target_date: '2099-04', status: 'on_track', progress: 60, summary: '核心重构' },
+      { id: 'rm_m2', title: 'M2 · 历史里程碑', target_date: '2099-01', status: 'done', progress: 100, summary: '已完结' },
+    ],
+    defaults: {
+      show_roadmap: true,
+      embedded_widgets: [
+        { id: 'ew_prc', slug: 'ci-health', title: 'CI 矩阵', entry: 'index.html', placement: 'section', height: 400 },
+      ],
+    },
+  }, 'u-admin', { requireExpectedRevision: true });
+
+  const w10BeforeCutoff = isoWeekEndUtcMs('2099-W10', DEFAULT_BOARD_REPORT_SCHEDULE) - 12 * 3_600_000;
+  // 1. Save active 2099-W10 with roadmap-bound weekly tasks, unfinished & finished legacy/quality/eco/custom sections
+  await saveBoardReportPeriod(store, '101', '2099-W10', {
+    expected_revision: 0,
+    period_label: '3/2 – 3/8',
+    executive_summary: 'W10 总评模板内容',
+    legacy_issues: [
+      { id: 'leg_open', title: '待解队列超时', status: 'in_progress', progress: 40, owner: '内核组', note: '定位中' },
+      { id: 'leg_done', title: '已关闭旧问题', status: 'done', progress: 100, owner: '内核组', note: '已修复' },
+    ],
+    weekly_plan: [
+      { id: 'wp_a', roadmap_id: 'rm_m1', title: '完成压测脚本', status: 'done', progress: 100, note: '已合入' },
+      { id: 'wp_b', roadmap_id: 'rm_m1', title: '修复边缘重试抖动', status: 'in_progress', progress: 50, note: '待复测' },
+    ],
+    quality_tasks: [
+      { id: 'qt_open', title: '72h 长稳压测', status: 'in_progress', progress: 60, owner: '质量组', note: '跑测中' },
+    ],
+    ecosystem_section: {
+      layout: 'items',
+      badges: [{ text: '2 家试点', tone: 'good' }],
+      items: [
+        { id: 'eco_open', title: '客户 A 试点', status_label: '推进中', tone: 'info', detail: '联调中', owner: '生态组', url: null },
+        { id: 'eco_closed', title: '客户 B 结项', status_label: '已上线', tone: 'good', detail: '验收完成', owner: '生态组', url: null, closed: true },
+      ],
+      markdown: '',
+    },
+    custom_sections: [
+      {
+        id: 'sec_carry',
+        title: '合作伙伴矩阵',
+        enabled: true,
+        layout: 'markdown',
+        carry_forward: true,
+        markdown: '| 合作方 | 进度 |\n| --- | --- |\n| 伙伴甲 | 联调中 |',
+      },
+      {
+        id: 'sec_once',
+        title: '本周单次复盘',
+        enabled: true,
+        layout: 'markdown',
+        carry_forward: false,
+        markdown: '- 仅本周展示，下周留空',
+      },
+    ],
+  }, 'u-admin', { nowMs: w10BeforeCutoff, activePath: activeDir });
+
+  // 2. Create draft 2099-W11 via syncBoardReportDraftInherited -> inherits ONLY unfinished items & carry_forward=true sections
+  const syncedInit = await syncBoardReportDraftInherited(store, '101', '2099-W11', {}, 'u-admin', { nowMs: w10BeforeCutoff + 60_000 });
+  assert.equal(syncedInit.created, true);
+  assert.equal(syncedInit.report.cycle_state, 'draft');
+  assert.equal(syncedInit.report.legacy_issues.length, 1);
+  assert.equal(syncedInit.report.legacy_issues[0].title, '待解队列超时');
+  assert.equal(syncedInit.report.legacy_issues[0].inherited_untouched, true);
+  assert.equal(syncedInit.report.legacy_issues[0].inherited_from, '2099-W10');
+  assert.equal(syncedInit.report.ecosystem_section.items.length, 1);
+  assert.equal(syncedInit.report.ecosystem_section.items[0].title, '客户 A 试点');
+  assert.equal(syncedInit.report.custom_sections.length, 2);
+  assert.equal(syncedInit.report.custom_sections[0].title, '合作伙伴矩阵');
+  assert.equal(syncedInit.report.custom_sections[0].inherited_untouched, true);
+  assert.match(syncedInit.report.custom_sections[0].markdown, /伙伴甲/);
+  assert.equal(syncedInit.report.custom_sections[1].title, '本周单次复盘');
+  assert.equal(syncedInit.report.custom_sections[1].carry_forward, false);
+  assert.equal(syncedInit.report.custom_sections[1].markdown, '', 'carry_forward=false preserves section shell with empty content');
+
+  // Strict draft isolation: public data/report.json MUST NOT expose draft 2099-W11, and W10 stays unlocked active!
+  const pubBeforeStart = await buildPublicBoardReportPayload(store, '101', 'acme/alpha', activeDir, undefined);
+  assert.equal(pubBeforeStart.selected_period_key, '2099-W10');
+  assert.equal(pubBeforeStart.periods.some(p => p.period_key === '2099-W11'), false, 'draft must be invisible publicly');
+  assert.equal(pubBeforeStart.report?.period_locked, false, 'draft must not supersede/lock active W10');
+  const pubReqDraft = await buildPublicBoardReportPayload(store, '101', 'acme/alpha', activeDir, '2099-W11');
+  assert.equal(pubReqDraft.report, null, 'requesting draft publicly never exposes draft report');
+  assert.equal(pubReqDraft.requested_period_missing, true, 'draft is indistinguishable from missing period publicly');
+  assert.equal(pubReqDraft.selected_period_key, '2099-W10', 'selected_period_key defaults to active period');
+
+  // Cannot bypass start endpoint via PUT cycle_state='active'
+  await assert.rejects(
+    () => saveBoardReportPeriod(store, '101', '2099-W11', { expected_revision: 1, cycle_state: 'active' }, 'u-admin', { nowMs: w10BeforeCutoff + 120_000 }),
+    err => err.code === 'board_report_use_cycle_start',
+  );
+
+  // 3. Hand-edit one inherited item in draft W11 (marking untouched=false), mutate W10 in parallel, then run incremental sync + 1-click defer wp_b!
+  await saveBoardReportPeriod(store, '101', '2099-W11', {
+    expected_revision: syncedInit.report.revision,
+    cycle_state: 'draft',
+    period_label: '3/9 – 3/15',
+    legacy_issues: [{
+      ...syncedInit.report.legacy_issues[0],
+      note: 'W11 手工改写的新进展（同步不可覆盖）',
+      inherited_untouched: false,
+    }],
+    weekly_plan: [
+      { id: 'wp_new11', roadmap_id: 'rm_m1', title: '上线调度器 v2 灰度', status: 'not_started', progress: 0, note: '周三灰发' },
+    ],
+    quality_tasks: syncedInit.report.quality_tasks,
+    ecosystem_section: syncedInit.report.ecosystem_section,
+    custom_sections: syncedInit.report.custom_sections,
+  }, 'u-admin', { nowMs: w10BeforeCutoff + 180_000 });
+
+  // Mid-week update in active W10: mark qt_open done + add new leg_new2
+  const w10Cur = await readBoardReportBundle(store, '101', '2099-W10', { nowMs: w10BeforeCutoff + 200_000 });
+  await saveBoardReportPeriod(store, '101', '2099-W10', {
+    expected_revision: w10Cur.report.revision,
+    legacy_issues: [
+      { id: 'leg_open', title: '待解队列超时', status: 'in_progress', progress: 55, owner: '内核组', note: 'W10 更新' },
+      { id: 'leg_new2', title: '新增内存峰值告警', status: 'at_risk', progress: 10, owner: '内核组', note: '刚发现' },
+    ],
+    quality_tasks: [
+      { id: 'qt_open', title: '72h 长稳压测', status: 'done', progress: 100, owner: '质量组', note: '刚完结' },
+    ],
+  }, 'u-admin', { partial: true, nowMs: w10BeforeCutoff + 210_000 });
+
+  // Incremental sync + 1-click defer wp_b (preserves roadmap_id='rm_m1', preserves hand-edited leg_open, adds leg_new2, graduates done qt_open!)
+  const syncedInc = await syncBoardReportDraftInherited(store, '101', '2099-W11', {
+    include_defer_weekly_ids: ['wp_b'],
+  }, 'u-admin', { nowMs: w10BeforeCutoff + 240_000 });
+  assert.equal(syncedInc.added_count, 1);
+  assert.equal(syncedInc.graduated_count, 1);
+  assert.equal(syncedInc.deferred_count, 1);
+  assert.equal(syncedInc.report.legacy_issues.find(i => i.id === 'leg_open')?.note, 'W11 手工改写的新进展（同步不可覆盖）');
+  assert.ok(syncedInc.report.legacy_issues.some(i => i.title === '新增内存峰值告警'));
+  assert.equal(syncedInc.report.quality_tasks.length, 0, 'completed quality task graduated out of untouched draft');
+  const deferredWp = syncedInc.report.weekly_plan.find(w => w.origin_item_id === 'wp_b');
+  assert.ok(deferredWp, 'wp_b deferred into W11 draft');
+  assert.equal(deferredWp.roadmap_id, 'rm_m1');
+  assert.equal(deferredWp.locked_plan, undefined);
+
+  // 4. Atomic startBoardReportCycle(2099-W11): seals W10 (including staged widget archive publish) -> promotes W11 to active locking baseline weekly_plan + clearing untouched -> auto-provisions W12 draft!
+  const startedW11 = await startBoardReportCycle(store, '101', '2099-W11', {}, 'u-admin', {
+    activePath: activeDir,
+    boardDirectory: boardDir,
+    nowMs: w10BeforeCutoff + 300_000,
+  });
+  assert.equal(startedW11.sealed_period_key, '2099-W10');
+  assert.equal(startedW11.report.cycle_state, 'active');
+  assert.equal(startedW11.locked_items, 2);
+  assert.equal(startedW11.report.weekly_plan.every(w => w.locked_plan === true), true);
+  assert.equal(startedW11.report.legacy_issues.every(i => i.inherited_untouched !== true), true);
+  assert.equal(startedW11.next_draft_period_key, '2099-W12');
+  assert.equal(startedW11.next_draft_created, true);
+  const w10WidgetData = await resolveArchivedWidgetFile({
+    boardDirectory: boardDir, repositoryId: '101', periodKey: '2099-W10', slug: 'ci-health', rawSubpath: 'data.json', routingMode: 'static',
+  });
+  assert.equal(w10WidgetData.kind, 'file', 'startBoardReportCycle publishes staged widget archives for sealed prior period');
+  assert.deepEqual(JSON.parse(readFileSync(w10WidgetData.filePath, 'utf8')), { period: '2099-W10' });
+
+  // Public payload for active W11 includes previous_cycle (W10) and strips editor-only fields!
+  const pubW11 = await buildPublicBoardReportPayload(store, '101', 'acme/alpha', activeDir, '2099-W11', { nowMs: w10BeforeCutoff + 360_000 });
+  assert.equal(pubW11.report?.cycle_state, 'active');
+  assert.equal(pubW11.previous_cycle?.period_key, '2099-W10');
+  assert.equal(pubW11.previous_cycle?.weekly_plan.length, 2);
+  assert.equal(pubW11.periods.some(p => p.period_key === '2099-W12'), false, 'auto-provisioned W12 draft stays private');
+  assert.equal('inherited_untouched' in (pubW11.report?.legacy_issues[0] || {}), false);
+  assert.equal('lineage_id' in (pubW11.report?.legacy_issues[0] || {}), false);
+
+  // Reading draft W12 while W11 is active reports previous_cycle (W11) as active (not falsely archived)!
+  const draftW12Bundle = await readBoardReportBundle(store, '101', '2099-W12', { nowMs: w10BeforeCutoff + 360_000 });
+  assert.equal(draftW12Bundle.report?.cycle_state, 'draft');
+  assert.equal(draftW12Bundle.previous_cycle?.period_key, '2099-W11');
+  assert.equal(draftW12Bundle.previous_cycle?.cycle_state, 'active', 'active prior cycle referenced by draft must stay active');
+  assert.equal(draftW12Bundle.previous_cycle?.sealed_at, null);
+
+  // Draft W12 can be freely deleted, then re-created and auto-promoted by Tuesday 00:00 Beijing fallback reconcile!
+  const delDraft = await deleteBoardReportPeriod(store, '101', '2099-W12', 'u-admin');
+  assert.equal(delDraft.deleted, true);
+  await syncBoardReportDraftInherited(store, '101', '2099-W12', {}, 'u-admin', { nowMs: w10BeforeCutoff + 420_000 });
+  const w11TueCutoff = isoWeekEndUtcMs('2099-W11', DEFAULT_BOARD_REPORT_SCHEDULE);
+  const rec = await reconcileDueBoardReportPeriods(store, { nowMs: w11TueCutoff + 60_000 });
+  assert.ok(rec.sealed >= 1);
+  assert.ok(rec.rolled_over >= 1);
+  const afterFallback = await readBoardReportBundle(store, '101', '2099-W12', { nowMs: w11TueCutoff + 60_000 });
+  assert.equal(afterFallback.report?.cycle_state, 'active', 'prepared W12 draft auto-promoted at Tuesday 00:00 CST fallback');
+  assert.equal(afterFallback.draft_period_key, null, 'background fallback promotion does not auto-provision an unrequested ghost W13 draft');
 });
