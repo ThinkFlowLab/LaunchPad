@@ -1,4 +1,5 @@
 import { acpProductExecutable, icodeProductId, workswarmProductId, type AcpProductManifest } from '../../runner/acp-products.mjs';
+import { antigravityCliProductId } from '../../runner/agent-products.mjs';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -26,7 +27,10 @@ import type { HarnessModelSource } from './subscription.js';
 import { sshAccess, type SshGrantPayload } from '../projects/ssh-access.js';
 import { secretAccess, type SecretGrantPayload } from '../projects/secret-access.js';
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS } from '../models/catalog.js';
-import { registerModelGatewaySession, type FileBackedModelProvider } from './model-gateway.js';
+import { defaultModelGateway, registerModelGatewaySession, type FileBackedModelProvider } from './model-gateway.js';
+import { antigravityAccess, getStoreSubscriptionService } from '../subscriptions/gateway.js';
+import type { CliSubscriptionService } from '../subscriptions/service.js';
+import type { AntigravityAccountContainerMetadata } from '../subscriptions/types.js';
 import { LocalManager } from '../projects/local-manager.js';
 import { LocalRunnerWorker } from '../projects/local-runner-worker.js';
 import { toHarnessSkillSetConfig } from '../roles/skill-store.js';
@@ -63,9 +67,19 @@ export interface ContainerHarnessLaunch {
   modelSource?: HarnessModelSource;
   modelProvider?: string;
   claudeHomeOverride?: string;
-  /** The runner protocol: a tool-volume CLI, or `acp` for an ACP product (iCode, WorkSwarm) named by `acpProduct`. */
+  /** The runner protocol: a tool-volume CLI, or `acp` for an ACP product (iCode, WorkSwarm, Antigravity CLI) named by `acpProduct`. */
   cli: AgentToolCli | 'acp';
   acpProduct?: AcpProductManifest;
+  /** When set, routes `/v1internal:*` over the shared ModelGatewayHub UDS/loopback via `antigravityAccess` instead of a platform model session. */
+  antigravityRelay?: {
+    accountId: string;
+    metadata: AntigravityAccountContainerMetadata;
+    model?: string;
+    effort?: string;
+    subscriptionService?: CliSubscriptionService;
+    upstreamOrigin?: string;
+    fetcher?: typeof fetch;
+  };
   backendId?: string;
   acpLocalLeaseMs?: number;
   model?: string;
@@ -400,6 +414,11 @@ export async function withContainerHarnessSession<T, R>(
     executableArgs = launch.executableOverride.args ?? [];
     nodeExecutable = launch.executableOverride.nodeExecutable;
     cliVersion = launch.executableOverride.version ?? (launch.cli === 'acp' ? '1' : COMPATIBLE_CLI_RANGES[launch.cli].tested);
+  } else if (launch.cli === 'acp' && launch.acpProduct?.id === antigravityCliProductId) {
+    const selected = selectCompatibleCliVersion(process.env.BOT_AGENT_TOOLS_DIR ?? DEFAULT_AGENT_TOOLS_ROOT, 'antigravity_cli');
+    executable = selected.container_executable;
+    nodeExecutable = selected.container_node_executable ?? undefined;
+    cliVersion = selected.version;
   } else if (launch.cli === 'acp') {
     if (!launch.acpProduct) return stop('acp_product_not_installed', 'waiting_configuration');
     const { id, version } = launch.acpProduct;
@@ -456,7 +475,42 @@ export async function withContainerHarnessSession<T, R>(
     notifyWake();
   };
   let lastUpstreamHttpError: ContainerHarnessUpstreamHttpError | null = null;
-  const modelGateway = !localConfig ? await registerModelGatewaySession({
+  const antigravityRelaySpec = launch.antigravityRelay;
+  let antigravitySession: { drain: () => Promise<void>; close: () => Promise<void> } | undefined;
+  let antigravityLoopback: { url: string; close: () => Promise<void> } | undefined;
+  let antigravityGatewayUrl: string | null = null;
+  let antigravitySocketPath: string | null = null;
+  if (antigravityRelaySpec) {
+    const useLoopback = transport.kind === 'local' || !defaultModelGateway.socketPath;
+    if (useLoopback) {
+      antigravityLoopback = await defaultModelGateway.acquireLoopbackHandle();
+      antigravityGatewayUrl = antigravityLoopback.url;
+    } else {
+      antigravitySocketPath = defaultModelGateway.socketPath;
+    }
+    try {
+      antigravitySession = antigravityAccess.register({
+        store: spec.store,
+        subscriptionService: antigravityRelaySpec.subscriptionService ?? getStoreSubscriptionService(spec.store),
+        accountId: antigravityRelaySpec.accountId,
+        task: spec.task,
+        runId,
+        runAccess,
+        redactor: spec.redactor,
+        configuredModel: antigravityRelaySpec.model,
+        guard: spec.guard,
+        beforeModel: spec.beforeModel,
+        signal,
+        ...(launch.gatewayTiming ? { timing: launch.gatewayTiming } : {}),
+        ...(antigravityRelaySpec.upstreamOrigin ? { upstreamOrigin: antigravityRelaySpec.upstreamOrigin } : {}),
+        ...(antigravityRelaySpec.fetcher ? { fetcher: antigravityRelaySpec.fetcher } : {}),
+      });
+    } catch (err) {
+      await antigravityLoopback?.close();
+      throw err;
+    }
+  }
+  const modelGateway = !localConfig && !antigravityRelaySpec ? await registerModelGatewaySession({
     store: spec.store,
     task: spec.task,
     runId,
@@ -490,6 +544,8 @@ export async function withContainerHarnessSession<T, R>(
       }
     },
   }) : undefined;
+  const effectiveGatewayUrl = modelGateway?.gatewayUrl ?? antigravityGatewayUrl;
+  const effectiveSocketPath = modelGateway?.socketPath ?? antigravitySocketPath;
   // At the limit a CLI that only waits for its model reply pauses too: the reply is stopped before the CLI sees it.
   const offLimit = !acp && modelGateway ? spec.pause?.onLimit(() => { if (modelGateway.freeze()) pause('Paused for maintenance while waiting for a model reply; the request is sent again after the update.'); }) : undefined;
 
@@ -562,8 +618,13 @@ export async function withContainerHarnessSession<T, R>(
     } } : {}),
     model_transport: localConfig ? 'local_config' : 'gateway',
     ...(localConfig ? { model_source: 'local_config' } : {}),
-    ...(modelGateway?.gatewayUrl ? { model_gateway_url: modelGateway.gatewayUrl } : {}),
-    ...(modelGateway?.socketPath ? { model_gateway_socket: modelGateway.socketPath } : {}),
+    ...(effectiveGatewayUrl ? { model_gateway_url: effectiveGatewayUrl } : {}),
+    ...(effectiveSocketPath ? { model_gateway_socket: effectiveSocketPath } : {}),
+    ...(antigravityRelaySpec ? {
+      antigravity_account: antigravityRelaySpec.metadata,
+      ...(antigravityRelaySpec.model ? { antigravity_model: antigravityRelaySpec.model } : {}),
+      ...(antigravityRelaySpec.effort ? { antigravity_effort: antigravityRelaySpec.effort } : {}),
+    } : {}),
     ...(!localConfig && launch.modelProvider ? { model_provider: launch.modelProvider } : {}),
     ...(launch.claudeHomeOverride ? { claude_home_override: launch.claudeHomeOverride } : {}),
     executable,
@@ -584,12 +645,12 @@ export async function withContainerHarnessSession<T, R>(
     egress: transport.egress,
     github_host: launch.githubHost ?? githubHostFromApiUrl(githubApiUrl),
     allow_http_git: Boolean(launch.allowHttpGit ?? spec.containerOptions?.allowHttpGit),
-    ...(launch.extraEnv || spec.containerOptions?.extraEnv || (transport.kind === 'local' && secretGrant && modelGateway?.gatewayUrl)
+    ...(launch.extraEnv || spec.containerOptions?.extraEnv || (transport.kind === 'local' && secretGrant && effectiveGatewayUrl)
       ? { extra_env: {
         ...(spec.containerOptions?.extraEnv ?? {}),
         ...(launch.extraEnv ?? {}),
-        ...(transport.kind === 'local' && secretGrant && modelGateway?.gatewayUrl
-          ? { BOT_SECRET_GATEWAY_URL: modelGateway.gatewayUrl, BOT_SECRET_GRANT: secretGrant.payload.grant }
+        ...(transport.kind === 'local' && secretGrant && effectiveGatewayUrl
+          ? { BOT_SECRET_GATEWAY_URL: effectiveGatewayUrl, BOT_SECRET_GRANT: secretGrant.payload.grant }
           : {}),
       } }
       : {}),
@@ -634,7 +695,14 @@ export async function withContainerHarnessSession<T, R>(
     sshGrant?.close();
     secretGrant?.close();
     offLimit?.();
-    await Promise.allSettled([transport.reap(instanceId, false), modelGateway?.close(), dispatcher.close(), readTokens?.revoke()]);
+    await Promise.allSettled([
+      transport.reap(instanceId, false),
+      modelGateway?.close(),
+      antigravitySession?.close(),
+      antigravityLoopback?.close(),
+      dispatcher.close(),
+      readTokens?.revoke(),
+    ]);
     transport.close?.();
     throw error;
   }
@@ -830,6 +898,7 @@ export async function withContainerHarnessSession<T, R>(
           cancelSignaled = true;
           dispatcher.halt();
           await modelGateway?.close();
+          await antigravitySession?.close();
         }
 
         const prevOffset = stdoutOffset;
@@ -904,6 +973,7 @@ export async function withContainerHarnessSession<T, R>(
         if (['completed', 'failed', 'interrupted', 'missing'].includes(String(polled.state ?? ''))) {
           if (inFlight.size) await Promise.allSettled([...inFlight.values()]);
           await modelGateway?.drain();
+          await antigravitySession?.drain();
           if (backgroundError !== null) throw backgroundError;
           // Drain any final stdout bytes emitted right before exit.
           if (Number.isSafeInteger(polled.stdout_size) && polled.stdout_size > stdoutOffset) continue;
@@ -1028,6 +1098,8 @@ export async function withContainerHarnessSession<T, R>(
       pollLoop,
       ...inFlight.values(),
       modelGateway?.close(),
+      antigravitySession?.close(),
+      antigravityLoopback?.close(),
       dispatcher.close(),
       readTokens?.revoke(),
       transport.reap(instanceId, superseded),

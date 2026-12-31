@@ -13,7 +13,8 @@ const fields: Record<string, string[]> = {
   model: ['value'], endpoint: ['value'],
   'ssh-target': ['password', 'private_key', 'jump_private_key'],
   'project-secret': ['value'],
-  'channel-credential': ['app_secret', 'verification_token', 'encrypt_key', 'app_ticket']
+  'channel-credential': ['app_secret', 'verification_token', 'encrypt_key', 'app_ticket'],
+  'cli-subscription': ['access_token', 'refresh_token', 'id_token'],
 };
 // One entry per project (and '' for deployment-wide callers): a project's SSH secrets make its row set differ, and
 // callers with and without a project alternate on the trace path, so one shared entry would be rebuilt every time.
@@ -34,6 +35,7 @@ function loadConfiguredRedactor(store: Store, project: string | null = null) {
     ...(project === null ? [] : ssh.all().filter(row => row.owner_project === project || ssh.linked(String(row.id), project))
       .map(row => ({ kind: 'ssh-target', id: row.id, sealed: row.sealed }))),
     ...credentials.endpoints().map(row => ({ kind: 'endpoint', id: row.id, sealed: row.sealed })),
+    ...credentials.subscriptions().map(row => ({ kind: 'cli-subscription', id: row.id, sealed: row.sealed })),
     ...channelCredentialRows(store).map(row => ({ kind: 'channel-credential', id: row.id, sealed: row.sealed }))];
   const revision = JSON.stringify(rows), entries = cache.get(store) ?? new Map(), key = project ?? '', current = entries.get(key);
   if (!cache.has(store)) cache.set(store, entries);
@@ -69,7 +71,7 @@ export function configuredRedactorFingerprint(store: Store, project: string | nu
 // towards an external subscriber. A credential in either copy must not leave the server, so every exit shares one rule.
 // A key whose name is exactly one of these loses its value at every depth, in objects and in array elements; nothing is
 // inferred from a value's shape, so a field this list does not name is returned exactly as it was stored.
-export const credentialKey = /^(?:token|secret|password|passphrase|authorization|cookie|private_key|jump_private_key|private_key_passphrase|jump_private_key_passphrase)$/i;
+export const credentialKey = /^(?:token|access_token|refresh_token|id_token|credentials_enc|secret|password|passphrase|authorization|cookie|private_key|jump_private_key|private_key_passphrase|jump_private_key_passphrase)$/i;
 export function redactEgress(value: any): any {
   if (Array.isArray(value)) return value.map(redactEgress);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, credentialKey.test(key) ? '[redacted]' : redactEgress(item)]));

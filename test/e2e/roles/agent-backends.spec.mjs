@@ -108,7 +108,7 @@ async function checkBackendChoice(page, role) {
   await expect(fixedPi(page)).toHaveCount(0);
   await expect(picker).toHaveValue('pi');
   const options = await picker.locator('option').evaluateAll(items => items.map(o => ({ value: o.value, disabled: o.disabled })));
-  expect(options.map(o => o.value)).toEqual(['pi', 'claude_code', 'codex', 'icode', 'workswarm']);
+  expect(options.map(o => o.value)).toEqual(['pi', 'claude_code', 'codex', 'antigravity_cli', 'icode', 'workswarm']);
   for (const backend of ['pi', 'claude_code', 'codex']) expect(options.find(o => o.value === backend).disabled).toBe(false);
 }
 

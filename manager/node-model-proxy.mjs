@@ -604,6 +604,8 @@ export class NodeModelProxy {
       'Content-Length': String(bodyBuf.length),
     };
     if (typeof req.headers.accept === 'string') headers.Accept = req.headers.accept;
+    if (typeof req.headers['user-agent'] === 'string') headers['user-agent'] = req.headers['user-agent'];
+    if (typeof req.headers['x-goog-api-client'] === 'string') headers['x-goog-api-client'] = req.headers['x-goog-api-client'];
     if (typeof req.headers['if-none-match'] === 'string') headers['if-none-match'] = req.headers['if-none-match'];
     if (typeof req.headers['if-modified-since'] === 'string') headers['if-modified-since'] = req.headers['if-modified-since'];
     if (typeof req.headers['x-bot-github-proxy-origin'] === 'string') headers['x-bot-github-proxy-origin'] = req.headers['x-bot-github-proxy-origin'];

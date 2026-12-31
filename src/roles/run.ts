@@ -405,7 +405,14 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
   let executionRun:string|undefined;
   resultMounted=(spec.harnessAccess?.commands ?? tools.some(t=>t.function.name==='run_command')) && !!(env.roleWorkspace ?? spec.roleWorkspace ?? env.pi?.workspace ?? spec.pi?.workspace ?? env.containerOptions?.manager ?? spec.containerOptions?.manager);
   const baseContainerOptions=env.containerOptions?{...spec.containerOptions,...env.containerOptions}:spec.containerOptions;
-  const containerOptions=localModelConfig?{...(baseContainerOptions??{}),modelSource:'local_config' as const}:baseContainerOptions;
+  const hasAntigravityOpts=Boolean(snapshot.harness.subscription_account_id||snapshot.harness.model||snapshot.harness.effort);
+  const containerOptions=localModelConfig||hasAntigravityOpts?{
+    ...(baseContainerOptions??{}),
+    ...(localModelConfig?{modelSource:'local_config' as const}:{}),
+    ...(snapshot.harness.subscription_account_id?{subscriptionAccountId:snapshot.harness.subscription_account_id}:{}),
+    ...(snapshot.harness.model?{antigravityModel:snapshot.harness.model}:{}),
+    ...(snapshot.harness.effort?{antigravityEffort:snapshot.harness.effort}:{}),
+  }:baseContainerOptions;
   const scoped=scopedInput();
   const projectRuleBlocks=controlSession
    ?[]

@@ -3,6 +3,7 @@
 const agentToolCliLabels = {
   claude_code: 'Claude Code',
   codex: 'Codex',
+  antigravity_cli: 'Antigravity CLI',
   icode: 'iCode',
   workswarm: 'WorkSwarm',
 };

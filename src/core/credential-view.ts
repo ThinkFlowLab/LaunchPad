@@ -9,20 +9,21 @@ import type { Store } from '../storage/database.js';
 // resolves, and every other process reads back the row migration 0034 names in its `credential_view` notification, so
 // a credential added or rotated by another control plane is redacted here too.
 
-type Part = 'accounts' | 'endpoints' | 'secrets' | 'channels';
+type Part = 'accounts' | 'endpoints' | 'secrets' | 'channels' | 'subscriptions';
 export interface SealedCredential { id: string; sealed: string }
 export interface SealedSecret extends SealedCredential { repository_id: string }
-const byPrefix: Record<string, Part> = { a: 'accounts', e: 'endpoints', s: 'secrets', c: 'channels' };
+const byPrefix: Record<string, Part> = { a: 'accounts', e: 'endpoints', s: 'secrets', c: 'channels', u: 'subscriptions' };
 
 export class CredentialView extends MemoryView<Part> {
   private channelRows = new Map<string, SealedCredential>();
   private accountRows = new Map<string, SealedCredential>();
   private endpointRows = new Map<string, SealedCredential>();
   private secretRows = new Map<string, SealedSecret>();
+  private subscriptionRows = new Map<string, SealedCredential>();
   /** The rows of each part by id, rebuilt after a read changed the part. */
   private lists = new Map<Part, SealedCredential[]>();
 
-  constructor(store: Store) { super(store.pg, 'credential_view', ['accounts', 'endpoints', 'secrets', 'channels'], 'credentials'); }
+  constructor(store: Store) { super(store.pg, 'credential_view', ['accounts', 'endpoints', 'secrets', 'channels', 'subscriptions'], 'credentials'); }
 
   protected async read(sql: Queryable, part: Part, wanted: Wanted): Promise<() => void> {
     const keys = wanted === 'all' ? null : [...wanted], only = keys ? sql`AND id = ANY(${keys}::text[])` : sql``;
@@ -30,11 +31,12 @@ export class CredentialView extends MemoryView<Part> {
     const rows = part === 'accounts' ? await sql`SELECT id, credentials AS sealed FROM accounts WHERE credentials <> '{}' ${only}`
       : part === 'endpoints' ? await sql`SELECT id, secret AS sealed FROM endpoints WHERE true ${only}`
       : part === 'channels' ? await sql`SELECT id, sealed FROM channel_credentials WHERE true ${only}`
+      : part === 'subscriptions' ? await sql`SELECT id, credentials_enc AS sealed FROM cli_subscription_accounts WHERE credentials_enc <> '' ${only}`
       : await sql`SELECT id, repository_id, value_sealed AS sealed FROM project_secret_variables
           WHERE is_secret = 1 AND has_value = 1 AND value_sealed IS NOT NULL ${only}`;
     return () => {
       const map: Map<string, SealedCredential> = part === 'accounts' ? this.accountRows : part === 'endpoints' ? this.endpointRows
-        : part === 'channels' ? this.channelRows : this.secretRows;
+        : part === 'channels' ? this.channelRows : part === 'subscriptions' ? this.subscriptionRows : this.secretRows;
       if (!keys) map.clear(); else for (const id of keys) map.delete(id);
       for (const row of rows) map.set(String(row.id), { id: String(row.id), sealed: String(row.sealed),
         ...(part === 'secrets' ? { repository_id: String(row.repository_id) } : {}) });
@@ -49,6 +51,7 @@ export class CredentialView extends MemoryView<Part> {
   channels(): readonly SealedCredential[] { return this.list('channels', this.channelRows); }
   accounts(): readonly SealedCredential[] { return this.list('accounts', this.accountRows); }
   endpoints(): readonly SealedCredential[] { return this.list('endpoints', this.endpointRows); }
+  subscriptions(): readonly SealedCredential[] { return this.list('subscriptions', this.subscriptionRows); }
   /** The secret values of one project, or of every project. */
   secrets(project: string | null): readonly SealedSecret[] {
     const all = this.list('secrets', this.secretRows) as SealedSecret[];
@@ -70,4 +73,4 @@ export function credentialView(store: Store): CredentialView {
   return view;
 }
 /** The parts each table's writers name (through the mirror's announcements) and that this process reads back. */
-export const credentialTables: Record<string, Part> = { accounts: 'accounts', endpoints: 'endpoints', project_secret_variables: 'secrets', channel_credentials: 'channels' };
+export const credentialTables: Record<string, Part> = { accounts: 'accounts', endpoints: 'endpoints', project_secret_variables: 'secrets', channel_credentials: 'channels', cli_subscription_accounts: 'subscriptions' };

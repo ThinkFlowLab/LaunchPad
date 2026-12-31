@@ -54,6 +54,7 @@ export function buildTarGz(entries) {
 export function hashes(bytes) {
   return {
     sha256: createHash('sha256').update(bytes).digest('hex'),
+    sha512: createHash('sha512').update(bytes).digest('hex'),
     sha1: createHash('sha1').update(bytes).digest('hex'),
     integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
   };
@@ -176,6 +177,15 @@ export async function startMockToolUpstream(t, arch = 'x64') {
     codexVersions.set(ver, { tar, hash: hashes(tar), assetName: `${binName}.tar.gz` });
   }
 
+  const antigravityTar = buildTarGz([
+    {
+      name: 'antigravity',
+      mode: 0o755,
+      content: '#!/bin/sh\necho "Antigravity CLI 1.6.7"\n',
+    },
+  ]);
+  const antigravityHash = hashes(antigravityTar);
+
   const icodeRelease = icodeReleases.get('0.36.0');
   const icodeTar = buildTarGz([
     {
@@ -202,6 +212,7 @@ export async function startMockToolUpstream(t, arch = 'x64') {
   };
 
   let tamperClaudeHash = false;
+  let tamperAntigravityHash = false;
   let tamperICodeHash = false;
   let tamperWorkSwarmHash = false;
   let untrustedRedirect = false;
@@ -224,6 +235,24 @@ export async function startMockToolUpstream(t, arch = 'x64') {
     if (u.pathname === `/node-dist/v22.15.0/node-v22.15.0-linux-${nodeArch}.tar.gz`) {
       res.writeHead(200, { 'content-type': 'application/gzip' });
       res.end(nodeTar);
+      return;
+    }
+
+    const agyManifestArch = arch === 'x64' ? 'amd64' : 'arm64';
+    if (u.pathname === `/antigravity-manifests/manifests/linux_${agyManifestArch}.json`) {
+      if (failingProducts.has('antigravity_cli')) { res.writeHead(502); res.end('antigravity failed'); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        version: '1.6.7',
+        url: `${base}/antigravity-dl/cli/1.6.7/cli_linux_${arch}.tar.gz`,
+        sha512: antigravityHash.sha512,
+      }));
+      return;
+    }
+    if (u.pathname === `/antigravity-dl/cli/1.6.7/cli_linux_${arch}.tar.gz`) {
+      if (failingProducts.has('antigravity_cli')) { res.writeHead(502); res.end('antigravity failed'); return; }
+      res.writeHead(200, { 'content-type': 'application/gzip' });
+      res.end(tamperAntigravityHash ? Buffer.concat([antigravityTar, Buffer.from('x')]) : antigravityTar);
       return;
     }
 
@@ -407,14 +436,18 @@ export async function startMockToolUpstream(t, arch = 'x64') {
       githubApiBase: `${origin}/gh-api`,
       githubDownloadOrigins: [`${origin}/gh-dl`],
       rawGithubOrigins: [`${origin}/gh-raw`],
+      antigravityManifestBase: `${origin}/antigravity-manifests`,
+      antigravityDownloadOrigins: [`${origin}/antigravity-dl`],
       allowLoopbackHttp: true,
       testDigests: {
         uv: { [arch]: uvHash.sha256 },
         icode: { [`0.36.0:${arch}`]: icodeHash.sha256 },
         workswarm: { '0.2.9': wsDigests },
+        antigravity_cli: { [`1.6.7:${arch}`]: antigravityHash.sha512 },
       },
     },
     setTamperClaudeHash: v => { tamperClaudeHash = v; },
+    setTamperAntigravityHash: v => { tamperAntigravityHash = v; },
     setTamperICodeHash: v => { tamperICodeHash = v; },
     setTamperWorkSwarmHash: v => { tamperWorkSwarmHash = v; },
     setUntrustedRedirect: v => { untrustedRedirect = v; },

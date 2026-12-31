@@ -149,6 +149,42 @@ function roleBackendRuntimeBox(role, state) {
     return declaredBox;
   }
   const cliReady = !!(rt.config_override || rt.selected_version);
+  if (role.harness_ref.id === 'antigravity_cli') {
+    const accounts = Array.isArray(rt.cli_subscriptions?.accounts) ? rt.cli_subscriptions.accounts : [];
+    const explicitId = role.harness_ref?.subscription_account_id || '';
+    const matchedAccount = explicitId ? accounts.find(a => a.id === explicitId) : accounts[0];
+    const subReady = Boolean(matchedAccount);
+    const overallReady = cliReady && subReady;
+    const box = element('div', '', 'role-backend-runtime');
+    box.dataset.testid = 'backend-runtime-status';
+    const head = element('p', '', 'muted');
+    const summaryText = !cliReady
+      ? (rt.reason || 'Antigravity CLI 尚未安装在只读工具卷中。')
+      : explicitId && !matchedAccount
+        ? '此角色绑定的订阅账号已停用或不存在，请在下方切换为其他可用订阅账号。'
+        : !accounts.length
+          ? '尚未登录可用的 Antigravity CLI 订阅账号，请先在系统设置中完成 OAuth 登录。'
+          : `Antigravity CLI 已就绪，将使用订阅账号「${matchedAccount.label}」经控制面 UDS 中转调用（零真实凭据入容器）。`;
+    head.append(badge(overallReady ? '可用' : '未就绪', overallReady ? 'success' : 'warning'), ' ', summaryText);
+    const unselectedVersion = rt.cli_installed ? '无可用兼容版本' : '未安装';
+    box.append(head, facts([
+      ['工具卷', `${rt.volume_root}（${rt.volume_present ? '已挂载' : '未挂载'}）`],
+      ['兼容版本范围', rt.compatible_range || '—'],
+      ['当前选用版本', rt.selected_version || (rt.config_override ? '本地路径覆盖' : unselectedVersion)],
+      ['可用订阅账号', accounts.length ? `${accounts.length} 个已启用` : '暂无可用账号'],
+      ['凭据隔离', '真实 OAuth 凭据仅驻留控制面数据库，容器内只注入短时占位令牌'],
+    ]));
+    const isAdmin = typeof me === 'object' && me && me.role === 'super_admin';
+    if (!cliReady) {
+      if (isAdmin) box.append(consoleLink('#/settings/computers?tab=tools', '打开工具卷设置', '安装、升级或删除 Antigravity CLI'));
+      else box.append(note('请平台管理员在「系统设置 → 工作电脑与工具」中安装 Antigravity CLI。'));
+    }
+    if (!subReady) {
+      if (isAdmin) box.append(consoleLink('#/settings/models?tab=subscriptions', '前往登录 CLI 订阅账号', '在系统设置中完成 Antigravity CLI 无头 OAuth 登录'));
+      else box.append(note('请平台管理员在「系统设置 → 共享模型 → CLI 订阅账号」中登录或启用订阅账号。'));
+    }
+    return box;
+  }
   const isLocalConfig = isRoleLocalConfigSource(role.harness_ref?.model_source);
   const localStatus = rt.subscription || null;
   const backendMeta = (state.data.harnesses || []).find(entry => entry.id === role.harness_ref.id);
@@ -265,6 +301,137 @@ function roleBackendRuntimeBox(role, state) {
     box.append(actions);
   }
   return box;
+}
+function roleAntigravityConfigControls(role, state, redraw) {
+  const info = (state.data.backends || []).find(entry => entry.id === 'antigravity_cli');
+  const accounts = Array.isArray(info?.runtime_status?.cli_subscriptions?.accounts)
+    ? info.runtime_status.cli_subscriptions.accounts
+    : [];
+  const explicitId = role.harness_ref?.subscription_account_id || '';
+  const effectiveAccount = explicitId ? (accounts.find(a => a.id === explicitId) || null) : (accounts[0] || null);
+
+  const wrap = element('div', '', 'role-sub-config');
+  wrap.dataset.testid = 'role-antigravity-config';
+
+  const defaultAccountLabel = accounts[0]
+    ? `默认启用账号（${accounts[0].label}${accounts[0].email ? ' · ' + accounts[0].email : ''}）`
+    : '默认启用账号（当前暂无可用账号）';
+  const accountChoices = [
+    ['', defaultAccountLabel],
+    ...accounts.map(a => [
+      a.id,
+      `${a.label}${a.email ? ' · ' + a.email : ''}${a.user_tier ? ` [${a.user_tier}]` : ''}`,
+    ]),
+  ];
+  const accountSelect = roleSelect(role.role_id + ' CLI 订阅账号', explicitId, accountChoices, val => {
+    const nextRef = { ...role.harness_ref, id: 'antigravity_cli' };
+    if (val) nextRef.subscription_account_id = val;
+    else delete nextRef.subscription_account_id;
+    role.harness_ref = nextRef;
+    markRoleDirty(state);
+    redraw();
+  });
+  accountSelect.dataset.testid = 'role-sub-account-select';
+  wrap.append(field('CLI 订阅账号', accountSelect));
+
+  if (effectiveAccount) {
+    const quotaBox = element('div', '', 'role-sub-quota-card');
+    quotaBox.dataset.testid = 'role-sub-quota-card';
+    const quotaHead = element('div', '', 'role-sub-quota-head');
+    const titleSpan = element('div', '', 'role-sub-quota-title');
+    titleSpan.append(
+      element('strong', `当前账号额度：${effectiveAccount.label}`),
+      ...(effectiveAccount.email ? [element('span', effectiveAccount.email, 'muted')] : []),
+      ...(effectiveAccount.user_tier ? [badge(effectiveAccount.user_tier, 'info')] : []),
+    );
+    quotaHead.append(titleSpan);
+    if (typeof me === 'object' && me && me.role === 'super_admin') {
+      const manageLink = element('a', '管理订阅账号 →', 'role-sub-manage-link');
+      manageLink.href = '#/settings/models?tab=subscriptions';
+      quotaHead.append(manageLink);
+    }
+    quotaBox.append(quotaHead);
+    if (typeof renderCliSubscriptionQuota === 'function') {
+      quotaBox.append(renderCliSubscriptionQuota(effectiveAccount, { compact: true }));
+    }
+    if (effectiveAccount.usage_checked_at) {
+      quotaBox.append(element('p', `最近刷新于 ${timeText(effectiveAccount.usage_checked_at)}`, 'muted role-sub-checked-at'));
+    }
+    wrap.append(quotaBox);
+  } else if (explicitId) {
+    wrap.append(element('p', '该角色原绑定的订阅账号当前不可用（已停用或删除），请切换到其他启用账号或改为「默认启用账号」。', 'view-error'));
+  }
+
+  const models = Array.isArray(effectiveAccount?.models) ? effectiveAccount.models : [];
+  const currentModelId = role.harness_ref?.model || '';
+  const selectedModelMeta = models.find(m => m.id === currentModelId) || null;
+  const modelChoices = [
+    ['', '跟随 CLI 默认模型'],
+    ...models.map(m => [m.id, `${m.display_name || m.id}${m.recommended ? '（推荐）' : ''}`]),
+  ];
+  const modelSelect = roleSelect(role.role_id + ' Antigravity 模型', currentModelId, modelChoices, val => {
+    const nextRef = { ...role.harness_ref, id: 'antigravity_cli' };
+    if (val) nextRef.model = val;
+    else delete nextRef.model;
+    const nextMeta = models.find(m => m.id === val);
+    if (nextMeta && (!Array.isArray(nextMeta.efforts) || !nextMeta.efforts.length || (nextRef.effort && !nextMeta.efforts.includes(nextRef.effort)))) {
+      delete nextRef.effort;
+    }
+    role.harness_ref = nextRef;
+    markRoleDirty(state);
+    redraw();
+  });
+  modelSelect.dataset.testid = 'role-sub-model-select';
+
+  const effortMap = typeof antigravityEffortLabels === 'object' ? antigravityEffortLabels : {
+    none: '关闭 (none)', low: '低 (low)', medium: '中 (medium)', high: '高 (high)', xhigh: '超高 (xhigh)', max: '最大 (max)',
+  };
+  const effortOrder = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const currentEffort = role.harness_ref?.effort || '';
+  let supportedEfforts = [];
+  if (selectedModelMeta) {
+    supportedEfforts = Array.isArray(selectedModelMeta.efforts) ? [...selectedModelMeta.efforts] : [];
+  } else {
+    const union = new Set();
+    for (const m of models) {
+      if (Array.isArray(m.efforts)) {
+        for (const e of m.efforts) union.add(e);
+      }
+    }
+    supportedEfforts = effortOrder.filter(e => union.has(e));
+  }
+  if (currentEffort && !supportedEfforts.includes(currentEffort)) {
+    supportedEfforts.push(currentEffort);
+  }
+  const effortDefaultLabel = selectedModelMeta?.default_effort
+    ? `跟随模型默认（${effortMap[selectedModelMeta.default_effort] || selectedModelMeta.default_effort}）`
+    : supportedEfforts.length
+      ? '跟随模型默认'
+      : selectedModelMeta
+        ? '跟随模型默认（当前模型无独立思考档位）'
+        : '跟随模型默认（当前账号模型无独立思考档位）';
+  const effortChoices = [
+    ['', effortDefaultLabel],
+    ...supportedEfforts.map(level => [level, effortMap[level] || level]),
+  ];
+  const effortSelect = roleSelect(role.role_id + ' 思考强度档位', currentEffort, effortChoices, val => {
+    const nextRef = { ...role.harness_ref, id: 'antigravity_cli' };
+    if (val) nextRef.effort = val;
+    else delete nextRef.effort;
+    role.harness_ref = nextRef;
+    markRoleDirty(state);
+    redraw();
+  });
+  effortSelect.dataset.testid = 'role-sub-effort-select';
+  if (!supportedEfforts.length && !currentEffort) {
+    effortSelect.disabled = true;
+  }
+
+  const grid = element('div', '', 'field-grid role-sub-model-grid');
+  grid.append(field('模型（可选）', modelSelect), field('思考强度档位（可选）', effortSelect));
+  wrap.append(grid);
+  wrap.append(note('模型与思考档位清单来自所选订阅账号的真实 CLI / ACP 探测结果；仅当所选模型支持独立思考档位时可选。'));
+  return wrap;
 }
 const permissionModeLabels = { none: '无权限', read: '只读', write: '读写', allow: '允许', deny: '不允许', custom: '待迁移：保留原有操作' };
 // A GitHub resource's write saved before the ladder (#1540): it counts through the GitHub write tier, not on its own.

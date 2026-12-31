@@ -576,7 +576,8 @@ const settingsCards = {
     if (id) return accountDetail(request, id);
     return renderGithubConnectionsPage(request);
   },
-  async models(request) {
+  async models(request, _id, subtab) {
+    if (subtab === 'subscriptions') return cliSubscriptionsSettingsPage(request);
     const [onboarding, { models }] = await Promise.all([api('/api/onboarding'), api('/api/models')]);
     const view = settingsView = { request, onboarding, accounts: [], models };
     view.defaultModel = liveCard('默认共享模型', redraw => defaultModelBody(view, redraw));

@@ -5,6 +5,7 @@ import type { Duplex } from 'node:stream';
 import { sshAccess } from '../projects/ssh-access.js';
 import { secretAccess } from '../projects/secret-access.js';
 import { githubProxyAccess } from '../github/gateway.js';
+import { antigravityAccess } from '../subscriptions/gateway.js';
 import { once } from 'node:events';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
@@ -1228,10 +1229,11 @@ export class ModelGatewayHub {
   private loopbackRefs = 0;
 
   private readonly onRequest = (req: IncomingMessage, res: ServerResponse) => {
-    // The computers' SSH (#1379), secret (#1464), and unified GitHub gateway requests share this read-only socket; their grants authorize them.
+    // The computers' SSH (#1379), secret (#1464), unified GitHub gateway, and Antigravity subscription relay requests share this read-only socket; their grants authorize them.
     if (sshAccess.request(req, res)) return;
     if (secretAccess.request(req, res)) return;
     if (githubProxyAccess.request(req, res)) return;
+    if (antigravityAccess.request(req, res)) return;
     const route = parseRoute(req.url, req.method);
     if (!route) {
       res.writeHead(403, { 'content-type': 'application/json' });

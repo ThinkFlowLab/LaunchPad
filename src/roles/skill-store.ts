@@ -58,7 +58,7 @@ export interface HarnessSkillSetConfig {
   local_root?: string;
 }
 
-export const NATIVE_SKILL_HARNESSES = new Set(['pi', 'claude_code', 'codex', 'icode']);
+export const NATIVE_SKILL_HARNESSES = new Set(['pi', 'claude_code', 'codex', 'icode', 'antigravity_cli']);
 
 const SCOPE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SET_HASH_PATTERN = /^[a-f0-9]{64}$/;

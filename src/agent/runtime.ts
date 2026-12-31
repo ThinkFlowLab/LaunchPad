@@ -130,6 +130,18 @@ export interface AgentSpec<T> {
     keepRawTools?: boolean;
     /** Explicit working directory inside `/workspace` for native Pi tools (e.g. assistant session directory). */
     nativeCwd?: string;
+    /** Bound platform CLI subscription account ID for subscription-backed harnesses (e.g. `antigravity_cli`). */
+    subscriptionAccountId?: string;
+    /** Optional explicit model ID configured for `antigravity_cli` (`session/set_config_option` model). */
+    antigravityModel?: string;
+    /** Optional explicit reasoning effort configured for `antigravity_cli` (`thought_level`). */
+    antigravityEffort?: string;
+    /** Test/runtime injection overrides for subscription-backed harnesses. */
+    cliSubscriptionService?: import('../subscriptions/service.js').CliSubscriptionService;
+    antigravityUpstreamOrigin?: string;
+    antigravityFetcher?: typeof fetch;
+    localWorkspaceRoot?: string;
+    acpLocalLeaseMs?: number;
   };
   session?: { messages:any[]; save:(messages:any[])=>void };
   onRun?: (id:string)=>void|Promise<void>;

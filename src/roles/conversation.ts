@@ -136,6 +136,11 @@ export class RoleConversations {
             }));
           },
           roleRun:{instance_id:logicalInstance.id,role:source.caller.role!,version:snapshot.prompt.system_hash,harness:snapshot.harness.id,recovery_mode:'rebuilt_from_authorized_conversation',snapshot_id:resolved.id},
+          ...(snapshot.harness.subscription_account_id||snapshot.harness.model||snapshot.harness.effort?{containerOptions:{
+            ...(snapshot.harness.subscription_account_id?{subscriptionAccountId:snapshot.harness.subscription_account_id}:{}),
+            ...(snapshot.harness.model?{antigravityModel:snapshot.harness.model}:{}),
+            ...(snapshot.harness.effort?{antigravityEffort:snapshot.harness.effort}:{}),
+          }}:{}),
           harnessSessionKey:logicalInstance.id+'-'+prefix,
           harnessState:{value:prefix==='reply'?JSON.parse(logicalInstance.harness_state??'{}'):{},save:value=>{
             if(prefix!=='reply')return;
@@ -177,7 +182,15 @@ export class RoleConversations {
           spec.harnessAccess=harnessAccess(resolved.definition.permissions,egress,this.store.directory.project(String(task.repository_id))?.full_name??null,{read:allowed('read_file'),write:allowed('write_file')&&(!source.caller.principal_capabilities||source.caller.principal_capabilities.includes('tasks.write')),commands:allowed('run_command')&&(!source.caller.principal_capabilities||source.caller.principal_capabilities.includes('tasks.write'))});
           spec.harnessAccess.github.scopes=spec.harnessAccess.github.scopes.filter(scope=>githubReadScopes(source.caller.permissions??{}).includes(scope));
           spec.roleWorkspace=space;
-          spec.containerOptions={...spec.containerOptions,manager:this.manager,egress,...(snapshot.harness.model_source==='local_config'?{modelSource:'local_config' as const}:{})};
+          spec.containerOptions={
+            ...spec.containerOptions,
+            manager:this.manager,
+            egress,
+            ...(snapshot.harness.model_source==='local_config'?{modelSource:'local_config' as const}:{}),
+            ...(snapshot.harness.subscription_account_id?{subscriptionAccountId:snapshot.harness.subscription_account_id}:{}),
+            ...(snapshot.harness.model?{antigravityModel:snapshot.harness.model}:{}),
+            ...(snapshot.harness.effort?{antigravityEffort:snapshot.harness.effort}:{}),
+          };
           spec.pi={workspace:space,key:prefix+':'+space.task.workspace_id+':'+id,resume:false,runtime:{version:snapshot.harness.version,report:runtime=>writes.write(()=>traceEvent(this.store,id,'harness_started',{...runtime,recovery:'rebuilt_from_authorized_conversation'}))}};
         }
         // web_read only where the project computer has internet egress; without a computer there is none.

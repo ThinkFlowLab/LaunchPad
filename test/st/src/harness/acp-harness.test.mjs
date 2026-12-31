@@ -397,7 +397,7 @@ test('iCode and WorkSwarm are the ACP backends: their role kinds are declared in
     }
     assert.equal(backends.find(item => item.id === 'icode').runtime_status.source, 'tool_volume');
     // The generic container ACP backend (#1339), the older ACP backend (#705) and the unlisted test product are not offered.
-    assert.deepEqual(backends.filter(item => harnesses.find(driver => driver.id === item.id)?.events === 'acp_v1').map(item => item.id).sort(), ['icode', 'workswarm']);
+    assert.deepEqual(backends.filter(item => harnesses.find(driver => driver.id === item.id)?.events === 'acp_v1').map(item => item.id).sort(), ['antigravity_cli', 'icode', 'workswarm']);
     for (const retired of ['container_acp', 'acp']) assert.throws(() => roleHarness(retired), /unknown_role_harness/);
   } finally { await store.closeAsync(); }
 });

@@ -43,8 +43,8 @@ flowchart LR
 ## 2. 核心设计原则
 
 1. **控制面是唯一权威与凭据边界**：
-   - GitHub App 私钥、机器人 Token、模型长期 API Key、OAuth Secret、飞书凭据与项目环境密钥（`project_secret_variables`，绑定 `project-secret:<var_id>` AAD）全部使用 **AES-256-GCM（`SecretBox`）绑定记录 AAD** 密封在控制面，绝不进入项目电脑、助手电脑、浏览器响应或日志。
-   - 项目容器与助手容器内仅能通过短期受限机制访问外部能力：所有平台模型调用、受控 SSH、项目环境密钥与容器只读 GitHub 代理请求统一经控制面只读挂载的 Unix Domain Socket 透传网关（`/run/model-gateway/gateway.sock`）分别持短期运行令牌（`rrt_…`、`rsg_…`、`rsec_…`、`rgh_…`）访问，容器内仅运行内存态回环转发桥与进程校验代理，长期模型 API Key、项目密钥明文与看板构建所用的真实 GitHub 安装令牌永不落盘进容器，在 `egress=false` / `NetworkMode: none` 下同样可用；GitHub 写入经控制面 `github_write` 执行，AI 任务与助手提示词统一引导在满足需求时优先使用平台统一 GitHub 工具（`github_read`/`github_search`/`read_job_log`/`download_artifact`/`fetch_github_media`/`github_write`）以纳入整体配额池。
+   - GitHub App 私钥、机器人 Token、模型长期 API Key、CLI 订阅 OAuth 凭据（`cli_subscription_accounts`，绑定 `cli-subscription:<account_id>` AAD 并纳入 `CredentialView` 与全局脱敏）、OAuth Secret、飞书凭据与项目环境密钥（`project_secret_variables`，绑定 `project-secret:<var_id>` AAD）全部使用 **AES-256-GCM（`SecretBox`）绑定记录 AAD** 密封在控制面，绝不进入项目电脑、助手电脑、浏览器响应或日志。
+   - 项目容器与助手容器内仅能通过短期受限机制访问外部能力：所有平台模型调用、CLI 订阅中转（`AntigravityRelayAccess` 显式方法白名单，仅放行只读会话元数据与受计量 `generateContent`/`streamGenerateContent`，拒绝账号写操作与未计量生成接口）、受控 SSH、项目环境密钥与容器只读 GitHub 代理请求统一经控制面只读挂载的 Unix Domain Socket 透传网关（`/run/model-gateway/gateway.sock`）分别持短期运行令牌（`rrt_…`、`rsg_…`、`rsec_…`、`rgh_…`）访问，容器内仅运行内存态回环转发桥与进程校验代理，长期模型 API Key、CLI 订阅真实 OAuth Token、项目密钥明文与看板构建所用的真实 GitHub 安装令牌永不落盘进容器，在 `egress=false` / `NetworkMode: none` 下同样可用；GitHub 写入经控制面 `github_write` 执行，AI 任务与助手提示词统一引导在满足需求时优先使用平台统一 GitHub 工具（`github_read`/`github_search`/`read_job_log`/`download_artifact`/`fetch_github_media`/`github_write`）以纳入整体配额池。
 2. **授权收敛与失败关闭**：
    - 任何外部输入（Issue/PR 文本、仓库文件、`.agents/skills/`、模型输出、飞书卡片参数）均视为不可信数据，不能扩大工具集、权限或改变平台规则。
    - 权限计算在控制面每次落库或外部写入前按实时授权、项目能力上限（`capability_ceiling`）、任务写授权（`task_write_grants`）与 GitHub App 安装范围取交集。
@@ -103,7 +103,7 @@ src/
 ├── core/                        # 加密密封、脱敏、参数校验、基础错误类型、共享 O(1) 单飞合并执行器、卡顿与运行时健康观测、资源与队列采样、共享平台告警状态机
 ├── identity/ & installations/   # Principal/Tenant、OAuth 登录、安装档案同步、成员缓存、ActorContext
 ├── dispatch/ & tasks/           # 对象持久 Manager 线程、常设规则、通用任务引擎、优先级/父子/协调
-├── agent/ & roles/ & harness/   # runAgent、模型网关、RoleRun 协议、TaskToolGateway、多 Harness 后端
+├── agent/ & roles/ & harness/ & subscriptions/  # runAgent、模型网关、RoleRun 协议、TaskToolGateway、多 Harness 后端与多账号 CLI 订阅池/UDS 中转
 ├── review/ & github/ & actions/ & releases/  # 检视与交付验证、github_write 与 Publisher、Actions 扫描、发版本
 ├── management/ & service-roles/ & channels/  # ManagementService、管理/群聊助手、飞书适配与本地消息账本
 ├── schedules/                   # 持久化 Schedule/Occurrence 租约与事件通知 Outbox

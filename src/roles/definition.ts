@@ -13,6 +13,9 @@ import { defaultPermissions, migratePermissions, normalizePermissions, githubRea
 import { recommendedBackend, plannedBackend } from './backends.js';
 import { cachedRuleFiles, maxSkillFiles, skillFilePath, trustedCachedRuleFiles, type CachedRuleFiles } from '../rules/service.js';
 import { assertHarnessModelSourceImplemented, isHarnessModelSource, LOCAL_CONFIG_CAPABLE_HARNESSES, normalizeHarnessModelSource, type HarnessModelSource } from '../harness/subscription.js';
+import { antigravityCliProductId } from '../../runner/agent-products.mjs';
+import { ANTIGRAVITY_EFFORT_LEVELS } from '../subscriptions/types.js';
+import { getStoreSubscriptionService } from '../subscriptions/gateway.js';
 import { roleSkills, type BoundRoleBundle } from './skill-defaults.js';
 import { builtinSkillGeneration, readSkillVersion, MAX_SKILL_BUNDLES, resolveLibraryBundleItems, type ResolvedSkillVersion, type SkillFileEncoding, type SkillOrigin } from './skill-library.js';
 import { buildDefaultProjectBundles, defaultProjectRoleBundleIds, defaultProjectRoleSkillRefs } from './builtin-bundles.js';
@@ -31,7 +34,9 @@ export interface SkillBundleRef { id: string; revision: number; content_hash: st
 export interface RoleSkillRef { skill_id: string; version: number; slug: string; origin: SkillOrigin; content_hash: string }
 export interface RoleDefinitionV2 {
   role_id: string; revision: number; enabled: boolean; kind: RoleKind; name: string; responsibility: string; persona_prompt: string;
-  model_profile_ref: ModelProfileRef | null; skill_refs?: RoleSkillRef[]; skill_bundle_ref: SkillBundleRef | null; skill_bundle_refs?: SkillBundleRef[]; harness_ref: Ref & { model_source?: HarnessModelSource }; permissions: RolePermissions;
+  model_profile_ref: ModelProfileRef | null; skill_refs?: RoleSkillRef[]; skill_bundle_ref: SkillBundleRef | null; skill_bundle_refs?: SkillBundleRef[];
+  harness_ref: Ref & { model_source?: HarnessModelSource; subscription_account_id?: string; model?: string; effort?: string };
+  permissions: RolePermissions;
   /** Server-owned opt-in: old V2 review/Actions dev assignments used the entry's Pi executor. */
   entry_harness_source?: 'role';
   environment_profile_ref: Ref; budget_policy_ref: Ref & { max_turns?: number; max_output_tokens?: number; command_timeout_seconds?: number; max_total_tokens?: number; max_model_requests?: number; max_tool_calls?: number; max_wall_seconds?: number }; output_schema_ref: Ref;
@@ -159,9 +164,24 @@ export function roleConfiguration(s: Store | undefined, repositoryId: string, st
         const normalizedHarnessRef = definition.harness_ref && typeof definition.harness_ref === 'object'
           ? (() => {
               const ms = normalizeHarnessModelSource(definition.harness_ref.model_source);
-              return ms === 'local_config'
+              const base = ms === 'local_config'
                 ? { ...definition.harness_ref, model_source: 'local_config' as const }
                 : (() => { const { model_source: _ms, ...rest } = definition.harness_ref; return rest; })();
+              if (base.id !== antigravityCliProductId) {
+                const { subscription_account_id: _s, model: _m, effort: _e, ...clean } = base;
+                return clean;
+              }
+              const clean: Record<string, unknown> = { id: base.id, version: base.version };
+              if (typeof base.subscription_account_id === 'string' && base.subscription_account_id.trim()) {
+                clean.subscription_account_id = base.subscription_account_id.trim();
+              }
+              if (typeof base.model === 'string' && base.model.trim()) {
+                clean.model = base.model.trim();
+              }
+              if (typeof base.effort === 'string' && (ANTIGRAVITY_EFFORT_LEVELS as readonly string[]).includes(base.effort.trim())) {
+                clean.effort = base.effort.trim();
+              }
+              return clean;
             })()
           : definition.harness_ref;
         const rawRefs: SkillBundleRef[] = Array.isArray(definition.skill_bundle_refs)
@@ -259,6 +279,8 @@ interface RoleConfigurationSources {
   readVersion(skillId: string, version: number): ResolvedSkillVersion;
   /** The repository files the bot last read (cachedRuleFiles), for a skill pinned from the repository. */
   ruleFiles: CachedRuleFiles | null;
+  /** Loaded platform CLI subscription account rows keyed by `(cli, id)` for `antigravity_cli` role binding validation. */
+  subscriptionAccount?: (cli: string, id: string) => Row | undefined;
 }
 
 /** Pins one skill bundle source to its exact files: path, sha256 and size, plus the stored contents. */
@@ -422,7 +444,11 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
     };
     const harnessInput = given.harness_ref ?? (!current.legacy ? previous?.harness_ref : undefined) ?? { id: defaultHarness() };
     if (!harnessInput || typeof harnessInput !== 'object' || Array.isArray(harnessInput) || typeof harnessInput.id !== 'string') invalid('invalid_role_reference', `${field}.harness_ref`);
-    const unknownHarnessKey = Object.keys(harnessInput).find(k => !['id', 'version', 'model_source'].includes(k));
+    const isAntigravity = harnessInput.id === antigravityCliProductId;
+    const allowedHarnessKeys = isAntigravity
+      ? ['id', 'version', 'model_source', 'subscription_account_id', 'model', 'effort']
+      : ['id', 'version', 'model_source'];
+    const unknownHarnessKey = Object.keys(harnessInput).find(k => !allowedHarnessKeys.includes(k));
     if (unknownHarnessKey) invalid('unknown_field', `${field}.harness_ref.${unknownHarnessKey}`);
     const harness = harnesses.find(h => h.id === harnessInput.id); if (!harness) invalid(plannedBackend(harnessInput.id) ? 'agent_backend_unavailable' : 'unknown_role_harness', `${field}.harness_ref.id`);
     // A backend's declared capabilities, rather than a special Manager/Pi pairing, determine admission.
@@ -431,6 +457,37 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
     if (harnessInput.model_source !== undefined && !isHarnessModelSource(harnessInput.model_source)) invalid('invalid_role_reference', `${field}.harness_ref.model_source`);
     const modelSource: HarnessModelSource = normalizeHarnessModelSource(harnessInput.model_source) ?? (!current.legacy && previous?.harness_ref?.id === harness!.id ? normalizeHarnessModelSource(previous.harness_ref.model_source) : null) ?? 'gateway';
     if (modelSource === 'local_config' && !LOCAL_CONFIG_CAPABLE_HARNESSES.has(harness!.id)) invalid('subscription_mode_not_implemented', `${field}.harness_ref.model_source`);
+    let antigravitySubId: string | undefined;
+    let antigravityModel: string | undefined;
+    let antigravityEffort: string | undefined;
+    if (isAntigravity) {
+      if (harnessInput.subscription_account_id !== undefined && harnessInput.subscription_account_id !== null && harnessInput.subscription_account_id !== '') {
+        if (typeof harnessInput.subscription_account_id !== 'string') invalid('invalid_role_reference', `${field}.harness_ref.subscription_account_id`);
+        const trimmedId = harnessInput.subscription_account_id.trim();
+        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(trimmedId)) invalid('invalid_role_reference', `${field}.harness_ref.subscription_account_id`);
+        if (authority.subscriptionAccount && (enabled || trimmedId !== previous?.harness_ref?.subscription_account_id)) {
+          const subRow = authority.subscriptionAccount(antigravityCliProductId, trimmedId);
+          if (!subRow || (subRow.enabled !== true && subRow.enabled !== 1)) {
+            invalid('subscription_account_unavailable', `${field}.harness_ref.subscription_account_id`);
+          }
+        }
+        antigravitySubId = trimmedId;
+      }
+      if (harnessInput.model !== undefined && harnessInput.model !== null && harnessInput.model !== '') {
+        if (typeof harnessInput.model !== 'string') invalid('invalid_role_reference', `${field}.harness_ref.model`);
+        const trimmedModel = harnessInput.model.trim();
+        if (!trimmedModel || trimmedModel.length > 128 || /[\x00-\x1f\x7f]/.test(trimmedModel)) {
+          invalid('invalid_role_reference', `${field}.harness_ref.model`);
+        }
+        antigravityModel = trimmedModel;
+      }
+      if (harnessInput.effort !== undefined && harnessInput.effort !== null && harnessInput.effort !== '') {
+        if (typeof harnessInput.effort !== 'string' || !(ANTIGRAVITY_EFFORT_LEVELS as readonly string[]).includes(harnessInput.effort.trim())) {
+          invalid('invalid_role_reference', `${field}.harness_ref.effort`);
+        }
+        antigravityEffort = harnessInput.effort.trim();
+      }
+    }
     let model: ModelProfileRef | null = null;
     if (given.model_profile_ref !== undefined && given.model_profile_ref !== null) {
       const ref = given.model_profile_ref, mfield = `${field}.model_profile_ref`;
@@ -581,7 +638,14 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
     const permissions = updatePermissions(previous?.permissions ?? defaultPermissions(id,kind),permissionInput);
     const definition: RoleDefinitionV2 = { role_id: id, revision: 0, enabled, kind, name: textField('name', 80, defaultName), responsibility: textField('responsibility', 2000, defaultResponsibility),
       persona_prompt: textField('persona_prompt', 32000, previous?.persona_prompt ?? roleTemplate(id)), model_profile_ref: model, skill_refs: directSkillRefs, skill_bundle_ref: skill, skill_bundle_refs: skillRefs,
-      harness_ref: { id: harness!.id, version: harness!.version, ...(modelSource === 'local_config' ? { model_source: 'local_config' as const } : {}) },
+      harness_ref: {
+        id: harness!.id,
+        version: harness!.version,
+        ...(modelSource === 'local_config' ? { model_source: 'local_config' as const } : {}),
+        ...(antigravitySubId ? { subscription_account_id: antigravitySubId } : {}),
+        ...(antigravityModel ? { model: antigravityModel } : {}),
+        ...(antigravityEffort ? { effort: antigravityEffort } : {}),
+      },
       permissions,
       environment_profile_ref: environmentRef,
       budget_policy_ref: budget, output_schema_ref: pick('output_schema_ref', outputSchemas, allowed.output, allowed.output[0]!, 'output_schema_not_allowed') };
@@ -634,11 +698,24 @@ async function readConfigurationSources(s: Store, repositoryId: string, input: a
     try { versions.set(key, await readSkillVersion(s, repositoryId, ref.skill_id, ref.version)); }
     catch (error) { if (error instanceof HttpError) versions.set(key, error); else throw error; }
   }
+  const subscriptionIds: string[] = [...new Set<string>(
+    (Array.isArray(input.roles) ? input.roles : [])
+      .map((r: any) => r?.harness_ref?.subscription_account_id)
+      .filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+      .map((id: string) => id.trim()),
+  )];
+  const subscriptionRows = new Map<string, Row>();
+  if (subscriptionIds.length) {
+    for (const row of await sql`SELECT id, cli, label, enabled, status FROM cli_subscription_accounts WHERE id = ANY(${subscriptionIds}::text[])`) {
+      subscriptionRows.set(`${String(row.cli)}:${String(row.id)}`, row);
+    }
+  }
   return {
     bundle: (id, revision) => pinned.get(id+'@'+revision),
     latestBundle: id => latest.get(id),
     modelId: (await readPolicy(s, repositoryId))?.model_id ?? null,
     ruleFiles: await cachedRuleFiles(s, repositoryId),
+    subscriptionAccount: (cli, id) => subscriptionRows.get(`${cli}:${id}`),
     readVersion: (skillId, version) => {
       const value = versions.get(skillId+'@'+version);
       if (!value) return fail(404, 'skill_version_not_found');
@@ -831,7 +908,14 @@ export interface RoleSnapshot {
   prompt: { framework_hash: string; persona_hash: string; system_hash: string };
   model: { source: 'role' | 'workflow' | 'project' | 'external_harness' | 'local_config'; workflow: string; requested: ModelProfileRef | null; id: string; version: number; name: string; profile_hash: string | null; api: string | null; tool_calls: boolean | null; structured_output: string | null };
   skills: { id: string; revision: number; content_hash: string; source: any; files: { path: string; sha256: string; bytes: number }[] } | null;
-  harness: { id: string; version: string; session: string; events: string; environment: string; runtime: { package: string; version: string } | null; source: 'role' | 'entry_executor' | 'legacy'; model_source?: HarnessModelSource };
+  harness: {
+    id: string; version: string; session: string; events: string; environment: string; runtime: { package: string; version: string } | null;
+    source: 'role' | 'entry_executor' | 'legacy';
+    model_source?: HarnessModelSource;
+    subscription_account_id?: string;
+    model?: string;
+    effort?: string;
+  };
   capability: { id: string; version: string; tools: readonly string[] | null; authorities: Record<string, boolean>; permissions?: RolePermissions };
   environment: { id: string; version: string; workspace: string; repository: boolean; isolation?: string };
   budget: RoleDefinitionV2['budget_policy_ref'];
@@ -884,6 +968,9 @@ export async function resolveConfiguredRole(s: Store, repositoryId: string, role
   if(runsInTaskCheckout(harness)&&!harness.kinds.includes(definition.kind))return stop('harness_role_unsupported','waiting_configuration',`${field}.harness_ref.id：${harness.id} 未声明 ${definition.kind} 能力。`);
   // Resolve the model in order, and keep the precise reason when a configured one is not usable.
   let model: ReturnType<typeof openModel>, source: RoleSnapshot['model']['source'], profile: { api: string | null; tool_calls: boolean | null; structured_output: string | null } = { api: 'openai-chat-completions', tool_calls: true, structured_output: 'tool_call' }, profileHash: string | null;
+  let resolvedSubAccountId: string | undefined;
+  let resolvedAntigravityModel: string | undefined;
+  let resolvedAntigravityEffort: string | undefined;
   const hasConfigOverride = (harness.id === 'claude_code' && Boolean(process.env.BOT_CLAUDE_CODE_CONFIG)) || (harness.id === 'codex' && Boolean(process.env.BOT_CODEX_CONFIG));
   if (modelSource === 'local_config') {
     // Local project-computer config mode (#1260): platform injects no model configuration; CLI reads /workspace/home.
@@ -895,7 +982,26 @@ export async function resolveConfiguredRole(s: Store, repositoryId: string, role
   } else if (harness.externalModel) {
     // The driver brings its own model: no project model is resolved, opened or substituted, and a role model is an error.
     if (definition.model_profile_ref) return stop('harness_model_profile_unsupported', 'waiting_configuration', `${field}.model_profile_ref：${harness.id} 使用执行器自带的模型，不能再指定项目模型。`);
-    model = { id: harness.id, version: 1, url: '', key: '', model: 'external', pricing: null as any }; source = 'external_harness'; profile = { api: null, tool_calls: null, structured_output: null }; profileHash = null;
+    if (harness.id === antigravityCliProductId) {
+      const explicitSubId = !harnessOverride ? definition.harness_ref.subscription_account_id?.trim() : undefined;
+      const resolvedSub = await getStoreSubscriptionService(s).resolveAccountForRun('antigravity_cli', explicitSubId);
+      resolvedSubAccountId = resolvedSub.account.id;
+      resolvedAntigravityModel = !harnessOverride ? definition.harness_ref.model?.trim() || undefined : undefined;
+      resolvedAntigravityEffort = !harnessOverride ? definition.harness_ref.effort?.trim() || undefined : undefined;
+      model = {
+        id: `${antigravityCliProductId}:${resolvedSub.account.id}`,
+        version: 1,
+        url: '',
+        key: '',
+        model: resolvedAntigravityModel || `${antigravityCliProductId}:default`,
+        pricing: null as any,
+      };
+      source = 'external_harness';
+      profile = { api: null, tool_calls: null, structured_output: null };
+      profileHash = null;
+    } else {
+      model = { id: harness.id, version: 1, url: '', key: '', model: 'external', pricing: null as any }; source = 'external_harness'; profile = { api: null, tool_calls: null, structured_output: null }; profileHash = null;
+    }
   } else if (definition.model_profile_ref) {
     const ref = definition.model_profile_ref, row = await readVisibleModel(s, repositoryId, ref.model_id);
     if (!row?.api_key) return stop('role_model_not_available', 'waiting_configuration', `${field}.model_profile_ref.model_id：模型 ${ref.model_id} 已删除、撤销或没有凭据；不会换用其他模型。`);
@@ -943,7 +1049,14 @@ export async function resolveConfiguredRole(s: Store, repositoryId: string, role
     prompt: { framework_hash: sha256(systemInstructions), persona_hash: sha256(definition.persona_prompt), system_hash: sha256(system) },
     model: { source, workflow, requested: definition.model_profile_ref, id: model.id, version: model.version, name: model.model, profile_hash: profileHash, ...profile },
     skills,
-    harness: { id: harness.id, version: harness.version, session: harness.session, events: harness.events, environment: harness.environment, runtime: harness.runtime, source: harnessOverride ? (options.pinned ? 'legacy' : 'entry_executor') : config.legacy ? 'legacy' : 'role', ...(modelSource === 'local_config' ? { model_source: 'local_config' as const } : {}) },
+    harness: {
+      id: harness.id, version: harness.version, session: harness.session, events: harness.events, environment: harness.environment, runtime: harness.runtime,
+      source: harnessOverride ? (options.pinned ? 'legacy' : 'entry_executor') : config.legacy ? 'legacy' : 'role',
+      ...(modelSource === 'local_config' ? { model_source: 'local_config' as const } : {}),
+      ...(resolvedSubAccountId ? { subscription_account_id: resolvedSubAccountId } : {}),
+      ...(resolvedAntigravityModel ? { model: resolvedAntigravityModel } : {}),
+      ...(resolvedAntigravityEffort ? { effort: resolvedAntigravityEffort } : {}),
+    },
     capability: permission,
     environment: { id: environment.id, version: environment.version, workspace: environment.workspace, repository: environment.repository },
     budget: definition.budget_policy_ref, output_schema: { id: schema.id, version: schema.version, tool: schema.tool } };

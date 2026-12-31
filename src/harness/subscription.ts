@@ -15,16 +15,18 @@ export type HarnessModelSource = 'gateway' | 'local_config';
 
 export const HARNESS_MODEL_SOURCES: readonly HarnessModelSource[] = ['gateway', 'local_config'] as const;
 
-export const LOCAL_CONFIG_CAPABLE_HARNESSES: ReadonlySet<string> = new Set<AgentToolCli>(['claude_code', 'codex']);
+export type LocalConfigCli = 'claude_code' | 'codex';
+
+export const LOCAL_CONFIG_CAPABLE_HARNESSES: ReadonlySet<string> = new Set<LocalConfigCli>(['claude_code', 'codex']);
 /** Back-compat alias kept for existing callers/tests. */
 export const SUBSCRIPTION_CAPABLE_HARNESSES = LOCAL_CONFIG_CAPABLE_HARNESSES;
 
-export const SUBSCRIPTION_PROVIDER_DOMAINS: Record<AgentToolCli, readonly string[]> = {
+export const SUBSCRIPTION_PROVIDER_DOMAINS: Record<LocalConfigCli, readonly string[]> = {
   claude_code: ['api.anthropic.com', 'claude.ai'],
   codex: ['api.openai.com', 'chatgpt.com', 'auth.openai.com'],
 };
 
-export const LOCAL_CONFIG_FILES: Record<AgentToolCli, readonly string[]> = {
+export const LOCAL_CONFIG_FILES: Record<LocalConfigCli, readonly string[]> = {
   claude_code: ['/workspace/home/.claude/settings.json', '/workspace/home/.claude/.credentials.json'],
   codex: ['/workspace/home/.codex/config.toml', '/workspace/home/.codex/auth.json'],
 };
@@ -58,7 +60,7 @@ export interface CliConfigSnapshot {
   }>>;
 }
 
-export function subscriptionStatusView(harness: AgentToolCli, snapshot?: CliConfigSnapshot | null): LocalModelConfigStatusView {
+export function subscriptionStatusView(harness: LocalConfigCli, snapshot?: CliConfigSnapshot | null): LocalModelConfigStatusView {
   const entry = snapshot?.available ? snapshot.clis?.[harness] : undefined;
   return {
     supported: true,

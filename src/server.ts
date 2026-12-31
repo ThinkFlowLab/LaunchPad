@@ -55,6 +55,9 @@ import { managerApi } from './dispatch/api.js';
 import { evalTaskBankUiEnabled, evalSkillCandidatesUiEnabled, evalSkillVariantsPairingEnabled, evalSkillPromotionEnabled, evalPrReplayEnabled, settingsApi } from './app/settings.js';
 import { agentToolsApi } from './app/agent-tools.js';
 import { AgentToolManager, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tools.js';
+import { cliSubscriptionsApi } from './subscriptions/api.js';
+import { antigravityAccess, registerStoreSubscriptionService } from './subscriptions/gateway.js';
+import { CliSubscriptionService } from './subscriptions/service.js';
 import { activeCliVersions } from './roles/role-run.js';
 import { StorageReport } from './app/storage.js';
 import { serviceRolesApi } from './service-roles/api.js';
@@ -141,6 +144,8 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   assistantHomes?: string;
   /** Read-only CLI tool volume manager (#705), mounted at /opt/agent-tools. */
   agentTools?: AgentToolManager;
+  /** Platform-level multi-account CLI subscription pool (e.g. Antigravity CLI OAuth accounts). */
+  cliSubscriptions?: CliSubscriptionService;
   /** Per-project isolated binary tool volume service (#1322), mounted at /project-tools. */
   projectTools?: ProjectToolsService;
   /** Optional root directory for per-project tool snapshots when projectTools instance is not passed. */
@@ -342,6 +347,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       },
     } : {}),
   });
+  const cliSubscriptions = options.cliSubscriptions ?? new CliSubscriptionService({
+    store,
+    toolsRoot: agentTools.volumeRoot,
+    onAccountDisabledOrDeleted: accountId => {
+      void antigravityAccess.revokeAccount(accountId);
+    },
+  });
+  registerStoreSubscriptionService(store, cliSubscriptions);
   const projectTools = options.projectTools ?? new ProjectToolsService(store, {
     root: options.projectToolsDir ?? process.env.BOT_PROJECT_TOOLS_DIR ?? (options.assistantHomes ? DEFAULT_PROJECT_TOOLS_ROOT : undefined),
     manager: toolsManager,
@@ -1047,6 +1060,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     };
     guard();
     if (path === '/api/agent-tools/install' || path === '/api/agent-tools/upgrade') res.setTimeout(1_200_000);
+    if (mutation && (path === '/api/cli-subscriptions/login/start' || path === '/api/cli-subscriptions/login/complete' || /^\/api\/cli-subscriptions\/[^/]+\/refresh$/.test(path))) {
+      res.setTimeout(120_000);
+    }
     if (mutation && (path.startsWith('/api/nodes/') || /^\/api\/repositories\/[^/]+\/node$/.test(path))) res.setTimeout(300_000);
     if (mutation && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/(?:runs|apply-preview)$/.test(path)) res.setTimeout(960_000);
     const switchRuntime = {
@@ -1080,6 +1096,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await releases.api(user, method, url, input)
       ?? await settingsApi(store, user, method, path, input, options.imageTag, options.projects?.manager, assistants)
       ?? await agentToolsApi(store, agentTools, user, method, path, input)
+      ?? await cliSubscriptionsApi(cliSubscriptions, user, method, url, input)
       ?? await assistantComputersApi(assistants, user, method, path)
       ?? await storage.api(user, method, path, input, url.searchParams)
       ?? await serviceRolesApi(store, user, method, path, input)
@@ -1198,6 +1215,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     unbindStoreClusterHub(store, cluster.hub);
     channels.close();
     channelConnections.close();
+    cliSubscriptions.close();
     githubLogin.identity?.close();
     drained = Promise.allSettled([cluster.close(), webhooks.close(), personalDelegates.close(), agentEventsConsumer.close(), agentEventsBroker.close('maintenance'), channelsStarted.then(() => channels.drain()),
       assistants.close(), projectTools.stop(), scheduler.close(), consolidation.stop(), managementApi.agent.close(), githubLogin.identity?.drain(), ...(ownedRuntimeHealth ? [runtimeHealth.stop()] : [])]);

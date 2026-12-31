@@ -43,7 +43,7 @@ test('the tool volume page installs a CLI, reports a refused download and keeps 
     await expect(page.locator('nav.project-nav a', { hasText: '工作电脑与工具' })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByTestId('settings-tab-computers-tools')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '工具卷', exact: true })).toBeVisible();
-    for (const cli of ['claude_code', 'codex', 'icode', 'workswarm']) {
+    for (const cli of ['claude_code', 'codex', 'antigravity_cli', 'icode', 'workswarm']) {
       const card = page.locator(`.agent-tools-cli[data-cli="${cli}"]`);
       await expect(card).toContainText('尚未安装');
       await expect(card.locator('button[data-action="install"]')).toBeVisible();

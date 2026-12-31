@@ -850,11 +850,31 @@ test('a failed prune that finishes after a successful install does not overwrite
 });
 
 test('#1260 unified product registry covers all third-party agents except Pi and every default version satisfies compatibility', () => {
-  assert.deepEqual([...AGENT_TOOL_PRODUCTS], ['claude_code', 'codex', 'icode', 'workswarm']);
+  assert.deepEqual([...AGENT_TOOL_PRODUCTS], ['claude_code', 'codex', 'icode', 'workswarm', 'antigravity_cli']);
   assert.equal(AGENT_TOOL_PRODUCTS.includes('pi'), false, 'built-in Pi must not be in tool volume registry');
   for (const product of AGENT_PRODUCT_REGISTRY) {
     assert.equal(satisfiesProductVersion(product.id, product.defaultVersion, 'x64'), true, `${product.id}@${product.defaultVersion} must satisfy range`);
   }
+});
+
+test('installs Antigravity CLI from official manifest with SHA-512 verification and extracts antigravity to bin/agy', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-tools-agy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const upstream = await startMockToolUpstream(t, 'x64');
+  const tools = new AgentToolManager({ volumeRoot: root, containerRoot: '/opt/agent-tools', arch: 'x64', sources: upstream.sources });
+
+  upstream.setTamperAntigravityHash(true);
+  await assert.rejects(() => tools.install({ cli: 'antigravity_cli', version: '1.6.7' }), { code: 'agent_tool_hash_mismatch' });
+  assert.equal(existsSync(join(root, 'antigravity_cli', '1.6.7')), false);
+  upstream.setTamperAntigravityHash(false);
+
+  const out = await tools.install({ cli: 'antigravity_cli', version: '1.6.7' });
+  assert.equal(out.compatible, true);
+  assert.equal(out.installed.version, '1.6.7');
+  assert.equal(out.installed.container_executable, '/opt/agent-tools/antigravity_cli/1.6.7/bin/agy');
+  assert.equal(existsSync(join(root, 'antigravity_cli', '1.6.7', 'bin', 'agy')), true);
+  assert.equal(tools.status().clis.antigravity_cli.available, true);
+  assert.equal(tools.status().clis.antigravity_cli.selected_version, '1.6.7');
 });
 
 test('#1260 installs iCode and WorkSwarm (via isolated acpBuilder + uv on volume), rejects tampered/unverified/unisolated builds', async t => {
@@ -936,14 +956,15 @@ test('#1260 auto-install reconciles empty volume idempotently, respects opt-out/
   assert.deepEqual(disabledRes.installed, []);
   assert.equal(disabled.status().auto_install_enabled, false);
 
-  // 2. Partial failure (codex returns 502) does not block claude_code, icode, workswarm; persists error & backoff.
+  // 2. Partial failure (codex returns 502) does not block other agents; persists error & backoff.
   upstream.setFailProduct('codex', true);
   const mgr1 = makeManager({ autoInstallEnabled: true });
   const res1 = await mgr1.reconcileAutoInstall();
-  assert.deepEqual(res1.installed.sort(), ['claude_code@2.1.319', 'icode@0.36.0', 'workswarm@0.2.9']);
+  assert.deepEqual(res1.installed.sort(), ['antigravity_cli@1.6.7', 'claude_code@2.1.319', 'icode@0.36.0', 'workswarm@0.2.9']);
   assert.equal(res1.failed.length, 1);
   assert.equal(res1.failed[0].product, 'codex');
   const st1 = mgr1.status();
+  assert.equal(st1.clis.antigravity_cli.available, true);
   assert.equal(st1.clis.claude_code.available, true);
   assert.equal(st1.clis.icode.available, true);
   assert.equal(st1.clis.workswarm.available, true);

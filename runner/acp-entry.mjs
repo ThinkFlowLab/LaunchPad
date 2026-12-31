@@ -5,8 +5,10 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startMcpHttp } from './mcp-bridge.mjs';
 import { icodeProductId, validateAcpLaunch, workswarmProductId } from './acp-products.mjs';
+import { antigravityCliProductId } from './agent-products.mjs';
 
 import { configureICode, icodeAnswer } from './icode.mjs';
+import { cleanupAntigravityToken, configureAntigravity } from './antigravity.mjs';
 import { configureWorkSwarm, releaseAcpPorts, reserveAcpPorts, reserveWorkSwarmPorts } from './workswarm.mjs';
 
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
@@ -18,15 +20,16 @@ const abort = new AbortController();
 const children = [];
 let agent, sessionId, mcp, prompting = false, closing = false, cancelled = false;
 let sequence = 0;
-let icode = false, supportsClose = false, retiring, acpInstance;
+let icode = false, antigravity = false, supportsClose = false, retiring, acpInstance;
 const pending = new Map();
 const write = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const event = body => write({ type: 'event', event: body });
 
 class AcpError extends Error {
-  constructor(code, message = code) {
+  constructor(code, message = code, rpcCode = undefined) {
     super(message);
     this.code = code;
+    this.rpcCode = rpcCode;
   }
 }
 
@@ -44,6 +47,7 @@ function close(error) {
   for (const child of children) child.kill('SIGTERM');
   // The mailbox group owner kills every remaining descendant, including ones still holding pipes open.
   void mcp?.close();
+  if (antigravity && process.env.HOME) void cleanupAntigravityToken(process.env.HOME);
   for (const child of children) child.unref();
   for (const child of children) {
     child.stdin?.destroy();
@@ -146,7 +150,7 @@ function handle(frame, answers) {
     return;
   }
   const waiting = pending.get(id);
-  if (frame.error) waiting?.reject(new AcpError('acp_rpc_error', String(frame.error.message ?? 'ACP request failed')));
+  if (frame.error) waiting?.reject(new AcpError('acp_rpc_error', String(frame.error.message ?? 'ACP request failed'), frame.error.code));
   else if (Object.hasOwn(frame, 'result')) waiting?.resolve(frame.result);
   else if (waiting) waiting.reject(new AcpError('acp_invalid_response'));
 }
@@ -217,21 +221,22 @@ try {
   acpInstance = config.instance_id;
   const launch = validateAcpLaunch(config.acp_product.launch);
   icode = config.acp_product.id === icodeProductId;
+  antigravity = config.acp_product.id === antigravityCliProductId;
   const workswarm = config.acp_product.id === workswarmProductId;
   const executable = process.argv[3];
-  const productDir = icode ? dirname(dirname(executable)) : dirname(dirname(dirname(executable)));
+  const productDir = icode || antigravity ? dirname(dirname(executable)) : dirname(dirname(dirname(executable)));
   const runDir = join(agentDir, 'acp-' + config.instance_id);
   await mkdir(runDir, { mode: 0o700 });
   const variables = {
     product: join(productDir, 'source'), state: process.env.HOME, run: runDir,
-    model: config.model, relay: process.env.BOT_ACP_RELAY_URL + '/v1', token,
+    model: config.model, relay: process.env.BOT_ACP_RELAY_URL + '/v1', relay_origin: process.env.BOT_ACP_RELAY_URL, token,
     workspace: root, access: JSON.stringify(config.execution_access ?? {}),
   };
   // Reserve each sidecar's per-run loopback port until it is bound and healthy.
   const ports = workswarm ? await reserveWorkSwarmPorts(acpInstance)
     : await reserveAcpPorts(acpInstance, launch.sidecars.map(sidecar => sidecar.name));
   for (const sidecar of launch.sidecars) variables[`port:${sidecar.name}`] = String(ports[sidecar.name]);
-  const expand = (template, values = variables) => template.replace(/\{(product|state|run|model|relay|token|workspace|access|port:[\w-]+)\}/g, (_, key) => {
+  const expand = (template, values = variables) => template.replace(/\{(product|state|run|model|relay_origin|relay|token|workspace|access|port:[\w-]+)\}/g, (_, key) => {
     if (!Object.hasOwn(values, key)) throw new AcpError('acp_invalid_launch_variable', key);
     return values[key];
   });
@@ -268,6 +273,7 @@ try {
   if (closing) throw new AcpError('acp_connection_closed');
   const env = { ...environment(), ...swarm?.env };
   const icodeConfigured = icode ? await configureICode(config, env) : null;
+  const antigravityConfigured = antigravity ? await configureAntigravity(config, env, root) : null;
   if (closing) throw new AcpError('acp_connection_closed');
   agent = start(executable, launch.args.map(arg => expand(arg)), env, 'agent', true, swarm?.workspace);
   consumeProtocol(agent.stdout, frame => handle(frame, launch.answers));
@@ -302,12 +308,49 @@ try {
     sessionId = created?.sessionId;
     if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 8192) throw new AcpError('acp_invalid_session');
   }
+  if (antigravity && sessionId) {
+    if (typeof config.antigravity_model === 'string' && config.antigravity_model.trim()) {
+      const modelValue = config.antigravity_model.trim();
+      try {
+        await request('session/set_config_option', { sessionId, configId: 'model', value: modelValue }, STARTUP_MS);
+      } catch (err) {
+        if (err?.code === 'acp_rpc_error') {
+          const msg = String(err.message || '');
+          // Only fall back to legacy session/set_model when the server does not implement set_config_option,
+          // never when it explicitly rejected the model ID (`Unknown model ID` / invalid params).
+          if (err.rpcCode === -32601 || /method not found|-32601|unsupported/i.test(msg)) {
+            try {
+              await request('session/set_model', { sessionId, modelId: modelValue }, STARTUP_MS);
+            } catch (setErr) {
+              if (setErr?.code === 'acp_rpc_error') throw new AcpError('antigravity_model_unavailable', setErr.message);
+              throw setErr;
+            }
+          } else {
+            throw new AcpError('antigravity_model_unavailable', msg || `Unknown model ID: ${modelValue}`);
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+    if (typeof config.antigravity_effort === 'string' && config.antigravity_effort.trim()) {
+      try {
+        await request('session/set_config_option', { sessionId, configId: 'thought_level', value: config.antigravity_effort.trim() }, STARTUP_MS);
+      } catch (err) {
+        if (err?.code === 'acp_rpc_error') {
+          throw new AcpError('antigravity_effort_unsupported', String(err.message || `Unsupported thinking level: ${config.antigravity_effort.trim()}`));
+        }
+        throw err;
+      }
+    }
+  }
+  const skillInfo = icodeConfigured ?? antigravityConfigured;
   write({
     type: 'ready',
     session_id: sessionId,
     recoveryMode,
-    ...(icodeConfigured?.skill_paths?.length ? { skill_paths: icodeConfigured.skill_paths } : {}),
-    ...(icodeConfigured?.skills?.length ? { skills: icodeConfigured.skills } : {}),
+    ...(skillInfo?.skill_paths?.length ? { skill_paths: skillInfo.skill_paths } : {}),
+    ...(skillInfo?.skills?.length ? { skills: skillInfo.skills } : {}),
   });
 
   const input = createInterface({ input: process.stdin });
@@ -320,6 +363,10 @@ try {
       if (typeof prompt.text !== 'string') throw new AcpError('acp_invalid_prompt');
       const result = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt.text }] });
       if (typeof result?.stopReason !== 'string') throw new AcpError('acp_invalid_prompt_response');
+      const turnUsage = result?._meta?.antigravity?.turnUsage ?? result?.usage;
+      if (turnUsage && typeof turnUsage === 'object') {
+        event({ type: 'usage', source: 'acp_turn_usage', usage: turnUsage });
+      }
       write({ type: 'turn', stop_reason: result.stopReason });
       if (cancelled) void closeSession();
     } catch (error) {

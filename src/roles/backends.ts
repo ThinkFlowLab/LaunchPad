@@ -1,11 +1,14 @@
+import { existsSync } from 'node:fs';
 import { icodeProductId, workswarmProductId } from '../../runner/acp-products.mjs';
+import { antigravityCliProductId } from '../../runner/agent-products.mjs';
 import type { Store, Row } from '../storage/database.js';
 import {
   DEFAULT_AGENT_TOOLS_ROOT,
   inspectAgentTools,
-  type AgentToolCli,
 } from '../harness/agent-tools.js';
-import { subscriptionStatusView, type CliConfigSnapshot } from '../harness/subscription.js';
+import { subscriptionStatusView, type CliConfigSnapshot, type LocalConfigCli } from '../harness/subscription.js';
+import { getStoreSubscriptionService } from '../subscriptions/gateway.js';
+import type { SubscriptionAccountSummary } from '../subscriptions/types.js';
 import { openModel, readVisibleModel, selectedModel, servesProject } from '../agent/model.js';
 import { readModel } from '../models/repo.js';
 import { oldRows } from '../tasks/repo/shape.js';
@@ -21,6 +24,7 @@ const names: Record<string, string> = {
   pi: 'Pi',
   claude_code: 'Claude Code',
   codex: 'Codex',
+  [antigravityCliProductId]: 'Antigravity CLI',
   [icodeProductId]: 'iCode',
   [workswarmProductId]: 'WorkSwarm',
 };
@@ -65,6 +69,7 @@ export interface BackendRuntimeStatus {
   reason_code: string | null;
   reason: string | null;
   subscription: ReturnType<typeof subscriptionStatusView> | null;
+  cli_subscriptions?: { cli: 'antigravity_cli'; accounts: SubscriptionAccountSummary[] } | null;
 }
 
 const emptyConnectivity = (): ModelConnectivityStatus => ({
@@ -323,7 +328,7 @@ function relayUnavailable(label: string, modelCount: number, modelErrorCode?: st
 }
 
 async function containerCliStatus(
-  cli: AgentToolCli,
+  cli: LocalConfigCli,
   store?: Store,
   repositoryId?: string,
   toolsRoot?: string,
@@ -382,6 +387,61 @@ async function containerCliStatus(
     reason_code: reasonCode,
     reason,
     subscription: localConfigView,
+  };
+}
+
+async function antigravityCliStatus(
+  store?: Store,
+  toolsRoot?: string,
+): Promise<BackendRuntimeStatus> {
+  const root = toolsRoot ?? process.env.BOT_AGENT_TOOLS_DIR ?? DEFAULT_AGENT_TOOLS_ROOT;
+  const inspected = inspectAgentTools(root);
+  const info = inspected.clis.antigravity_cli;
+  const label = names[antigravityCliProductId] ?? 'Antigravity CLI';
+  const envBin = process.env.BOT_ANTIGRAVITY_CLI_BIN?.trim() || '';
+  const configOverride = Boolean(envBin && existsSync(envBin));
+  const installedVersions = [...info.compatible_versions, ...info.incompatible_versions];
+  const displayRoot = inspected.container_root;
+  const accounts = store ? await getStoreSubscriptionService(store).listAccountSummaries('antigravity_cli') : [];
+  const hasAccounts = store ? accounts.length > 0 : true;
+
+  let reasonCode: string | null = null;
+  let reason: string | null = null;
+  if (!configOverride && !info.available) {
+    reasonCode = info.reason ?? 'cli_not_installed';
+    const formatter = cliReasonMessages[reasonCode];
+    reason = formatter
+      ? formatter(label, displayRoot, info.compatible_range, installedVersions)
+      : `${label} 工具卷不可用（${reasonCode}）。`;
+  } else if (!hasAccounts) {
+    reasonCode = 'subscription_account_required';
+    reason = '尚未登录可用的 Antigravity CLI 订阅账号，请平台管理员在「系统设置 → 共享模型 → CLI 订阅账号」中完成登录。';
+  }
+
+  const ready = reasonCode === null;
+  return {
+    source: 'tool_volume',
+    ready,
+    status: ready ? 'ready' : 'unavailable',
+    volume_root: displayRoot,
+    volume_present: inspected.volume_present,
+    cli_installed: installedVersions.length > 0 || configOverride,
+    installed_versions: installedVersions,
+    compatible_versions: info.compatible_versions,
+    incompatible_versions: info.incompatible_versions,
+    selected_version: info.selected_version,
+    compatible_range: info.compatible_range,
+    tested_version: info.tested_version,
+    node_version: null,
+    config_override: configOverride,
+    model_relay_ready: hasAccounts,
+    model_count: accounts.length,
+    resolved_model: null,
+    connectivity: emptyConnectivity(),
+    reason_code: reasonCode,
+    reason,
+    subscription: null,
+    cli_subscriptions: { cli: 'antigravity_cli', accounts },
   };
 }
 
@@ -480,8 +540,10 @@ export async function agentBackends(store?: Store, repositoryId?: string, toolsR
       // report. Adding a backend no longer means editing a list of two ids.
       const runtime_status = h.id === icodeProductId || h.id === workswarmProductId
         ? await acpReleaseStatus(h.id, store, repositoryId, toolsRoot, project)
+        : h.id === antigravityCliProductId
+        ? await antigravityCliStatus(store, toolsRoot)
         : h.tool_volume
-        ? await containerCliStatus(h.tool_volume, store, repositoryId, toolsRoot, cliConfig, project)
+        ? await containerCliStatus(h.tool_volume as LocalConfigCli, store, repositoryId, toolsRoot, cliConfig, project)
         // Task tools alone do not place a driver in the project computer: a control-plane driver reports its evidence
         // through the platform and has no workspace install path to describe (#1192 review F2).
         : h.environment === 'workspace' && h.capabilities.raw_evidence === 'task_tools' ? declaredRuntimeStatus(h) : null;
@@ -493,7 +555,7 @@ export async function agentBackends(store?: Store, repositoryId?: string, toolsR
         version: h.version,
         kinds: h.kinds,
         model_source: h.externalModel ? 'external_harness' : 'project',
-        supported_model_sources: h.tool_volume ? ['gateway', 'local_config'] : ['gateway'],
+        supported_model_sources: h.id === antigravityCliProductId ? ['cli_subscription'] : h.tool_volume ? ['gateway', 'local_config'] : ['gateway'],
         supported_model_apis: h.model_api,
         integration_issue: null,
         runtime_status,

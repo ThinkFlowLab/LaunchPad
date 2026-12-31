@@ -23,6 +23,8 @@ import {
   AGENT_TOOL_ACP_PRODUCTS,
   AGENT_TOOL_CLIS,
   AGENT_TOOL_PRODUCTS,
+  antigravityCliProductId,
+  antigravityCliReleases,
   BUNDLED_NODE_VERSION,
   BUNDLED_UV_RELEASE,
   COMPATIBLE_CLI_RANGES,
@@ -53,6 +55,8 @@ export {
   AGENT_TOOL_ACP_PRODUCTS,
   AGENT_TOOL_CLIS,
   AGENT_TOOL_PRODUCTS,
+  antigravityCliProductId,
+  antigravityCliReleases,
   BUNDLED_NODE_VERSION,
   BUNDLED_UV_RELEASE,
   COMPATIBLE_CLI_RANGES,
@@ -184,7 +188,14 @@ export interface AgentToolsVolumeStatus {
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
-const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+const SHA512_RE = /^[a-f0-9]{128}$/;
+const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+
+function cliBinaryName(cli: AgentToolCli): string {
+  if (cli === 'claude_code') return 'claude';
+  if (cli === 'codex') return 'codex';
+  return 'agy';
+}
 
 export function isAgentToolProduct(value: unknown): value is AgentToolProduct {
   return typeof value === 'string' && AGENT_PRODUCT_MAP.has(value);
@@ -406,9 +417,10 @@ function readValidCliManifest(
     if (parsed.schema !== 'bot.agent-tools/1' || parsed.cli !== cli || parsed.version !== version || parsed.arch !== arch) return null;
     if (parsed.libc !== undefined && parsed.libc !== 'glibc' && parsed.libc !== 'musl') return null;
     if (typeof parsed.installed_at !== 'string' || !parsed.installed_at) return null;
-    const expectedExec = posix.join(containerRoot, cli, version, 'bin', cli === 'claude_code' ? 'claude' : 'codex');
+    const binName = cliBinaryName(cli);
+    const expectedExec = posix.join(containerRoot, cli, version, 'bin', binName);
     if (parsed.container_executable !== expectedExec) return null;
-    const hostExec = resolve(versionDir, 'bin', cli === 'claude_code' ? 'claude' : 'codex');
+    const hostExec = resolve(versionDir, 'bin', binName);
     if (!verifySafeExecutable(rootReal, hostExec)) return null;
 
     if (cli === 'claude_code') {
@@ -803,7 +815,7 @@ export function selectCompatibleCliVersion(
     container_executable: manifest.container_executable,
     container_node_executable: manifest.container_node_executable,
     node_version: manifest.node_version,
-    host_executable: resolve(rootReal, cli, manifest.version, 'bin', cli === 'claude_code' ? 'claude' : 'codex'),
+    host_executable: resolve(rootReal, cli, manifest.version, 'bin', cliBinaryName(cli)),
     manifest,
   };
 }
@@ -816,12 +828,15 @@ export interface TrustedToolSources {
   githubApiBase: string;
   githubDownloadOrigins: string[];
   rawGithubOrigins: string[];
+  antigravityManifestBase?: string;
+  antigravityDownloadOrigins?: string[];
   allowLoopbackHttp?: boolean;
   /** Test-only digest overrides; honored strictly when `allowLoopbackHttp === true`. */
   testDigests?: {
     uv?: Record<string, string>;
     icode?: Record<string, string>;
     workswarm?: Record<string, { pyprojectSha256: string; lockSha256: string; wheelSha256: string; sourceSha256: string }>;
+    antigravity_cli?: Record<string, string>;
   };
 }
 
@@ -836,6 +851,10 @@ export const DEFAULT_TRUSTED_SOURCES: TrustedToolSources = {
   ],
   rawGithubOrigins: [
     'https://raw.githubusercontent.com',
+  ],
+  antigravityManifestBase: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app',
+  antigravityDownloadOrigins: [
+    'https://storage.googleapis.com',
   ],
 };
 
@@ -955,6 +974,8 @@ export class AgentToolManager {
       ...(options.sources ?? {}),
       githubDownloadOrigins: options.sources?.githubDownloadOrigins ?? DEFAULT_TRUSTED_SOURCES.githubDownloadOrigins,
       rawGithubOrigins: options.sources?.rawGithubOrigins ?? DEFAULT_TRUSTED_SOURCES.rawGithubOrigins,
+      antigravityManifestBase: options.sources?.antigravityManifestBase ?? DEFAULT_TRUSTED_SOURCES.antigravityManifestBase,
+      antigravityDownloadOrigins: options.sources?.antigravityDownloadOrigins ?? DEFAULT_TRUSTED_SOURCES.antigravityDownloadOrigins,
     };
     this.fetcher = options.fetcher ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 180_000;
@@ -1467,6 +1488,112 @@ export class AgentToolManager {
     }
   }
 
+  private async installAntigravityCli(rootReal: string, version: string, arch: AgentToolArch, expectedSha256?: string): Promise<AgentToolManifest> {
+    const manifestArch = arch === 'x64' ? 'amd64' : 'arm64';
+    const manifestBase = (this.sources.antigravityManifestBase ?? DEFAULT_TRUSTED_SOURCES.antigravityManifestBase!).replace(/\/+$/, '');
+    const downloadOrigins = this.sources.antigravityDownloadOrigins ?? DEFAULT_TRUSTED_SOURCES.antigravityDownloadOrigins!;
+    const pinned = antigravityCliReleases.get(version);
+
+    let downloadUrl: string | null = null;
+    let expectedSha512: string | null = null;
+    let manifestErr: unknown = null;
+    try {
+      const manifestUrl = `${manifestBase}/manifests/linux_${manifestArch}.json`;
+      const manifest = await this.fetchJson(manifestUrl, [manifestBase]);
+      if (manifest && typeof manifest === 'object' && manifest.version === version) {
+        if (typeof manifest.url !== 'string' || !manifest.url) {
+          throw new TaskError('agent_tool_download_failed', 'failed', 'antigravity_manifest_url_missing');
+        }
+        const rawSha512 = typeof manifest.sha512 === 'string' ? manifest.sha512.trim().toLowerCase() : '';
+        if (!SHA512_RE.test(rawSha512)) {
+          throw new TaskError('agent_tool_hash_mismatch', 'failed', 'antigravity_manifest_sha512_invalid');
+        }
+        downloadUrl = manifest.url;
+        expectedSha512 = rawSha512;
+      }
+    } catch (err) {
+      manifestErr = err;
+    }
+
+    if (!downloadUrl || !expectedSha512) {
+      if (pinned) {
+        downloadUrl = pinned.urls[arch];
+        expectedSha512 = (this.sources.allowLoopbackHttp === true ? this.sources.testDigests?.antigravity_cli?.[`${version}:${arch}`] : undefined) ?? pinned.sha512[arch];
+      } else if (manifestErr) {
+        throw manifestErr;
+      } else {
+        throw new TaskError('agent_tool_download_failed', 'failed', `antigravity_cli_version_not_found:${version}`);
+      }
+    }
+
+    const parsedUrl = this.assertAllowedOrigin(downloadUrl, downloadOrigins);
+    if (this.sources.allowLoopbackHttp !== true && !parsedUrl.pathname.startsWith('/antigravity-public/antigravity-cli/')) {
+      throw new TaskError('agent_tool_download_failed', 'failed', `unexpected_antigravity_download_path:${parsedUrl.pathname}`);
+    }
+
+    const archiveBytes = await this.fetchBytes(downloadUrl, downloadOrigins);
+    const actualSha512 = createHash('sha512').update(archiveBytes).digest('hex');
+    verifyDigestHex(actualSha512, expectedSha512, `antigravity_cli@${version}(sha512)`);
+    const actualSha256 = createHash('sha256').update(archiveBytes).digest('hex');
+    if (expectedSha256) verifyDigestHex(actualSha256, expectedSha256, `antigravity_cli@${version}(sha256)`);
+
+    const stagingRoot = resolve(rootReal, '.staging');
+    mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+    const stageDir = resolve(stagingRoot, `antigravity_cli-${version}-${randomBytes(8).toString('hex')}`);
+    try {
+      mkdirSync(stageDir, { recursive: true, mode: 0o755 });
+      chmodSync(stageDir, 0o755);
+      const unpackDir = resolve(stageDir, 'unpacked');
+      await extractTarGzAsync(archiveBytes, unpackDir, {
+        stripComponents: 0,
+        include: rel => rel === 'antigravity' || rel === 'agy' || rel === 'bin/antigravity' || rel === 'bin/agy',
+      });
+      const candidates = [
+        resolve(unpackDir, 'antigravity'),
+        resolve(unpackDir, 'agy'),
+        resolve(unpackDir, 'bin', 'antigravity'),
+        resolve(unpackDir, 'bin', 'agy'),
+      ];
+      const extractedBin = candidates.find(p => existsSync(p) && lstatSync(p).isFile() && !lstatSync(p).isSymbolicLink()) ?? null;
+      if (!extractedBin) {
+        throw new TaskError('agent_tool_archive_invalid', 'failed', 'antigravity_binary_missing_in_archive');
+      }
+      const binDir = resolve(stageDir, 'bin');
+      mkdirSync(binDir, { recursive: true, mode: 0o755 });
+      chmodSync(binDir, 0o755);
+      const targetBin = resolve(binDir, 'agy');
+      renameSync(extractedBin, targetBin);
+      chmodSync(targetBin, 0o755);
+      rmSync(unpackDir, { recursive: true, force: true });
+
+      const manifest: AgentToolManifest = {
+        schema: 'bot.agent-tools/1',
+        cli: antigravityCliProductId,
+        version,
+        arch,
+        installed_at: new Date().toISOString(),
+        container_executable: posix.join(this.containerRoot, antigravityCliProductId, version, 'bin', 'agy'),
+        container_node_executable: null,
+        node_version: null,
+        artifacts: [
+          { role: 'static_binary', source_url: downloadUrl, sha256: actualSha256, bytes: archiveBytes.length },
+        ],
+      };
+      const manifestPath = resolve(stageDir, 'manifest.json');
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o644 });
+      chmodSync(manifestPath, 0o644);
+
+      const finalDir = resolve(rootReal, antigravityCliProductId, version);
+      const parentDir = dirname(finalDir);
+      mkdirSync(parentDir, { recursive: true, mode: 0o755 });
+      chmodSync(parentDir, 0o755);
+      await this.replaceVersionDir(stageDir, finalDir, { cli: antigravityCliProductId, version, rootReal, arch });
+      return manifest;
+    } finally {
+      rmSync(stageDir, { recursive: true, force: true });
+    }
+  }
+
   private writeAcpSelectedPointer(rootReal: string, product: AgentToolAcpProduct, version: string, arch: AgentToolArch): void {
     readAcpProduct(rootReal, product, version, arch);
     const parent = resolve(rootReal, 'acp', product);
@@ -1698,6 +1825,8 @@ export class AgentToolManager {
           installed = await this.installClaudeCode(rootReal, parsed.raw, arch, input.sha256?.toLowerCase(), input.nativeSha256?.toLowerCase());
         } else if (input.cli === 'codex') {
           installed = await this.installCodex(rootReal, parsed.raw, arch, input.sha256?.toLowerCase());
+        } else if (input.cli === antigravityCliProductId) {
+          installed = await this.installAntigravityCli(rootReal, parsed.raw, arch, input.sha256?.toLowerCase());
         } else if (input.cli === icodeProductId) {
           installed = await this.installICode(rootReal, parsed.raw, arch, input.sha256?.toLowerCase());
         } else {

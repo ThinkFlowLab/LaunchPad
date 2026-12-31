@@ -16,6 +16,8 @@ import { bashProfile, loginProfile } from './login-profile.mjs';
 import { ACP_LEASE_MS, acpLeaseFile, acpRunHome, reapAcpDescendants } from './acp-lease.mjs';
 import { releaseAcpPorts } from './workswarm.mjs';
 import { icodeProductId, requiresAcpRunHome } from './acp-products.mjs';
+import { antigravityCliProductId } from './agent-products.mjs';
+import { cleanupAntigravityToken } from './antigravity.mjs';
 import { cleanupStagedCliConfig, stageLocalCliConfig } from './cli-config.mjs';
 import { createTokenExchange } from './token-exchange.mjs';
 
@@ -174,6 +176,7 @@ let credHelper = null;
 let cliChild = null;
 let pollTimer = null;
 let stagedLocalConfigs = [];
+let antigravityHomeDir = null;
 let signalTerminated = false;
 
 async function ownGroupChildren() {
@@ -220,6 +223,9 @@ const shutdown = async (finalPatch = {}) => {
   if (pollTimer) clearInterval(pollTimer);
   await cleanupStagedCliConfig(stagedLocalConfigs);
   stagedLocalConfigs = [];
+  if (antigravityHomeDir) {
+    await cleanupAntigravityToken(antigravityHomeDir).catch(() => {});
+  }
   await unlink(`${agentDir}/staged-cli-config.json`).catch(() => {});
   await Promise.allSettled([
     relay?.close?.(),
@@ -248,6 +254,7 @@ try {
   acp = harness === 'acp';
   const productId = rawConfig.acp_product?.id;
   const icode = acp && productId === icodeProductId;
+  const antigravity = acp && productId === antigravityCliProductId;
   isolatedAcpHome = acp && requiresAcpRunHome(productId);
   if (isolatedAcpHome && (local || !instanceId)) throw new Error(productId + '_requires_project_computer');
   if (!acp && harness !== 'claude_code' && harness !== 'codex') throw new Error('unsupported_container_harness');
@@ -262,7 +269,9 @@ try {
   const stateWorkspaceDir = await ensureSafeDirectory(`${tasksBase}/${stateWorkspaceId}`, tasksBase);
   const cliStateRoot = await ensureSafeDirectory(`${stateWorkspaceDir}/cli-state/${sessionKey}`, stateWorkspaceDir);
   const homeDir = isolatedAcpHome ? await ensureSafeDirectory(acpRunHome(agentDir, instanceId), agentDir)
+    : antigravity ? await ensureSafeDirectory(`${cliStateRoot}/antigravity-home`, cliStateRoot)
     : await ensureSafeDirectory(`${cliStateRoot}/home`, cliStateRoot);
+  if (antigravity) antigravityHomeDir = homeDir;
   const tmpDir = isolatedAcpHome ? await ensureSafeDirectory(join(homeDir, 'tmp'), homeDir)
     : await ensureSafeDirectory(`${agentDir}/tmp`, agentDir);
   const wrapperBinDir = await ensureSafeDirectory(`${agentDir}/bin`, agentDir);
@@ -486,6 +495,10 @@ try {
     childEnv.BOT_ACP_INSTANCE_ID = instanceId;
     if (icode) {
       childEnv.CHRYS_SESSION_ROOT_DIR = await ensureSafeDirectory(join(cliStateRoot, 'icode'), cliStateRoot);
+      if (mountedSkillsDir) childEnv.BOT_MOUNTED_SKILLS_DIR = mountedSkillsDir;
+    }
+    if (antigravity) {
+      childEnv.DBUS_SESSION_BUS_ADDRESS = '';
       if (mountedSkillsDir) childEnv.BOT_MOUNTED_SKILLS_DIR = mountedSkillsDir;
     }
   }

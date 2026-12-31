@@ -113,6 +113,14 @@ const settingsSubTabDefs = {
       ['memory', t('settings.subtabs.assistant_memory'), '#/settings/assistant?tab=memory'],
     ],
   },
+  models: {
+    ariaLabel: () => t('settings.subtabs.models_aria'),
+    defaultTab: () => 'api',
+    items: () => [
+      ['api', t('settings.subtabs.models_api'), '#/settings/models'],
+      ['subscriptions', t('settings.subtabs.models_subscriptions'), '#/settings/models?tab=subscriptions'],
+    ],
+  },
   computers: {
     ariaLabel: () => t('settings.subtabs.computers_aria'),
     defaultTab: () => 'work',
@@ -214,6 +222,7 @@ function normalizeSettingsHash(hash = location.hash) {
     const tab = params.get('tab');
     if (tab === 'assistant') return '#/settings/assistant';
     if (tab === 'memory') return '#/settings/assistant?tab=memory';
+    if (tab === 'subscriptions') return null;
     if (tab) {
       params.delete('tab');
       const remaining = params.toString();
@@ -285,7 +294,7 @@ function settingsRoute(rawHash = location.hash) {
   if (key === 'models') {
     if (requestedTab === 'assistant') return { section: 'assistant', subtab: 'role', id: null };
     if (requestedTab === 'memory') return { section: 'assistant', subtab: 'memory', id: null };
-    return { section: 'models', subtab: null, id: null };
+    return { section: 'models', subtab: resolveTab('models'), id: null };
   }
   if (key === 'work-computers') return { section: 'computers', subtab: 'work', id: null };
   if (key === 'agent-tools') return { section: 'computers', subtab: 'tools', id: null };
@@ -315,6 +324,7 @@ function settingsErrorCaption(address) {
   if (address.section === 'organizations') return '受信任的组织';
   if (address.section === 'storage') return '监控与存储';
   if (address.section === 'feedback') return '角色意见箱';
+  if (address.section === 'models' && address.subtab === 'subscriptions') return 'CLI 订阅账号';
   if (address.section === 'models') return '共享模型';
   if (address.section === 'onboarding') return '系统初始化';
   if (address.section === 'feishu' && address.subtab === 'conversations') return '全局飞书会话调试';

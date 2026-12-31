@@ -21,8 +21,14 @@ function entryDevBackend(config) {
 function roleModelText(preview) {
   if (!preview) return '—';
   if (preview.error === 'subscription_mode_not_implemented') return '仅 Claude Code 与 Codex 支持项目电脑内自行配置';
+  if (preview.error === 'subscription_account_required') return '尚未登录可用的 Antigravity CLI 订阅账号';
+  if (preview.error === 'subscription_account_unavailable') return '绑定的 CLI 订阅账号已停用或不存在';
   if (preview.error) return `${preview.error}${preview.detail ? '：' + preview.detail : ''}`;
   if (preview.model.source === 'local_config') return '由项目电脑内的配置决定';
+  if (preview.model.source === 'external_harness' && String(preview.model.id || '').startsWith('antigravity_cli:')) {
+    const modelName = preview.model.name === 'antigravity_cli:default' ? 'CLI 默认模型' : preview.model.name;
+    return `${modelName}（Antigravity CLI 订阅）`;
+  }
   return preview.model.source === 'external_harness' ? '后端自带模型' : `${preview.model.name}（${own(modelSources, preview.model.source) || preview.model.source}）`;
 }
 // Only editable fields cross the API; saved versions are pinned again by the server.
@@ -30,7 +36,23 @@ const editableRole = r => ({
   role_id: r.role_id, enabled: r.enabled, name: r.name, responsibility: r.responsibility, persona_prompt: r.persona_prompt,
   model_profile_ref: r.model_profile_ref ? { model_id: r.model_profile_ref.model_id } : null,
   skill_refs: Array.isArray(r.skill_refs) ? r.skill_refs.map(ref => ({ skill_id: ref.skill_id, version: Number(ref.version) })) : [],
-  harness_ref: { id: r.harness_ref.id, ...(['claude_code', 'codex'].includes(r.harness_ref.id) ? { model_source: r.harness_ref.model_source === 'subscription' || r.harness_ref.model_source === 'local_config' ? 'local_config' : 'gateway' } : r.harness_ref.model_source && r.harness_ref.model_source !== 'gateway' ? { model_source: r.harness_ref.model_source } : {}) },
+  harness_ref: (() => {
+    const id = r.harness_ref.id;
+    if (id === 'antigravity_cli') {
+      return {
+        id,
+        ...(r.harness_ref.subscription_account_id ? { subscription_account_id: r.harness_ref.subscription_account_id } : {}),
+        ...(r.harness_ref.model ? { model: r.harness_ref.model } : {}),
+        ...(r.harness_ref.effort ? { effort: r.harness_ref.effort } : {}),
+      };
+    }
+    return {
+      id,
+      ...(['claude_code', 'codex'].includes(id)
+        ? { model_source: r.harness_ref.model_source === 'subscription' || r.harness_ref.model_source === 'local_config' ? 'local_config' : 'gateway' }
+        : r.harness_ref.model_source && r.harness_ref.model_source !== 'gateway' ? { model_source: r.harness_ref.model_source } : {}),
+    };
+  })(),
   permissions: structuredClone(r.permissions),
   budget_policy_ref: Object.fromEntries(Object.entries(r.budget_policy_ref).filter(([key]) => key !== 'version')),
 });

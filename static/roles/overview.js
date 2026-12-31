@@ -7,7 +7,13 @@ function roleListComparable(role) {
     responsibility: role.responsibility, persona_prompt: role.persona_prompt,
     model_profile_ref: role.model_profile_ref ? { model_id: role.model_profile_ref.model_id } : null,
     skill_refs: skillRefs,
-    harness_ref: role.harness_ref ? { id: role.harness_ref.id, ...(role.harness_ref.model_source && role.harness_ref.model_source !== 'gateway' ? { model_source: role.harness_ref.model_source } : {}) } : null,
+    harness_ref: role.harness_ref ? {
+      id: role.harness_ref.id,
+      ...(role.harness_ref.model_source && role.harness_ref.model_source !== 'gateway' ? { model_source: role.harness_ref.model_source } : {}),
+      ...(role.harness_ref.subscription_account_id ? { subscription_account_id: role.harness_ref.subscription_account_id } : {}),
+      ...(role.harness_ref.model ? { model: role.harness_ref.model } : {}),
+      ...(role.harness_ref.effort ? { effort: role.harness_ref.effort } : {}),
+    } : null,
     permissions: role.permissions || null,
     budget_policy_ref: role.budget_policy_ref ? Object.fromEntries(Object.entries(role.budget_policy_ref).filter(([key]) => key !== 'version')) : null,
     kind: role.kind,
@@ -37,7 +43,7 @@ function roleBackendAvailabilityCard(state) {
   if (!containerBackends.length) return null;
   const section = card('容器内 Agent 后端可用性');
   section.dataset.testid = 'backend-availability-card';
-  section.append(note('Claude Code、Codex、iCode 和 WorkSwarm 从项目电脑的只读工具卷加载，并使用平台模型中转。'));
+  section.append(note('Claude Code、Codex、Antigravity CLI、iCode 和 WorkSwarm 从项目电脑的只读工具卷加载，均通过控制面中转调用模型（真实凭据不入容器）。'));
   const { table, body } = projectTable(['后端', '状态', '已安装版本', '兼容范围', '说明'], '容器内 Agent 后端状态');
   for (const backend of containerBackends) {
     const rt = backend.runtime_status;
@@ -47,6 +53,9 @@ function roleBackendAvailabilityCard(state) {
     let detailText;
     if (!rt.ready) {
       detailText = rt.reason || '尚未就绪';
+    } else if (backend.id === 'antigravity_cli') {
+      const subCount = rt.cli_subscriptions?.accounts?.length ?? rt.model_count ?? 0;
+      detailText = `已配置 ${subCount} 个可用 CLI 订阅账号（经控制面 UDS 中转，真实 OAuth 凭据不进入容器）`;
     } else if (rt.resolved_model) {
       const src = srcLabels[rt.resolved_model.source] || rt.resolved_model.source;
       if (conn?.state === 'ok') detailText = `模型 ${rt.resolved_model.name}（${src}）· 连通正常${conn.http_status ? '（HTTP ' + conn.http_status + '）' : ''}`;

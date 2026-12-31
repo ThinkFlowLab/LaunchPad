@@ -19,7 +19,9 @@ import { piAdapter,piRuntime } from '../agent/pi.js';
 import type { RoleKind } from './catalog.js';
 import type { HarnessCapabilities } from './protocol.js';
 import { icodeProductId, workswarmProductId } from '../../runner/acp-products.mjs';
+import { antigravityCliProductId, antigravityCliTestedVersion } from '../../runner/agent-products.mjs';
 import { acpHarness, prepareAcp } from '../harness/acp.js';
+import { antigravityCliHarness, prepareAntigravityCli } from '../harness/antigravity.js';
 import { codexAppServer } from '../harness/app-server.js';
 import { LocalManager } from '../projects/local-manager.js';
 import { toHarnessSkillSetConfig } from './skill-store.js';
@@ -67,6 +69,8 @@ export const harnesses:RegisteredRoleHarness[]=[
   capabilities:{raw_evidence:'task_tools',cancel:'protocol_then_kill',isolation:'none',version_binding:true,output_validation:true,fresh_context:true,recovery:['native_resume','rebuilt_from_task_records']}},
  {id:'codex',version:'1',session:'external_session',events:'codex_app_server_events_and_task_tools',kinds:['writer','observer'],model_api:['openai-responses'],tool_calls:true,structured_output:['tool_call'],environment:'workspace',runtime:{package:'@openai/codex',version:codexAppServer.cli},tool_volume:'codex',externalModel:false,
   capabilities:{raw_evidence:'task_tools',cancel:'protocol_then_kill',isolation:'none',version_binding:true,output_validation:true,fresh_context:true,recovery:['native_resume','rebuilt_from_task_records']}},
+ {id:antigravityCliProductId,version:'1',session:'external_session',events:'acp_v1',kinds:['writer','observer'],model_api:[],tool_calls:true,structured_output:['tool_call'],environment:'workspace',runtime:{package:'antigravity-cli',version:antigravityCliTestedVersion},tool_volume:'antigravity_cli',externalModel:true,
+  capabilities:{raw_evidence:'task_tools',cancel:'protocol_then_kill',isolation:'none',version_binding:true,output_validation:true,fresh_context:true,recovery:['native_resume','rebuilt_from_task_records']}},
  acpProduct(icodeProductId),
  {...workswarm,model_api:['openai-chat-completions','anthropic-messages'],capabilities:{...workswarm.capabilities,recovery:['rebuilt_from_task_records']}},
  // The real Pi SDK in a project computer workspace (runner/pi-entry.mjs), calling models through the unified passthrough gateway.
@@ -77,7 +81,7 @@ export const steersServiceTurns=(id:string)=>harnesses.some(h=>h.id===id&&h.stee
 export const runsInTaskCheckout = (driver: RoleHarnessMetadata) => driver.environment === 'workspace' && driver.capabilities?.raw_evidence === 'task_tools';
 type AdapterFactory=<T>(spec:AgentSpec<T>)=>NonNullable<AgentSpec<T>['adapter']>;
 // Every driver brings its own transport: there is no control-plane tool loop to fall back to (#1257).
-const adapters=new Map<string,AdapterFactory>([['codex',codexHarness],['claude_code',claudeCodeHarness],[icodeProductId,spec=>acpHarness(spec,icodeProductId)],[workswarmProductId,spec=>acpHarness(spec,workswarmProductId)],['pi',piHarness]]);
+const adapters=new Map<string,AdapterFactory>([['codex',codexHarness],['claude_code',claudeCodeHarness],[antigravityCliProductId,antigravityCliHarness],[icodeProductId,spec=>acpHarness(spec,icodeProductId)],[workswarmProductId,spec=>acpHarness(spec,workswarmProductId)],['pi',piHarness]]);
 /** Extensions are registered by trusted integration code, never by task text or a model tool. */
 export function registerRoleHarness(metadata:RoleHarnessMetadata,factory:AdapterFactory){
  if(!/^[a-z][a-z0-9_-]{0,31}$/.test(metadata.id)||!metadata.version||!['checkpoint_transcript','task_records','native_resume','external_session'].includes(metadata.session)||!metadata.events||adapters.has(metadata.id)||typeof factory!=='function')throw new Error('invalid_or_duplicate_role_harness');
@@ -221,7 +225,7 @@ export function roleHarness(id:string){
   external?.addEventListener('abort',cancel,{once:true});
   return session;
  };
- return {...harnesses.find(h=>h.id===id)!,prepare:id==='claude_code'?prepareClaudeCode:id==='codex'?prepareCodex:isAcp?<T>(spec:AgentSpec<T>)=>prepareAcp(spec,id):undefined,createSession,adapter:<T>(spec:AgentSpec<T>)=>async(services:AgentServices)=>{
+ return {...harnesses.find(h=>h.id===id)!,prepare:id==='claude_code'?prepareClaudeCode:id==='codex'?prepareCodex:id===antigravityCliProductId?prepareAntigravityCli:isAcp?<T>(spec:AgentSpec<T>)=>prepareAcp(spec,id):undefined,createSession,adapter:<T>(spec:AgentSpec<T>)=>async(services:AgentServices)=>{
   const writes=callbackWrites(spec.store),session=createSession(spec,services,writes);
   try{const result=await session.run();await writes.flush();return result;}finally{await session.close();}
  }};

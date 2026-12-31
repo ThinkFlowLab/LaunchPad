@@ -72,6 +72,20 @@ export const workswarmLaunch = {
   ],
 };
 
+export const antigravityCliProductId = 'antigravity_cli';
+export const antigravityCliTestedVersion = '1.6.7';
+export const antigravityCliReleases = new Map([['1.6.7', Object.freeze({
+  version: '1.6.7',
+  urls: Object.freeze({
+    x64: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-x64/cli_linux_x64.tar.gz',
+    arm64: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-arm/cli_linux_arm64.tar.gz',
+  }),
+  sha512: Object.freeze({
+    x64: '2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b',
+    arm64: '07912ba513449f8804faf28dccf258482a104121f1c661f517f61dba1518533abcccef3451ef7b0463648a7260745ef2f088964a1c2de82d9727aacbab57eddd',
+  }),
+})]]);
+
 export const AGENT_PRODUCT_REGISTRY = Object.freeze([
   Object.freeze({
     id: 'claude_code',
@@ -128,6 +142,23 @@ export const AGENT_PRODUCT_REGISTRY = Object.freeze([
     supportsLocalModelConfig: false,
     compatibility: null,
     runtimes: Object.freeze({ uv: BUNDLED_UV_RELEASE.version, python: workswarmRelease.python }),
+  }),
+  Object.freeze({
+    id: antigravityCliProductId,
+    name: 'Antigravity CLI',
+    kind: 'cli',
+    installKind: 'antigravity_cli_manifest',
+    defaultVersion: antigravityCliTestedVersion,
+    allowCustomVersion: true,
+    supportsLocalModelConfig: false,
+    compatibility: Object.freeze({
+      cli: antigravityCliProductId,
+      min: '1.6.0',
+      maxExclusive: '2.0.0',
+      range: '>=1.6.0 <2.0.0',
+      tested: antigravityCliTestedVersion,
+    }),
+    runtimes: Object.freeze({}),
   }),
 ]);
 

@@ -35,9 +35,9 @@ export function harnessAccess(
   };
 }
 
-/** Pi/Claude tool switches alone cannot make an arbitrary shell read-only. Refuse this unsupported combination explicitly. */
+/** Pi/Claude/Antigravity tool switches alone cannot make an arbitrary shell read-only. Refuse this unsupported combination explicitly. */
 export function checkHarnessAccess(backend:string,access:HarnessAccess|undefined):void {
-  if(access && ['pi','claude_code'].includes(backend) && access.commands && access.workspace!=='write')
+  if(access && ['pi','claude_code','antigravity_cli'].includes(backend) && access.commands && access.workspace!=='write')
     stop('harness_permission_mismatch','waiting_configuration',`${backend}: this runner cannot enforce read-only files with arbitrary shell commands. Use a read-only execution environment or disable commands; no session was started.`);
 }
 

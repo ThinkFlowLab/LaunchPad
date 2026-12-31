@@ -22,6 +22,7 @@
  * settings/access.js
  * settings/github-app.js
  * settings/models.js
+ * settings/cli-subscriptions.js
  * settings/service-roles.js
  * settings/memory-consolidation.js
  * settings/feedback.js

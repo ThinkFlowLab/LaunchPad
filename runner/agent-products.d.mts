@@ -1,6 +1,6 @@
 import type { AcpProductLaunch } from './acp-products.mjs';
 
-export type AgentToolCli = 'claude_code' | 'codex';
+export type AgentToolCli = 'claude_code' | 'codex' | 'antigravity_cli';
 export type AgentToolAcpProduct = 'icode' | 'workswarm';
 export type AgentToolProduct = AgentToolCli | AgentToolAcpProduct;
 export type AgentToolArch = 'x64' | 'arm64';
@@ -35,11 +35,17 @@ export interface WorkSwarmRelease {
   readonly sourceSha256: string;
 }
 
+export interface AntigravityCliRelease {
+  readonly version: string;
+  readonly urls: Readonly<Record<AgentToolArch, string>>;
+  readonly sha512: Readonly<Record<AgentToolArch, string>>;
+}
+
 export interface AgentProductEntry {
   readonly id: AgentToolProduct;
   readonly name: string;
   readonly kind: 'cli' | 'acp';
-  readonly installKind: 'npm_claude_code' | 'github_codex' | 'github_icode_offline' | 'github_workswarm_uv';
+  readonly installKind: 'npm_claude_code' | 'github_codex' | 'github_icode_offline' | 'github_workswarm_uv' | 'antigravity_cli_manifest';
   readonly defaultVersion: string;
   readonly allowCustomVersion: boolean;
   readonly supportsLocalModelConfig: boolean;
@@ -63,6 +69,10 @@ export const workswarmProductId: 'workswarm';
 export const workswarmRelease: Readonly<WorkSwarmRelease>;
 export const workswarmReleases: ReadonlyMap<string, Readonly<WorkSwarmRelease>>;
 export const workswarmLaunch: AcpProductLaunch;
+
+export const antigravityCliProductId: 'antigravity_cli';
+export const antigravityCliTestedVersion: string;
+export const antigravityCliReleases: ReadonlyMap<string, Readonly<AntigravityCliRelease>>;
 
 export const AGENT_PRODUCT_REGISTRY: readonly AgentProductEntry[];
 export const AGENT_PRODUCT_MAP: ReadonlyMap<string, AgentProductEntry>;

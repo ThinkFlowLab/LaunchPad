@@ -281,13 +281,20 @@ function roleModelResolution(role, state, access) {
       const value = await api(`/api/repositories/${repositoryId}/roles/resolve`, 'POST', { role: role.role_id, expected_revision: version });
       if (!live() || sequence !== request) return;
       const snapshot = value.snapshot, model = snapshot.model, external = model.source === 'external_harness', localConfig = model.source === 'local_config';
+      const isAntigravity = snapshot.harness?.id === 'antigravity_cli';
       const factsList = element('dl');
       for (const [caption, text] of [['配置版本', snapshot.config_revision], ['角色版本', snapshot.role_revision],
         ['Agent 后端', `${harnessName(snapshot.harness.id)} · ${snapshot.harness.version}`],
-        ['模型来源', external ? '执行器自带模型' : localConfig ? '项目电脑内自行配置（不注入模型配置）' : own(modelSources, model.source) || model.source],
-        ['模型名称', external ? '由执行器管理，不使用项目模型' : localConfig ? '由项目电脑内的配置决定' : model.name],
-        ['模型标识', external || localConfig ? '不适用' : model.id],
-        ['模型记录版本', external || localConfig ? '不适用' : model.version]]) {
+        ['模型来源', isAntigravity ? 'CLI 订阅账号（控制面 UDS 中转）' : external ? '执行器自带模型' : localConfig ? '项目电脑内自行配置（不注入模型配置）' : own(modelSources, model.source) || model.source],
+        ...(isAntigravity ? [
+          ['订阅账号 ID', snapshot.harness.subscription_account_id || '默认启用账号'],
+          ['模型名称', snapshot.harness.model || '跟随 CLI 默认模型'],
+          ['思考档位', snapshot.harness.effort || '跟随模型默认'],
+        ] : [
+          ['模型名称', external ? '由执行器管理，不使用项目模型' : localConfig ? '由项目电脑内的配置决定' : model.name],
+          ['模型标识', external || localConfig ? '不适用' : model.id],
+          ['模型记录版本', external || localConfig ? '不适用' : model.version],
+        ])]) {
         factsList.append(element('dt', caption), element('dd', String(text)));
       }
       result.append(factsList, note('解析标识：' + value.snapshot_id)); status.textContent = '已读取已保存配置；没有保存草稿或启动任务。';
@@ -298,6 +305,9 @@ function roleModelResolution(role, state, access) {
         role_model_not_available: '显式选择的角色模型已删除、撤销或不可访问，不会换用其他模型。', role_model_profile_changed: '角色模型的地址或名称已变化，需要重新保存角色配置。',
         model_unavailable: '继承的模型当前不可用，不会换用其他模型。', model_not_configured: '项目尚未配置可用的默认模型，且此角色未单独指定模型。',
         subscription_mode_not_implemented: '仅 Claude Code 与 Codex 支持项目电脑内自行配置模式。',
+        subscription_account_required: '尚未登录可用的 Antigravity CLI 订阅账号，请平台管理员在「系统设置 → 共享模型 → CLI 订阅账号」中完成登录。',
+        subscription_account_unavailable: '该角色绑定的 CLI 订阅账号已停用或不存在，请重新选择可用账号。',
+        cli_subscription_binary_missing: '工具卷中尚未安装 Antigravity CLI，请先在「系统设置 → 工作电脑与工具」中安装。',
         claude_local_config_missing: '项目电脑 /workspace/home 下未找到 Claude Code 配置文件，请先在项目「模型」页写入。',
         codex_local_config_missing: '项目电脑 /workspace/home 下未找到 Codex 配置文件，请先在项目「模型」页写入。',
         harness_model_api_unsupported: '当前执行后端不支持该模型的接口协议（统一透传网关不做跨协议转换），请更换兼容协议的模型或切换执行后端。',
@@ -355,7 +365,11 @@ function roleSettingsCard(role, state, redraw, access) {
       agent.append(cfgNotice);
     }
   }
-  agent.append(field('模型', roleModelPicker(role, state, redraw)));
+  if (role.harness_ref.id === 'antigravity_cli') {
+    agent.append(roleAntigravityConfigControls(role, state, redraw));
+  } else {
+    agent.append(field('模型', roleModelPicker(role, state, redraw)));
+  }
   const saved = state.data.configuration.roles.find(entry => entry.role_id === role.role_id);
   if (role.role_id === 'dev' && state.data.configured && saved?.entry_harness_source !== 'role' && saved?.harness_ref.id !== 'pi') {
     agent.append(note('检视与 Actions 的开发执行器仍为 Pi，直到该角色的后端选择发生变更'));
