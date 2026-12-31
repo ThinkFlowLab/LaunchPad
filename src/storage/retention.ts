@@ -38,6 +38,10 @@ import {
   WEBHOOK_INBOX_RETENTION_DAYS,
   WEBHOOK_PRUNE_BATCH_SIZE,
 } from '../app/webhook-processor.js';
+import {
+  pruneWebhookRecoveryAttempts,
+  WEBHOOK_RECOVERY_ATTEMPTS_RETENTION_DAYS,
+} from '../app/webhook-recovery.js';
 import { retainDispatchDelivery } from './dispatch-payloads.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { expiringFiles, filesToRemove } from './repo/trajectories.js';
@@ -495,6 +499,16 @@ export class RetentionCleanup {
         await setImmediate();
       }
     } catch (error) { processedDeliveries.failed = 1; this.failure('processed_deliveries', error); }
+    const webhookRecoveryAttempts = { count: 0, failed: 0 };
+    try {
+      const recoveryBefore = this.now() - WEBHOOK_RECOVERY_ATTEMPTS_RETENTION_DAYS * day;
+      while (!this.stopped) {
+        const removed = await pruneWebhookRecoveryAttempts(this.store, recoveryBefore, webhookBatch);
+        webhookRecoveryAttempts.count += removed;
+        if (removed < webhookBatch) break;
+        await setImmediate();
+      }
+    } catch (error) { webhookRecoveryAttempts.failed = 1; this.failure('webhook_recovery_attempts', error); }
     // Run CI delivery row pruning after dispatch_events and webhook_inbox pruning so newly unreferenced CI rows
     // age out in the same pass without generating an unnecessary UPDATE before DELETE.
     const ciDeliveriesPruned = await this.pruneCiDeliveries(ciConfig.rowDays);
@@ -509,7 +523,7 @@ export class RetentionCleanup {
       }
     } catch (error) { ephemeralServiceSessions.failed = 1; this.failure('ephemeral_service_sessions', error); }
     if (this.stopped) return {};
-    return await this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, ci_deliveries_pruned: ciDeliveriesPruned, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, caretaking, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_events: dispatchEvents, dispatch_failures: dispatchFailures, dispatch_threads: dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, webhook_inbox: webhookInbox, processed_deliveries: processedDeliveries, ephemeral_service_sessions: ephemeralServiceSessions, manager_window: manager, last_error: this.lastError });
+    return await this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, ci_deliveries_pruned: ciDeliveriesPruned, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, caretaking, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_events: dispatchEvents, dispatch_failures: dispatchFailures, dispatch_threads: dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, webhook_inbox: webhookInbox, processed_deliveries: processedDeliveries, webhook_recovery_attempts: webhookRecoveryAttempts, ephemeral_service_sessions: ephemeralServiceSessions, manager_window: manager, last_error: this.lastError });
   }
 
   private async projectNotesHistory(settings: RetentionSettings): Promise<Removed & { versions: number }> {

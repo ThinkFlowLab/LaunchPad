@@ -50,6 +50,7 @@ import { DEFAULT_MODEL_GATEWAY_SOCKET, resolveControlPlaneModelGatewaySocket, st
 import { ClusterManager } from './cluster/index.js';
 import { SyncTokenService } from './sync/index.js';
 import { safeShutdown } from './maintenance/safe-shutdown.js';
+import { WebhookRecovery, webhookRecoveryConfigFromEnv } from './app/webhook-recovery.js';
 import { configureGithubPacing, DEFAULT_GITHUB_PACING } from './github/pacer.js';
 import { configureReviewPacing, DEFAULT_REVIEW_PACING } from './review/pacing.js';
 import { engineInstance } from './tasks/repo/claims.js';
@@ -224,6 +225,15 @@ trajectorySweep?.unref?.();
 // Validate CI delivery tiered retention environment overrides on startup before scheduling daily sweeps.
 try { resolveCiDeliveryRetentionFromEnv(process.env); }
 catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); }
+const webhookRecoveryConfig = (() => {
+  try { return webhookRecoveryConfigFromEnv(process.env); }
+  catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); }
+})();
+const webhookRecovery = new WebhookRecovery(store, {
+  apiUrl: process.env.BOT_GITHUB_API_URL,
+  publicOrigin,
+  ...webhookRecoveryConfig,
+});
 // The approval gate's sweep is the retention cleanup's second daily task; the two never affect each other.
 const retention = new RetentionCleanup(store, manager, { daily: () => runApprovalStickinessSweep({ store }) });
 const projectToolsRoot = process.env.BOT_PROJECT_TOOLS_DIR || DEFAULT_PROJECT_TOOLS_ROOT;
@@ -316,7 +326,7 @@ server.listen(8791, '0.0.0.0', () => {
     if (res.failed && !stopping && ++migrationAttempts < 10) setTimeout(() => { if (!stopping) void runLegacyMemoryMigration(); }, 30_000).unref();
   }).catch(error => console.error('[memory] legacy migration failed:', error));
   void runLegacyMemoryMigration();
-  storage.start();modelCatalog(store).start();retention.start();dispatchBacklog.start();runtimeHealth.start();if (runtimeHealthConfig.enabled) resourceMetrics.start();agentToolsAuto.start();projectTools.start();deliveryWeeklyReport.start();
+  storage.start();modelCatalog(store).start();retention.start();dispatchBacklog.start();runtimeHealth.start();if (runtimeHealthConfig.enabled) resourceMetrics.start();agentToolsAuto.start();projectTools.start();deliveryWeeklyReport.start();webhookRecovery.start();
 });
 // Bound HTTP draining and shutdown below compose.yaml stop_grace_period (100s) so deployments never hit Docker SIGKILL.
 // A plain stop first pauses running work at its safe points (#1463) for at most stopPauseMs, then shuts down as before;
@@ -334,12 +344,13 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
 function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   // The last pause status still being written finishes before the database closes.
   const pauseSaved = safeShutdown.close();
+  const recoveryClosed = webhookRecovery.close();
   clearInterval(timer); clearInterval(syncTimer); if (trajectorySweep) clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
   const forceConnections = setTimeout(() => server.closeAllConnections?.(), shutdownDrainMs);
   forceConnections.unref?.();
   server.close(async () => {
     clearTimeout(forceConnections);
-    const settled = await Promise.allSettled([modelGatewayServer?.close(), closeEventFilterSandbox(), closeActionScriptSandbox(), closeBoardRedactionWorkers(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), ruleSuggestions.stop(), pauseSaved, retention.stop(), dispatchBacklog.stop(), runtimeHealth.stop(), resourceMetrics.stop(), store.trajectories.stopSweep()]);
+    const settled = await Promise.allSettled([modelGatewayServer?.close(), closeEventFilterSandbox(), closeActionScriptSandbox(), closeBoardRedactionWorkers(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), recoveryClosed, engine.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), ruleSuggestions.stop(), pauseSaved, retention.stop(), dispatchBacklog.stop(), runtimeHealth.stop(), resourceMetrics.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
     try { await store.closeAsync(); } catch (error) { console.error('[bot] store close failed:', error); }
     try { await database.close(); } catch (error) { console.error("[bot] database close failed:", error); }
