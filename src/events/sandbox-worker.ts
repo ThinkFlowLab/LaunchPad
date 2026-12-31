@@ -333,9 +333,26 @@ const WASM_MEMORY_MAX_PAGES = 288;
 
 type SyncVariant = Extract<Parameters<typeof newVariant>[0], { type: 'sync' }>;
 
+/**
+ * Runs one throwaway script through the same runtime/context path as a real request, so the one-time cost of a fresh
+ * QuickJS WASM module (lazy WebAssembly compilation, first runtime and context, helper harness) is paid here instead of
+ * inside the execution budget of the first real script, which would otherwise report a timeout for a script that has
+ * hardly run. Best effort: a failed warm-up run never keeps the module from serving requests.
+ */
+function warmUpQuickJSModule(QuickJS: QuickJSWASMModule): void {
+  try {
+    runSingleInFreshContext(
+      QuickJS,
+      'function filter(event) { return { decision: "ignore", reason: "warm-up" }; }',
+      '{"event_type":"warmup","data":{}}',
+      EVENT_FILTER_LIMITS.default_timeout_ms,
+    );
+  } catch { /* the first real request warms the module instead */ }
+}
+
 function getQuickJSModule(): Promise<QuickJSWASMModule> {
   if (!modulePromise) {
-    modulePromise = import('@jitl/quickjs-ng-wasmfile-release-sync').then(mod => {
+    modulePromise = import('@jitl/quickjs-ng-wasmfile-release-sync').then(async mod => {
       const first = (mod as unknown as { default?: unknown }).default ?? mod;
       const baseVariant = ((first as { default?: SyncVariant }).default ?? first) as SyncVariant;
       const boundedVariant = newVariant(baseVariant, {
@@ -344,7 +361,9 @@ function getQuickJSModule(): Promise<QuickJSWASMModule> {
           maximum: WASM_MEMORY_MAX_PAGES,
         }),
       });
-      return newQuickJSWASMModuleFromVariant(boundedVariant);
+      const QuickJS = await newQuickJSWASMModuleFromVariant(boundedVariant);
+      warmUpQuickJSModule(QuickJS);
+      return QuickJS;
     });
   }
   return modulePromise;
