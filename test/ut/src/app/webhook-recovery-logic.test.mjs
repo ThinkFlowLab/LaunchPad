@@ -4,15 +4,23 @@ import {
   DEFAULT_WEBHOOK_RECOVERY_ENABLED,
   DEFAULT_WEBHOOK_RECOVERY_INTERVAL_MS,
   DEFAULT_WEBHOOK_RECOVERY_LOOKBACK_MS,
+  DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES,
   DEFAULT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS,
+  evaluateInstanceEndpointUrl,
   isSuccessfulDeliveryStatus,
   isTransientDeliveryFailure,
   isWebhookControlEvent,
   isWebhookNoiseDelivery,
   matchesInstanceEndpointUrl,
+  MAX_NODE_TIMER_MS,
+  MAX_WEBHOOK_RECOVERY_INTERVAL_MS,
   MAX_WEBHOOK_RECOVERY_LOOKBACK_MS,
+  MAX_WEBHOOK_RECOVERY_MAX_PAGES,
+  MAX_WEBHOOK_RECOVERY_STARTUP_DELAY_MS,
   parseNextDeliveryCursor,
+  retryCooldownForAttempt,
   selectRecoveryCandidates,
+  selectRecoveryCandidatesWithStats,
   webhookRecoveryConfigFromEnv,
 } from '../../../../dist/app/webhook-recovery.js';
 
@@ -166,12 +174,13 @@ test('selectRecoveryCandidates deduplicates by guid, filters noise/unregistered 
   );
 });
 
-test('webhookRecoveryConfigFromEnv parses defaults, valid overrides, and rejects invalid values', () => {
+test('webhookRecoveryConfigFromEnv parses defaults, valid overrides, and rejects invalid or overflowing values', () => {
   assert.deepEqual(webhookRecoveryConfigFromEnv({}), {
     enabled: DEFAULT_WEBHOOK_RECOVERY_ENABLED,
     startupDelayMs: DEFAULT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS,
     intervalMs: DEFAULT_WEBHOOK_RECOVERY_INTERVAL_MS,
     lookbackMs: DEFAULT_WEBHOOK_RECOVERY_LOOKBACK_MS,
+    maxPages: DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES,
   });
   assert.deepEqual(
     webhookRecoveryConfigFromEnv({
@@ -179,12 +188,60 @@ test('webhookRecoveryConfigFromEnv parses defaults, valid overrides, and rejects
       BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS: '0',
       BOT_WEBHOOK_RECOVERY_INTERVAL_MS: '0',
       BOT_WEBHOOK_RECOVERY_LOOKBACK_MS: '120000',
+      BOT_WEBHOOK_RECOVERY_MAX_PAGES: '100',
     }),
-    { enabled: false, startupDelayMs: 0, intervalMs: 0, lookbackMs: 120_000 },
+    { enabled: false, startupDelayMs: 0, intervalMs: 0, lookbackMs: 120_000, maxPages: 100 },
   );
   assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_ENABLED: 'maybe' }));
   assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_INTERVAL_MS: '5000' }));
+  assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_INTERVAL_MS: String(MAX_WEBHOOK_RECOVERY_INTERVAL_MS + 1) }));
+  assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_INTERVAL_MS: String(MAX_NODE_TIMER_MS + 1) }));
   assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_LOOKBACK_MS: '5000' }));
   assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_LOOKBACK_MS: String(MAX_WEBHOOK_RECOVERY_LOOKBACK_MS + 1) }));
   assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS: '-1' }));
+  assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS: String(MAX_WEBHOOK_RECOVERY_STARTUP_DELAY_MS + 1) }));
+  assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS: String(MAX_NODE_TIMER_MS + 1) }));
+  assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_MAX_PAGES: '0' }));
+  assert.throws(() => webhookRecoveryConfigFromEnv({ BOT_WEBHOOK_RECOVERY_MAX_PAGES: String(MAX_WEBHOOK_RECOVERY_MAX_PAGES + 1) }));
+});
+
+test('retryCooldownForAttempt backs off exponentially and caps safely', () => {
+  const tenMin = 10 * 60_000;
+  assert.equal(retryCooldownForAttempt(0, tenMin), 0);
+  assert.equal(retryCooldownForAttempt(1, tenMin), tenMin);
+  assert.equal(retryCooldownForAttempt(2, tenMin), 20 * 60_000);
+  assert.equal(retryCooldownForAttempt(3, tenMin), 40 * 60_000);
+  assert.equal(retryCooldownForAttempt(4, tenMin), 60 * 60_000);
+  assert.equal(retryCooldownForAttempt(10, tenMin), 60 * 60_000);
+  assert.equal(retryCooldownForAttempt(2, 0), 0);
+});
+
+test('selectRecoveryCandidatesWithStats counts unsafe-integer and malformed records and evaluateInstanceEndpointUrl explains mismatches', () => {
+  const baseMs = Date.parse('2026-12-31T02:00:00.000Z');
+  const res = selectRecoveryCandidatesWithStats(
+    [
+      { id: Number.MAX_SAFE_INTEGER + 2, guid: 'g-unsafe', delivered_at: new Date(baseMs + 1000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+      { id: 1, guid: '', delivered_at: new Date(baseMs + 2000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+      { id: 2, guid: 'g-bad-time', delivered_at: 'not-a-date', status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+      { id: 3, guid: 'g-valid', delivered_at: new Date(baseMs + 3000).toISOString(), status_code: 502, event: 'issues', action: 'opened', repository_id: 101 },
+    ],
+    { cutoffMs: baseMs, registeredRepoIds: new Set(['101']) },
+  );
+  assert.equal(res.discarded, 3);
+  assert.deepEqual(res.candidates.map(c => c.guid), ['g-valid']);
+
+  const acct = 'a'.repeat(48);
+  const ep = 'b'.repeat(48);
+  const eps = new Set([ep]);
+  assert.deepEqual(evaluateInstanceEndpointUrl('', acct, eps, 'https://prod.example.com'), { ok: false, reason: 'missing_url' });
+  assert.deepEqual(evaluateInstanceEndpointUrl(`https://other.example.com/hooks/github/${acct}/${ep}`, acct, eps, 'https://prod.example.com'), {
+    ok: false,
+    reason: 'origin_mismatch',
+    actualOrigin: 'https://other.example.com',
+  });
+  assert.deepEqual(evaluateInstanceEndpointUrl(`https://prod.example.com/hooks/github/${acct}/${'c'.repeat(48)}`, acct, eps, 'https://prod.example.com'), {
+    ok: false,
+    reason: 'endpoint_mismatch',
+    actualOrigin: 'https://prod.example.com',
+  });
 });

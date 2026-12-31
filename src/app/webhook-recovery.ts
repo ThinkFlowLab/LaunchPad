@@ -11,14 +11,21 @@ import { WEBHOOK_PRUNE_BATCH_SIZE } from './webhook-processor.js';
 
 export const DEFAULT_WEBHOOK_RECOVERY_ENABLED = true;
 export const DEFAULT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS = 15_000;
+export const MAX_WEBHOOK_RECOVERY_STARTUP_DELAY_MS = 60 * 60_000;
 export const DEFAULT_WEBHOOK_RECOVERY_INTERVAL_MS = 10 * 60_000;
+export const MAX_WEBHOOK_RECOVERY_INTERVAL_MS = 24 * 60 * 60_000;
 export const DEFAULT_WEBHOOK_RECOVERY_LOOKBACK_MS = 60 * 60_000;
 /** GitHub retains App webhook deliveries for redelivery up to 3 days. */
 export const MAX_WEBHOOK_RECOVERY_LOOKBACK_MS = 3 * 24 * 60 * 60_000;
-export const DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES = 5;
+/** Node.js `setTimeout` / `setInterval` 32-bit signed integer upper bound (values above wrap to 1 ms). */
+export const MAX_NODE_TIMER_MS = 2_147_483_647;
+/** Default per-account safety page cap (50 x 100 = 5,000 deliveries/sweep covers busy Apps at 3k-4k/hr in one pass). */
+export const DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES = 50;
+export const MAX_WEBHOOK_RECOVERY_MAX_PAGES = 200;
 export const DEFAULT_WEBHOOK_RECOVERY_MAX_REDELIVERIES = 50;
-export const DEFAULT_WEBHOOK_RECOVERY_MAX_ATTEMPTS_PER_GUID = 2;
+export const DEFAULT_WEBHOOK_RECOVERY_MAX_ATTEMPTS_PER_GUID = 3;
 export const DEFAULT_WEBHOOK_RECOVERY_RETRY_COOLDOWN_MS = 10 * 60_000;
+export const MAX_WEBHOOK_RECOVERY_RETRY_COOLDOWN_MS = 60 * 60_000;
 export const WEBHOOK_RECOVERY_ATTEMPTS_RETENTION_DAYS = 7;
 
 const WEBHOOK_RECOVERY_ADVISORY_LOCK = 'webhook_recovery:scan';
@@ -49,6 +56,7 @@ export interface WebhookRecoveryEnvConfig {
   startupDelayMs: number;
   intervalMs: number;
   lookbackMs: number;
+  maxPages: number;
 }
 
 export interface WebhookRecoveryOptions {
@@ -98,11 +106,18 @@ export interface RecoveryCandidate {
   url: string | null;
 }
 
+export interface CandidateSelectionResult {
+  candidates: RecoveryCandidate[];
+  discarded: number;
+}
+
 export interface WebhookRecoveryRunResult {
   skipped?: 'disabled' | 'stopped' | 'pausing' | 'running' | 'locked';
   accountsScanned: number;
   accountsSkippedUrl: number;
+  accountsHitPageCap: number;
   pagesScanned: number;
+  discardedRecords: number;
   candidatesFound: number;
   redelivered: number;
   skippedLocal: number;
@@ -119,7 +134,9 @@ function emptyResult(skipped?: WebhookRecoveryRunResult['skipped']): WebhookReco
     ...(skipped ? { skipped } : {}),
     accountsScanned: 0,
     accountsSkippedUrl: 0,
+    accountsHitPageCap: 0,
     pagesScanned: 0,
+    discardedRecords: 0,
     candidatesFound: 0,
     redelivered: 0,
     skippedLocal: 0,
@@ -166,20 +183,44 @@ function parseBoundedIntEnv(
 /**
  * Parses control-plane environment configuration for automatic GitHub App webhook failure recovery:
  * - `BOT_WEBHOOK_RECOVERY_ENABLED` (default `1`; `0`/`false` disables startup & periodic scans)
- * - `BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS` (default `15000`; integer >= `0`)
- * - `BOT_WEBHOOK_RECOVERY_INTERVAL_MS` (default `600000`; `0` disables periodic scans after startup, or >= `60000`)
+ * - `BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS` (default `15000`; `0`..`3600000`)
+ * - `BOT_WEBHOOK_RECOVERY_INTERVAL_MS` (default `600000`; `0` disables periodic scans after startup, or `60000`..`86400000`)
  * - `BOT_WEBHOOK_RECOVERY_LOOKBACK_MS` (default `3600000`; `60000`..`259200000`, capped at GitHub's 3-day retention)
+ * - `BOT_WEBHOOK_RECOVERY_MAX_PAGES` (default `50`; `1`..`200`, 100 deliveries/page safety cap with cross-sweep resume)
  */
 export function webhookRecoveryConfigFromEnv(env: NodeJS.ProcessEnv = process.env): WebhookRecoveryEnvConfig {
   return {
     enabled: parseBoolEnv(env, 'BOT_WEBHOOK_RECOVERY_ENABLED', DEFAULT_WEBHOOK_RECOVERY_ENABLED),
-    startupDelayMs: parseBoundedIntEnv(env, 'BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS', DEFAULT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS, { min: 0 }),
-    intervalMs: parseBoundedIntEnv(env, 'BOT_WEBHOOK_RECOVERY_INTERVAL_MS', DEFAULT_WEBHOOK_RECOVERY_INTERVAL_MS, { min: 60_000, allowZero: true }),
+    startupDelayMs: parseBoundedIntEnv(env, 'BOT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS', DEFAULT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS, {
+      min: 0,
+      max: MAX_WEBHOOK_RECOVERY_STARTUP_DELAY_MS,
+    }),
+    intervalMs: parseBoundedIntEnv(env, 'BOT_WEBHOOK_RECOVERY_INTERVAL_MS', DEFAULT_WEBHOOK_RECOVERY_INTERVAL_MS, {
+      min: 60_000,
+      max: MAX_WEBHOOK_RECOVERY_INTERVAL_MS,
+      allowZero: true,
+    }),
     lookbackMs: parseBoundedIntEnv(env, 'BOT_WEBHOOK_RECOVERY_LOOKBACK_MS', DEFAULT_WEBHOOK_RECOVERY_LOOKBACK_MS, {
       min: 60_000,
       max: MAX_WEBHOOK_RECOVERY_LOOKBACK_MS,
     }),
+    maxPages: parseBoundedIntEnv(env, 'BOT_WEBHOOK_RECOVERY_MAX_PAGES', DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES, {
+      min: 1,
+      max: MAX_WEBHOOK_RECOVERY_MAX_PAGES,
+    }),
   };
+}
+
+/**
+ * Exponential backoff cooldown between consecutive redelivery attempts for the same `(account_id, guid)`:
+ * with default `baseCooldownMs = 10 min` and `maxAttempts = 3`, attempts are spaced at 0m -> +10m -> +30m,
+ * avoiding rapid exhaustion of all retry attempts while an edge outage is still ongoing.
+ */
+export function retryCooldownForAttempt(attempts: number, baseCooldownMs: number): number {
+  if (baseCooldownMs <= 0 || attempts <= 0) return 0;
+  const factor = 2 ** Math.min(attempts - 1, 6);
+  const cap = Math.max(baseCooldownMs, MAX_WEBHOOK_RECOVERY_RETRY_COOLDOWN_MS);
+  return Math.min(cap, baseCooldownMs * factor);
 }
 
 /** True only for transient transport/upstream failures: missing/0 status_code or >= 500 (excludes 2xx/3xx/4xx). */
@@ -214,6 +255,52 @@ export function isWebhookControlEvent(event: unknown): boolean {
   return isInstallationControlEvent(normalizedEvent) || PERMISSION_AND_ORG_CONTROL_EVENTS.has(normalizedEvent);
 }
 
+export type EndpointUrlMatchResult =
+  | { ok: true; endpointId: string }
+  | { ok: false; reason: 'missing_url' | 'invalid_url' | 'origin_mismatch' | 'endpoint_mismatch'; actualOrigin?: string };
+
+/**
+ * Detailed variant of `matchesInstanceEndpointUrl` that returns a sanitized mismatch reason for diagnostics
+ * (never exposing endpoint secrets, query strings, or credentials).
+ */
+export function evaluateInstanceEndpointUrl(
+  rawUrl: unknown,
+  accountId: string,
+  endpointIds: ReadonlySet<string>,
+  expectedOrigin?: string,
+): EndpointUrlMatchResult {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return { ok: false, reason: 'missing_url' };
+  if (!accountId || endpointIds.size === 0) return { ok: false, reason: 'endpoint_mismatch' };
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: 'invalid_url' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return { ok: false, reason: 'invalid_url' };
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return { ok: false, reason: 'invalid_url' };
+  if (expectedOrigin) {
+    let expected: URL;
+    try {
+      expected = new URL(expectedOrigin);
+    } catch {
+      return { ok: false, reason: 'origin_mismatch', actualOrigin: parsed.origin };
+    }
+    if (parsed.origin !== expected.origin) {
+      return { ok: false, reason: 'origin_mismatch', actualOrigin: parsed.origin };
+    }
+  }
+  const prefix = `/hooks/github/${accountId}/`;
+  if (!parsed.pathname.startsWith(prefix)) {
+    return { ok: false, reason: 'endpoint_mismatch', actualOrigin: parsed.origin };
+  }
+  const endpointId = parsed.pathname.slice(prefix.length);
+  if (!endpointId || endpointId.includes('/') || !endpointIds.has(endpointId)) {
+    return { ok: false, reason: 'endpoint_mismatch', actualOrigin: parsed.origin };
+  }
+  return { ok: true, endpointId };
+}
+
 /**
  * Verifies that a GitHub App webhook target URL belongs to one of this instance's configured endpoints for `accountId`
  * (matching `src/server.ts` route `/hooks/github/<account_id>/<endpoint_id>`), and when `expectedOrigin` is configured
@@ -225,29 +312,7 @@ export function matchesInstanceEndpointUrl(
   endpointIds: ReadonlySet<string>,
   expectedOrigin?: string,
 ): boolean {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim() || !accountId || endpointIds.size === 0) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
-  if (expectedOrigin) {
-    let expected: URL;
-    try {
-      expected = new URL(expectedOrigin);
-    } catch {
-      return false;
-    }
-    if (parsed.origin !== expected.origin) return false;
-  }
-  const prefix = `/hooks/github/${accountId}/`;
-  if (!parsed.pathname.startsWith(prefix)) return false;
-  const endpointId = parsed.pathname.slice(prefix.length);
-  if (!endpointId || endpointId.includes('/')) return false;
-  return endpointIds.has(endpointId);
+  return evaluateInstanceEndpointUrl(rawUrl, accountId, endpointIds, expectedOrigin).ok;
 }
 
 /**
@@ -299,30 +364,31 @@ interface GuidGroup {
 }
 
 /**
- * Pure candidate selection over one account's scanned delivery pages:
- * - Groups all scanned records by `guid` (`X-GitHub-Delivery`).
- * - Excludes any `guid` that has at least one `2xx` delivery anywhere in the scanned pages.
- * - Excludes any `guid` whose latest delivery is non-transient (e.g. a later `3xx`/`4xx` explicit rejection).
- * - Requires at least one transient failure (`status_code` missing/`0`/`>= 500`) inside the lookback window (`>= cutoffMs`).
- * - Filters list-level noise (`ping`, non-`completed` `workflow_job` / `check_run` / `check_suite`).
- * - For non-control events carrying `repository_id`, keeps only repositories registered under this account.
- * - Orders candidates oldest-first by earliest failed `delivered_at` (tie-breaking on `deliveryId`) to preserve causal order.
+ * Pure candidate selection over one account's scanned delivery pages, returning both the selected candidates and the
+ * count of malformed/unsafe-integer records discarded so callers can log anomalies instead of dropping silently.
  */
-export function selectRecoveryCandidates(
+export function selectRecoveryCandidatesWithStats(
   deliveries: readonly GithubAppHookDelivery[],
   options: {
     cutoffMs: number;
     registeredRepoIds: ReadonlySet<string>;
   },
-): RecoveryCandidate[] {
+): CandidateSelectionResult {
   const groups = new Map<string, GuidGroup>();
+  let discarded = 0;
 
   for (const raw of deliveries) {
-    if (!raw || typeof raw !== 'object') continue;
+    if (!raw || typeof raw !== 'object') {
+      discarded++;
+      continue;
+    }
     const guid = typeof raw.guid === 'string' ? raw.guid.trim() : '';
     const deliveryId = Number(raw.id);
     const deliveredAtMs = typeof raw.delivered_at === 'string' ? Date.parse(raw.delivered_at) : NaN;
-    if (!guid || !Number.isSafeInteger(deliveryId) || deliveryId < 1 || !Number.isFinite(deliveredAtMs)) continue;
+    if (!guid || !Number.isSafeInteger(deliveryId) || deliveryId < 1 || !Number.isFinite(deliveredAtMs)) {
+      discarded++;
+      continue;
+    }
 
     const succeeded = isSuccessfulDeliveryStatus(raw.status_code);
     const transient = !succeeded && isTransientDeliveryFailure(raw.status_code);
@@ -398,7 +464,27 @@ export function selectRecoveryCandidates(
   }
 
   candidates.sort((a, b) => (a.firstFailedAtMs - b.firstFailedAtMs) || (a.deliveryId - b.deliveryId));
-  return candidates;
+  return { candidates, discarded };
+}
+
+/**
+ * Pure candidate selection over one account's scanned delivery pages:
+ * - Groups all scanned records by `guid` (`X-GitHub-Delivery`).
+ * - Excludes any `guid` that has at least one `2xx` delivery anywhere in the scanned pages.
+ * - Excludes any `guid` whose latest delivery is non-transient (e.g. a later `3xx`/`4xx` explicit rejection).
+ * - Requires at least one transient failure (`status_code` missing/`0`/`>= 500`) inside the lookback window (`>= cutoffMs`).
+ * - Filters list-level noise (`ping`, non-`completed` `workflow_job` / `check_run` / `check_suite`).
+ * - For non-control events carrying `repository_id`, keeps only repositories registered under this account.
+ * - Orders candidates oldest-first by earliest failed `delivered_at` (tie-breaking on `deliveryId`) to preserve causal order.
+ */
+export function selectRecoveryCandidates(
+  deliveries: readonly GithubAppHookDelivery[],
+  options: {
+    cutoffMs: number;
+    registeredRepoIds: ReadonlySet<string>;
+  },
+): RecoveryCandidate[] {
+  return selectRecoveryCandidatesWithStats(deliveries, options).candidates;
 }
 
 /** Removes old `webhook_recovery_attempts` rows in bounded batches using `webhook_recovery_attempts_last_attempt`. */
@@ -444,6 +530,7 @@ export class WebhookRecovery {
   private readonly pacingConfig?: GithubPacingConfig;
   private readonly log: (line: string) => void;
 
+  private readonly warnedUrlMismatch = new Map<string, string>();
   private startupTimer?: ReturnType<typeof setTimeout>;
   private intervalTimer?: ReturnType<typeof setInterval>;
   private activeRun: Promise<WebhookRecoveryRunResult> | null = null;
@@ -454,13 +541,22 @@ export class WebhookRecovery {
     this.apiUrl = (options.apiUrl || DEFAULT_GITHUB_API_URL).replace(/\/+$/, '');
     this.publicOrigin = options.publicOrigin?.trim() || undefined;
     this.enabled = options.enabled ?? DEFAULT_WEBHOOK_RECOVERY_ENABLED;
-    this.startupDelayMs = Math.max(0, Math.floor(options.startupDelayMs ?? DEFAULT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS));
-    this.intervalMs = Math.max(0, Math.floor(options.intervalMs ?? DEFAULT_WEBHOOK_RECOVERY_INTERVAL_MS));
+    this.startupDelayMs = Math.max(
+      0,
+      Math.min(MAX_NODE_TIMER_MS, Math.floor(options.startupDelayMs ?? DEFAULT_WEBHOOK_RECOVERY_STARTUP_DELAY_MS)),
+    );
+    this.intervalMs = Math.max(
+      0,
+      Math.min(MAX_NODE_TIMER_MS, Math.floor(options.intervalMs ?? DEFAULT_WEBHOOK_RECOVERY_INTERVAL_MS)),
+    );
     this.lookbackMs = Math.max(
       1000,
       Math.min(MAX_WEBHOOK_RECOVERY_LOOKBACK_MS, Math.floor(options.lookbackMs ?? DEFAULT_WEBHOOK_RECOVERY_LOOKBACK_MS)),
     );
-    this.maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES));
+    this.maxPages = Math.max(
+      1,
+      Math.min(MAX_WEBHOOK_RECOVERY_MAX_PAGES, Math.floor(options.maxPages ?? DEFAULT_WEBHOOK_RECOVERY_MAX_PAGES)),
+    );
     this.maxRedeliveries = Math.max(1, Math.floor(options.maxRedeliveries ?? DEFAULT_WEBHOOK_RECOVERY_MAX_REDELIVERIES));
     this.maxAttemptsPerGuid = Math.max(1, Math.floor(options.maxAttemptsPerGuid ?? DEFAULT_WEBHOOK_RECOVERY_MAX_ATTEMPTS_PER_GUID));
     this.retryCooldownMs = Math.max(0, Math.floor(options.retryCooldownMs ?? DEFAULT_WEBHOOK_RECOVERY_RETRY_COOLDOWN_MS));
@@ -530,6 +626,12 @@ export class WebhookRecovery {
     return verifiedOrigin(this.store) || this.publicOrigin;
   }
 
+  private logUrlMismatchOnce(accountId: string, key: string, detail: string): void {
+    if (this.warnedUrlMismatch.get(accountId) === key) return;
+    this.warnedUrlMismatch.set(accountId, key);
+    this.log(`account ${accountId}: skipped webhook recovery (${detail})`);
+  }
+
   private async executeWithLock(): Promise<WebhookRecoveryRunResult> {
     if (this.isInterrupted()) return emptyResult(this.stopped || this.store.isClosed ? 'stopped' : 'pausing');
     let reserved;
@@ -571,12 +673,19 @@ export class WebhookRecovery {
       }
     }
 
-    if (result.redelivered > 0 || result.rateLimitedAccounts > 0 || result.erroredAccounts > 0) {
+    if (
+      result.redelivered > 0
+      || result.accountsHitPageCap > 0
+      || result.discardedRecords > 0
+      || result.rateLimitedAccounts > 0
+      || result.erroredAccounts > 0
+    ) {
       this.log(
-        `sweep done: accounts=${result.accountsScanned} pages=${result.pagesScanned} candidates=${result.candidatesFound} `
-        + `redelivered=${result.redelivered} skipped_local=${result.skippedLocal} skipped_cooldown=${result.skippedCooldown} `
-        + `skipped_max=${result.skippedMaxAttempts} skipped_url=${result.skippedUrl} skipped_budget=${result.skippedBudget} `
-        + `rate_limited=${result.rateLimitedAccounts} errors=${result.erroredAccounts}`,
+        `sweep done: accounts=${result.accountsScanned} skipped_acct_url=${result.accountsSkippedUrl} `
+        + `hit_page_cap=${result.accountsHitPageCap} pages=${result.pagesScanned} discarded=${result.discardedRecords} `
+        + `candidates=${result.candidatesFound} redelivered=${result.redelivered} skipped_local=${result.skippedLocal} `
+        + `skipped_cooldown=${result.skippedCooldown} skipped_max=${result.skippedMaxAttempts} skipped_url=${result.skippedUrl} `
+        + `skipped_budget=${result.skippedBudget} rate_limited=${result.rateLimitedAccounts} errors=${result.erroredAccounts}`,
       );
     }
     return result;
@@ -634,156 +743,266 @@ export class WebhookRecovery {
         this.log(`account ${accountId}: GET /app/hook/config returned HTTP ${configCheck.status}`);
       } else {
         result.accountsSkippedUrl++;
+        this.logUrlMismatchOnce(accountId, 'config_404', 'GET /app/hook/config returned HTTP 404');
       }
       return remainingBudget;
     }
     const configuredUrl = configCheck.body && typeof configCheck.body === 'object'
       ? (configCheck.body as Record<string, unknown>).url
       : undefined;
-    if (!matchesInstanceEndpointUrl(configuredUrl, accountId, endpointIds, expectedOrigin)) {
+    const configMatch = evaluateInstanceEndpointUrl(configuredUrl, accountId, endpointIds, expectedOrigin);
+    if (!configMatch.ok) {
       result.accountsSkippedUrl++;
+      const detail = configMatch.reason === 'origin_mismatch'
+        ? `hook config origin mismatch (expected=${expectedOrigin ?? 'any'}, actual=${configMatch.actualOrigin ?? 'invalid'})`
+        : `hook config URL ${configMatch.reason}`;
+      this.logUrlMismatchOnce(accountId, `${configMatch.reason}:${configMatch.actualOrigin ?? ''}:${expectedOrigin ?? ''}`, detail);
       return remainingBudget;
     }
+    this.warnedUrlMismatch.delete(accountId);
 
     const nowMs = this.now();
-    const cutoffMs = nowMs - this.lookbackMs;
+    const retentionFloorMs = nowMs - MAX_WEBHOOK_RECOVERY_LOOKBACK_MS;
+    const savedState = await this.loadScanState(accountId);
+    let resumeCursor: string | null = null;
+    let cutoffMs = nowMs - this.lookbackMs;
+    if (savedState?.resumeCursor && savedState.resumeCutoffAtMs !== null) {
+      if (savedState.resumeCutoffAtMs >= retentionFloorMs) {
+        resumeCursor = savedState.resumeCursor;
+        cutoffMs = savedState.resumeCutoffAtMs;
+      } else {
+        // Previous continuation window aged past GitHub's 3-day redelivery retention; reset to a fresh head scan.
+        await this.clearScanState(accountId);
+      }
+    }
+
+    const pageScan = await this.fetchDeliveryPages(accountId, getJwt, bucket, {
+      startCursor: resumeCursor,
+      cutoffMs,
+      result,
+    });
+    if (pageScan.aborted) return remainingBudget;
+
+    let accountSkippedBudget = 0;
+    let deliveryLoopAborted = false;
+    if (pageScan.deliveries.length > 0 && !this.isInterrupted()) {
+      const repoRows = await this.store.pg.sql<{ id: string }[]>`
+        SELECT id FROM repositories WHERE account_id = ${accountId}`;
+      const registeredRepoIds = new Set(repoRows.map(row => String(row.id)));
+
+      const selection = selectRecoveryCandidatesWithStats(pageScan.deliveries, { cutoffMs, registeredRepoIds });
+      if (selection.discarded > 0) {
+        result.discardedRecords += selection.discarded;
+        this.log(`account ${accountId}: discarded ${selection.discarded} malformed or unsafe-integer delivery record(s)`);
+      }
+
+      const candidates = selection.candidates;
+      result.candidatesFound += candidates.length;
+      if (candidates.length > 0 && !this.isInterrupted()) {
+        const candidateGuids = candidates.map(c => c.guid);
+        const localGuids = await this.findLocalDeliveredGuids(accountId, endpointIds, candidates, cutoffMs);
+        const attemptMap = await this.loadRecoveryAttempts(accountId, candidateGuids);
+
+        for (const candidate of candidates) {
+          if (this.isInterrupted()) break;
+          if (localGuids.has(candidate.guid)) {
+            result.skippedLocal++;
+            continue;
+          }
+          const attempt = attemptMap.get(candidate.guid);
+          if (attempt) {
+            if (attempt.attempts >= this.maxAttemptsPerGuid) {
+              result.skippedMaxAttempts++;
+              continue;
+            }
+            const requiredCooldownMs = retryCooldownForAttempt(attempt.attempts, this.retryCooldownMs);
+            if (this.now() - attempt.lastAttemptAtMs < requiredCooldownMs) {
+              result.skippedCooldown++;
+              continue;
+            }
+          }
+          if (remainingBudget <= 0) {
+            result.skippedBudget++;
+            accountSkippedBudget++;
+            continue;
+          }
+
+          // Verify the failed delivery's original target URL matches this instance & account (protects against replaying
+          // pre-cutover failures from another environment or deleted endpoint).
+          let targetUrl = candidate.url;
+          if (!targetUrl) {
+            const detail = await this.gatewayJson('GET', `/app/hook/deliveries/${candidate.deliveryId}`, getJwt, bucket);
+            if (detail.kind === 'rate_limited') {
+              result.rateLimitedAccounts++;
+              deliveryLoopAborted = true;
+              break;
+            }
+            if (detail.kind === 'network_error') {
+              result.erroredAccounts++;
+              deliveryLoopAborted = true;
+              break;
+            }
+            if (detail.kind === 'http_error') {
+              // 404/422 means the delivery cannot be inspected or is gone; fail-closed and skip this entry.
+              if (detail.status >= 500) {
+                result.erroredAccounts++;
+                deliveryLoopAborted = true;
+                break;
+              }
+              result.skippedUrl++;
+              continue;
+            }
+            const detailUrl = detail.body && typeof detail.body === 'object'
+              ? (detail.body as Record<string, unknown>).url
+              : undefined;
+            targetUrl = typeof detailUrl === 'string' && detailUrl.trim() ? detailUrl.trim() : null;
+          }
+          if (!matchesInstanceEndpointUrl(targetUrl, accountId, endpointIds, expectedOrigin)) {
+            result.skippedUrl++;
+            continue;
+          }
+
+          const redeliver = await this.gatewayJson('POST', `/app/hook/deliveries/${candidate.deliveryId}/attempts`, getJwt, bucket);
+          if (redeliver.kind === 'rate_limited') {
+            result.rateLimitedAccounts++;
+            deliveryLoopAborted = true;
+            break;
+          }
+          if (redeliver.kind === 'network_error') {
+            result.erroredAccounts++;
+            deliveryLoopAborted = true;
+            break;
+          }
+          if (redeliver.kind === 'http_error') {
+            if (redeliver.status >= 500) {
+              result.erroredAccounts++;
+              deliveryLoopAborted = true;
+              break;
+            }
+            // Non-rate-limit 4xx (e.g. 422 expired/unredeliverable, 404, 400): record attempt so it cools down and caps out.
+            await this.recordAttempt(accountId, candidate.guid, candidate.deliveryId, this.now());
+            remainingBudget--;
+            this.log(`account ${accountId}: redeliver delivery ${candidate.deliveryId} (${candidate.event}) returned HTTP ${redeliver.status}`);
+            continue;
+          }
+
+          await this.recordAttempt(accountId, candidate.guid, candidate.deliveryId, this.now());
+          remainingBudget--;
+          result.redelivered++;
+        }
+      }
+    }
+
+    // Persist or clear scan continuation state so busy Apps that exceed `maxPages` before reaching `cutoffMs` resume
+    // through older unscanned pages on the next sweep instead of silently dropping older in-window failures.
+    // Do not advance past a chunk whose delivery loop aborted early due to rate limits or transient upstream errors.
+    if (!this.isInterrupted() && !deliveryLoopAborted) {
+      if (pageScan.hitPageCap && pageScan.nextCursor) {
+        result.accountsHitPageCap++;
+        const oldestIso = pageScan.oldestDeliveredAtMs !== null ? new Date(pageScan.oldestDeliveredAtMs).toISOString() : 'unknown';
+        const cutoffIso = new Date(cutoffMs).toISOString();
+        this.log(
+          `account ${accountId}: reached max_pages=${this.maxPages} before lookback cutoff `
+          + `(oldest_scanned=${oldestIso}, cutoff=${cutoffIso}); saved cursor to continue older deliveries on next sweep`,
+        );
+        const cursorToSave = accountSkippedBudget > 0 && pageScan.effectiveStartCursor
+          ? pageScan.effectiveStartCursor
+          : pageScan.nextCursor;
+        await this.saveScanState(accountId, cursorToSave, cutoffMs, this.now());
+      } else if (accountSkippedBudget > 0 && pageScan.effectiveStartCursor) {
+        // Keep the current resume cursor until budget-deferred candidates in this chunk have been redelivered.
+        await this.saveScanState(accountId, pageScan.effectiveStartCursor, cutoffMs, this.now());
+      } else if (resumeCursor !== null) {
+        await this.clearScanState(accountId);
+      }
+    }
+
+    return remainingBudget;
+  }
+
+  private async fetchDeliveryPages(
+    accountId: string,
+    getJwt: () => string,
+    bucket: Bucket,
+    options: { startCursor: string | null; cutoffMs: number; result: WebhookRecoveryRunResult },
+  ): Promise<{
+    aborted: boolean;
+    deliveries: GithubAppHookDelivery[];
+    hitPageCap: boolean;
+    nextCursor: string | null;
+    oldestDeliveredAtMs: number | null;
+    effectiveStartCursor: string | null;
+  }> {
     const deliveries: GithubAppHookDelivery[] = [];
     const seenCursors = new Set<string>();
-    let cursor: string | null = null;
+    let effectiveStartCursor = options.startCursor;
+    let cursor = options.startCursor;
+    let hitPageCap = false;
+    let nextCursorOut: string | null = null;
+    let oldestDeliveredAtMs: number | null = null;
 
     for (let page = 0; page < this.maxPages; page++) {
-      if (this.isInterrupted()) return remainingBudget;
+      if (this.isInterrupted()) {
+        return { aborted: true, deliveries, hitPageCap: false, nextCursor: null, oldestDeliveredAtMs, effectiveStartCursor };
+      }
       const path = cursor
         ? `/app/hook/deliveries?per_page=${DELIVERIES_PER_PAGE}&cursor=${encodeURIComponent(cursor)}`
         : `/app/hook/deliveries?per_page=${DELIVERIES_PER_PAGE}`;
-      const pageResult = await this.gatewayJson('GET', path, getJwt, bucket);
+      let pageResult = await this.gatewayJson('GET', path, getJwt, bucket);
+
+      // If a persisted continuation cursor expired/became invalid on GitHub, clear it and fall back to a head scan.
+      if (page === 0 && cursor !== null && pageResult.kind === 'http_error' && (pageResult.status === 400 || pageResult.status === 404 || pageResult.status === 422)) {
+        this.log(`account ${accountId}: saved resume cursor rejected with HTTP ${pageResult.status}; resetting to head scan`);
+        await this.clearScanState(accountId);
+        cursor = null;
+        effectiveStartCursor = null;
+        pageResult = await this.gatewayJson('GET', `/app/hook/deliveries?per_page=${DELIVERIES_PER_PAGE}`, getJwt, bucket);
+      }
+
       if (pageResult.kind === 'rate_limited') {
-        result.rateLimitedAccounts++;
-        return remainingBudget;
+        options.result.rateLimitedAccounts++;
+        return { aborted: true, deliveries, hitPageCap: false, nextCursor: null, oldestDeliveredAtMs, effectiveStartCursor };
       }
       if (pageResult.kind === 'network_error') {
-        result.erroredAccounts++;
-        return remainingBudget;
+        options.result.erroredAccounts++;
+        return { aborted: true, deliveries, hitPageCap: false, nextCursor: null, oldestDeliveredAtMs, effectiveStartCursor };
       }
       if (pageResult.kind === 'http_error') {
-        result.erroredAccounts++;
+        options.result.erroredAccounts++;
         this.log(`account ${accountId}: GET /app/hook/deliveries returned HTTP ${pageResult.status}`);
-        return remainingBudget;
+        return { aborted: true, deliveries, hitPageCap: false, nextCursor: null, oldestDeliveredAtMs, effectiveStartCursor };
       }
-      result.pagesScanned++;
+      options.result.pagesScanned++;
 
       if (!Array.isArray(pageResult.body) || pageResult.body.length === 0) break;
       let reachedCutoff = false;
       for (const item of pageResult.body) {
-        if (!item || typeof item !== 'object') continue;
+        if (!item || typeof item !== 'object') {
+          deliveries.push(item as GithubAppHookDelivery);
+          continue;
+        }
         const delivery = item as GithubAppHookDelivery;
         deliveries.push(delivery);
         const ts = typeof delivery.delivered_at === 'string' ? Date.parse(delivery.delivered_at) : NaN;
-        if (Number.isFinite(ts) && ts < cutoffMs) reachedCutoff = true;
+        if (Number.isFinite(ts)) {
+          if (oldestDeliveredAtMs === null || ts < oldestDeliveredAtMs) oldestDeliveredAtMs = ts;
+          if (ts < options.cutoffMs) reachedCutoff = true;
+        }
       }
       if (reachedCutoff) break;
 
       const nextCursor = parseNextDeliveryCursor(pageResult.headers.get('link'), this.apiUrl);
       if (!nextCursor || seenCursors.has(nextCursor)) break;
+      if (page + 1 >= this.maxPages) {
+        hitPageCap = true;
+        nextCursorOut = nextCursor;
+        break;
+      }
       seenCursors.add(nextCursor);
       cursor = nextCursor;
     }
 
-    if (deliveries.length === 0 || this.isInterrupted()) return remainingBudget;
-
-    const repoRows = await this.store.pg.sql<{ id: string }[]>`
-      SELECT id FROM repositories WHERE account_id = ${accountId}`;
-    const registeredRepoIds = new Set(repoRows.map(row => String(row.id)));
-
-    const candidates = selectRecoveryCandidates(deliveries, { cutoffMs, registeredRepoIds });
-    result.candidatesFound += candidates.length;
-    if (candidates.length === 0 || this.isInterrupted()) return remainingBudget;
-
-    const candidateGuids = candidates.map(c => c.guid);
-    const localGuids = await this.findLocalDeliveredGuids(accountId, endpointIds, candidates, cutoffMs);
-    const attemptMap = await this.loadRecoveryAttempts(accountId, candidateGuids);
-
-    for (const candidate of candidates) {
-      if (this.isInterrupted()) break;
-      if (localGuids.has(candidate.guid)) {
-        result.skippedLocal++;
-        continue;
-      }
-      const attempt = attemptMap.get(candidate.guid);
-      if (attempt) {
-        if (attempt.attempts >= this.maxAttemptsPerGuid) {
-          result.skippedMaxAttempts++;
-          continue;
-        }
-        if (this.now() - attempt.lastAttemptAtMs < this.retryCooldownMs) {
-          result.skippedCooldown++;
-          continue;
-        }
-      }
-      if (remainingBudget <= 0) {
-        result.skippedBudget++;
-        continue;
-      }
-
-      // Verify the failed delivery's original target URL matches this instance & account (protects against replaying
-      // pre-cutover failures from another environment or deleted endpoint).
-      let targetUrl = candidate.url;
-      if (!targetUrl) {
-        const detail = await this.gatewayJson('GET', `/app/hook/deliveries/${candidate.deliveryId}`, getJwt, bucket);
-        if (detail.kind === 'rate_limited') {
-          result.rateLimitedAccounts++;
-          break;
-        }
-        if (detail.kind === 'network_error') {
-          result.erroredAccounts++;
-          break;
-        }
-        if (detail.kind === 'http_error') {
-          // 404/422 means the delivery cannot be inspected or is gone; fail-closed and skip this entry.
-          if (detail.status >= 500) {
-            result.erroredAccounts++;
-            break;
-          }
-          result.skippedUrl++;
-          continue;
-        }
-        const detailUrl = detail.body && typeof detail.body === 'object'
-          ? (detail.body as Record<string, unknown>).url
-          : undefined;
-        targetUrl = typeof detailUrl === 'string' && detailUrl.trim() ? detailUrl.trim() : null;
-      }
-      if (!matchesInstanceEndpointUrl(targetUrl, accountId, endpointIds, expectedOrigin)) {
-        result.skippedUrl++;
-        continue;
-      }
-
-      const redeliver = await this.gatewayJson('POST', `/app/hook/deliveries/${candidate.deliveryId}/attempts`, getJwt, bucket);
-      if (redeliver.kind === 'rate_limited') {
-        result.rateLimitedAccounts++;
-        break;
-      }
-      if (redeliver.kind === 'network_error') {
-        result.erroredAccounts++;
-        break;
-      }
-      if (redeliver.kind === 'http_error') {
-        if (redeliver.status >= 500) {
-          result.erroredAccounts++;
-          break;
-        }
-        // Non-rate-limit 4xx (e.g. 422 expired/unredeliverable, 404, 400): record attempt so it cools down and caps out.
-        await this.recordAttempt(accountId, candidate.guid, candidate.deliveryId, this.now());
-        remainingBudget--;
-        this.log(`account ${accountId}: redeliver delivery ${candidate.deliveryId} (${candidate.event}) returned HTTP ${redeliver.status}`);
-        continue;
-      }
-
-      await this.recordAttempt(accountId, candidate.guid, candidate.deliveryId, this.now());
-      remainingBudget--;
-      result.redelivered++;
-    }
-
-    return remainingBudget;
+    return { aborted: false, deliveries, hitPageCap, nextCursor: nextCursorOut, oldestDeliveredAtMs, effectiveStartCursor };
   }
 
   private async gatewayJson(
@@ -899,6 +1118,35 @@ export class WebhookRecovery {
     for (const row of timeBoundedRows) found.add(String(row.delivery_id));
 
     return found;
+  }
+
+  private async loadScanState(accountId: string): Promise<{ resumeCursor: string | null; resumeCutoffAtMs: number | null } | null> {
+    const [row] = await this.store.pg.sql<{ resume_cursor: string | null; resume_cutoff_at: Date | string | null }[]>`
+      SELECT resume_cursor, resume_cutoff_at
+      FROM webhook_recovery_state
+      WHERE account_id = ${accountId}`;
+    if (!row) return null;
+    const cursor = typeof row.resume_cursor === 'string' && row.resume_cursor.trim() ? row.resume_cursor.trim() : null;
+    const ts = row.resume_cutoff_at instanceof Date
+      ? row.resume_cutoff_at.getTime()
+      : row.resume_cutoff_at
+        ? Date.parse(String(row.resume_cutoff_at))
+        : NaN;
+    return { resumeCursor: cursor, resumeCutoffAtMs: Number.isFinite(ts) ? ts : null };
+  }
+
+  private async saveScanState(accountId: string, resumeCursor: string, cutoffMs: number, nowMs: number): Promise<void> {
+    await this.store.pg.sql`
+      INSERT INTO webhook_recovery_state (account_id, resume_cursor, resume_cutoff_at, updated_at)
+      VALUES (${accountId}, ${resumeCursor}, ${new Date(cutoffMs)}, ${new Date(nowMs)})
+      ON CONFLICT (account_id) DO UPDATE SET
+        resume_cursor = excluded.resume_cursor,
+        resume_cutoff_at = excluded.resume_cutoff_at,
+        updated_at = excluded.updated_at`;
+  }
+
+  private async clearScanState(accountId: string): Promise<void> {
+    await this.store.pg.sql`DELETE FROM webhook_recovery_state WHERE account_id = ${accountId}`;
   }
 
   private async loadRecoveryAttempts(

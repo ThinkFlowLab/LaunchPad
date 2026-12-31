@@ -280,19 +280,23 @@ test('enforces multi-environment URL isolation on both hook config and per-deliv
   const appAcct = await account(admin, { type: 'github_app', app_id: '44', private_key: makePem(), token: undefined });
   await repository(admin, appAcct.id, '101');
 
+  const logs = [];
   const recovery = new WebhookRecovery(h.store, {
     apiUrl: githubUrl,
     publicOrigin: 'https://prod.example.com',
     now: () => nowMs,
     pacingConfig: { ...DISABLED_GITHUB_PACING },
-    log: () => {},
+    log: line => logs.push(line),
   });
 
-  // Case A: App config points to a staging origin -> entire account skipped before listing deliveries.
+  // Case A: App config points to a staging origin -> entire account skipped with one diagnostic log (deduplicated).
   configUrl = `https://staging.example.com${appAcct.path}`;
   const resWrongOrigin = await recovery.runOnce();
   assert.equal(resWrongOrigin.accountsSkippedUrl, 1);
   assert.equal(deliveriesListCalls, 0);
+  assert.equal(logs.filter(l => l.includes('origin mismatch')).length, 1);
+  await recovery.runOnce();
+  assert.equal(logs.filter(l => l.includes('origin mismatch')).length, 1, 'repeated identical mismatch does not spam logs');
 
   // Case B: App config points to same origin but unknown endpoint -> entire account skipped.
   configUrl = `https://prod.example.com/hooks/github/${appAcct.id}/${'f'.repeat(48)}`;
@@ -481,8 +485,9 @@ test('supports cursor Link pagination, cutoff early stop, maxPages cap, and maxR
   assert.equal(res.skippedBudget, 1);
   assert.deepEqual(redeliveredIds, [402, 403], 'oldest two in-window deliveries redelivered first within budget');
 
-  // Verify maxPages=2 hard cap.
+  // Verify maxPages=2 records hitPageCap, persists continuation cursor, and resumes page3 on the next sweep.
   seenCursors.length = 0;
+  const capLogs = [];
   const pageCapped = new WebhookRecovery(h.store, {
     apiUrl: githubUrl,
     publicOrigin: 'https://prod.example.com',
@@ -491,15 +496,191 @@ test('supports cursor Link pagination, cutoff early stop, maxPages cap, and maxR
     maxRedeliveries: 10,
     now: () => nowMs,
     pacingConfig: { ...DISABLED_GITHUB_PACING },
-    log: () => {},
+    log: line => capLogs.push(line),
   });
   const res2 = await pageCapped.runOnce();
   assert.deepEqual(seenCursors, ['page1', 'page2']);
   assert.equal(res2.pagesScanned, 2);
+  assert.equal(res2.accountsHitPageCap, 1);
+  assert.ok(capLogs.some(l => l.includes('reached max_pages=2 before lookback cutoff')));
   // g4 (id=404) was left over from budget cap in pass 1 and now gets redelivered; g3 is in cooldown.
   assert.equal(res2.redelivered, 1);
   assert.equal(res2.skippedCooldown, 1);
   assert.deepEqual(redeliveredIds, [402, 403, 404]);
+
+  // Next sweep resumes from saved `page3`, reaches cutoff, clears continuation state, and resumes head scan afterwards.
+  seenCursors.length = 0;
+  const res3 = await pageCapped.runOnce();
+  assert.deepEqual(seenCursors, ['page3']);
+  assert.equal(res3.accountsHitPageCap, 0);
+  const savedRows = await h.store.pg.sql`SELECT * FROM webhook_recovery_state WHERE account_id=${appAcct.id}`;
+  assert.equal(savedRows.length, 0);
+});
+
+test('busy App with >500 newer deliveries ahead of an in-window failure recovers it both in one default sweep and across capped sweeps', async t => {
+  let clock = Date.parse('2026-12-31T03:45:00.000Z');
+  const seenCursors = [];
+  const redeliveredIds = [];
+  const logs = [];
+  let hookUrl = '';
+  let rejectSavedCursorOnce = false;
+
+  // Build 6 pages x 100 = 600 deliveries inside the 60-minute lookback window (550 newer 200/noise deliveries ahead of
+  // an in-window 502 failure at index 550, followed by an out-of-window delivery at index 599).
+  const pages = new Map();
+  let githubUrl = '';
+  const buildPages = () => {
+    pages.clear();
+    for (let p = 0; p < 6; p++) {
+      const items = [];
+      for (let i = 0; i < 100; i++) {
+        const globalIdx = p * 100 + i;
+        const id = 10_000 - globalIdx;
+        if (globalIdx === 550) {
+          items.push({
+            id,
+            guid: 'guid-behind-550-newer',
+            delivered_at: new Date(clock - 45 * 60_000).toISOString(),
+            status_code: 502,
+            event: 'issues',
+            action: 'opened',
+            repository_id: 101,
+            url: hookUrl,
+          });
+        } else if (globalIdx === 599) {
+          items.push({
+            id,
+            guid: 'guid-older-than-window',
+            delivered_at: new Date(clock - 75 * 60_000).toISOString(),
+            status_code: 200,
+            event: 'push',
+            action: null,
+            repository_id: 101,
+            url: hookUrl,
+          });
+        } else {
+          items.push({
+            id,
+            guid: `guid-noise-${globalIdx}`,
+            delivered_at: new Date(clock - Math.floor((globalIdx / 600) * 40 * 60_000) - 10_000).toISOString(),
+            status_code: globalIdx % 3 === 0 ? 502 : 200,
+            event: globalIdx % 3 === 0 ? 'workflow_job' : 'check_run',
+            action: globalIdx % 3 === 0 ? 'queued' : 'completed',
+            repository_id: 101,
+            url: hookUrl,
+          });
+        }
+      }
+      pages.set(p === 0 ? 'head' : `c${p}`, { items, next: p < 5 ? `c${p + 1}` : null });
+    }
+  };
+
+  githubUrl = await startFakeGithub(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://fake');
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/config') {
+      res.end(JSON.stringify({ url: hookUrl }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/app/hook/deliveries') {
+      const cursor = parsed.searchParams.get('cursor') || 'head';
+      seenCursors.push(cursor);
+      if (rejectSavedCursorOnce && cursor !== 'head') {
+        rejectSavedCursorOnce = false;
+        res.statusCode = 422;
+        res.end(JSON.stringify({ message: 'Invalid cursor' }));
+        return;
+      }
+      const page = pages.get(cursor);
+      if (page?.next) {
+        res.setHeader('Link', `<${githubUrl}/app/hook/deliveries?cursor=${page.next}&per_page=100>; rel="next"`);
+      }
+      res.end(JSON.stringify(page?.items ?? []));
+      return;
+    }
+    const attempt = /^\/app\/hook\/deliveries\/(\d+)\/attempts$/.exec(parsed.pathname);
+    if (req.method === 'POST' && attempt) {
+      redeliveredIds.push(Number(attempt[1]));
+      res.statusCode = 202;
+      res.end('{}');
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+
+  const h = await harness(t, undefined, { githubUrl });
+  const { admin } = await setup(h);
+  const appAcct = await account(admin, { type: 'github_app', app_id: '49', private_key: makePem(), token: undefined });
+  await repository(admin, appAcct.id, '101');
+  hookUrl = `https://prod.example.com${appAcct.path}`;
+  buildPages();
+
+  // Part 1: Default maxPages (50) covers all 6 pages (>500 newer deliveries) in a single sweep and redelivers id=9450.
+  const defaultRecovery = new WebhookRecovery(h.store, {
+    apiUrl: githubUrl,
+    publicOrigin: 'https://prod.example.com',
+    lookbackMs: 60 * 60_000,
+    now: () => clock,
+    pacingConfig: { ...DISABLED_GITHUB_PACING },
+    log: line => logs.push(line),
+  });
+  const singlePass = await defaultRecovery.runOnce();
+  assert.equal(singlePass.pagesScanned, 6);
+  assert.equal(singlePass.accountsHitPageCap, 0);
+  assert.equal(singlePass.redelivered, 1);
+  assert.deepEqual(redeliveredIds, [9450]);
+
+  // Reset attempts so Part 2 verifies cross-sweep continuation when maxPages (2) is smaller than the backlog depth (6).
+  await h.store.pg.sql`DELETE FROM webhook_recovery_attempts WHERE account_id=${appAcct.id}`;
+  redeliveredIds.length = 0;
+  seenCursors.length = 0;
+  logs.length = 0;
+
+  const cappedRecovery = () => new WebhookRecovery(h.store, {
+    apiUrl: githubUrl,
+    publicOrigin: 'https://prod.example.com',
+    lookbackMs: 60 * 60_000,
+    maxPages: 2,
+    now: () => clock,
+    pacingConfig: { ...DISABLED_GITHUB_PACING },
+    log: line => logs.push(line),
+  });
+
+  // Sweep 1 (T=0): pages 0..1 hit cap -> warns and saves cursor c2.
+  const s1 = await cappedRecovery().runOnce();
+  assert.deepEqual(seenCursors, ['head', 'c1']);
+  assert.equal(s1.accountsHitPageCap, 1);
+  assert.equal(s1.redelivered, 0);
+  assert.ok(logs.some(l => l.includes('reached max_pages=2 before lookback cutoff')));
+
+  // Sweep 2 (T=+10m): resumes at c2..c3, still above cutoff -> advances cursor to c4.
+  clock += 10 * 60_000;
+  seenCursors.length = 0;
+  const s2 = await cappedRecovery().runOnce();
+  assert.deepEqual(seenCursors, ['c2', 'c3']);
+  assert.equal(s2.accountsHitPageCap, 1);
+  assert.equal(s2.redelivered, 0);
+
+  // Sweep 3 (T=+20m): resumes at c4..c5, preserves original cutoff, finds and redelivers id=9450 behind 550 newer items!
+  clock += 10 * 60_000;
+  seenCursors.length = 0;
+  const s3 = await cappedRecovery().runOnce();
+  assert.deepEqual(seenCursors, ['c4', 'c5']);
+  assert.equal(s3.accountsHitPageCap, 0);
+  assert.equal(s3.redelivered, 1);
+  assert.deepEqual(redeliveredIds, [9450]);
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM webhook_recovery_state WHERE account_id=${appAcct.id}`)[0].n, 0);
+
+  // Part 3: an expired/invalid saved cursor (HTTP 422) resets cleanly to head scan without failing the sweep.
+  await h.store.pg.sql`INSERT INTO webhook_recovery_state (account_id, resume_cursor, resume_cutoff_at, updated_at)
+    VALUES (${appAcct.id}, 'expired-cursor', ${new Date(clock - 60 * 60_000)}, ${new Date(clock)})`;
+  seenCursors.length = 0;
+  rejectSavedCursorOnce = true;
+  const s4 = await cappedRecovery().runOnce();
+  assert.deepEqual(seenCursors, ['expired-cursor', 'head', 'c1']);
+  assert.equal(s4.erroredAccounts, 0);
+  assert.ok(logs.some(l => l.includes('saved resume cursor rejected with HTTP 422')));
 });
 
 test('enforces persistent retry cooldown & max attempts across restarts, advisory lock exclusion, and RetentionCleanup pruning', async t => {
@@ -543,7 +724,7 @@ test('enforces persistent retry cooldown & max attempts across restarts, advisor
   const makeRecovery = () => new WebhookRecovery(h.store, {
     apiUrl: githubUrl,
     publicOrigin: 'https://prod.example.com',
-    maxAttemptsPerGuid: 2,
+    maxAttemptsPerGuid: 3,
     retryCooldownMs: 10 * 60_000,
     now: () => clock,
     pacingConfig: { ...DISABLED_GITHUB_PACING },
@@ -555,25 +736,38 @@ test('enforces persistent retry cooldown & max attempts across restarts, advisor
   assert.equal(pass1.redelivered, 1);
   assert.deepEqual(redeliveredIds, [501]);
 
-  // Pass 2 (T=+5m, fresh instance simulating restart inside cooldown): skipped by cooldown.
+  // Pass 2 (T=+5m, fresh instance simulating restart inside 10m cooldown): skipped by cooldown.
   clock += 5 * 60_000;
   const pass2 = await makeRecovery().runOnce();
   assert.equal(pass2.redelivered, 0);
   assert.equal(pass2.skippedCooldown, 1);
   assert.deepEqual(redeliveredIds, [501]);
 
-  // Pass 3 (T=+11m, past cooldown): 2nd (final) redelivery attempt.
+  // Pass 3 (T=+11m, past 10m cooldown): 2nd redelivery attempt.
   clock += 6 * 60_000;
   const pass3 = await makeRecovery().runOnce();
   assert.equal(pass3.redelivered, 1);
   assert.deepEqual(redeliveredIds, [501, 501]);
 
-  // Pass 4 (T=+30m, past cooldown again): capped at maxAttemptsPerGuid=2.
-  clock += 19 * 60_000;
+  // Pass 4 (T=+25m, +14m after 2nd attempt — still inside doubled 20m backoff cooldown): skipped by cooldown.
+  clock += 14 * 60_000;
   const pass4 = await makeRecovery().runOnce();
   assert.equal(pass4.redelivered, 0);
-  assert.equal(pass4.skippedMaxAttempts, 1);
+  assert.equal(pass4.skippedCooldown, 1);
   assert.deepEqual(redeliveredIds, [501, 501]);
+
+  // Pass 5 (T=+32m, +21m after 2nd attempt — past 20m backoff cooldown): 3rd (final) redelivery attempt.
+  clock += 7 * 60_000;
+  const pass5 = await makeRecovery().runOnce();
+  assert.equal(pass5.redelivered, 1);
+  assert.deepEqual(redeliveredIds, [501, 501, 501]);
+
+  // Pass 6 (T=+37m, still inside 60m lookback window): capped at maxAttemptsPerGuid=3 regardless of cooldown.
+  clock += 5 * 60_000;
+  const pass6 = await makeRecovery().runOnce();
+  assert.equal(pass6.redelivered, 0);
+  assert.equal(pass6.skippedMaxAttempts, 1);
+  assert.deepEqual(redeliveredIds, [501, 501, 501]);
 
   // PostgreSQL session advisory lock held by a separate backend connection prevents overlapping sweeps.
   const lockedConn = await h.store.pg.pool.reserve();
