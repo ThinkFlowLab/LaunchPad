@@ -78,6 +78,19 @@ export function scopedMergeBoundary(projects: { full_name: string; policy: AutoM
   return ` Merging follows each repository's auto-merge policy (${shown.map(p => `${p.full_name}: ${p.policy}`).join('; ')}${projects.length > shown.length ? '; the others: see their project policy' : ''}). `
     + present.map(level => short(true, level)).join(' ') + how;
 }
+/** Compact per-repository auto-merge policy summary for slimmed group prompts; full merge mechanics live in the built-in skill. */
+export function compactScopedMergeBoundary(projects: { full_name: string; policy: AutoMergePolicy }[]): string {
+  if (!projects.length) return '';
+  const shown = projects.slice(0, 30), present = autoMergePolicies.filter(level => projects.some(p => p.policy === level));
+  const brief: Record<AutoMergePolicy, string> = {
+    disallow: 'disallow: never merge a pull request on your own (needs maintainer explicit request; pass merge_request "current_message" when asked here).',
+    non_bot_only: 'non_bot_only: non-bot PRs allowed per repo rules; bot PRs need maintainer explicit request.',
+    allow_all: 'allow_all: any PR allowed per repo rules.',
+  };
+  return ` Merging follows each repository's auto-merge policy (${shown.map(p => `${p.full_name}: ${p.policy}`).join('; ')}${projects.length > shown.length ? '; others: check project policy' : ''}): `
+    + present.map(level => brief[level]).join(' ')
+    + ' Never merge .github/workflows/ PRs; pass merge_request "current_message" for a merge asked in the current message.';
+}
 /** The rule of an assistant with no fixed project: the policy is read per project. */
 export const projectMergeBoundary = " Merging follows the project's auto-merge policy (auto_merge_policy in get_effective_config): "
   + autoMergePolicies.map(level => short(true, level)).join(' ') + how;

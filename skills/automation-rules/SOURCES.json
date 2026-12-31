@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "d7e6ab146e70a61e09c0155f8d7475ab637a20f7",
+  "license": "Apache-2.0",
+  "references": [
+    "src/triggers/automation-rules.ts",
+    "src/triggers/suggestions.ts",
+    "src/actions/schedule-guard.ts",
+    "docs/prompts/late-schedules.md"
+  ],
+  "adaptation": "Original built-in service skill extracting LaunchPad's unified project automation rules, offline 0-LLM rule suggestion adoption, script self-healing/rollback reporting, Actions Schedule Guard, and late-scheduled workflow guidance for on-demand loading."
+}

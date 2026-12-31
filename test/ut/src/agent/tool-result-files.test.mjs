@@ -46,7 +46,8 @@ test('revocation while a result streams leaves no readable file or metadata',asy
 });
 
 import { ResultSession, commandResult, resultOwner } from '../../../../dist/agent/tool-results.js';
-import { boundedResult } from '../../../../dist/agent/tool-context.js';
+import { boundedResult, serviceToolResultInlineBytes } from '../../../../dist/agent/tool-context.js';
+import { GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS } from '../../../../dist/channels/service-session.js';
 
 for (const running of [false,true]) test(`${running?'background startup snapshots':'command files'} survive context folding, replay without source reads, and retain a bounded head and tail`,async t=>{
   const store=await openStore(':memory:',Buffer.alloc(32,1));t.after(()=>store.close());
@@ -126,6 +127,72 @@ test('a storage failure returns no usable handle',async t=>{
   store.trajectories.results.saveText=async()=>{throw new Error('disk full');};
   const result=await session.execute('github_read',{},async()=>({body:'x'.repeat(300000)}));
   assert.equal(result.error,'tool_result_storage_failed');assert.equal(result.file,undefined);
+});
+
+test('service ResultSession enforces the 8 KiB inline cap while preserving short results, read_tool_result chunks, and self-paginating/skill passthrough tools (#576)', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 1));
+  t.after(() => store.close());
+  const scope = store.trajectories.scopeOf({ id: 'group-turn', conversation_id: 'chat' });
+  const session = new ResultSession(
+    store,
+    scope,
+    () => 'group-computer',
+    () => {},
+    [],
+    () => false,
+    { inlineBytes: serviceToolResultInlineBytes, passthroughTools: GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS },
+  );
+
+  // 1. Ordinary short tool result stays completely whole.
+  const shortVal = { repository: 'acme/app', count: 3, items: ['a', 'b', 'c'] };
+  const shortOut = await session.execute('github_read', {}, async () => shortVal);
+  assert.deepEqual(shortOut, shortVal);
+
+  // 2. Oversized (~33 KiB) tool result automatically spills to tool_result_files and returns a <= 8 KiB preview.
+  const bigPayload = {
+    repository: 'acme/app',
+    items: Array.from({ length: 120 }, (_, i) => ({ number: i + 1, title: `Issue #${i + 1}: ` + 'detail-'.repeat(35) })),
+    marker_end: 'TAIL_MARKER_576',
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(bigPayload)) > 30 * 1024);
+  const spilled = await session.execute('github_read', {}, async () => bigPayload);
+  assert.equal(spilled.truncated, true);
+  assert.equal(spilled.repository, 'acme/app');
+  assert.match(String(spilled.file), /^result:/);
+  assert.match(String(spilled.tail), /TAIL_MARKER_576/);
+  assert.match(String(spilled.notice), /read_tool_result/);
+  assert.ok(Buffer.byteLength(JSON.stringify(spilled)) <= serviceToolResultInlineBytes);
+
+  // 3. read_tool_result reads large chunks (up to 64 KiB) cleanly without re-spilling (both interceptRead=true and false).
+  const chunk = await session.execute('read_tool_result', { file: spilled.file, position: 0, length: 65536 }, () => assert.fail('must intercept'), true);
+  assert.equal(chunk.truncated, undefined);
+  assert.equal(chunk.eof, true);
+  assert.deepEqual(JSON.parse(chunk.content), bigPayload);
+
+  const manualChunk = await session.execute('read_tool_result', { file: spilled.file, position: 0, length: 65536 }, () => session.read({ file: spilled.file, position: 0, length: 65536 }), false);
+  assert.equal(manualChunk.truncated, undefined);
+  assert.deepEqual(JSON.parse(manualChunk.content), bigPayload);
+
+  // 4. Configured passthrough tools (curated skill reads + all bounded self-paginating Chinese/web readers) stay completely whole
+  // so next_offset / next_start pagination never silently skips omitted middle text.
+  const skillBody = { path: 'automation-rules/SKILL.md', content: '# Skill\n' + 'rule line\n'.repeat(1200) };
+  assert.ok(Buffer.byteLength(JSON.stringify(skillBody)) > serviceToolResultInlineBytes);
+  assert.deepEqual(await session.execute('read_skill', { path: 'automation-rules/SKILL.md' }, async () => skillBody, false), skillBody);
+
+  const zh4k = '中文段落测试内容'.repeat(500); // 4,000 Chinese chars = 12,000 UTF-8 bytes (> 8 KiB)
+  assert.equal(zh4k.length, 4000);
+  const zh8k = zh4k + zh4k; // 8,000 Chinese chars = 24,000 UTF-8 bytes
+  const pagedCases = [
+    ['read_conversation_message', { message_id: 'om_1', content: zh4k, next_offset: 4000, total_characters: 9000 }],
+    ['read_message_text', { message_id: 'om_1', text: zh4k, next_offset: 4000, total_characters: 9000 }],
+    ['read_message_resource', { resource_id: 'res_1', name: 'log.txt', mime: 'text/plain', text: zh8k, next_offset: 8000, total_characters: 12000 }],
+    ['web_read', { title: 'Docs', final_url: 'https://example.com/docs', status: 200, content: 'line of docs text\n'.repeat(850), total_chars: 30000, truncated: true, next_start: 15000 }],
+  ];
+  for (const [toolName, payload] of pagedCases) {
+    assert.ok(Buffer.byteLength(JSON.stringify(payload)) > serviceToolResultInlineBytes, `${toolName} fixture must exceed 8 KiB`);
+    const out = await session.execute(toolName, {}, async () => payload, false);
+    assert.deepEqual(out, payload, `${toolName} must pass through intact without spilling under the 8 KiB group cap`);
+  }
 });
 
 

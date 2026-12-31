@@ -24,6 +24,7 @@ export interface BuiltinBundleSpec {
   skills: string[];
   default_roles: string[];
   service_roles: string[];
+  required_service_roles?: string[];
   channels?: ServiceChannelKind[];
 }
 
@@ -121,6 +122,18 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
     name: '场景验收与重构守卫',
     description: '覆盖重构/技术债 Issue 的不变量、兼容性与清旧范围核查，以及特性开发、测试与 PR 检视的用户场景走查、5 秒首屏自明（认知税）与活认知清旧同步。',
   },
+  'automation-rules': {
+    name: '项目自动化规则与定时兜底',
+    description: '面向服务助手的项目统一自动化规则（23 类事件）、0-LLM 离线规则建议采纳、脚本自愈/回滚、必选中文权限清单展示、Actions Schedule Guard 及定时工作流并发规范。',
+  },
+  'feishu-schedules-and-events': {
+    name: '飞书定时与事件订阅',
+    description: '面向飞书群聊助手的会话定时任务（run_at / Cron / 间隔与合并定时）、33 类统一飞书事件订阅、QuickJS 过滤脚本与 Schema 7 天试跑规范（仅飞书渠道生效）。',
+  },
+  'feishu-github-and-media': {
+    name: '飞书媒体与 GitHub 写入交付',
+    description: '面向飞书群聊助手的媒体附件查看/压缩/回传、GitHub 平台托管媒体上传、Bot 自建 Issue/PR 正文维护、指派与合入细则及多相关小 Issue 内聚合批规范（仅飞书渠道生效）。',
+  },
 };
 
 export interface ResolvedBuiltinBundle {
@@ -187,6 +200,9 @@ function parseManifest(raw: string, pathLabel: string): BuiltinBundleSpec[] {
     const serviceRoles: string[] = Array.isArray(entry.service_roles)
       ? (entry.service_roles as unknown[]).filter((r): r is string => typeof r === 'string' && BUNDLE_ID_PATTERN.test(r))
       : [];
+    const requiredServiceRoles: string[] = Array.isArray(entry.required_service_roles)
+      ? (entry.required_service_roles as unknown[]).filter((r): r is string => typeof r === 'string' && BUNDLE_ID_PATTERN.test(r))
+      : [];
     let channels: ServiceChannelKind[] | undefined;
     if (entry.channels !== undefined) {
       if (!Array.isArray(entry.channels) || entry.channels.some((c: unknown) => !ALLOWED_CHANNELS.has(c as ServiceChannelKind))) {
@@ -201,6 +217,7 @@ function parseManifest(raw: string, pathLabel: string): BuiltinBundleSpec[] {
       skills,
       default_roles: [...new Set(defaultRoles)],
       service_roles: [...new Set(serviceRoles)],
+      ...(requiredServiceRoles.length ? { required_service_roles: [...new Set(requiredServiceRoles)] } : {}),
       ...(channels ? { channels } : {}),
     });
   }
@@ -281,6 +298,25 @@ export function defaultServiceRoleSkillSlugs(serviceRoleId: string, root?: strin
   const out: string[] = [];
   for (const bundle of loadBuiltinBundles(root)) {
     if (!bundle.service_roles.includes(effectiveRoleId)) continue;
+    for (const slug of bundle.skills) {
+      if (seen.has(slug)) continue;
+      seen.add(slug);
+      out.push(slug);
+    }
+  }
+  return out;
+}
+
+/**
+ * Built-in core platform SOP skill slugs always attached to a service role even when a binding has saved a custom
+ * explicit `skill_ids` list (prevents migrated SOP rules from disappearing on existing custom bindings).
+ */
+export function requiredServiceRoleSkillSlugs(serviceRoleId: string, root?: string | URL): string[] {
+  const effectiveRoleId = serviceRoleId === 'repository-assistant' ? 'group-assistant' : serviceRoleId;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const bundle of loadBuiltinBundles(root)) {
+    if (!bundle.required_service_roles?.includes(effectiveRoleId)) continue;
     for (const slug of bundle.skills) {
       if (seen.has(slug)) continue;
       seen.add(slug);

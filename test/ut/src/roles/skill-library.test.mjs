@@ -57,7 +57,10 @@ test('startup built-in skill sync registers all built-in skills, dedups unchange
   const listed = (await listSkills(store, '101', { origin: 'builtin' }));
   const slugs = listed.skills.map(s => s.slug).sort();
   assert.deepEqual(slugs, [
+    'automation-rules',
     'feishu-cards',
+    'feishu-github-and-media',
+    'feishu-schedules-and-events',
     'issue-bug-triage',
     'issue-feature-review',
     'layered-ci-gates',
@@ -88,7 +91,7 @@ test('startup built-in skill sync registers all built-in skills, dedups unchange
   const repeat = await syncBuiltinSkills(store, { strict: true });
   assert.equal(repeat.created, 0);
   assert.equal(repeat.updated, 0);
-  assert.equal(repeat.unchanged, 12);
+  assert.equal(repeat.unchanged, 15);
 
   // Override directory updates one built-in skill and adds a new one; v1 remains immutable.
   const overrideDir = mkdtempSync(join(tmpdir(), 'bot-builtin-sync-'));
@@ -427,6 +430,6 @@ test('library-backed role bundles enforce conflict detection, cross-project isol
   await removeProjectRecords(store, '101');
   assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE repository_id='101'").n, 0);
   assert.equal(copyGet(store, "SELECT count(*) n FROM skill_versions WHERE skill_id=?", custom.skill.id).n, 0);
-  assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE scope_kind='builtin'").n, 12);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE scope_kind='builtin'").n, 15);
   assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE repository_id='102'").n, 1);
 });

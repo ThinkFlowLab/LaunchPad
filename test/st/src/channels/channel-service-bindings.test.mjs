@@ -20,6 +20,8 @@ import { OwnTasks } from '../../../../dist/service-roles/own-tasks.js';
 import { scriptedGroup } from '../../../fixtures/scripted-roles.mjs';
 import { seed as seedTable, seed } from '../../../fixtures/store.mjs';
 import { copyGet, copyAll, auditAll, auditGet } from '../../../fixtures/identity-copies.mjs';
+import { serviceToolResultInlineBytes } from '../../../../dist/agent/tool-context.js';
+import { builtinSkillFiles } from '../../../../dist/roles/builtin-skills.js';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 
 // Groups bind one service role and one project scope (#312). All GitHub and Feishu traffic goes to local protocol fixtures.
@@ -752,28 +754,44 @@ test('a group assistant reads ten repositories with one tool call each in a sing
   // Every repository has many open PRs with long Chinese titles: each result alone is larger than its share.
   for (const id of ids) f.gh.state.pulls['admin-fixture-' + id] = Array.from({ length: 60 }, (_, n) => ({ number: n + 1, title: '修复跨仓库并发查询时的上下文膨胀问题'.repeat(8), state: 'open' }));
   const bodies = [];
+  let spilledFile = '';
+  let restoredJson = '';
   f.modelState.respond = async (body, res) => {
     bodies.push(body);
+    const seen = observations(body);
     // The first answer asks for everything at once: eleven calls, more than the old limit of eight.
-    if (!observations(body).length) return reply(res, { role: 'assistant', content: null, tool_calls: [
+    if (!seen.length) return reply(res, { role: 'assistant', content: null, tool_calls: [
       { id: 'call-projects', type: 'function', function: { name: 'list_projects', arguments: '' } },
       ...ids.map(id => ({ id: 'call-pulls-' + id, type: 'function', function: { name: 'github_read', arguments: JSON.stringify({ repository: repo(id), path: '/pulls?state=open' }) } }))] });
+    // Second turn: verify a spilled ~30 KB result is readable in full via read_tool_result without re-spilling (#576).
+    if (seen.length === 11) {
+      spilledFile = String(seen[1].file ?? '');
+      return call(res, 'read_tool_result', { file: spilledFile, position: 0, length: 65536 }, 'call-read-spilled');
+    }
+    restoredJson = String(seen.at(-1)?.content ?? '');
     return say(res, '10 个仓库各有 60 个未关闭的 PR。');
   };
   const row = await done(f, await post(f.h, f.id, groupMessage('这 10 个仓库现在一共有多少未关闭的 PR？')));
   assert.equal(row.state, 'completed', row.error);
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('各有 60 个未关闭的 PR')));
   const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns ORDER BY created_at DESC LIMIT 1'));
-  assert.equal(turn.state, 'completed'); assert.equal(turn.tool_calls, 11);
+  assert.equal(turn.state, 'completed'); assert.equal(turn.tool_calls, 12);
   // Every repository was read once; the second request answers all eleven calls.
   for (const id of ids) assert.ok(f.gh.state.requests.some(r => r.path === `/repos/${repo(id)}/pulls`), id);
   const second = bodies[1], tools = second.messages.filter(m => m.role === 'tool');
   assert.deepEqual(tools.map(m => m.tool_call_id), ['call-projects', ...ids.map(id => 'call-pulls-' + id)]);
-  assert.equal(JSON.parse(tools[0].content).projects.length, 10);
+  const projectsPayload = JSON.parse(tools[0].content);
+  assert.equal(projectsPayload.projects.length, 10);
+  assert.equal(projectsPayload.truncated, undefined, 'short results under the 8 KiB service inline cap remain whole');
   for (const message of tools.slice(1)) {
-    assert.ok(Buffer.byteLength(message.content) <= 256 * 1024 + 512, 'each result is bounded by itself');
-    assert.equal(JSON.parse(message.content).truncated, undefined, 'a result within its own bound is whole');
+    const parsed = JSON.parse(message.content);
+    assert.ok(Buffer.byteLength(message.content) <= serviceToolResultInlineBytes, `oversized group tool result must stay within ${serviceToolResultInlineBytes} bytes`);
+    assert.equal(parsed.truncated, true, 'oversized ~30 KB group tool result spills to tool_result_files');
+    assert.match(String(parsed.file), /^result:/);
+    assert.match(String(parsed.notice), /read_tool_result/);
   }
+  assert.match(spilledFile, /^result:/);
+  assert.equal(JSON.parse(restoredJson).result.length, 60, 'read_tool_result restores the full spilled payload without re-truncating');
 });
 
 test('a group timer hands work to the Manager like a message would; the task is linked to the group and its result returns there (#330)', async t => {
@@ -989,8 +1007,10 @@ test('a develop group starts a workflow someone asks for and gets its run link, 
   assert.equal(row.state, 'completed', row.error);
   const seen = observations(f.requests.at(-1))[0];
   assert.deepEqual([seen.repository, seen.result.workflow_run_id, seen.result.html_url, seen.result.status], [repo(101), 9001, 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001', 200]);
-  // A group that reads Actions is told to recommend bot scheduling when it sees scheduled runs start late.
-  assert.match(f.requests.at(-1).messages[0].content, /# Late scheduled workflow runs[\s\S]*Recommend once per repository/);
+  // A group that reads Actions routes late scheduled workflow advice to the built-in automation-rules skill (#1072, #576).
+  assert.match(f.requests.at(-1).messages[0].content, /late scheduled workflow runs.*automation-rules\/SKILL\.md/i);
+  const lateSkillRef = builtinSkillFiles('automation-rules').find(file => file.path === 'references/late-schedules.md')?.content ?? '';
+  assert.match(lateSkillRef, /# Late scheduled workflow runs[\s\S]*Recommend once per repository/);
   // GitHub is asked for the run it started, with a token that holds Actions write only.
   const sent = f.gh.state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/dispatches'));
   assert.deepEqual(sent.map(r => r.body), [{ ref: 'main', return_run_details: true }]);
@@ -1581,4 +1601,37 @@ test('expanding Feishu app scope preserves group bindings losslessly; shrinking 
   assert.equal(f.requests.length, requestsBefore, 'a shrunk-out group must not invoke the model');
   const notice = await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('飞书应用允许的组织范围')));
   assert.ok(notice);
+});
+
+test('existing group binding with custom explicit skill_ids still retains platform core SOP skills at API and runtime (#576)', async t => {
+  const f = await fixture(t), { h } = f;
+  // Save a binding with explicit custom skill_ids=['feishu-cards'] (simulating an existing customized group before #576).
+  const bound = await f.bind({ skill_ids: ['feishu-cards'] });
+  assert.equal(bound.status, 200, JSON.stringify(bound.value));
+  assert.deepEqual(bound.value.skill_ids, ['feishu-cards']);
+  assert.deepEqual(bound.value.effective_skill_ids, [
+    'feishu-cards',
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
+  ]);
+  // Verify runtime offers read_skill for migrated core SOP skills and routes to them in the system prompt, while omitting unselected merge-digest.
+  f.modelState.respond = async (body, res) => {
+    const seen = observations(body);
+    if (seen.length === 0) return call(res, 'read_skill', { path: 'automation-rules/SKILL.md' });
+    if (seen.length === 1) return call(res, 'read_skill', { path: 'feishu-github-and-media/SKILL.md' });
+    return say(res, '已读取核心专题规范 Skill。');
+  };
+  const row = await done(f, await post(h, f.id, groupMessage('请按规范处理自动化规则与媒体附件')));
+  assert.equal(row.state, 'completed', row.error);
+  const lastReq = f.requests.at(-1);
+  const sys = lastReq.messages[0].content;
+  assert.match(sys, /automation-rules\/SKILL\.md/);
+  assert.match(sys, /feishu-schedules-and-events\/SKILL\.md/);
+  assert.doesNotMatch(sys, /merge-digest\/SKILL\.md/);
+  const seen = observations(lastReq);
+  assert.equal(seen[0].path, 'automation-rules/SKILL.md');
+  assert.match(seen[0].content, /permission_display\.summary_zh/);
+  assert.equal(seen[1].path, 'feishu-github-and-media/SKILL.md');
+  assert.match(seen[1].content, /!\[Screenshot\]\(resource:<resource_id>\)/);
 });

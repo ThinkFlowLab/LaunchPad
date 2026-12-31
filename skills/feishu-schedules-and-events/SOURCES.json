@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "d7e6ab146e70a61e09c0155f8d7475ab637a20f7",
+  "license": "Apache-2.0",
+  "references": [
+    "src/channels/schedules.ts",
+    "src/channels/event-catalog.ts",
+    "src/channels/event-subscriptions.ts"
+  ],
+  "adaptation": "Original built-in service skill extracting LaunchPad's Feishu group conversation timers, unified 33-event Feishu subscriptions, QuickJS filter_script authoring, and dry-run verification SOP for on-demand loading."
+}

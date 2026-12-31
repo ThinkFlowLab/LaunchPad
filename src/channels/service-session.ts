@@ -2,6 +2,7 @@ import {serviceHarnessTurn,type ServiceTurnControl} from '../harness/service-ses
 import {steersServiceTurns} from '../roles/harness.js';
 import {CallIdentities,piNativeTools,ProgressBudget,unexpectedErrorSummary,type ServiceProgress} from '../harness/service-progress.js';
 import { ResultSession, assistantResultOwner, resultScope } from '../agent/tool-results.js';
+import { serviceToolResultInlineBytes } from '../agent/tool-context.js';
 import type { Store, Row } from '../storage/database.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { runAgent } from '../agent/runtime.js';
@@ -45,7 +46,7 @@ import { feishuCardToolName, feishuCardToolWithReplyTarget, FeishuCardTurn, type
 import { messageRelationFields, replyTargetToolName, ReplyTargetTurn, type ResolvedReplyTarget } from './reply-target.js';
 import { configuredRedactor, publicContent, publicText } from '../core/redaction.js';
 import { activeProjectToolsForProjects } from '../projects/tools.js';
-import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME } from '../feedback/tool.js';
+import { compactFeedbackGuidance, executeSubmitFeedback, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME } from '../feedback/tool.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
 import { sshAccess, toAssistantSshTarget, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { groupSystemPrompt } from './service-prompt.js';
@@ -79,6 +80,16 @@ export const READ_ONLY_GROUP_SUBSCRIPTION_TOOLS: ReadonlySet<string> = new Set([
   feishuCardToolName,
   eventFilterScriptAssistName,
   ...ownTaskNames,
+]);
+
+/** Tools whose explicit pagination or curated built-in skill payloads bypass the tighter 8 KiB group inline cap. */
+export const GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS: ReadonlySet<string> = new Set([
+  'read_tool_result',
+  readSkillName,
+  'read_conversation_message',
+  'read_message_text',
+  'read_message_resource',
+  webReadName,
 ]);
 
 // Cold-start & incremental prompt window bounds (#1508). Synchronous pre-reply folding is retired in favor of
@@ -688,7 +699,15 @@ export class ChannelServiceSessions {
         return { error: error.code, ...(error.detail ? { detail: redactor.text(error.detail) } : {}) };
       }
     };
-    const resultFiles=new ResultSession(this.store,resultScope(this.store,{id,conversation_id:chat.id}),()=>assistantResultOwner(ownerId({kind:'group',subject:chat.id,tenant:String(chat.installation_tenant??'')})),verify,redactor.values,()=>!readOnlyTurn&&computing&&permitsTool(permissions(),'run_command'));
+    const resultFiles = new ResultSession(
+      this.store,
+      resultScope(this.store, { id, conversation_id: chat.id }),
+      () => assistantResultOwner(ownerId({ kind: 'group', subject: chat.id, tenant: String(chat.installation_tenant ?? '') })),
+      verify,
+      redactor.values,
+      () => !readOnlyTurn && computing && permitsTool(permissions(), 'run_command'),
+      { inlineBytes: serviceToolResultInlineBytes, passthroughTools: GROUP_TOOL_RESULT_PASSTHROUGH_TOOLS },
+    );
     const execute=(name:string,args:unknown,key:string,ownTaskId?:string)=>resultFiles.execute(name,args,()=>executeRaw(name,args,key,ownTaskId),false);
     try {
       // The turn runs on the group's computer: start taking it now, while recent names and identity are read (#1254).
@@ -722,7 +741,7 @@ export class ChannelServiceSessions {
         scheduled, taskResult: !!turn.taskResult, eventSubscription: eventSub, allowSilence: turn.allowSilence, replyTarget: !!replyTargetTurn,
         media: !!media, nativeServiceSkills: nativeServiceSkills(), skills: resolvedSkills.skills,
         computerOffered, projectTools: mountedProjectTools.length > 0, sshTargets: availableSshTargets,
-        feedbackGuidance: !readOnlyTurn && feedbackEnabled ? feedbackGuidance : undefined,
+        feedbackGuidance: !readOnlyTurn && feedbackEnabled ? compactFeedbackGuidance : undefined,
       });
       effectiveSystem = system;
       // A turn that may stay silent ends silently only through stay_silent (#489); own tasks never get the tool.

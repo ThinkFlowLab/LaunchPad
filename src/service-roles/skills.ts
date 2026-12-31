@@ -12,6 +12,7 @@ import {
   defaultServiceRoleSkillSlugs,
   filterSkillsForChannel,
   loadBuiltinBundles,
+  requiredServiceRoleSkillSlugs,
   serviceBuiltinSkills,
   type ServiceChannelKind,
 } from '../roles/builtin-bundles.js';
@@ -181,8 +182,29 @@ function loadServiceSkillFiles(
 }
 
 /**
+ * Computes the effective built-in service skill slugs for a service role:
+ * - `configuredSkillIds == null` follows `defaultServiceRoleSkillSlugs(serviceRoleId)`.
+ * - Explicit lists are expanded (accepting direct slugs and legacy bundle IDs), and any platform-required
+ *   core SOP skills (`requiredServiceRoleSkillSlugs`) are always appended without duplicates so existing
+ *   customized bindings never lose migrated platform SOPs.
+ */
+export function effectiveServiceRoleSkillSlugs(
+  configuredSkillIds: readonly string[] | null | undefined,
+  serviceRoleId: string,
+): string[] {
+  const requested = configuredSkillIds == null
+    ? [...defaultServiceRoleSkillSlugs(serviceRoleId)]
+    : expandServiceSkillIds(configuredSkillIds);
+  for (const slug of requiredServiceRoleSkillSlugs(serviceRoleId)) {
+    if (!requested.includes(slug)) requested.push(slug);
+  }
+  return requested;
+}
+
+/**
  * Resolves the active skill set for a service role (`management-assistant` or `group-assistant`) on a given channel.
  * - `configuredSkillIds === null` follows default bindings from `skills/bundles.json` for that role.
+ * - Platform-required core SOP skills (`required_service_roles`) are always included even for explicit `skill_ids`.
  * - Accepts both direct skill slugs and legacy bundle IDs seamlessly.
  * - Skills restricted to specific channels (e.g. `feishu-cards` -> `['feishu']`) are filtered out automatically on `web` turns.
  */
@@ -192,9 +214,7 @@ export function resolveServiceRoleSkills(
   serviceRoleId: string,
   channel: ServiceChannelKind,
 ): ResolvedServiceSkills {
-  const requested = configuredSkillIds == null
-    ? defaultServiceRoleSkillSlugs(serviceRoleId)
-    : expandServiceSkillIds(configuredSkillIds);
+  const requested = effectiveServiceRoleSkillSlugs(configuredSkillIds, serviceRoleId);
   const activeSpecs = filterSkillsForChannel(requested, channel);
 
   const skills: ResolvedServiceSkillMeta[] = [];

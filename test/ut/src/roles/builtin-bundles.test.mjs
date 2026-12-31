@@ -14,6 +14,7 @@ import {
   defaultServiceRoleBundleIds,
   defaultServiceRoleSkillSlugs,
   projectBuiltinSkillPresets,
+  requiredServiceRoleSkillSlugs,
   serviceBuiltinSkills,
   detectBuiltinSkillUpgrades,
 } from '../../../../dist/roles/builtin-bundles.js';
@@ -60,6 +61,9 @@ test('skills/bundles.json declares built-in quick-select presets and exact defau
     'project-cognition',
     'issue-review',
     'scenario-acceptance',
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
   ]);
   assert.deepEqual(projectBuiltinSkillPresets().map(p => p.id), [
     'planning',
@@ -117,8 +121,31 @@ test('skills/bundles.json declares built-in quick-select presets and exact defau
     'merge-digest',
     'project-cognition',
   ]);
-  assert.deepEqual(defaultServiceRoleSkillSlugs(groupAssistant), ['feishu-cards', 'merge-digest']);
+  assert.deepEqual(defaultServiceRoleSkillSlugs(groupAssistant), [
+    'feishu-cards',
+    'merge-digest',
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
+  ]);
+  assert.deepEqual(requiredServiceRoleSkillSlugs(groupAssistant), [
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
+  ]);
+  assert.deepEqual(requiredServiceRoleSkillSlugs('repository-assistant'), [
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
+  ]);
+  assert.deepEqual(requiredServiceRoleSkillSlugs(managementAssistant), []);
   assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-cards').channels, ['feishu']);
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'automation-rules').channels, null);
+  assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-schedules-and-events').channels, ['feishu']);
+  assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-github-and-media').channels, ['feishu']);
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'automation-rules').name, '项目自动化规则与定时兜底');
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'feishu-schedules-and-events').name, '飞书定时与事件订阅');
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'feishu-github-and-media').name, '飞书媒体与 GitHub 写入交付');
   assert.equal(serviceBuiltinSkills().find(s => s.id === 'public-board-customization').name, '公开看板定制');
   assert.equal(serviceBuiltinSkills().find(s => s.id === 'public-board-design').name, '好看板设计与响应式布局');
   assert.equal(serviceBuiltinSkills().find(s => s.id === 'project-cognition').name, '项目活认知');
@@ -306,12 +333,37 @@ test('legacy repository-assistant binding keeps default feishu-cards and conflic
   const s = await baseStore(t);
 
   // 1. Untouched pre-#1249 group binding carrying legacy `repository-assistant` service_role_id with NULL skill_ids.
-  assert.deepEqual(defaultServiceRoleSkillSlugs('repository-assistant'), ['feishu-cards', 'merge-digest']);
+  const expectedGroupDefaults = [
+    'feishu-cards',
+    'merge-digest',
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
+  ];
+  assert.deepEqual(defaultServiceRoleSkillSlugs('repository-assistant'), expectedGroupDefaults);
   const legacyGroupSkills = resolveServiceRoleSkills(s, null, 'repository-assistant', 'feishu');
-  assert.deepEqual(legacyGroupSkills.skillIds, ['feishu-cards', 'merge-digest']);
-  assert.deepEqual(legacyGroupSkills.skills.map(sk => sk.slug), ['feishu-cards', 'merge-digest']);
+  assert.deepEqual(legacyGroupSkills.skillIds, expectedGroupDefaults);
+  assert.deepEqual(legacyGroupSkills.skills.map(sk => sk.slug), expectedGroupDefaults);
   assert.ok(legacyGroupSkills.files.some(f => f.path === 'feishu-cards/SKILL.md'));
   assert.ok(!legacyGroupSkills.files.some(f => f.path.endsWith('LICENSE')));
+
+  // 1b. Existing customized group bindings (explicit skill_ids such as ['feishu-cards'] or []) still retain all
+  // platform-required core SOP skills while honoring opt-in/opt-out of optional skills like feishu-cards / merge-digest (#576).
+  const customCardsOnly = resolveServiceRoleSkills(s, ['feishu-cards'], groupAssistant, 'feishu');
+  assert.deepEqual(customCardsOnly.skillIds, [
+    'feishu-cards',
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
+  ]);
+  assert.ok(!customCardsOnly.skillIds.includes('merge-digest'));
+  const customEmpty = resolveServiceRoleSkills(s, [], groupAssistant, 'feishu');
+  assert.deepEqual(customEmpty.skillIds, [
+    'automation-rules',
+    'feishu-schedules-and-events',
+    'feishu-github-and-media',
+  ]);
+  assert.ok(!customEmpty.skillIds.includes('feishu-cards'));
 
   // 2. Two bound legacy inline bundles with conflicting content at the same path (`SKILL.md`) are rejected at save time.
   const cfg = (await liveRoleConfiguration(s, 'r'));

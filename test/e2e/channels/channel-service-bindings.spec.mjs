@@ -48,10 +48,12 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(segments(platform, '使用虚拟电脑')).toHaveCount(0);
     await expect(segments(platform, '使用任务浏览器')).toHaveCount(0);
     await expect(platform).toContainText('不影响本群定时任务');
-    // #1555: group assistant binds built-in service skills directly (default: feishu-cards, no bundle jargon).
+    // #1555, #576: group assistant binds built-in service skills directly (defaults: feishu-cards, merge-digest, automation-rules, feishu-schedules-and-events, feishu-github-and-media).
     const groupSkills = page.getByTestId('group-skills');
     await expect(groupSkills).toBeVisible();
-    await expect(groupSkills.locator('input[data-skill-id="feishu-cards"]')).toBeChecked();
+    for (const defaultSkill of ['feishu-cards', 'merge-digest', 'automation-rules', 'feishu-schedules-and-events', 'feishu-github-and-media']) {
+      await expect(groupSkills.locator(`input[data-skill-id="${defaultSkill}"]`)).toBeChecked();
+    }
     await expect(groupSkills.locator('input[data-skill-id="layered-ci-gates"]')).not.toBeChecked();
     await expect(page.getByRole('group', { name: '群聊助手技能包', exact: true })).toHaveCount(0);
     // Web search (#1533) and page reading share one switch: on for a new group, saying where queries and addresses go.
@@ -123,7 +125,14 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(binding).toContainText('联网搜索与网页读取 关闭');
     expect((await channelGet(h.store, 'SELECT web_search FROM channel_service_bindings')).web_search).toBe(0);
-    expect(JSON.parse((await channelGet(h.store, 'SELECT skill_ids FROM channel_service_bindings')).skill_ids)).toEqual(['layered-ci-gates', 'feishu-cards', 'merge-digest']);
+    expect(JSON.parse((await channelGet(h.store, 'SELECT skill_ids FROM channel_service_bindings')).skill_ids)).toEqual([
+      'layered-ci-gates',
+      'feishu-cards',
+      'merge-digest',
+      'automation-rules',
+      'feishu-schedules-and-events',
+      'feishu-github-and-media',
+    ]);
     await expect(binding).toContainText('GitHub 写入「可合并」（fixture/project-101 按上限「可提 Issue」）；不读 Contents');
     await expect(binding).toContainText('项目任务 完全可读写');
     await expect(binding).toContainText('平台 项目共享知识 读写');

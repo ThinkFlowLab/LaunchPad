@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "d7e6ab146e70a61e09c0155f8d7475ab637a20f7",
+  "license": "Apache-2.0",
+  "references": [
+    "src/channels/media.ts",
+    "src/github/write.ts",
+    "src/github/merge-policy.ts",
+    "src/tasks/guidance.ts"
+  ],
+  "adaptation": "Original built-in service skill extracting LaunchPad's Feishu media inspection/processing/reply rules, platform-hosted GitHub media uploads, github_write operational/merge rules, and cohesive multi-Issue PR batching SOP for on-demand loading."
+}

@@ -131,6 +131,57 @@
         "ux"
       ],
       "service_roles": []
+    },
+    {
+      "id": "automation-rules",
+      "name": "项目自动化规则与定时兜底",
+      "description": "面向服务助手的项目统一自动化规则（23 类事件）、0-LLM 离线规则建议采纳、确定性脚本自愈/回滚、必选中文权限清单展示、内置零 AI Actions 延迟兜底及定时工作流并发规范。",
+      "skills": [
+        "automation-rules"
+      ],
+      "default_roles": [],
+      "service_roles": [
+        "group-assistant"
+      ],
+      "required_service_roles": [
+        "group-assistant"
+      ]
+    },
+    {
+      "id": "feishu-schedules-and-events",
+      "name": "飞书定时与事件订阅",
+      "description": "面向飞书群聊助手的会话定时任务（run_at / Cron / 间隔与合并定时）、33 类统一飞书事件订阅（模板直发与只读助手）、QuickJS 过滤脚本与 Schema 试跑规范（仅飞书渠道生效）。",
+      "skills": [
+        "feishu-schedules-and-events"
+      ],
+      "default_roles": [],
+      "service_roles": [
+        "group-assistant"
+      ],
+      "required_service_roles": [
+        "group-assistant"
+      ],
+      "channels": [
+        "feishu"
+      ]
+    },
+    {
+      "id": "feishu-github-and-media",
+      "name": "飞书媒体与 GitHub 写入交付",
+      "description": "面向飞书群聊助手的媒体附件查看/压缩/回传、GitHub 平台托管媒体上传、Bot 自建 Issue/PR 正文维护、指派与合入细则及多相关小 Issue 内聚合批规范（仅飞书渠道生效）。",
+      "skills": [
+        "feishu-github-and-media"
+      ],
+      "default_roles": [],
+      "service_roles": [
+        "group-assistant"
+      ],
+      "required_service_roles": [
+        "group-assistant"
+      ],
+      "channels": [
+        "feishu"
+      ]
     }
   ]
 }

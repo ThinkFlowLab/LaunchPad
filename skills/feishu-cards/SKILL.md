@@ -5,7 +5,7 @@ description: Decide when to reply in Feishu with a general-purpose Card JSON 2.0
 
 # Feishu Rich & Interactive Cards (Card JSON 2.0)
 
-`set_feishu_card` is a general-purpose Feishu presentation capability for any topic or workflow. It is **not** bound to a specific report type or layout, and you are **never** required to send a card.
+`set_feishu_card` is a general-purpose Feishu presentation capability for any topic or workflow. It is **not** bound to a specific report type or layout, and you are **never** required to send a card. Calling `set_feishu_card` validates and stages the card for your final reply (calling it again replaces the staged card; passing `{ clear: true }` reverts to Markdown; ending a turn silently via `stay_silent` discards it; optional `reply_to_message_id`, `thread_id`, or `reply_in_thread` act as shortcuts sharing the same validation and reply-target state as `set_reply_target`).
 
 ## When to Use Markdown (`post`) vs `set_feishu_card`
 

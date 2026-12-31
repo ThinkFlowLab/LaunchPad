@@ -15,9 +15,31 @@ export const readToolResult = { type: 'function', function: { name: 'read_tool_r
     file: { type: 'string' }, position: { type: 'integer', minimum: 0 }, length: { type: 'integer', minimum: 1, maximum: 65536 }
   } } } };
 const active = new AsyncLocalStorage<ResultSession>();
+export interface ResultSessionOptions {
+  /** Per-tool-result inline ceiling in serialized UTF-8 bytes (defaults to `batchBytes`, 256 KiB). */
+  inlineBytes?: number;
+  /** Tool names that explicitly paginate or load curated platform skills and keep the full `batchBytes` ceiling. */
+  passthroughTools?: ReadonlySet<string>;
+}
+
 /** A trusted caller supplies the execution computer owner and its live authorization guard. */
 export class ResultSession {
-  constructor(readonly store: Store, readonly scope: TrajectoryScope, readonly owner: () => string, readonly guard: () => unknown | Promise<unknown>, readonly secrets: Iterable<string> = active.getStore()?.secrets ?? [], readonly mounted: () => boolean = () => false) {}
+  readonly inlineBytes: number;
+  readonly passthroughTools: ReadonlySet<string> | undefined;
+  constructor(
+    readonly store: Store,
+    readonly scope: TrajectoryScope,
+    readonly owner: () => string,
+    readonly guard: () => unknown | Promise<unknown>,
+    readonly secrets: Iterable<string> = active.getStore()?.secrets ?? [],
+    readonly mounted: () => boolean = () => false,
+    options?: ResultSessionOptions,
+  ) {
+    this.inlineBytes = Number.isSafeInteger(options?.inlineBytes) && (options?.inlineBytes ?? 0) > 0
+      ? Math.min(options!.inlineBytes!, batchBytes)
+      : batchBytes;
+    this.passthroughTools = options?.passthroughTools;
+  }
   outputRedactor(includeConfigured = false) {
     const redactor = new Redactor();
     if (includeConfigured) {
@@ -62,7 +84,15 @@ export class ResultSession {
     await session.guard();return result;
   }
   execute(name:string,args:any,execute:()=>Promise<any>,interceptRead=true):Promise<any> {
-    return this.run(async()=>{await (active.getStore()??this).guard();const raw=await (name==='read_tool_result'&&interceptRead?this.read(args):execute()); const value=this.outputRedactor().clean(raw);await (active.getStore()??this).guard(); return await boundedResult(value, batchBytes, value => this.preserve(value, name));},true);
+    return this.run(async()=>{
+      await (active.getStore()??this).guard();
+      const raw=await (name==='read_tool_result'&&interceptRead?this.read(args):execute());
+      const value=this.outputRedactor().clean(raw);
+      await (active.getStore()??this).guard();
+      const passthrough=name==='read_tool_result'||Boolean(this.passthroughTools?.has(name));
+      const limit=passthrough?batchBytes:this.inlineBytes;
+      return await boundedResult(value, limit, value => this.preserve(value, name));
+    },true);
   }
 }
 export function resultSpec<T>(spec: AgentSpec<T>, owner: () => string = () => taskResultOwner(spec.task), mounted?: () => boolean): AgentSpec<T> {

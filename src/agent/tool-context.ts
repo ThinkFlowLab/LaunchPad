@@ -32,6 +32,9 @@ export const chatContextBytes = 384 * 1024;
 /** One tool result's budget: a single large result without paging (a project's effective configuration is about 240 KB)
  * still fits whole; anything larger is saved as a result file with a preview. */
 export const batchBytes = 256 * 1024;
+/** Tighter per-tool-result inline ceiling for group chat service sessions (#576): normal short results stay whole,
+ * while oversized payloads (> 8 KiB) spill to immutable tool_result_files with a bounded preview and read_tool_result handle. */
+export const serviceToolResultInlineBytes = 8 * 1024;
 const resultBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(JSON.stringify(value) ?? 'null'));
 export type PreserveResult = (value: unknown, name?: string) => Promise<any> | undefined;
 

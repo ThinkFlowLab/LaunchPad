@@ -92,12 +92,10 @@ export function feishuCardPrompt(nativeSkills: boolean, withReplyTarget = false,
   const skillHint = !includeSkillHint
     ? ''
     : nativeSkills
-      ? ' Consult the natively loaded feishu-cards skill (feishu-cards/SKILL.md) when you want component syntax, VChart rules or interactive layout patterns.'
-      : ' Read feishu-cards/SKILL.md via read_skill when you want component syntax, VChart rules or interactive layout patterns.';
-  const targetHint = withReplyTarget
-    ? ` You may also pass optional reply_to_message_id, thread_id, or reply_in_thread directly on ${feishuCardToolName} as a shortcut for ${replyTargetToolName} (they share the same validation and reply-target state for this turn).`
-    : '';
-  return ` Your default Feishu reply is native Markdown (post), which remains best for ordinary Q&A, short answers, code explanations and prose. When structured layout, tables, charts, collapsible sections, multi-view tabs, paginated/filterable lists, or follow-up action buttons genuinely make a reply clearer or easier to browse, you may call ${feishuCardToolName} on demand for any topic. Never force every reply into a card, and never tie cards to one fixed use case.${skillHint} Calling ${feishuCardToolName} validates and stages the card for your final reply (calling it again replaces the staged card; { clear: true } reverts to Markdown; ending a turn silently discards it).${targetHint} After staging a card, finish with a brief plain-text summary as a fallback.`;
+      ? ' Consult the natively loaded feishu-cards skill (feishu-cards/SKILL.md) before designing cards.'
+      : ' Read feishu-cards/SKILL.md via read_skill before designing cards.';
+  const targetHint = withReplyTarget ? ' (accepts reply_to_message_id/thread_id/reply_in_thread)' : '';
+  return ` Default Feishu reply is Markdown (post); call ${feishuCardToolName}${targetHint} on demand only when tables, charts, or structured cards genuinely improve clarity, then finish with a brief plain-text fallback summary.${skillHint}`;
 }
 
 export const feishuCardInstructions = feishuCardPrompt(false);

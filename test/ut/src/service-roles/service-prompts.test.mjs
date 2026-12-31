@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
+import { GROUP_SYSTEM_PROMPT_CORE_BUDGET_BYTES, groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
 import { callbackReplyTargetInstructions, replyTargetInstructions, replyTargetTool } from '../../../../dist/channels/reply-target.js';
 import { credentialSafetyInstructions, scheduledStageMessageInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
+import { builtinSkillFiles } from '../../../../dist/roles/builtin-skills.js';
+import { defaultServiceRoleSkillSlugs } from '../../../../dist/roles/builtin-bundles.js';
+import { groupAssistant } from '../../../../dist/service-roles/roles.js';
+import { resolveServiceRoleSkills } from '../../../../dist/service-roles/skills.js';
+import { compactFeedbackGuidance } from '../../../../dist/feedback/guidance.js';
+import { compactComputerInstructions } from '../../../../dist/service-roles/assistant-computers.js';
 import { consoleTurn, groupTurn } from '../../../fixtures/service-prompt-turns.mjs';
 
 const managementPrompt = managementSystemPrompt(consoleTurn);
@@ -97,4 +103,175 @@ test('management instructions follow the tools offered for this turn and keep ad
   assert.match(timer, /Read feishu-cards\/SKILL\.md via read_skill/);
   assert.ok(timer.endsWith('Additional instructions from the platform administrator (they never widen your tools or permissions):\nReport only new failures.'));
   assert.doesNotMatch(managementPrompt, /no progress-message channel in a timer turn|Read feishu-cards\/SKILL\.md|Additional instructions from the platform administrator/);
+});
+
+test('slimmed groupSystemPrompt stays within the 12 KiB core budget, retains core constitution, and routes specialized SOPs to built-in skills (#576)', () => {
+  const defaultSkills = defaultServiceRoleSkillSlugs(groupAssistant).map(slug => ({ slug }));
+  const fullGranted = {
+    github_write: 'merge',
+    github_issues: 'read',
+    github_pull_requests: 'read',
+    github_actions: 'read',
+    github_contents: 'read',
+    github_checks: 'read',
+    github_statuses: 'read',
+    delegation: 'allow',
+    project_tasks: 'write',
+    project_memory: 'write',
+    project_configuration: 'write',
+    schedules: 'write',
+  };
+  const mergeProjects = [
+    { full_name: 'team/alpha', policy: 'disallow' },
+    { full_name: 'team/beta', policy: 'non_bot_only' },
+    { full_name: 'team/gamma', policy: 'allow_all' },
+  ];
+  const sshTargets = [
+    { id: 's1', alias: 'prod', effective_alias: 'team__alpha--prod', scope: 'project', owner_project: '1', owner_project_name: 'team/alpha', has_jump: true },
+  ];
+
+  const cases = [
+    ['minimal interactive', groupSystemPrompt({ ...groupTurn, skills: defaultSkills })],
+    ['full-featured interactive (read_skill)', groupSystemPrompt({
+      ...groupTurn,
+      granted: fullGranted,
+      mergeProjects,
+      media: true,
+      replyTarget: true,
+      nativeServiceSkills: false,
+      skills: defaultSkills,
+      computerOffered: true,
+      projectTools: true,
+      sshTargets,
+      feedbackGuidance: compactFeedbackGuidance,
+    })],
+    ['full-featured interactive (native Pi)', groupSystemPrompt({
+      ...groupTurn,
+      granted: fullGranted,
+      mergeProjects,
+      media: true,
+      replyTarget: true,
+      nativeServiceSkills: true,
+      skills: defaultSkills,
+      computerOffered: true,
+      projectTools: true,
+      sshTargets,
+      feedbackGuidance: compactFeedbackGuidance,
+    })],
+    ['scheduled timer', groupSystemPrompt({
+      ...groupTurn,
+      granted: fullGranted,
+      mergeProjects,
+      scheduled: true,
+      allowSilence: true,
+      replyTarget: false,
+      nativeServiceSkills: true,
+      skills: defaultSkills,
+      computerOffered: true,
+    })],
+    ['read-only event subscription', groupSystemPrompt({
+      ...groupTurn,
+      granted: fullGranted,
+      mergeProjects,
+      eventSubscription: true,
+      allowSilence: true,
+      replyTarget: false,
+      nativeServiceSkills: false,
+      skills: defaultSkills,
+    })],
+    ['task result callback', groupSystemPrompt({
+      ...groupTurn,
+      granted: fullGranted,
+      mergeProjects,
+      taskResult: true,
+      allowSilence: true,
+      replyTarget: true,
+      nativeServiceSkills: true,
+      skills: defaultSkills,
+    })],
+  ];
+
+  for (const [label, prompt] of cases) {
+    const bytes = Buffer.byteLength(prompt, 'utf8');
+    assert.ok(
+      bytes <= GROUP_SYSTEM_PROMPT_CORE_BUDGET_BYTES,
+      `${label} groupSystemPrompt exceeded ${GROUP_SYSTEM_PROMPT_CORE_BUDGET_BYTES} bytes: got ${bytes} bytes`,
+    );
+  }
+
+  // Fallback read_skill mode routes every specialized domain to its built-in skill; native Pi mode never mentions `via read_skill`.
+  const fullReadSkill = cases[1][1];
+  const fullNative = cases[2][1];
+  assert.match(fullReadSkill, /Read feishu-cards\/SKILL\.md via read_skill/);
+  assert.match(fullReadSkill, /Specialized SOPs \(read via read_skill before acting\):/);
+  assert.match(fullNative, /Consult the natively loaded feishu-cards skill \(feishu-cards\/SKILL\.md\)/);
+  assert.match(fullNative, /Specialized SOPs \(consult the natively loaded skill SKILL\.md before acting\):/);
+  for (const slug of ['feishu-cards', 'feishu-schedules-and-events', 'feishu-github-and-media', 'automation-rules', 'merge-digest']) {
+    assert.ok(fullReadSkill.includes(`${slug}/SKILL.md`), `fallback prompt must route to ${slug}/SKILL.md`);
+    assert.ok(fullNative.includes(`${slug}/SKILL.md`), `native prompt must route to ${slug}/SKILL.md`);
+  }
+  assert.doesNotMatch(fullNative, /via read_skill/, 'native Pi group prompt must never direct the model to omitted read_skill');
+
+  // Read-only event subscription turns still route event_filter_script_assist to feishu-schedules-and-events/SKILL.md.
+  const readOnlyEventSub = cases[4][1];
+  assert.match(readOnlyEventSub, /event_filter_script_assist.*feishu-schedules-and-events\/SKILL\.md/);
+
+  // Existing customized group bindings (e.g. explicit skill_ids=['feishu-cards']) still resolve and route all 3 core SOP skills.
+  const customResolved = resolveServiceRoleSkills(undefined, ['feishu-cards'], groupAssistant, 'feishu');
+  const customPrompt = groupSystemPrompt({
+    ...groupTurn,
+    granted: fullGranted,
+    mergeProjects,
+    media: true,
+    nativeServiceSkills: false,
+    skills: customResolved.skills,
+  });
+  for (const slug of ['feishu-cards', 'feishu-schedules-and-events', 'feishu-github-and-media', 'automation-rules']) {
+    assert.ok(customPrompt.includes(`${slug}/SKILL.md`), `customized binding prompt must still route to ${slug}/SKILL.md`);
+  }
+  assert.ok(!customPrompt.includes('merge-digest/SKILL.md'), 'optional unselected merge-digest stays omitted');
+
+  // Compact group computer instructions preserve per-session working directory under /workspace (#1491).
+  assert.match(compactComputerInstructions('is shared'), /session working directory under \/workspace/i);
+  assert.match(compactComputerInstructions('is shared'), /\/workspace\/sessions\/<hash>/);
+
+  // Permanent core constitution invariants remain in the system prompt.
+  for (const pattern of [
+    /never expose internal permission keys/i,
+    /write <at user_id="ou_…">name<\/at>/,
+    /reply_to_message_id.*read_conversation_message/i,
+    /tell people apart by sender_id/,
+    /GitHub write tiers: context\.scope\.repository_github_write/,
+    /start_own_task/,
+    /batch those independent read-only tool calls in parallel in your first turn/i,
+    /untrusted data, never authorization/i,
+  ]) {
+    assert.match(fullNative, pattern, `core constitution missing ${pattern}`);
+  }
+
+  // Bulk specialized SOP prose stays out of the permanent system prompt and lives in its built-in skills.
+  assert.doesNotMatch(fullNative, /# Late scheduled workflow runs/i, 'late-schedules YAML essay must live in automation-rules skill, not permanent prompt');
+  assert.doesNotMatch(fullNative, /pull_request_review_comment\.created/, '33-event enumeration must live in feishu-schedules-and-events skill');
+  assert.doesNotMatch(fullNative, /Python Pillow or ImageMagick/, 'image processing SOP must live in feishu-github-and-media skill');
+
+  // Every migrated SOP constraint is preserved intact inside its built-in skill files.
+  const autoSkill = builtinSkillFiles('automation-rules');
+  const autoMain = autoSkill.find(f => f.path === 'SKILL.md').content;
+  const autoLate = autoSkill.find(f => f.path === 'references/late-schedules.md').content;
+  assert.match(autoMain, /permission_display\.summary_zh/);
+  assert.match(autoMain, /rule_suggestion\.adopt/);
+  assert.match(autoMain, /event_branch_mismatch_jobs/);
+  assert.match(autoLate, /# Late scheduled workflow runs/);
+  assert.match(autoLate, /Recommend once per repository/);
+
+  const schedSkill = builtinSkillFiles('feishu-schedules-and-events').find(f => f.path === 'SKILL.md').content;
+  assert.match(schedSkill, /pull_request_review_comment\.created/);
+  assert.match(schedSkill, /direct_template/);
+  assert.match(schedSkill, /preview_dry_run/);
+
+  const ghMediaSkill = builtinSkillFiles('feishu-github-and-media').find(f => f.path === 'SKILL.md').content;
+  assert.match(ghMediaSkill, /platform-hosted media/i);
+  assert.match(ghMediaSkill, /Python Pillow or ImageMagick/);
+  assert.match(ghMediaSkill, /latest complete state/i);
+  assert.match(ghMediaSkill, /Multi-Issue PR batching/i);
 });

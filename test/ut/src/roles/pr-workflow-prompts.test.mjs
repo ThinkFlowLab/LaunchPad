@@ -18,12 +18,14 @@ import { milestoneTool } from '../../../../dist/review/progress.js';
 import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { resolveRules } from '../../../../dist/rules/service.js';
 import { prReviewRoundNote, updateMessages } from '../../../../dist/tasks/request.js';
+import { builtinSkillFiles } from '../../../../dist/roles/builtin-skills.js';
 import { consoleTurn, groupTurn } from '../../../fixtures/service-prompt-turns.mjs';
 
 const issueDevPrompt = readFileSync(new URL('../../../../docs/prompts/issue-development.md', import.meta.url), 'utf8');
 const managerDispatchPrompt = readFileSync(new URL('../../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8');
+const feishuGithubMediaSkill = builtinSkillFiles('feishu-github-and-media').find(f => f.path === 'SKILL.md').content;
 const managementPrompt = managementSystemPrompt(consoleTurn);
-const groupPrompt = groupSystemPrompt(groupTurn);
+const groupPrompt = groupSystemPrompt({ ...groupTurn, skills: [{ slug: 'feishu-github-and-media' }] });
 
 test('universal bot-owned Issue/PR body maintenance rule is present across all agent prompts and github_write descriptions', () => {
   const flat = text => text.replace(/\s+/g, ' ');
@@ -38,11 +40,12 @@ test('universal bot-owned Issue/PR body maintenance rule is present across all a
     ['scopedGithubWriteTool', scopedGithubWriteTool.function.description],
     ['githubWriteInstructions', githubWriteInstructions('require_request')],
     ['managementSystemPrompt', managementPrompt],
-    ['groupSystemPrompt', groupPrompt],
+    ['feishu-github-and-media/SKILL.md', feishuGithubMediaSkill],
   ]) {
     const normalized = flat(content);
     assert.match(normalized, /latest complete state/i, `${label}: must require keeping bot-owned PR/Issue body updated to latest complete state`);
   }
+  assert.match(flat(groupPrompt), /maintaining bot-owned Issue\/PR bodies.*feishu-github-and-media\/SKILL\.md/i);
 });
 
 test('media hosting flexibility and unpushed local SHA rules are explicitly documented in runtime prompts and tool schemas', () => {
@@ -61,7 +64,8 @@ test('media hosting flexibility and unpushed local SHA rules are explicitly docu
   assert.match(flat(pushBotBranchTool.function.description), /unpushed local commit SHAs/i);
   assert.match(flat(pushBotBranchTool.function.description), /confirmed `remote_sha`/i);
   assert.match(flat(managementPrompt), /default to platform-hosted media/i);
-  assert.match(flat(groupPrompt), /default, attach screenshots or recordings.*platform-hosted media/i);
+  assert.match(flat(feishuGithubMediaSkill), /default, attach screenshots or recordings.*platform-hosted media/i);
+  assert.match(flat(groupPrompt), /uploading platform-hosted media.*feishu-github-and-media\/SKILL\.md/i);
 });
 
 test('issue-development prompt respects onboarding size and content invariants', () => {
@@ -95,9 +99,10 @@ test('assignees follow a request or a rule from any instruction in every flow, a
     'claiming in a comment counts as claimed, except an assignment the bot made on its own, unasked (`by_bot` in `facts.development.claims.assignees`, else `assigner` (not `actor`) of the latest `assigned` in `/issues/{n}/events`; an unattributed one is a person\'s);',
   ]) assert.ok(manager.includes(phrase), phrase);
   assert.ok(!manager.includes('else the latest `assigned` event in `/issues/{n}/events`'));
-  // Assistants follow the same rule.
-  for (const [label, src, who] of [['groupSystemPrompt', groupPrompt, 'someone here'], ['management agent', managementPrompt, 'the user']])
+  // Assistants follow the same rule (group assistant routes detailed assignee rules to feishu-github-and-media/SKILL.md).
+  for (const [label, src, who] of [['feishu-github-and-media/SKILL.md', feishuGithubMediaSkill, 'someone here'], ['management agent', managementPrompt, 'the user']])
     assert.ok(flat(src).includes(`Set or change assignees when ${who} asks for it, when the Issue or PR author or a maintainer asks for it in its body or comments, or when an instruction you follow (your role prompt, the project's instructions, a platform or repository skill, repository docs) gives a rule that determines the assignee; cite that request or rule.`), label);
+  assert.match(flat(groupPrompt), /assignees.*feishu-github-and-media\/SKILL\.md/i);
   // Reviews set assignees on the author's or a maintainer's request in the body or a comment, or on a rule, instead of
   // leaving them to a person, and read who made each assignment from their claim facts.
   for (const [label, prompt] of [['issue-review.md', issueReviewPrompt], ['pr-review.md', prReviewPrompt]]) {
@@ -700,37 +705,46 @@ test('multi-issue cohesive PR batching guidance is shared across management/grou
   const sharedGuidance = multiIssueBatchingGuidance('management_command task.create');
   assert.equal(/[\u4e00-\u9fff]/.test(sharedGuidance), false, 'multiIssueBatchingGuidance must stay consistent English');
 
-  // 2. Management assistant (normal turn) and delegating Feishu group assistant both receive the shared batching guidance;
-  //    strict read-only event subscriptions and non-delegating groups omit it.
+  // 2. Management assistant (normal turn) keeps the full batching guidance inline, while the slimmed delegating Feishu
+  //    group assistant routes multi-Issue batching to feishu-github-and-media/SKILL.md (which retains the full contract);
+  //    strict read-only event subscriptions and non-delegating read-only groups omit it.
   const delegatingGroupPrompt = groupSystemPrompt({
     ...groupTurn,
     granted: { ...groupTurn.granted, delegation: 'allow' },
+    skills: [{ slug: 'feishu-github-and-media' }],
   });
   const readOnlyMgmtPrompt = managementSystemPrompt({ ...consoleTurn, eventSubscription: true });
   const readOnlyGroupPrompt = groupSystemPrompt({
     ...groupTurn,
     granted: { ...groupTurn.granted, delegation: 'allow' },
     eventSubscription: true,
+    skills: [{ slug: 'feishu-github-and-media' }],
+  });
+  const nonDelegatingReadOnlyGroup = groupSystemPrompt({
+    ...groupTurn,
+    granted: { github_write: 'read' },
+    skills: [{ slug: 'feishu-github-and-media' }],
   });
 
   for (const [label, content, expectedTool] of [
     ['managementSystemPrompt', managementPrompt, 'management_command task.create'],
-    ['groupSystemPrompt(delegation=allow)', delegatingGroupPrompt, 'create_project_task'],
+    ['feishu-github-and-media/SKILL.md', feishuGithubMediaSkill, 'create_project_task'],
   ]) {
     const normalized = flat(content);
     assert.match(normalized, /Multi-Issue PR batching/i, `${label}: must include multi-Issue PR batching section`);
     assert.match(normalized, /do NOT force batching for routine single-Issue work, independent features, or unrelated bugs/i, `${label}: must not force batching for routine single-Issue work`);
     assert.match(normalized, /target:\s*\{\s*type:\s*"issue",\s*number\s*\}/i, `${label}: must preserve 1:1 target binding for routine single Issues`);
     assert.match(normalized, /group them by module or shared files into a few cohesive development tasks/i, `${label}: must group closely related small Issues by module or shared files`);
-    assert.match(normalized, /Closes #<N> \/ Fixes #<N> for every resolved Issue.*Refs #<N>/i, `${label}: must require explicit Closes/Fixes per resolved Issue and Refs for partial work`);
+    assert.match(normalized, /Closes #<N>`? \/ `?Fixes #<N>`? for every resolved Issue.*Refs #<N>/i, `${label}: must require explicit Closes/Fixes per resolved Issue and Refs for partial work`);
     assert.match(normalized, /Never bundle unrelated subsystems or high-risk large changes into a giant PR/i, `${label}: must forbid bundling unrelated or high-risk changes into giant PRs`);
     assert.match(normalized, /exceed roughly 5 parallel PRs.*confirmation/i, `${label}: must guide confirming grouping when 1:1 fan-out exceeds ~5 parallel PRs`);
-    assert.match(normalized, /omit the single-Issue target.*request, contract\.goal, contract\.scope, and contract\.criteria/i, `${label}: must instruct omitting single-Issue target and listing all Issue details in request/contract`);
+    assert.match(normalized, /omit the single-Issue `?target`?.*request`?, `?contract\.goal`?, `?contract\.scope`?, and `?contract\.criteria/i, `${label}: must instruct omitting single-Issue target and listing all Issue details in request/contract`);
     assert.ok(normalized.includes(expectedTool), `${label}: must name ${expectedTool}`);
   }
+  assert.match(flat(delegatingGroupPrompt), /batching closely related multi-Issue PRs via create_project_task.*feishu-github-and-media\/SKILL\.md/i);
   assert.doesNotMatch(readOnlyMgmtPrompt, /Multi-Issue PR batching/i, 'read-only management event subscription must omit task batching instructions');
-  assert.doesNotMatch(groupPrompt, /Multi-Issue PR batching/i, 'non-delegating group assistant must omit task batching instructions');
-  assert.doesNotMatch(readOnlyGroupPrompt, /Multi-Issue PR batching/i, 'read-only group event subscription must omit task batching instructions');
+  assert.doesNotMatch(nonDelegatingReadOnlyGroup, /feishu-github-and-media\/SKILL\.md|Multi-Issue PR batching/i, 'non-delegating read-only group assistant must omit write/batching routing');
+  assert.doesNotMatch(readOnlyGroupPrompt, /feishu-github-and-media\/SKILL\.md|Multi-Issue PR batching/i, 'read-only group event subscription must omit task batching instructions');
 
   // 3. Task creation tool catalogs all document omitting target for cohesive multi-Issue PRs.
   assert.match(commands['task.create'].description, /多个相关 Issue.*省略 target.*Closes #<N>/);

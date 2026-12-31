@@ -8,7 +8,7 @@ import { openModel } from '../agent/model.js';
 import { permissionItems, fullPermissions, normalizePermissions, type RolePermissions } from '../roles/permissions.js';
 import { releaseConsolidationModels } from '../memory/consolidation-storage.js';
 import { defaultServiceRoleSkillSlugs } from '../roles/builtin-bundles.js';
-import { parseStoredServiceSkillIds, serviceSkillCatalog, validateServiceSkillBundleIds, validateServiceSkillIds } from './skills.js';
+import { effectiveServiceRoleSkillSlugs, parseStoredServiceSkillIds, serviceSkillCatalog, validateServiceSkillBundleIds, validateServiceSkillIds } from './skills.js';
 import { holdModel, readModel } from '../models/repo.js';
 import { modelCatalog } from '../models/catalog.js';
 import { channelRun } from '../channels/repo.js';
@@ -151,7 +151,7 @@ export async function serviceRoleView(store: Store, row: Row): Promise<Json> {
   return { id: row.id, builtin: !!row.builtin, enabled: !!row.enabled, name: row.name, responsibility: row.responsibility, prompt: row.prompt,
     harness: row.harness??'pi',
     skill_ids: skillIds,
-    effective_skill_ids: skillIds ?? defaultSkills,
+    effective_skill_ids: effectiveServiceRoleSkillSlugs(skillIds, String(row.id)),
     default_skill_ids: defaultSkills,
     project: row.project_id ? { id: row.project_id, full_name: store.directory.project(String(row.project_id))?.full_name ?? row.project_id } : null,
     model_id: row.model_id, model: model ? { id: model.id, provider_name: model.provider_name ?? null, model_name: model.model_name, api_url: model.api_url, key_configured: !!model.key_configured, project_id: model.repository_id ?? null } : null,

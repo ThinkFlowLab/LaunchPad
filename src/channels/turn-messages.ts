@@ -10,17 +10,12 @@ import { engineInstance } from '../tasks/repo/claims.js';
 // What the model is told about messages merged into its turn (#458). The platform gives facts about each message; whether a
 // message concerns the assistant, and whether it needs an answer, is the model's own judgement.
 const recovered = ' Never repeat a write merely because a message is recovered; inspect its existing receipts first.';
-export const groupTurnMessageInstructions = ' Messages that arrive in this group while you work are added before your next step as a user message marked incoming_during_turn.'
-  + ' They are not necessarily addressed to you: people also talk to each other. Judge each one yourself from its sender, its mentions, whether it replies in the thread of your request, and its content.'
-  + ' Take in what continues the current request (an addition, correction or cancellation, which may change your next tools), answer what is clearly asked of you, and leave other conversation as background: do not answer it, and do not mention it in your reply, not even to say that you are not answering it.'
-  + ' is_direct_mention is the only verified mention of you. group_setting_invites_reply tells whether, in this group\'s working mode, that message would have started a reply on its own: a hint, not an obligation.'
-  + ' Each merged message carries its message_id and, when present, parent_id / reply_to_message_id, root_id, and thread_id; when its meaning depends on the message it replies to, read that message with read_conversation_message.'
-  + ' When one answer covers several people, make clear whom each part is for. You never need to wait for further messages.'
-  + ' Additional scheduled timers of this group that become due while you work may also arrive inside incoming_during_turn under scheduled_timers.'
-  + ' Each item in scheduled_timers is an independent scheduled task of this group (not a chat message from a member): complete each one within list_projects and your current permissions, and you may use send_message to deliver each timer\'s completed result as its own separate Feishu message (clearly identifying the timer topic) rather than merging unrelated timers into one message.' + recovered;
+export const groupTurnMessageInstructions = ' Messages that arrive in this group while you work arrive as incoming_during_turn.'
+  + ' Judge by sender, mentions (is_direct_mention is the only verified mention; group_setting_invites_reply is a hint), thread, and content: absorb task updates, answer what addresses you, and silently ignore unrelated chatter.'
+  + ' Each carries message_id/relations; when its meaning depends on the message it replies to, read that message with read_conversation_message.'
+  + ' Due group timers arrive under scheduled_timers: handle each in scope and post each independent timer via send_message (naming its topic).' + recovered;
 /** Mid-turn merge guidance for isolated group scheduled timer turns (#537): human chat messages stay queued for the main session, while co-firing timers still merge under scheduled_timers. */
-export const groupScheduledTurnMessageInstructions = ' Additional scheduled timers of this group that become due while you work may arrive before your next step as a user message marked incoming_during_turn under scheduled_timers.'
-  + ' Each item in scheduled_timers is an independent scheduled task of this group (not a chat message from a member): complete each one within list_projects and your current permissions, and you may use send_message to deliver each timer\'s completed result as its own separate Feishu message (clearly identifying the timer topic) rather than merging unrelated timers into one message.' + recovered;
+export const groupScheduledTurnMessageInstructions = ' Additional due group timers arrive as incoming_during_turn under scheduled_timers: complete each in scope and use send_message to post each independent timer separately (naming its topic).' + recovered;
 // Whether a group message asks for something, in the working mode that answers questions (#534). A question mark anywhere
 // outside a link or code counts, not only at its end: "这个怎么弄？谢谢" is the same question. People also ask without one
 // ("这个怎么办", "报错了，帮我看下"), so a narrow set of interrogatives and requests for help counts too. Statements,

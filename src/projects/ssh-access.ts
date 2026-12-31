@@ -672,6 +672,17 @@ export function assistantSshInstructions(targets: readonly AssistantSshTarget[],
   return ` Controlled SSH hosts authorized for this turn (also listed in ${contextPath}): ${shown}${more}. Connect directly by alias using ssh, scp, sftp, rsync, or SSH port forwarding (-L/-R/-D) on your assistant computer (for example \`ssh ${targets[0]!.effective_alias} ...\`); project-owned hosts use their normalized \`<owner>__<repo>--<alias>\` alias while global hosts keep their original alias. Private keys, real host addresses, ports and jump topology stay in the control plane and are never present in the container—never pass custom host/IP overrides or attempt to extract credentials. Assistant SSH grants are not gated by each host's allow_untrusted_pr flag: whenever a request involves an external pull request or untrusted branch/ref, you MUST pre-inspect its changed files and diff in the context of the project and confirm there are no obvious malicious modifications before running any command on your assistant computer or over SSH (refuse execution and report findings if anything looks suspicious).`;
 }
 
+/** Compact SSH prompt snippet for group assistant turns (keeps full security red lines while respecting the 12 KiB group prompt budget). */
+export function compactAssistantSshInstructions(targets: readonly AssistantSshTarget[], contextPath: string): string {
+  if (!targets.length) return '';
+  const shown = targets
+    .slice(0, 50)
+    .map(t => `${t.effective_alias} (${t.scope === 'global' ? 'global' : t.owner_project_name ?? 'project'}${t.has_jump ? ', via jump host' : ''})`)
+    .join(', ');
+  const more = targets.length > 50 ? ` (+${targets.length - 50} more in ${contextPath})` : '';
+  return ` Controlled SSH hosts authorized for this turn (also listed in ${contextPath}): ${shown}${more}. Connect by alias via ssh/scp/sftp/rsync or -L/-R/-D (e.g. \`ssh ${targets[0]!.effective_alias} ...\`; project hosts use \`<owner>__<repo>--<alias>\`). Keys, real addresses, ports and jump topology stay on the control plane—never pass host/IP overrides or extract credentials. Not gated by allow_untrusted_pr: always pre-inspect external pull request or untrusted branch/ref diffs before running commands on your computer or over SSH.`;
+}
+
 export class SshAccess {
   readonly limits: SshTunnelLimits = resolveSshTunnelLimits();
   /** Opens the direct TCP connection of a tunnel; tests replace it. Always called with the registered address. */

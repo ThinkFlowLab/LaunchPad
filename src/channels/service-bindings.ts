@@ -6,7 +6,7 @@ import type { DirectoryGrant } from '../identity/directory.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
 import { defaultGroupAssistantPrompt, defaultSharedModel, groupAssistant, managementAssistant, modelGaps, modelServes, readServiceRole, repositoryAssistant, serviceHarnesses, serviceRole } from '../service-roles/roles.js';
 import { defaultServiceRoleSkillSlugs } from '../roles/builtin-bundles.js';
-import { parseStoredServiceSkillIds, serviceSkillCatalog, validateServiceSkillBundleIds, validateServiceSkillIds } from '../service-roles/skills.js';
+import { effectiveServiceRoleSkillSlugs, parseStoredServiceSkillIds, serviceSkillCatalog, validateServiceSkillBundleIds, validateServiceSkillIds } from '../service-roles/skills.js';
 import { githubResources, githubWriteTier, groupPermissionItems, groupTaskModes, normalizePermissions, permissionItems, permitsManagement, retiredPermissionItems, serviceCapabilities, tierFromTasksOnly, updatePermissions, validPermissionInput, type RolePermissions } from '../roles/permissions.js';
 import { githubWriteTierOptions } from '../roles/catalog.js';
 import { isCeiling, lowestTier, projectCeilings, type Ceiling, type WriteTier } from '../projects/ceiling.js';
@@ -920,7 +920,7 @@ export class ChannelServiceBindings {
       prompt: String(binding.prompt ?? ''),
       harness: String(binding.harness ?? 'pi'),
       skill_ids: parseStoredServiceSkillIds(binding.skill_ids, binding.skill_bundle_ids),
-      effective_skill_ids: parseStoredServiceSkillIds(binding.skill_ids, binding.skill_bundle_ids) ?? defaultServiceRoleSkillSlugs(groupAssistant),
+      effective_skill_ids: effectiveServiceRoleSkillSlugs(parseStoredServiceSkillIds(binding.skill_ids, binding.skill_bundle_ids), groupAssistant),
       ssh_enabled: Boolean(binding.ssh_enabled),
       ssh_target_ids: storedSshIds,
       ssh_targets: activeSshTargets.map(toAssistantSshTarget) as unknown as Json,

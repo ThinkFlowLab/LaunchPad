@@ -130,3 +130,89 @@ test('living project cognition, typed issue review, and scenario acceptance skil
     /demote that `managed:` block to `ref:/i,
   ]) assert.match(acceptance, rule, `scenario-acceptance-and-refactor missing ${rule}`);
 });
+
+test('group assistant built-in service skills preserve migrated SOP contracts (#576)', () => {
+  const readFile = (id, path = 'SKILL.md') => builtinSkillFiles(id).find(f => f.path === path)?.content ?? '';
+
+  const automation = readFile('automation-rules');
+  for (const rule of [
+    /23 unified project automation event types/i,
+    /list_automation_rules/,
+    /list_rule_suggestions/,
+    /get_rule_suggestion/,
+    /rule_suggestion\.adopt/,
+    /rule_suggestion\.dismiss/,
+    /describe_event_schemas/,
+    /describe_automation_script_sdk/,
+    /preview_event_trigger_script/,
+    /permission_display\.summary_zh/,
+    /self_heal_notification/,
+    /GithubPermissionGrant/,
+    /#\/projects\/<id>\/automation/,
+    /preflight\.warnings/,
+    /workflow_job_webhook_missing/,
+    /get_actions_schedule_guard/,
+    /event_branch_mismatch_jobs/,
+    /\(references\/late-schedules\.md\)/,
+  ]) assert.match(automation, rule, `automation-rules/SKILL.md missing ${rule}`);
+
+  const lateRef = readFile('automation-rules', 'references/late-schedules.md');
+  assert.equal(
+    lateRef,
+    readFileSync(new URL('../../../../docs/prompts/late-schedules.md', import.meta.url), 'utf8'),
+    'automation-rules/references/late-schedules.md must stay byte-for-byte synced with docs/prompts/late-schedules.md',
+  );
+  for (const rule of [
+    /# Late scheduled workflow runs/,
+    /Recommend once per repository/,
+    /cancel-in-progress: false/,
+    /queue: max/,
+    /recommend it, never push it/i,
+  ]) assert.match(lateRef, rule, `automation-rules/references/late-schedules.md missing ${rule}`);
+
+  const schedules = readFile('feishu-schedules-and-events');
+  for (const rule of [
+    /conversation_schedules/,
+    /always use `run_at` directly/i,
+    /Actions Schedule Guard/,
+    /scheduled_timers/,
+    /conversation_subscriptions/,
+    /33 GitHub and LaunchPad platform\/alert events/i,
+    /pull_request_review_comment\.created/,
+    /review\.hotspot\.concurrency/,
+    /delivery_mode="direct_template"/,
+    /delivery_mode="assistant_readonly"/,
+    /QuickJS WASM sandbox/i,
+    /describe_schema/,
+    /preview_dry_run/,
+    /event_filter_script_assist/,
+  ]) assert.match(schedules, rule, `feishu-schedules-and-events/SKILL.md missing ${rule}`);
+
+  const ghMedia = readFile('feishu-github-and-media');
+  for (const rule of [
+    /list_message_resources/,
+    /import_message_resource/,
+    /view_workspace_image/,
+    /attach_message_resource/,
+    /platform-hosted media/i,
+    /never.*body\.media/i,
+    /!\[Screenshot\]\(resource:<resource_id>\)/,
+    /!\[Screenshot\]\(workspace:<path>\)/,
+    /\[Recording\]\(resource:<resource_id>\)/,
+    /\[Recording\]\(workspace:<path>\)/,
+    /Python Pillow or ImageMagick/,
+    /latest complete state/i,
+    /Set or change assignees when someone here asks for it/,
+    /PUT \/pulls\/\{n\}\/merge/,
+    /\.github\/workflows\//,
+    /write that moves the default branch without a pull request/i,
+    /Multi-Issue PR batching/i,
+    /Closes #<N>/,
+    /Refs #<N>/,
+  ]) assert.match(ghMedia, rule, `feishu-github-and-media/SKILL.md missing ${rule}`);
+  assert.doesNotMatch(ghMedia, /\]\(https:\/\/\.\.\.\)/, 'feishu-github-and-media must not teach https://... placeholder links refused by planMarkdownMedia');
+
+  const cards = readFile('feishu-cards');
+  assert.match(cards, /\{ clear: true \}/);
+  assert.match(cards, /reply_to_message_id/);
+});
