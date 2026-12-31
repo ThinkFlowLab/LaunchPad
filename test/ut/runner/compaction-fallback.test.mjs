@@ -63,15 +63,15 @@ test('computeCompactionSettings coordinates reserveTokens and keepRecentTokens w
   assert.equal(computeCompactionSummaryReserve({ contextWindow: 32768, outputReserve: 16384 }), 4096);
 });
 
-test('computeCompactionSettings sets wide-context service-turn trigger to 256K and tightens default keepRecentTokens to 12K while keeping explicit overrides authoritative (#575)', () => {
-  assert.equal(SERVICE_TURN_MAX_CONTEXT_TOKENS, 256000);
+test('computeCompactionSettings sets wide-context service-turn trigger to 384K and tightens default keepRecentTokens to 12K while keeping explicit overrides authoritative (#575)', () => {
+  assert.equal(SERVICE_TURN_MAX_CONTEXT_TOKENS, 384000);
   assert.equal(SERVICE_TURN_KEEP_RECENT_TOKENS, 12000);
   assert.equal(COMPACTION_SUMMARY_MAX_TOKENS, 8192);
   assert.equal(MAX_COMPACTION_SUMMARY_CHARS, 12000);
   assert.equal(MAX_FALLBACK_SUMMARY_CHARS, 12000);
 
-  // 600K and 1M wide-context service turns trigger proactive compaction at 256K and keep 12K recent tokens.
-  for (const [contextWindow, outputReserve] of [[600000, 65536], [1048576, 393216]]) {
+  // 420K, 600K and 1M wide-context service turns trigger proactive compaction at 384K and keep 12K recent tokens.
+  for (const [contextWindow, outputReserve] of [[420000, 32768], [600000, 65536], [1048576, 393216]]) {
     const wide = computeCompactionSettings({ enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 }, {
       contextWindow,
       outputReserve,
@@ -81,9 +81,9 @@ test('computeCompactionSettings sets wide-context service-turn trigger to 256K a
     assert.equal(wide.keepRecentTokens, SERVICE_TURN_KEEP_RECENT_TOKENS);
   }
 
-  // Models <= 256K (or where ctx - baseComputedReserve <= 256K) clamp automatically via min(256K, ctx - baseComputedReserve)
+  // Models where ctx - baseComputedReserve <= 384K clamp automatically via min(384K, ctx - baseComputedReserve)
   // while still tightening service-turn keepRecentTokens to 12K.
-  for (const [contextWindow, outputReserve] of [[262144, 32768], [200000, 32768], [128000, 32768]]) {
+  for (const [contextWindow, outputReserve] of [[400000, 32768], [384000, 32768], [262144, 32768], [200000, 32768], [128000, 32768]]) {
     const midService = computeCompactionSettings({ enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 }, {
       contextWindow,
       outputReserve,
@@ -91,6 +91,17 @@ test('computeCompactionSettings sets wide-context service-turn trigger to 256K a
     });
     assert.equal(midService.reserveTokens, 32768);
     assert.equal(midService.keepRecentTokens, SERVICE_TURN_KEEP_RECENT_TOKENS);
+  }
+
+  // Project roles (serviceTurn: false) on 600K/1M windows remain uncapped by the 384K service ceiling and keep 20K recent tokens.
+  for (const [contextWindow, outputReserve] of [[600000, 65536], [1048576, 393216]]) {
+    const projectWide = computeCompactionSettings({ enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 }, {
+      contextWindow,
+      outputReserve,
+      serviceTurn: false,
+    });
+    assert.equal(projectWide.reserveTokens, 32768);
+    assert.equal(projectWide.keepRecentTokens, 20000);
   }
 
   // Small 32K service turn still clamps reserveTokens to 30% (9600) and keepRecentTokens to 40% of remaining (8960 < 12000).
@@ -102,7 +113,7 @@ test('computeCompactionSettings sets wide-context service-turn trigger to 256K a
   assert.equal(smallService.reserveTokens, 9600);
   assert.equal(smallService.keepRecentTokens, 8960);
 
-  // Explicit user/modelOverrides settings always override both the 256K trigger ceiling and 12K keepRecentTokens.
+  // Explicit user/modelOverrides settings always override both the 384K trigger ceiling and 12K keepRecentTokens.
   const explicitWide = computeCompactionSettings({ enabled: true, reserveTokens: 24000, keepRecentTokens: 18000 }, {
     contextWindow: 1048576,
     outputReserve: 65536,
@@ -509,7 +520,7 @@ test('installCompactionSafeguard injects overwrite instructions, enforces unifie
       compactFn: async () => ({
         summary: `## Open Items & Current Goal\nKEEP_HEAD\n\n${'x'.repeat(24000)}\n\n## Todo & Status\nKEEP_TAIL`,
         firstKeptEntryId: 'keep-42',
-        tokensBefore: 256000,
+        tokensBefore: 384000,
         details: { readFiles: ['src/x.ts'], modifiedFiles: [] },
       }),
       sleepFn: async () => {},
@@ -569,7 +580,7 @@ test('installCompactionSafeguard injects overwrite instructions, enforces unifie
     assert.deepEqual(events, []);
   }
 
-  // 5. serviceTurn: true bounds wide-context proactive threshold to 256K and tightens keepRecentTokens to 12K while honoring modelOverrides.
+  // 5. serviceTurn: true bounds wide-context proactive threshold to 384K and tightens keepRecentTokens to 12K while honoring modelOverrides.
   {
     const rawCompaction = { modelOverrides: {} };
     const settingsManager = {

@@ -1,6 +1,6 @@
 export const DEFAULT_MODEL_MAX_OUTPUT_TOKENS = 32768;
 export const COMPACTION_SUMMARY_MAX_TOKENS = 8192;
-export const SERVICE_TURN_MAX_CONTEXT_TOKENS = 256000;
+export const SERVICE_TURN_MAX_CONTEXT_TOKENS = 384000;
 export const SERVICE_TURN_KEEP_RECENT_TOKENS = 12000;
 export const MAX_COMPACTION_SUMMARY_CHARS = 12000;
 export const MAX_PRIOR_SUMMARY_INPUT_CHARS = 8000;
@@ -79,7 +79,7 @@ export function buildCompactionCustomInstructions(customInstructions) {
 /**
  * Coordinates Pi's proactive compaction thresholds with the model's context window and output reserve.
  * For wide-context conversational service turns (`serviceTurn: true`), caps the proactive compaction trigger
- * at `SERVICE_TURN_MAX_CONTEXT_TOKENS` (256K, clamped automatically to `ctx - baseComputedReserve` on smaller
+ * at `SERVICE_TURN_MAX_CONTEXT_TOKENS` (384K, clamped automatically to `ctx - baseComputedReserve` on smaller
  * windows) and tightens default `keepRecentTokens` to `SERVICE_TURN_KEEP_RECENT_TOKENS` (12K) so post-compaction
  * baseline stays compact while keeping healthy headroom before re-compaction.
  * Project roles (`serviceTurn: false`) keep their existing 20K `keepRecentTokens` and full-window trigger.
