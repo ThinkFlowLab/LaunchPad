@@ -1,7 +1,6 @@
 import type { Queryable } from '../../db/database.js';
 import type { Store } from '../../storage/database.js';
 import type { ApprovalGateActionRecord, ApprovalGateEvaluationRecord } from './types.js';
-import { schedulePrProgressCardRefreshSql } from '../../review/progress-refresh.js';
 
 /**
  * Writes one head's evaluation. A later evaluation of the same head replaces the stored result and counts itself, so
@@ -31,7 +30,6 @@ export async function writeApprovalGateEvaluation(sql: Queryable, repositoryId: 
       classifier_error_category=EXCLUDED.classifier_error_category, error_category=EXCLUDED.error_category,
       check_run_id=EXCLUDED.check_run_id, evaluated_at=EXCLUDED.evaluated_at,
       evaluation_count=approval_gate_evaluations.evaluation_count + 1`;
-  await schedulePrProgressCardRefreshSql(sql, repositoryId, record.pr_number);
 }
 
 /**

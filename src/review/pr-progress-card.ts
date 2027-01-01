@@ -7,7 +7,7 @@ import { readTaskProgress } from '../tasks/progress.js';
 import { deliveryDeclaration } from './delivery-state.js';
 import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from './delivery-history.js';
 import { loadDeliveryMainlineForObject } from '../board/delivery-progress.js';
-import type { CompletingReviewOverride, DeliveryMainline, DeliveryStage } from '../board/delivery-timeline.js';
+import { pickGoverningPr, type CompletingReviewOverride, type DeliveryMainline, type DeliveryStage } from '../board/delivery-timeline.js';
 import { sha } from '../agent/common.js';
 import { PROGRESS_CARD_MIN_INTERVAL_MS } from './progress-refresh.js';
 export { PROGRESS_CARD_MIN_INTERVAL_MS } from './progress-refresh.js';
@@ -147,7 +147,7 @@ export interface ProgressCardInput {
 }
 
 function englishStageLabel(mainline: DeliveryMainline, st: DeliveryStage): string {
-  const primaryPr = mainline.pull_requests?.[0] ?? null;
+  const primaryPr = pickGoverningPr(mainline.pull_requests ?? []);
   if (st.key === 'issue') {
     if (st.state === 'done') {
       if (mainline.object_type === 'pr') {
@@ -256,7 +256,7 @@ function englishStageLabel(mainline: DeliveryMainline, st: DeliveryStage): strin
 }
 
 function englishHeadlineMeta(mainline: DeliveryMainline): { status: string; waiting: string | null } {
-  const primaryPr = mainline.pull_requests?.[0] ?? null;
+  const primaryPr = pickGoverningPr(mainline.pull_requests ?? []);
   const mq = primaryPr?.merge_queue ?? null;
   const mqStale = Boolean(mq?.locked_head_sha && primaryPr?.head_sha && mq.locked_head_sha.toLowerCase() !== primaryPr.head_sha.toLowerCase());
   const rev = primaryPr?.review ?? null;

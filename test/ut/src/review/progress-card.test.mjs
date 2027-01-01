@@ -214,4 +214,42 @@ test('progress card and snapshot render canonical 5-stage delivery mainline, pur
     redactor: base.redactor,
   });
   assert.doesNotMatch(enSnapLines.join('\n'), /[\u4e00-\u9fff]/, 'English Issue progress snapshot must never contain CJK characters');
+
+  // Multi-PR English Issue snapshot must pick the actual governing PR (failing #9461), NOT pull_requests[0] (passing #9460)!
+  const passingPr9460 = {
+    ...samplePr,
+    number: 9460,
+    bucket: 'waiting_ci_or_queue',
+    last_activity: '2026-12-10T09:05:00Z',
+    gate: {
+      configured: true,
+      required: { total: 1, passed: 1, failed: 0, running: 0, skipped: 0, missing: 0, items: [] },
+      other: { total: 0, passed: 0, failed: 0, running: 0, skipped: 0, items: [] },
+    },
+  };
+  const failingPr9461 = {
+    ...samplePr,
+    number: 9461,
+    bucket: 'needs_human',
+    last_activity: '2026-12-10T09:10:00Z',
+    gate: {
+      configured: true,
+      required: { total: 1, passed: 0, failed: 1, running: 0, skipped: 0, missing: 0, items: [] },
+      other: { total: 0, passed: 0, failed: 0, running: 0, skipped: 0, items: [] },
+    },
+  };
+  const multiPrEnSnap = renderProgressSnapshot({
+    language: 'en',
+    taskId: 'task-1',
+    progress: null,
+    origin: 'https://console.example/',
+    repositoryId: '101',
+    issueNumber: 42,
+    prNumber: 9460,
+    mainline: { ...sampleMainline, pull_requests: [passingPr9460, failingPr9461] },
+    redactor: base.redactor,
+  }).join('\n');
+  assert.doesNotMatch(multiPrEnSnap, /[\u4e00-\u9fff]/, 'multi-PR English Issue snapshot must contain no CJK');
+  assert.match(multiPrEnSnap, /PR \(2 PRs\) → ✕ Gate \(1 required failed\)/, 'must read gate from governing PR #9461 rather than pull_requests[0]');
+  assert.match(multiPrEnSnap, /\*\*Mainline status\*\*: Required checks failed/);
 });

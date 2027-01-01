@@ -1589,4 +1589,16 @@ test('handed-off PR progress card updates live across review publish -> check fa
   assert.match(prComment().body, /\*\*Mainline status\*\*: PR #12 merged/);
   assert.deepEqual([Number((await f.row(devTask.id)).pending), Number((await f.row(devTask.id)).final)], [0, 1]);
   assert.equal((await dueProgress(store, mergeNow + 1000)).length, 0);
+
+  // 4) Backoff preservation & max-failure exhaustion guard (F10):
+  //    a) A backing-off row (failures > 0, future next_at) must keep its exponential backoff when webhooks arrive.
+  const futureBackoff = mergeNow + 600_000;
+  await store.pg.sql`UPDATE issue_development_progress SET failures=3, pending=1, final=0, next_at=${futureBackoff} WHERE task_id=${devTask.id}`;
+  assert.equal(await schedulePrProgressCardRefreshForWebhook(store, '101', 'check_run', { check_run: { head_sha: headSha, pull_requests: [{ number: 12 }] } }, { now: mergeNow + 2000 }), 1);
+  assert.equal(Number((await f.row(devTask.id)).next_at), futureBackoff, 'non-immediate refresh must preserve existing exponential backoff');
+  //    b) An exhausted row (failures >= 12, final=1) must NEVER be resurrected by refresh scheduling!
+  await store.pg.sql`UPDATE issue_development_progress SET failures=12, pending=0, final=1, next_at=${futureBackoff} WHERE task_id=${devTask.id}`;
+  assert.equal(await schedulePrProgressCardRefreshForWebhook(store, '101', 'pull_request', { action: 'closed', pull_request: { number: 12, merged: true, head: { sha: headSha } } }, { now: mergeNow + 3000 }), 0);
+  const exhausted = await f.row(devTask.id);
+  assert.deepEqual([Number(exhausted.pending), Number(exhausted.final), Number(exhausted.failures)], [0, 1, 12]);
 });
