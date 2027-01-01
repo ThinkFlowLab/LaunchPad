@@ -13,7 +13,7 @@
 | 模块 | 文档 | 核心能力与使用场景 |
 | --- | --- | --- |
 | 接入与权限 | [登录、系统初始化与仓库接入](onboarding-and-access.md) | 首位管理员初始化、GitHub OAuth 登录、七步系统初始化、受信任组织与管理助手仓库接入、项目成员与委派权限。 |
-| GitHub 自动化 | [GitHub 自动化：检视、开发、Actions 与 CI 改动](github-automation.md) | Issue/PR 自动与按需检视、满足条件时的自主/触发开发与 PR 交付、bot PR 跟进修订、Actions 失败排查提报、受控 CI 改动。 |
+| GitHub 自动化 | [GitHub 自动化：检视、开发、Actions 与 CI 改动](github-automation.md) | Issue/PR 自动与按需检视、满足条件时的自主/触发开发与 PR 交付、bot PR 跟进修订、Actions 失败排查提报、受控 CI 改动、私有仓平台合并队列（串行双模式验证）。 |
 | 角色与策略 | [角色配置、规则、能力上限与自动合并](roles-and-rules.md) | 项目能力上限五档（GitHub 写入阶梯）、自动合并策略三档、Manager 六大场景流程与常设规则、项目角色池、标签配置、虚拟电脑规格与 `.agents/skills/` 仓库 Skill。 |
 | 功能地图与活认知 | [功能地图与项目活认知](feature-map-and-cognition.md) | 平台零侵入托管的动态单源项目活认知（定位原则、20–60 节点能力级功能地图、取舍账本），串联 Issue 分类型检视、开发/PR 场景验收与退让清旧、管理助手确认与夜间整理，及阶段 2 规划边界。 |
 | 控制台与看板 | [控制台、项目总览、知识库、发版本与公开看板](console-and-workspace.md) | 控制台导航、项目列表快捷开关、项目总览四视图（角色/任务/Issue/PR）、任务详情与待处理中心、项目知识库、手动发版本、公共 Dashboard 与单仓看板。 |

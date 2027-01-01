@@ -1,0 +1,994 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
+import { Redactor, sha as sha256 } from '../../../../dist/agent/common.js';
+import { githubWrite } from '../../../../dist/github/write.js';
+import { defaultPermissions, githubWriteTier } from '../../../../dist/roles/permissions.js';
+import { mergeApi } from '../../../../dist/roles/merge.js';
+import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { PersonalDelegateGitHubClient } from '../../../../dist/personal-delegates/github-client.js';
+import { savePersonalGitHubPermissions } from '../../../../dist/personal-delegates/permissions.js';
+import { autoEnqueueAfterEvaluation } from '../../../../dist/approval/gate/enqueue.js';
+import { saveApprovalPolicy } from '../../../../dist/approval/index.js';
+import { upsertApprovalGateEvaluation } from '../../../../dist/approval/gate/storage.js';
+import { createUser, usersChanged } from '../../../../dist/identity/users.js';
+import {
+  PlatformMergeQueueService,
+  enqueuePlatformQueueEntry,
+  listQueueEntries,
+  readMergeQueueConfig,
+  readPrMergeQueueState,
+  resumeMergeQueue,
+  saveRequiredChecks,
+  updateQueueEntry,
+  upsertMergeQueueConfig,
+} from '../../../../dist/merge-queue/index.js';
+
+const hex40 = tag => createHash('sha1').update(String(tag)).digest('hex');
+
+/**
+ * Stateful in-memory GitHub REST + GraphQL simulator covering:
+ * - private repo capabilities (`allow_*_merge`, native ruleset / branch protection / GraphQL mergeQueue)
+ * - `.github/workflows/` content inspection for enablement validation
+ * - `git/refs`, `POST /merges` (with conflict simulation & deterministic combined tree SHA), `git/commits`
+ * - `commits/{sha}/check-runs`, `commits/{sha}/status`, `compare/{base}...{head}`
+ * - `pulls/{n}`, `pulls/{n}/files`, `pulls/{n}/reviews`, `pulls/{n}/merge` (with optional tree-mismatch simulation)
+ * - `actions/workflows/{id}/dispatches`, `git/matching-refs/heads/launchpad-queue/`, PR comments
+ */
+async function startMockGithub(t, options = {}) {
+  const repoId = String(options.repoId || '101');
+  const fullName = options.fullName || `fixture/project-${repoId}`;
+  const defaultBranch = options.defaultBranch || 'main';
+  const initialBaseSha = hex40('base-0');
+
+  const state = {
+    allowMergeCommit: options.allowMergeCommit ?? false,
+    allowSquashMerge: options.allowSquashMerge ?? true,
+    allowRebaseMerge: options.allowRebaseMerge ?? false,
+    /** 'disabled' (Free private repo 403 + GraphQL null) | 'enabled' | 'unknown' */
+    nativeQueueMode: options.nativeQueueMode ?? 'disabled',
+    workflows: options.workflows ?? {
+      'ci.yml': 'name: CI\non:\n  push:\n    branches:\n      - main\n      - "launchpad-queue/**"\njobs: {}\n',
+      'pr-operations.yml': 'name: PR Reverify\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\njobs: {}\n',
+    },
+    refs: new Map([[defaultBranch, initialBaseSha]]),
+    commits: new Map([[initialBaseSha, { sha: initialBaseSha, tree: hex40('tree:base-0'), date: '2027-01-01T10:00:00Z' }]]),
+    prs: new Map(),
+    prFiles: new Map(),
+    prReviews: new Map(),
+    checkRunsBySha: new Map(),
+    statusesBySha: new Map(),
+    conflictCombos: new Set(), // `${baseSha}:${headSha}`
+    /** Optional hook invoked right when POST /merges succeeds, allowing tests to inject checks or simulate failure. */
+    onTempMerge: null,
+    /** Optional hook invoked before PUT /pulls/{n}/merge (e.g. simulate last-second base advance or tree mismatch). */
+    onBeforeMerge: null,
+    /** Map of prNumber -> forced merged tree sha (to simulate squash tree mismatch). */
+    forcedMergedTreeByPr: new Map(),
+    calls: [],
+    mergeCalls: [],
+    dispatchCalls: [],
+    deletedRefs: [],
+    comments: [],
+    nativeEnqueues: [],
+  };
+
+  const addPr = (prNumber, opts = {}) => {
+    const headSha = opts.headSha || hex40(`pr-${prNumber}-head`);
+    const baseRef = opts.baseRef || defaultBranch;
+    const baseSha = opts.baseSha || state.refs.get(baseRef) || initialBaseSha;
+    const isFork = Boolean(opts.isFork);
+    const mergeCommitSha = opts.mergeCommitSha || hex40(`pr-${prNumber}-virtual-merge:${baseSha}:${headSha}`);
+    const virtualTree = opts.treeSha || hex40(`tree:${baseSha}+${headSha}`);
+    state.commits.set(mergeCommitSha, { sha: mergeCommitSha, tree: virtualTree, date: '2027-01-01T10:05:00Z' });
+    const pr = {
+      id: 1000 + prNumber,
+      node_id: `PR_node_${prNumber}`,
+      number: prNumber,
+      title: opts.title || `PR #${prNumber}`,
+      html_url: `https://github.invalid/${fullName}/pull/${prNumber}`,
+      state: opts.state || 'open',
+      merged: Boolean(opts.merged),
+      draft: Boolean(opts.draft),
+      mergeable: opts.mergeable ?? true,
+      merge_commit_sha: mergeCommitSha,
+      user: opts.user || { id: 501, login: 'author', type: 'User' },
+      head: {
+        sha: headSha,
+        ref: opts.headRef || `feat/pr-${prNumber}`,
+        repo: opts.deletedFork
+          ? null
+          : isFork
+            ? { id: 9999, full_name: 'external/private-app', fork: true }
+            : { id: Number(repoId), full_name: fullName, fork: false },
+      },
+      base: {
+        ref: baseRef,
+        sha: baseSha,
+        repo: { id: Number(repoId), full_name: fullName, fork: false },
+      },
+    };
+    state.prs.set(prNumber, pr);
+    state.prFiles.set(prNumber, opts.files || [{ filename: `src/pr-${prNumber}.ts`, status: 'modified' }]);
+    state.prReviews.set(prNumber, opts.reviews || []);
+    return pr;
+  };
+
+  const advanceBase = (branch, newSha, date = '2027-01-01T11:00:00Z', tree = hex40(`tree:${newSha}`)) => {
+    state.refs.set(branch, newSha);
+    state.commits.set(newSha, { sha: newSha, tree, date });
+  };
+
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : null;
+    const url = new URL(req.url, 'http://gh.local');
+    const p = url.pathname;
+    state.calls.push({ method: req.method, path: p, body });
+    const send = (val, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(val));
+    };
+
+    if (p === '/user') return send({ id: 900, login: 'launchpad-bot' });
+    if (p === '/app') return send({ id: 1, slug: 'launchpad-app', name: 'LaunchPad App' });
+    if (decodeURIComponent(p) === '/users/launchpad-app[bot]') return send({ id: 900, login: 'launchpad-app[bot]' });
+    if (p === `/repos/${fullName}/installation`) {
+      return send({
+        id: 1,
+        account: { id: 10, login: fullName.split('/')[0], type: 'Organization' },
+        permissions: { contents: 'write', pull_requests: 'write', checks: 'read', statuses: 'read', actions: 'write', issues: 'write', metadata: 'read' },
+      });
+    }
+    if (req.method === 'POST' && p === '/app/installations/1/access_tokens') {
+      return send({
+        token: 'ghs_mock_installation_token',
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        permissions: body?.permissions && typeof body.permissions === 'object'
+          ? body.permissions
+          : { metadata: 'read' },
+      });
+    }
+    if (req.method === 'DELETE' && p === '/installation/token') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (p === `/repositories/${repoId}` || p === `/repos/${fullName}`) {
+      return send({
+        id: Number(repoId),
+        full_name: fullName,
+        owner: { id: 10, login: fullName.split('/')[0] },
+        default_branch: defaultBranch,
+        private: true,
+        allow_merge_commit: state.allowMergeCommit,
+        allow_squash_merge: state.allowSquashMerge,
+        allow_rebase_merge: state.allowRebaseMerge,
+      });
+    }
+
+    // Native merge queue probe endpoints
+    if (p.startsWith(`/repos/${fullName}/rules/branches/`)) {
+      if (state.nativeQueueMode === 'enabled') return send([{ type: 'merge_queue', ruleset_id: 42 }]);
+      if (state.nativeQueueMode === 'unknown') return send({ message: 'Forbidden' }, 403);
+      // Free private repo behavior: 403 Upgrade to GitHub Pro
+      return send({ message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.' }, 403);
+    }
+    if (p.startsWith(`/repos/${fullName}/branches/`)) {
+      if (state.nativeQueueMode === 'unknown') return send({ message: 'Forbidden' }, 403);
+      return send({ name: decodeURIComponent(p.split('/').at(-1)), protected: false });
+    }
+    if (p === '/graphql') {
+      const q = String(body?.query || '');
+      if (q.includes('mergeQueue(branch')) {
+        if (state.nativeQueueMode === 'unknown') {
+          return send({ errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible' }] });
+        }
+        return send({
+          data: {
+            repository: {
+              mergeQueue: state.nativeQueueMode === 'enabled' ? { id: 'MQ_NATIVE' } : null,
+            },
+          },
+        });
+      }
+      if (q.includes('enqueuePullRequest')) {
+        state.nativeEnqueues.push(body?.variables);
+        return send({
+          data: {
+            enqueuePullRequest: {
+              mergeQueueEntry: { id: 'MQE_NATIVE_1', position: 1, state: 'QUEUED' },
+            },
+          },
+        });
+      }
+      if (q.includes('mergeQueueEntry')) {
+        return send({ data: { repository: { pullRequest: { id: 'PR_native', mergeQueueEntry: null } } } });
+      }
+      return send({ data: {} });
+    }
+
+    // Workflow contents inspection
+    if (req.method === 'GET' && p === `/repos/${fullName}/contents/.github/workflows`) {
+      const items = Object.keys(state.workflows).map(name => ({ type: 'file', name, path: `.github/workflows/${name}` }));
+      return send(items);
+    }
+    const wfFileMatch = new RegExp(`^/repos/${fullName}/contents/\\.github/workflows/([^/]+)$`).exec(p);
+    if (req.method === 'GET' && wfFileMatch) {
+      const name = decodeURIComponent(wfFileMatch[1]);
+      if (!Object.prototype.hasOwnProperty.call(state.workflows, name)) return send({ message: 'Not Found' }, 404);
+      return send({ name, path: `.github/workflows/${name}`, content: Buffer.from(state.workflows[name], 'utf8').toString('base64') });
+    }
+
+    // Git refs, matching-refs, commits, merges, compare
+    if (req.method === 'GET' && p === `/repos/${fullName}/git/matching-refs/heads/launchpad-queue/`) {
+      const matched = [];
+      for (const [branch, shaVal] of state.refs) {
+        if (branch.startsWith('launchpad-queue/')) {
+          matched.push({ ref: `refs/heads/${branch}`, object: { sha: shaVal } });
+        }
+      }
+      return send(matched);
+    }
+    const refGetMatch = new RegExp(`^/repos/${fullName}/git/ref/heads/(.+)$`).exec(p);
+    if (req.method === 'GET' && refGetMatch) {
+      const branch = decodeURIComponent(refGetMatch[1]);
+      const shaVal = state.refs.get(branch);
+      if (!shaVal) return send({ message: 'Not Found' }, 404);
+      return send({ ref: `refs/heads/${branch}`, object: { sha: shaVal } });
+    }
+    if (req.method === 'POST' && p === `/repos/${fullName}/git/refs`) {
+      const refName = String(body.ref || '').replace(/^refs\/heads\//, '');
+      state.refs.set(refName, String(body.sha).toLowerCase());
+      return send({ ref: `refs/heads/${refName}`, object: { sha: String(body.sha).toLowerCase() } }, 201);
+    }
+    const refDelMatch = new RegExp(`^/repos/${fullName}/git/refs/heads/(.+)$`).exec(p);
+    if (req.method === 'DELETE' && refDelMatch) {
+      const branch = decodeURIComponent(refDelMatch[1]);
+      state.deletedRefs.push(branch);
+      if (!state.refs.has(branch)) return send({ message: 'Reference does not exist' }, 422);
+      state.refs.delete(branch);
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.method === 'POST' && p === `/repos/${fullName}/merges`) {
+      const baseBranch = String(body.base);
+      const baseSha = state.refs.get(baseBranch);
+      const headSha = String(body.head).toLowerCase();
+      if (!baseSha) return send({ message: 'Base does not exist' }, 404);
+      if (state.conflictCombos.has(`${baseSha}:${headSha}`)) {
+        return send({ message: 'Merge conflict' }, 409);
+      }
+      const commitSha = hex40(`temp-merge:${baseSha}:${headSha}`);
+      const treeSha = hex40(`tree:${baseSha}+${headSha}`);
+      state.refs.set(baseBranch, commitSha);
+      state.commits.set(commitSha, { sha: commitSha, tree: treeSha, date: new Date().toISOString() });
+      if (state.onTempMerge) state.onTempMerge({ branch: baseBranch, baseSha, headSha, commitSha, treeSha });
+      return send({ sha: commitSha, commit: { tree: { sha: treeSha } } }, 201);
+    }
+    const commitMatch = new RegExp(`^/repos/${fullName}/git/commits/([a-f0-9]{40})$`).exec(p);
+    if (req.method === 'GET' && commitMatch) {
+      const c = state.commits.get(commitMatch[1]);
+      if (!c) return send({ message: 'Not Found' }, 404);
+      return send({ sha: c.sha, tree: { sha: c.tree }, committer: { date: c.date }, author: { date: c.date } });
+    }
+    const compareMatch = new RegExp(`^/repos/${fullName}/compare/([a-f0-9]{40})\\.\\.\\.([a-f0-9]{40})$`).exec(p);
+    if (req.method === 'GET' && compareMatch) {
+      const baseSha = compareMatch[1];
+      const headSha = compareMatch[2];
+      // Find PR for headSha to see if its base.sha differs from live baseSha.
+      const pr = [...state.prs.values()].find(item => item.head.sha === headSha);
+      const behindBy = pr && pr.base.sha !== baseSha ? 1 : 0;
+      return send({ status: behindBy ? 'diverged' : 'ahead', behind_by: behindBy, ahead_by: 1 });
+    }
+
+    // Check runs & Commit statuses
+    const runsMatch = new RegExp(`^/repos/${fullName}/commits/([a-f0-9]{40})/check-runs$`).exec(p);
+    if (req.method === 'GET' && runsMatch) {
+      return send({ check_runs: state.checkRunsBySha.get(runsMatch[1]) || [] });
+    }
+    const statusMatch = new RegExp(`^/repos/${fullName}/commits/([a-f0-9]{40})/status$`).exec(p);
+    if (req.method === 'GET' && statusMatch) {
+      const statuses = state.statusesBySha.get(statusMatch[1]) || [];
+      const anyFail = statuses.some(s => s.state === 'failure' || s.state === 'error');
+      const allOk = statuses.length > 0 && statuses.every(s => s.state === 'success');
+      return send({ state: anyFail ? 'failure' : allOk ? 'success' : 'pending', statuses });
+    }
+
+    // Workflow dispatch (mode B reverify)
+    const dispatchMatch = new RegExp(`^/repos/${fullName}/actions/workflows/([^/]+)/dispatches$`).exec(p);
+    if (req.method === 'POST' && dispatchMatch) {
+      state.dispatchCalls.push({ workflow: decodeURIComponent(dispatchMatch[1]), body });
+      res.writeHead(204);
+      return res.end();
+    }
+
+    // Pull requests, files, reviews, merge, comments
+    const prFilesMatch = new RegExp(`^/repos/${fullName}/pulls/(\\d+)/files$`).exec(p);
+    if (req.method === 'GET' && prFilesMatch) {
+      const n = Number(prFilesMatch[1]);
+      return send(state.prFiles.get(n) || []);
+    }
+    const prReviewsMatch = new RegExp(`^/repos/${fullName}/pulls/(\\d+)/reviews$`).exec(p);
+    if (req.method === 'GET' && prReviewsMatch) {
+      const n = Number(prReviewsMatch[1]);
+      return send(state.prReviews.get(n) || []);
+    }
+    const prMergeMatch = new RegExp(`^/repos/${fullName}/pulls/(\\d+)/merge$`).exec(p);
+    if (req.method === 'PUT' && prMergeMatch) {
+      const n = Number(prMergeMatch[1]);
+      const pr = state.prs.get(n);
+      if (!pr) return send({ message: 'Not Found' }, 404);
+      if (state.onBeforeMerge) {
+        const override = state.onBeforeMerge({ pr, body, state });
+        if (override) return send(override.body, override.status);
+      }
+      state.mergeCalls.push({ prNumber: n, sha: body.sha, merge_method: body.merge_method });
+      const liveBaseSha = state.refs.get(pr.base.ref);
+      const mergeCommitSha = hex40(`merged:${pr.base.ref}:${liveBaseSha}:${pr.head.sha}:${body.merge_method}`);
+      const treeSha = state.forcedMergedTreeByPr.get(n) || hex40(`tree:${liveBaseSha}+${pr.head.sha}`);
+      state.refs.set(pr.base.ref, mergeCommitSha);
+      state.commits.set(mergeCommitSha, { sha: mergeCommitSha, tree: treeSha, date: new Date(Date.now() + 5000).toISOString() });
+      pr.merged = true;
+      pr.state = 'closed';
+      pr.merge_commit_sha = mergeCommitSha;
+      return send({ merged: true, sha: mergeCommitSha, message: 'Pull Request successfully merged' });
+    }
+    const prMatch = new RegExp(`^/repos/${fullName}/pulls/(\\d+)$`).exec(p);
+    if (req.method === 'GET' && prMatch) {
+      const pr = state.prs.get(Number(prMatch[1]));
+      if (!pr) return send({ message: 'Not Found' }, 404);
+      // Dynamically refresh virtual merge_commit_sha against live base when open.
+      if (!pr.merged) {
+        const liveBaseSha = state.refs.get(pr.base.ref);
+        const virtSha = hex40(`pr-${pr.number}-virtual-merge:${liveBaseSha}:${pr.head.sha}`);
+        const virtTree = hex40(`tree:${liveBaseSha}+${pr.head.sha}`);
+        state.commits.set(virtSha, { sha: virtSha, tree: virtTree, date: new Date().toISOString() });
+        pr.merge_commit_sha = virtSha;
+      }
+      return send(pr);
+    }
+    const commentMatch = new RegExp(`^/repos/${fullName}/issues/(\\d+)/comments$`).exec(p);
+    if (req.method === 'POST' && commentMatch) {
+      state.comments.push({ prNumber: Number(commentMatch[1]), body: body.body });
+      return send({ id: state.comments.length, body: body.body, html_url: `https://github.invalid/${fullName}/pull/${commentMatch[1]}#issuecomment-${state.comments.length}` }, 201);
+    }
+
+    return send({ message: 'Not Found' }, 404);
+  });
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    state,
+    addPr,
+    advanceBase,
+    fullName,
+    repoId,
+    defaultBranch,
+    initialBaseSha,
+  };
+}
+
+test('all four merge entry points converge on unified preflight: refuse unknown queue state and .github/workflows/, route native vs platform queue', async t => {
+  const gh = await startMockGithub(t, { nativeQueueMode: 'unknown', allowSquashMerge: true });
+  const h = await harness(t, undefined, { githubUrl: gh.url, mergeQueue: { automatic: false } });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId, gh.fullName);
+  const sql = h.store.pg.sql;
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge', auto_merge_policy='allow_all' WHERE repository_id=?", repo.id);
+
+  // Prepare normal PR #1 and workflow-modifying PR #2.
+  const pr1 = gh.addPr(1, { title: 'Normal change' });
+  const pr2 = gh.addPr(2, {
+    title: 'Touch workflow',
+    files: [{ filename: '.github/workflows/ci.yml', status: 'modified' }],
+  });
+
+  // Prepare task for console mergeApi entry (#1 and #2).
+  const seedTask = async (taskId, pr) => {
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,?,'task.request','running','merge test','{}')", taskId, repo.id);
+    const records = new TaskRecords(h.store);
+    await records.contract(taskId, { goal: 'ship', scope: ['src'], criteria: ['green'], endpoint: 'reviewable_pull_request' });
+    const cand = await records.submit(taskId, [{ kind: 'code', reference: 'ws', version: pr.head.sha, content: { tree_sha: pr.head.sha } }], [], { summary: 'done' });
+    await records.decide(taskId, cand.id, cand.revision, { outcome: 'pass', reason: 'ok', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true, policy_hash: sha256('') }, 'pr_opened');
+    await seed(h.store, 'UPDATE tasks SET result=? WHERE id=?', JSON.stringify({ pr_number: pr.number, sha: pr.head.sha }), taskId);
+    await seed(h.store, "INSERT INTO bot_pull_requests VALUES(?,?,'1','900',?,'bot/pr',?,?,0)", repo.id, pr.number, repo.id, pr.head.sha, taskId);
+  };
+  await seedTask('t-pr1', pr1);
+  await seedTask('t-pr2', pr2);
+
+  // Prepare Alice personal delegate credentials + permissions for entry #3.
+  await createUser(sql, { id: 'p-alice', username: 'alice', passwordHash: 'x', role: 'project_admin' });
+  await sql`INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at)
+    VALUES ('gh-alice','p-alice','github','github.com','','','10001','alice','active',now())`;
+  await sql`INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,status,completeness,scope_pending,updated_at)
+    VALUES ('inst-1','github.com','1','1',${acc.id},'10','Organization','acme','active','complete',false,now())`;
+  await sql`INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+    VALUES ('inst-1',${repo.id},${gh.fullName},'10','acme',true,true,now())`;
+  await sql`INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role)
+    VALUES ('inst-1',${repo.id},'10001','alice','maintain')`;
+  await sql`INSERT INTO personal_github_delegations(id,principal_id,account_id,auth_kind,github_user_id,github_login,app_id,credentials,expires_at,status)
+    VALUES ('pd-1','p-alice',${acc.id},'working_app_oauth','10001','alice','1',${h.store.secrets.seal({ access_token: 'ghu_alice' }, 'personal_delegation:pd-1')},now() + interval '2 hours','active')`;
+  await savePersonalGitHubPermissions(h.store, 'p-alice', [{ account_id: acc.id, repository_id: repo.id, capability: 'pr.merge', grant_mode: 'interactive' }], 'p-alice');
+  await usersChanged(h.store);
+  await h.store.directory.changed(['users', 'principals', 'external_identities', 'github_installations', 'installation_repositories']);
+
+  // Prepare enforced approval policy & satisfied evaluation for entry #4 (approval gate auto-enqueue).
+  await saveApprovalPolicy(h.store, repo.id, {
+    definitions_version: '2026-12-approval-policy-v1',
+    mode: 'enforced',
+    background: 'test',
+    risk_types: [{ id: 'routine', name: 'Routine', description: 'Routine', required_approvals: 0, required_signals: [], auto_enqueue_when_green: true }],
+    invariants: [],
+    human_decision_triggers: [],
+  }, 'admin');
+  const seedSatisfiedEval = pr => upsertApprovalGateEvaluation(h.store, repo.id, {
+    head_sha: pr.head.sha,
+    pr_number: pr.number,
+    policy_revision: 1,
+    policy_definitions_version: '2026-12-approval-policy-v1',
+    mode: 'enforced',
+    trigger_source: 'pr_opened',
+    outcome: 'satisfied',
+    conclusion: 'success',
+    required_approvals: 0,
+    qualifying_approvals: 0,
+    missing_approvals: 0,
+    would_auto_enqueue: true,
+    platform_floor_triggered: false,
+    platform_floor_hits: [],
+    matched_risk_types: [],
+    signals: [],
+    missing_signals: [],
+    classifier_error_category: null,
+    error_category: null,
+    check_run_id: null,
+    evaluated_at: new Date().toISOString(),
+  });
+  for (const pr of [pr1, pr2]) {
+    await seedSatisfiedEval(pr);
+  }
+
+  const repoRow = copyGet(h.store, 'SELECT * FROM repositories WHERE id=?', repo.id);
+  const rolePerms = defaultPermissions('manager', 'controller');
+  const callGithubWrite = (prNumber, key) => githubWrite({
+    store: h.store,
+    repository: repoRow,
+    redactor: new Redactor(),
+    guard: async () => {},
+    apiUrl: gh.url,
+    scope: 'task:unified',
+    actor: { kind: 'task', role: 'manager', task_id: 'unified' },
+    tier: () => githubWriteTier(rolePerms),
+  }, { method: 'PUT', path: `/pulls/${prNumber}/merge`, key, body: { merge_method: 'squash' } });
+  const personalClient = new PersonalDelegateGitHubClient(h.store, { apiUrl: gh.url });
+  const consoleUser = { id: 'admin', role: 'super_admin', repositories: [repo.id] };
+
+  // === 1) Native queue state = UNKNOWN -> ALL 4 entry points MUST fail closed ===
+  gh.state.nativeQueueMode = 'unknown';
+  const gwUnk = await callGithubWrite(1, 'unk-gw');
+  assert.equal(gwUnk.error, 'merge_queue_unknown');
+  await assert.rejects(
+    () => mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-pr1/merge'), { expected_sha: pr1.head.sha, merge_method: 'squash' }, gh.url),
+    err => err.code === 'merge_queue_unknown',
+  );
+  await assert.rejects(
+    () => personalClient.mergePullRequest({ principalId: 'p-alice', repositoryId: repo.id, pullNumber: 1, expectedHeadSha: pr1.head.sha, mergeMethod: 'squash', triggerMode: 'interactive' }),
+    err => err.code === 'merge_queue_unknown',
+  );
+  const agUnk = await autoEnqueueAfterEvaluation({ store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 1, headSha: pr1.head.sha, githubUrl: gh.url, log: () => {} });
+  assert.deepEqual(agUnk, { enqueued: false, reason: 'merge_queue_unknown' });
+  assert.equal(gh.state.mergeCalls.length, 0);
+
+  // === 2) Workflow-modifying PR #2 -> ALL 4 entry points MUST refuse ===
+  gh.state.nativeQueueMode = 'disabled';
+  await upsertMergeQueueConfig(h.store, { repositoryId: repo.id, baseBranch: 'main', enabled: true, validationMode: 'temp_branch', mergeMethod: 'squash', timeoutMinutes: 60, reverifyWorkflow: null, reverifyWorkflowInputs: {}, updatedBy: 'admin' });
+  await saveRequiredChecks(h.store, repo.id, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+
+  const gwWf = await callGithubWrite(2, 'wf-gw');
+  assert.equal(gwWf.error, 'github_workflow_write_forbidden');
+  await assert.rejects(
+    () => mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-pr2/merge'), { expected_sha: pr2.head.sha, merge_method: 'squash' }, gh.url),
+    err => err.code === 'github_workflow_write_forbidden',
+  );
+  await assert.rejects(
+    () => personalClient.mergePullRequest({ principalId: 'p-alice', repositoryId: repo.id, pullNumber: 2, expectedHeadSha: pr2.head.sha, mergeMethod: 'squash', triggerMode: 'interactive' }),
+    err => err.code === 'github_workflow_write_forbidden',
+  );
+  const agWf = await autoEnqueueAfterEvaluation({ store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 2, headSha: pr2.head.sha, githubUrl: gh.url, log: () => {} });
+  assert.deepEqual(agWf, { enqueued: false, reason: 'workflow_files' });
+
+  // === 3) Native queue DISABLED + Platform queue ENABLED -> github_write, console, personal delegate all route to platform queue ===
+  const gwQueued = await callGithubWrite(1, 'plat-gw-1');
+  assert.equal(gwQueued.queued, true);
+  assert.equal(gwQueued.via, 'platform_merge_queue');
+  assert.equal(gwQueued.merge_queue.position, 1);
+  const proj1 = await readPrMergeQueueState(h.store, repo.id, 1);
+  assert.equal(proj1?.source, 'launchpad');
+  assert.equal(proj1?.state, 'queued');
+
+  // Console mergeApi for the same PR #1 returns idempotently queued in platform queue; DELETE cancels it.
+  const consoleQueued = await mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-pr1/merge'), { expected_sha: pr1.head.sha, merge_method: 'squash' }, gh.url);
+  assert.equal(consoleQueued.status, 'queued');
+  assert.equal(consoleQueued.via, 'platform_merge_queue');
+  const consoleCancel = await mergeApi(h.store, consoleUser, 'DELETE', new URL('http://local/api/tasks/t-pr1/merge'), {}, gh.url);
+  assert.equal(consoleCancel.cancelled, true);
+
+  // Personal delegate routes PR #1 to platform queue too!
+  const pdQueued = await personalClient.mergePullRequest({
+    principalId: 'p-alice',
+    repositoryId: repo.id,
+    pullNumber: 1,
+    expectedHeadSha: pr1.head.sha,
+    mergeMethod: 'squash',
+    triggerMode: 'interactive',
+  });
+  assert.equal(pdQueued.enqueued, true);
+  assert.match(pdQueued.message, /平台合并队列/);
+
+  // === 4) Native queue ENABLED -> prioritizes native enqueuePullRequest and records pr_merge_queue_states(source='github_native') ===
+  gh.state.nativeQueueMode = 'enabled';
+  const pr3 = gh.addPr(3, { title: 'Native queued PR' });
+  await seedSatisfiedEval(pr3);
+  const gwNative = await callGithubWrite(3, 'native-gw-3');
+  assert.equal(gwNative.via, 'merge_queue');
+  assert.equal(gh.state.nativeEnqueues.length, 1);
+  const proj3 = await readPrMergeQueueState(h.store, repo.id, 3);
+  assert.equal(proj3?.source, 'github_native');
+  assert.equal(proj3?.state, 'queued');
+});
+
+test('merge queue config API enforces required checks, repo allow_*_merge compatibility, workflow triggers, and permissions', async t => {
+  const gh = await startMockGithub(t, {
+    allowMergeCommit: false,
+    allowSquashMerge: true,
+    allowRebaseMerge: false,
+    workflows: { 'only-main.yml': 'name: Main\non:\n  push:\n    branches: [main]\njobs: {}\n' },
+  });
+  const h = await harness(t, undefined, { githubUrl: gh.url, mergeQueue: { automatic: false } });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId, gh.fullName);
+
+  // 1. Refuses enabling with empty required checks.
+  const emptyRes = await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'temp_branch',
+    merge_method: 'squash',
+    required_checks: [],
+  });
+  assert.equal(emptyRes.status, 422);
+  assert.equal(emptyRes.value.error, 'required_checks_empty');
+
+  // 2. Refuses enabling with unsupported merge method (rebase disallowed on squash-only repo).
+  const badMethod = await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'temp_branch',
+    merge_method: 'rebase',
+    required_checks: [{ check_key: 'check:unit', display_name: 'unit' }],
+  });
+  assert.equal(badMethod.status, 422);
+  assert.equal(badMethod.value.error, 'merge_method_not_allowed');
+
+  // 3. Refuses enabling temp_branch when no workflow triggers on launchpad-queue/**.
+  const noTrigger = await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'temp_branch',
+    merge_method: 'squash',
+    required_checks: [{ check_key: 'check:unit', display_name: 'unit' }],
+  });
+  assert.equal(noTrigger.status, 422);
+  assert.equal(noTrigger.value.error, 'temp_branch_workflow_trigger_missing');
+
+  // 4. Add workflow trigger -> enabling temp_branch succeeds!
+  gh.state.workflows['queue.yml'] = 'name: Queue\non:\n  push:\n    branches: ["launchpad-queue/**"]\njobs: {}\n';
+  const okTemp = await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'temp_branch',
+    merge_method: 'squash',
+    timeout_minutes: 45,
+    required_checks: [{ check_key: 'check:unit', display_name: 'unit' }],
+  });
+  assert.equal(okTemp.status, 200);
+  assert.equal(okTemp.value.config.enabled, true);
+  assert.deepEqual(okTemp.value.validation.matching_workflows, ['queue.yml']);
+
+  // 5. Probe endpoint reports DigitalMate-like repo capabilities cleanly.
+  const probed = await admin(`/api/repositories/${repo.id}/merge-queue?base_branch=main&probe=1`);
+  assert.equal(probed.status, 200);
+  assert.deepEqual(probed.value.probe.allowed_methods, ['squash']);
+  assert.equal(probed.value.probe.native_queue_state, 'disabled');
+});
+
+test('mode A (temp_branch): serial 3-PR queue, incompatible combination eviction, base advance re-verification, and missing-check timeout', async t => {
+  const gh = await startMockGithub(t, { allowSquashMerge: true });
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','bot','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'bot-tok' }, 'account:a'));
+  await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', gh.repoId, gh.fullName, '10', 'a');
+  await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES(?,1,'merge')", gh.repoId);
+
+  let fakeNow = Date.now();
+  const queue = new PlatformMergeQueueService(store, { githubUrl: gh.url, now: () => fakeNow, pollIntervalMs: 1000, log: () => {} });
+  t.after(() => queue.close());
+
+  await upsertMergeQueueConfig(store, {
+    repositoryId: gh.repoId, baseBranch: 'main', enabled: true, validationMode: 'temp_branch',
+    mergeMethod: 'squash', timeoutMinutes: 30, reverifyWorkflow: null, reverifyWorkflowInputs: {}, updatedBy: 'admin',
+  });
+  await saveRequiredChecks(store, gh.repoId, 'main', [
+    { check_key: 'check:unit', display_name: 'unit' },
+    { check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' },
+  ], 'admin');
+
+  // Enqueue 3 PRs (#101, #102, #103) at once.
+  const pr101 = gh.addPr(101);
+  const pr102 = gh.addPr(102);
+  const pr103 = gh.addPr(103);
+  for (const pr of [pr101, pr102, pr103]) {
+    const res = await enqueuePlatformQueueEntry(store, {
+      repositoryId: gh.repoId, baseBranch: 'main', prNumber: pr.number, isFork: false,
+      lockedHeadSha: pr.head.sha, enqueuedBy: 'user:admin', enqueuedSource: 'console',
+    });
+    assert.equal(res.ok, true);
+  }
+
+  // First tick: ONLY PR #101 enters verifying; #102 and #103 remain strictly queued!
+  await queue.tick();
+  let listed = await listQueueEntries(store, gh.repoId, 'main');
+  assert.deepEqual(listed.active.map(e => [e.pr_number, e.state]), [[101, 'verifying'], [102, 'queued'], [103, 'queued']]);
+  const e101 = listed.active[0];
+  assert.match(e101.temp_branch, /^launchpad-queue\/main\/pr-101-/);
+  assert.equal(gh.state.refs.has(e101.temp_branch), true);
+
+  // Missing status:Gate / Merge (only check:unit passed) -> must stay verifying, NEVER treated as passed!
+  gh.state.checkRunsBySha.set(e101.temp_commit_sha, [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success' }]);
+  fakeNow += 2000;
+  await queue.tick();
+  listed = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(listed.active[0].state, 'verifying');
+
+  // Pass both required checks on PR #101's temp commit -> #101 merges, temp branch deleted, #102 promoted to verifying against NEW main!
+  gh.state.statusesBySha.set(e101.temp_commit_sha, [{ context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow).toISOString() }]);
+  fakeNow += 2000;
+  await queue.tick();
+
+  listed = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(gh.state.prs.get(101).merged, true);
+  assert.equal(gh.state.refs.has(e101.temp_branch), false, 'PR #101 temp branch cleaned up after merge');
+  assert.equal(listed.active[0].pr_number, 102);
+  assert.equal(listed.active[0].state, 'verifying');
+  const mainAfter101 = gh.state.refs.get('main');
+  assert.equal(listed.active[0].candidate_base_sha, mainAfter101, 'PR #102 verifies against new main after #101 merged');
+
+  // Simulate incompatible PR #102: check:unit FAILS on the combined temp commit -> #102 evicted & temp branch deleted, #103 promoted!
+  const e102 = listed.active[0];
+  gh.state.checkRunsBySha.set(e102.temp_commit_sha, [{ id: 2, name: 'unit', status: 'completed', conclusion: 'failure' }]);
+  gh.state.statusesBySha.set(e102.temp_commit_sha, [{ context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow).toISOString() }]);
+  fakeNow += 2000;
+  await queue.tick();
+
+  listed = await listQueueEntries(store, gh.repoId, 'main');
+  const removed102 = listed.recent.find(e => e.pr_number === 102);
+  assert.equal(removed102?.state, 'removed');
+  assert.equal(removed102?.failure_code, 'required_checks_failed');
+  assert.equal(gh.state.refs.has(e102.temp_branch), false, 'PR #102 temp branch cleaned up after failure eviction');
+  assert.equal(listed.active[0].pr_number, 103);
+  assert.equal(listed.active[0].state, 'verifying');
+
+  // Simulate external direct push to main while PR #103 is verifying -> discards stale temp commit and re-verifies on new main!
+  const e103Old = listed.active[0];
+  const externalMainSha = hex40('external-direct-push-main');
+  gh.advanceBase('main', externalMainSha, new Date(fakeNow).toISOString());
+  fakeNow += 2000;
+  await queue.tick();
+  listed = await listQueueEntries(store, gh.repoId, 'main');
+  const e103New = listed.active[0];
+  assert.equal(e103New.pr_number, 103);
+  assert.equal(e103New.state, 'verifying');
+  assert.equal(e103New.candidate_base_sha, externalMainSha);
+  assert.notEqual(e103New.temp_commit_sha, e103Old.temp_commit_sha);
+
+  // Pass PR #103 on the new base -> merges cleanly!
+  gh.state.checkRunsBySha.set(e103New.temp_commit_sha, [{ id: 3, name: 'unit', status: 'completed', conclusion: 'success' }]);
+  gh.state.statusesBySha.set(e103New.temp_commit_sha, [{ context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow).toISOString() }]);
+  fakeNow += 2000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(103).merged, true);
+  assert.equal((await listQueueEntries(store, gh.repoId, 'main')).active.length, 0);
+
+  // Missing required check timeout test: PR #104 never reports checks -> evicted after 30 minutes!
+  const pr104 = gh.addPr(104);
+  await enqueuePlatformQueueEntry(store, {
+    repositoryId: gh.repoId, baseBranch: 'main', prNumber: 104, isFork: false,
+    lockedHeadSha: pr104.head.sha, enqueuedBy: 'user:admin', enqueuedSource: 'console',
+  });
+  await queue.tick();
+  const e104 = (await listQueueEntries(store, gh.repoId, 'main')).active[0];
+  assert.equal(e104.state, 'verifying');
+  fakeNow += 31 * 60_000;
+  await queue.tick();
+  const afterTimeout = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(afterTimeout.active.length, 0);
+  const removed104 = afterTimeout.recent.find(e => e.pr_number === 104);
+  assert.equal(removed104?.failure_code, 'verification_timeout');
+  assert.equal(gh.state.refs.has(e104.temp_branch), false);
+});
+
+test('mode B (pr_checks_reverify / DigitalMate): verifies status: + check: on original PR head_sha, re-dispatches on base advance, and checks squash tree hash', async t => {
+  const gh = await startMockGithub(t, { allowMergeCommit: false, allowSquashMerge: true, allowRebaseMerge: false });
+  const store = await openStore(':memory:', Buffer.alloc(32, 8));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','bot','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'bot-tok' }, 'account:a'));
+  await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', gh.repoId, gh.fullName, '10', 'a');
+  await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES(?,1,'merge')", gh.repoId);
+
+  let fakeNow = Date.now();
+  const queue = new PlatformMergeQueueService(store, { githubUrl: gh.url, now: () => fakeNow, pollIntervalMs: 1000, log: () => {} });
+  t.after(() => queue.close());
+
+  await upsertMergeQueueConfig(store, {
+    repositoryId: gh.repoId, baseBranch: 'main', enabled: true, validationMode: 'pr_checks_reverify',
+    mergeMethod: 'squash', timeoutMinutes: 60, reverifyWorkflow: 'pr-operations.yml',
+    reverifyWorkflowInputs: { pr_number: '{{pr_number}}' }, updatedBy: 'admin',
+  });
+  await saveRequiredChecks(store, gh.repoId, 'main', [
+    { check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' },
+    { check_key: 'check:L1 Lint', display_name: 'L1 Lint' },
+  ], 'admin');
+
+  // Both PR #401 and PR #402 are already green against initial base (30 min ago).
+  const staleIso = new Date(fakeNow - 30 * 60_000).toISOString();
+  const pr401 = gh.addPr(401, { baseSha: gh.initialBaseSha });
+  const pr402 = gh.addPr(402, { baseSha: gh.initialBaseSha });
+  for (const pr of [pr401, pr402]) {
+    gh.state.statusesBySha.set(pr.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: staleIso }]);
+    gh.state.checkRunsBySha.set(pr.head.sha, [{ id: pr.number, name: 'L1 Lint', status: 'completed', conclusion: 'success', completed_at: staleIso }]);
+    await enqueuePlatformQueueEntry(store, {
+      repositoryId: gh.repoId, baseBranch: 'main', prNumber: pr.number, isFork: false,
+      lockedHeadSha: pr.head.sha, enqueuedBy: 'user:admin', enqueuedSource: 'console',
+    });
+  }
+
+  // Tick: PR #401 base unchanged -> merges directly via squash (0 reverify dispatches for #401);
+  // then PR #402 sees main advanced -> ignores old 11:30 green checks and dispatches pr-operations.yml with pr_number='402'!
+  await queue.tick();
+  assert.equal(gh.state.prs.get(401).merged, true);
+  assert.equal(gh.state.mergeCalls[0].merge_method, 'squash');
+  assert.equal(gh.state.prs.get(402).merged, false);
+  assert.equal(gh.state.dispatchCalls.length, 1);
+  assert.equal(gh.state.dispatchCalls[0].workflow, 'pr-operations.yml');
+  assert.deepEqual(gh.state.dispatchCalls[0].body, { ref: 'main', inputs: { pr_number: '402' } });
+
+  // Stale 11:30 green checks must NOT pass PR #402!
+  fakeNow += 5000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(402).merged, false);
+
+  // Fresh post-dispatch green checks arrive -> PR #402 squash-merges cleanly!
+  const freshIso = new Date(fakeNow + 1000).toISOString();
+  gh.state.statusesBySha.set(pr402.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: freshIso }]);
+  gh.state.checkRunsBySha.set(pr402.head.sha, [{ id: 4020, name: 'L1 Lint', status: 'completed', conclusion: 'success', completed_at: freshIso }]);
+  fakeNow += 10_000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(402).merged, true);
+  assert.equal(gh.state.mergeCalls.length, 2);
+});
+
+test('Fork PR security: requires human maintainer exact-SHA approval, evicts immediately on new push / draft / approval dismissal', async t => {
+  const gh = await startMockGithub(t, { allowSquashMerge: true });
+  const store = await openStore(':memory:', Buffer.alloc(32, 9));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','bot','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'bot-tok' }, 'account:a'));
+  await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', gh.repoId, gh.fullName, '10', 'a');
+  await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling,auto_merge_policy) VALUES(?,1,'merge','allow_all')", gh.repoId);
+  await seed(store, "INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role) VALUES('i',?,'501','maint','write'),('i',?,'502','reader','read')", gh.repoId, gh.repoId);
+
+  const queue = new PlatformMergeQueueService(store, { githubUrl: gh.url, pollIntervalMs: 1000, log: () => {} });
+  t.after(() => queue.close());
+
+  await upsertMergeQueueConfig(store, {
+    repositoryId: gh.repoId, baseBranch: 'main', enabled: true, validationMode: 'temp_branch',
+    mergeMethod: 'squash', timeoutMinutes: 60, reverifyWorkflow: null, reverifyWorkflowInputs: {}, updatedBy: 'admin',
+  });
+  await saveRequiredChecks(store, gh.repoId, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+
+  const forkPr = gh.addPr(501, { isFork: true, title: 'External fork fix' });
+  const repoRow = copyGet(store, 'SELECT * FROM repositories WHERE id=?', gh.repoId);
+  const rolePerms = defaultPermissions('manager', 'controller');
+  const writeMerge = key => githubWrite({
+    store, repository: repoRow, redactor: new Redactor(), guard: async () => {}, apiUrl: gh.url,
+    scope: 'task:fork', actor: { kind: 'task', role: 'manager', task_id: 'fork' },
+    tier: () => githubWriteTier(rolePerms),
+  }, { method: 'PUT', path: '/pulls/501/merge', key, body: { merge_method: 'squash' } });
+
+  // 1. Unapproved Fork PR -> refused!
+  const unapproved = await writeMerge('fork-1');
+  assert.equal(unapproved.error, 'fork_pr_maintainer_approval_required');
+
+  // 2. Approved by read-only user -> still refused!
+  gh.state.prReviews.set(501, [{ user: { id: 502, login: 'reader', type: 'User' }, state: 'APPROVED', commit_id: forkPr.head.sha }]);
+  const readerApproved = await writeMerge('fork-2');
+  assert.equal(readerApproved.error, 'fork_pr_maintainer_approval_required');
+
+  // 3. Approved by human maintainer on an OLD commit SHA -> still refused!
+  gh.state.prReviews.set(501, [{ user: { id: 501, login: 'maint', type: 'User' }, state: 'APPROVED', commit_id: hex40('old-sha') }]);
+  const oldShaApproved = await writeMerge('fork-3');
+  assert.equal(oldShaApproved.error, 'fork_pr_maintainer_approval_required');
+
+  // 4. Approved by human maintainer on EXACT head_sha -> enters platform queue and verifies!
+  gh.state.prReviews.set(501, [{ user: { id: 501, login: 'maint', type: 'User' }, state: 'APPROVED', commit_id: forkPr.head.sha }]);
+  const accepted = await writeMerge('fork-4');
+  assert.equal(accepted.queued, true);
+  assert.equal(accepted.via, 'platform_merge_queue');
+  await queue.tick();
+  let e501 = (await listQueueEntries(store, gh.repoId, 'main')).active[0];
+  assert.equal(e501.state, 'verifying');
+  assert.equal(e501.is_fork, true);
+  assert.equal(gh.state.refs.has(e501.temp_branch), true);
+
+  // 5. Maintainer dismisses review via webhook -> immediately evicted and temp branch deleted!
+  await queue.handleWebhook(gh.repoId, 'pull_request_review', {
+    action: 'dismissed',
+    pull_request: { number: 501 },
+    review: { state: 'DISMISSED', user: { id: 501, login: 'maint', type: 'User' } },
+  });
+  let afterDismiss = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(afterDismiss.active.length, 0);
+  assert.equal(afterDismiss.recent[0].failure_code, 'fork_approval_revoked');
+  assert.equal(gh.state.refs.has(e501.temp_branch), false);
+
+  // 6. Re-enqueue after fresh approval, then Fork pushes a new unreviewed commit (synchronize webhook) -> immediately evicted!
+  const reAccepted = await writeMerge('fork-5');
+  assert.equal(reAccepted.queued, true);
+  await queue.tick();
+  e501 = (await listQueueEntries(store, gh.repoId, 'main')).active[0];
+  await queue.handleWebhook(gh.repoId, 'pull_request', {
+    action: 'synchronize',
+    pull_request: { number: 501, head: { sha: hex40('unreviewed-evil-push') }, base: { ref: 'main' } },
+  });
+  const afterPush = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(afterPush.active.length, 0);
+  assert.equal(afterPush.recent[0].failure_code, 'head_sha_changed');
+  assert.equal(gh.state.refs.has(e501.temp_branch), false);
+
+  // 7. Re-enqueue and convert to draft -> immediately evicted!
+  const reAccepted2 = await writeMerge('fork-6');
+  assert.equal(reAccepted2.queued, true);
+  await queue.handleWebhook(gh.repoId, 'pull_request', {
+    action: 'converted_to_draft',
+    pull_request: { number: 501, draft: true, head: { sha: forkPr.head.sha }, base: { ref: 'main' } },
+  });
+  const afterDraft = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(afterDraft.active.length, 0);
+  assert.equal(afterDraft.recent[0].failure_code, 'pr_converted_to_draft');
+
+  // 8. Re-enqueue and close without merging -> immediately evicted!
+  const reAccepted3 = await writeMerge('fork-7');
+  assert.equal(reAccepted3.queued, true);
+  await queue.handleWebhook(gh.repoId, 'pull_request', {
+    action: 'closed',
+    pull_request: { number: 501, state: 'closed', merged: false, head: { sha: forkPr.head.sha }, base: { ref: 'main' } },
+  });
+  const afterClose = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(afterClose.active.length, 0);
+  assert.equal(afterClose.recent[0].failure_code, 'pr_closed');
+});
+
+test('crash recovery prevents double-merge, squash tree mismatch pauses queue, and orphan temp branches are swept', async t => {
+  const gh = await startMockGithub(t, { allowSquashMerge: true });
+  const store = await openStore(':memory:', Buffer.alloc(32, 10));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','bot','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'bot-tok' }, 'account:a'));
+  await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', gh.repoId, gh.fullName, '10', 'a');
+  await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES(?,1,'merge')", gh.repoId);
+
+  await upsertMergeQueueConfig(store, {
+    repositoryId: gh.repoId, baseBranch: 'main', enabled: true, validationMode: 'temp_branch',
+    mergeMethod: 'squash', timeoutMinutes: 60, reverifyWorkflow: null, reverifyWorkflowInputs: {}, updatedBy: 'admin',
+  });
+  await saveRequiredChecks(store, gh.repoId, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+
+  // === 1) Crash recovery in `merging` state where GitHub already merged the PR ===
+  const pr601 = gh.addPr(601);
+  const enq601 = await enqueuePlatformQueueEntry(store, {
+    repositoryId: gh.repoId, baseBranch: 'main', prNumber: 601, isFork: false,
+    lockedHeadSha: pr601.head.sha, enqueuedBy: 'user:admin', enqueuedSource: 'console',
+  });
+  assert.equal(enq601.ok, true);
+  const expectedTree601 = hex40(`tree:${gh.initialBaseSha}+${pr601.head.sha}`);
+  const mergedSha601 = hex40('already-merged-before-crash-601');
+  const tempBranch601 = `launchpad-queue/main/pr-601-${pr601.head.sha.slice(0, 12)}`;
+  gh.state.refs.set(tempBranch601, hex40('temp-601'));
+  gh.state.refs.set('main', mergedSha601);
+  gh.state.commits.set(mergedSha601, { sha: mergedSha601, tree: expectedTree601, date: new Date().toISOString() });
+  pr601.merged = true;
+  pr601.state = 'closed';
+  pr601.merge_commit_sha = mergedSha601;
+
+  await updateQueueEntry(store, enq601.entry.id, gh.repoId, 'main', {
+    state: 'merging',
+    candidateBaseSha: gh.initialBaseSha,
+    tempBranch: tempBranch601,
+    verifiedTreeSha: expectedTree601,
+  });
+
+  // Also queue PR #602 behind #601, and configure a forced tree hash mismatch on #602's merge!
+  const pr602 = gh.addPr(602);
+  const pr603 = gh.addPr(603);
+  await enqueuePlatformQueueEntry(store, { repositoryId: gh.repoId, baseBranch: 'main', prNumber: 602, isFork: false, lockedHeadSha: pr602.head.sha, enqueuedBy: 'user:admin', enqueuedSource: 'console' });
+  await enqueuePlatformQueueEntry(store, { repositoryId: gh.repoId, baseBranch: 'main', prNumber: 603, isFork: false, lockedHeadSha: pr603.head.sha, enqueuedBy: 'user:admin', enqueuedSource: 'console' });
+  gh.state.forcedMergedTreeByPr.set(602, hex40('unexpected-diverged-tree'));
+
+  // Simulate brand new service process booting up -> recoverOnStartup()
+  const recoveredService = new PlatformMergeQueueService(store, { githubUrl: gh.url, pollIntervalMs: 1000, log: () => {} });
+  t.after(() => recoveredService.close());
+  await recoveredService.recoverOnStartup();
+
+  // PR #601 settled as merged WITHOUT calling PUT /pulls/601/merge again, temp branch deleted, PR #602 promoted!
+  assert.equal(gh.state.mergeCalls.filter(c => c.prNumber === 601).length, 0, 'must NOT double-merge on restart');
+  assert.equal(gh.state.refs.has(tempBranch601), false, 'reconciled entry cleans up temp branch');
+  const afterRec = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(afterRec.recent.find(e => e.pr_number === 601)?.state, 'merged');
+  assert.equal(afterRec.active[0].pr_number, 602);
+  assert.equal(afterRec.active[0].state, 'verifying');
+
+  // === 2) Squash tree-hash mismatch pauses queue and notifies maintainers ===
+  const e602 = afterRec.active[0];
+  gh.state.checkRunsBySha.set(e602.temp_commit_sha, [{ id: 602, name: 'unit', status: 'completed', conclusion: 'success' }]);
+  await recoveredService.tick();
+
+  const cfgPaused = await readMergeQueueConfig(store, gh.repoId, 'main');
+  assert.equal(cfgPaused?.paused, true, 'tree mismatch must immediately pause the branch queue');
+  assert.match(String(cfgPaused?.paused_reason), /树哈希不一致/);
+  assert.equal(gh.state.comments.some(c => c.prNumber === 602 && c.body.includes('一致性告警')), true);
+  // PR #603 must NOT advance while paused!
+  await recoveredService.tick();
+  const whilePaused = await listQueueEntries(store, gh.repoId, 'main');
+  assert.equal(whilePaused.active[0].pr_number, 603);
+  assert.equal(whilePaused.active[0].state, 'queued');
+  assert.equal((await readPrMergeQueueState(store, gh.repoId, 603))?.state, 'paused');
+
+  // === 3) Orphan temp branch cleanup leaves active/business branches intact ===
+  const orphanBranch = 'launchpad-queue/main/pr-999-deadbeef1234';
+  const activeBranch = 'launchpad-queue/main/pr-603-' + pr603.head.sha.slice(0, 12);
+  gh.state.refs.set(orphanBranch, hex40('orphan'));
+  gh.state.refs.set(activeBranch, hex40('active'));
+  gh.state.refs.set('feat/keep-me', hex40('feat'));
+  // Mark activeBranch as owned by #603 so sweeper preserves it.
+  await updateQueueEntry(store, whilePaused.active[0].id, gh.repoId, 'main', { tempBranch: activeBranch });
+
+  const swept = await recoveredService.sweepOrphanTempBranches();
+  assert.equal(swept.deletedBranches.includes(`${gh.fullName}:${orphanBranch}`), true);
+  assert.equal(gh.state.refs.has(orphanBranch), false);
+  assert.equal(gh.state.refs.has(activeBranch), true, 'active queue temp branch must not be deleted');
+  assert.equal(gh.state.refs.has('feat/keep-me'), true, 'ordinary feature branch must not be touched');
+
+  // === 4) Resume paused queue and recover in `verifying` state across restart ===
+  await resumeMergeQueue(store, gh.repoId, 'main', 'admin');
+  await recoveredService.tick();
+  const verifying603 = (await listQueueEntries(store, gh.repoId, 'main')).active[0];
+  assert.equal(verifying603.pr_number, 603);
+  assert.equal(verifying603.state, 'verifying');
+  const restartedService = new PlatformMergeQueueService(store, { githubUrl: gh.url, pollIntervalMs: 1000, log: () => {} });
+  t.after(() => restartedService.close());
+  gh.state.checkRunsBySha.set(verifying603.temp_commit_sha, [{ id: 603, name: 'unit', status: 'completed', conclusion: 'success' }]);
+  await restartedService.recoverOnStartup();
+  assert.equal(gh.state.prs.get(603).merged, true, 'verifying entry recovered after restart and completed merge');
+  assert.equal((await listQueueEntries(store, gh.repoId, 'main')).active.length, 0);
+});

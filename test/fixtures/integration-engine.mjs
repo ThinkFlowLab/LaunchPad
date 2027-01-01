@@ -110,6 +110,7 @@ export async function fixture(t,mode='clean',options={}){
   const currentPR=()=>({...pr,mergeable:options.mergeable,head:{sha:git(['rev-parse','refs/heads/'+pr.head.ref]),ref:pr.head.ref,repo:{id:101}},base:{ref:'main',sha:staleBase?base:main}});
   if(p.endsWith('/pulls')&&req.method==='POST'){pr={id:1,node_id:'PR_fixture',number:1,state:'open',draft:false,user:{id:999},head:{ref:body.head},title:body.title,body:body.body,html_url:'https://github.invalid/pull/1'};return send(currentPR());}
   if(p.endsWith('/pulls')&&req.method==='GET')return send(pr?[currentPR()]:[]);
+  if(p.endsWith('/pulls/1/files')&&req.method==='GET')return send([{filename:'a.txt',status:'modified'}]);
   if(p.endsWith('/pulls/1')){if(req.method==='PATCH')Object.assign(pr,body);return send(currentPR());}
   if(p.endsWith('/check-runs')&&req.method==='POST'){
    if(body.external_id&&reviewCheckRuns.some(run=>run.external_id===body.external_id))return send({message:'already_exists'},422);

@@ -1,4 +1,5 @@
-const MERGE_QUEUE_BRANCH = /^gh-readonly-queue\/(.+)\/pr-(\d+)-([0-9a-f]{7,40})$/i;
+const MERGE_QUEUE_BRANCH = /^(?:gh-readonly-queue|launchpad-queue)\/(.+)\/pr-(\d+)-([0-9a-f]{7,40})$/i;
+const PLATFORM_MERGE_QUEUE_BRANCH = /^launchpad-queue\/(.+)\/pr-(\d+)-([0-9a-f]{7,40})$/i;
 const DEQUEUED_IGNORED_REASONS = new Set([
   'MERGE',
   'MERGED',
@@ -20,7 +21,7 @@ export interface ParsedMergeQueueBranch {
   baseShaPrefix: string;
 }
 
-/** Parses GitHub Merge Queue synthetic branches (`gh-readonly-queue/<base>/pr-<N>-<sha>`, including slashed base refs). */
+/** Parses GitHub native (`gh-readonly-queue/...`) and LaunchPad platform (`launchpad-queue/...`) merge queue branches. */
 export function parseMergeQueueBranch(headBranch: unknown): ParsedMergeQueueBranch | null {
   if (typeof headBranch !== 'string') return null;
   const trimmed = headBranch.trim();
@@ -32,6 +33,12 @@ export function parseMergeQueueBranch(headBranch: unknown): ParsedMergeQueueBran
   if (!baseRef || baseRef.startsWith('/') || baseRef.endsWith('/') || baseRef.includes('//') || /\s/.test(baseRef)) return null;
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) return null;
   return { branch: trimmed, baseRef, prNumber, baseShaPrefix };
+}
+
+/** Whether a branch name is a LaunchPad platform merge queue verification branch (`launchpad-queue/<base>/pr-<N>-<sha>`). */
+export function isPlatformMergeQueueBranch(headBranch: unknown): boolean {
+  if (typeof headBranch !== 'string') return false;
+  return PLATFORM_MERGE_QUEUE_BRANCH.test(headBranch.trim()) && parseMergeQueueBranch(headBranch) !== null;
 }
 
 /** Classifies `pull_request.dequeued` reasons caused by CI/check failure or timeout (excluding merge, manual, closed, conflict). */

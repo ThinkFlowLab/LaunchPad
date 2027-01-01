@@ -6,11 +6,18 @@ import { Redactor, stop, TaskError } from '../agent/common.js';
 import { digest } from '../core/security.js';
 import { ceilingTitles, covers, projectCeiling, type WriteTier } from '../projects/ceiling.js';
 import { autoMergePolicy, directBranchWrites, githubMaintainer, isBotPullRequest, mergeNeedsRequest, principalMaintainer, type AutoMergePolicy } from './merge-policy.js';
-import { baseMergeQueueState, enqueuePullRequest, pullRequestChangedFiles, touchedWorkflowFiles } from './merge-enqueue.js';
+import {
+  enqueueNativeMergeQueue,
+  enqueuePlatformMergeQueue,
+  resolveMergeRoute,
+  verifyPullRequestNoWorkflowChanges,
+  type MergeDispatchRoute,
+} from './merge-dispatch.js';
+import { readMergeQueueConfig, listRequiredChecks } from '../merge-queue/storage.js';
+import { isForkPullRequest, verifyForkPrMaintainerApproval } from '../merge-queue/validation.js';
 import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import { hostedMediaUrl } from './hosted-pr-media.js';
 import { planMarkdownMedia, publishHostedMedia, type MediaPlanMode, type StoredMedia } from './pull-request-media.js';
-import { formatWorkflowPaths } from './workflow-changes.js';
 import { syncBotPullRequestAfterWrite, type BotPrWriteSyncResult } from './bot-pr-write-sync.js';
 import { publishBotPrCodeReviewCheckRunIfVerified } from '../review/check-run.js';
 import { insertTaskLog } from '../storage/payloads.js';
@@ -544,9 +551,18 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       if (!permitted.includes(resource)) return await belowTier(`#${number} is ${resource === 'pull_requests' ? 'a pull request' : 'an Issue'}; this write is not allowed on it for you. Nothing was sent.`);
     }
     if (previous) return await recover(previous, resource);
-    // A merge (#1170): read the pull request, apply the auto-merge policy (checking the maintainer's request where it needs
-    // one) and learn whether its base branch requires a merge queue, all before any write token exists.
-    let merging: { number: number; pr: any; own: boolean; request: string | null; queued: boolean } | null = null;
+    // A merge (#1170, #609): read the pull request, apply unified preflight (workflow files, auto-merge policy,
+    // native vs LaunchPad platform merge queue routing, Fork PR maintainer gate, approval gate) before any write token exists.
+    let merging: {
+      number: number;
+      pr: any;
+      own: boolean;
+      request: string | null;
+      route: MergeDispatchRoute;
+      base: string;
+      head: string;
+      explicitMaintainerApprover: string | null;
+    } | null = null;
     // A write that moves the default branch without a pull request (#1170): gated like the bot's own merge.
     let moving: { branch: string; request: string | null } | null = null;
     if (entry.merge) {
@@ -555,13 +571,9 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       if (!pr) return await refuse('github_write_target_missing', `Pull request #${number} was not found in this repository.`);
       // Workflow changes must always be reviewed and merged by a human maintainer on GitHub, never through github_write
       // (even under auto_merge_policy=allow_all or on a PAT bot account). Fail closed if PR files cannot be verified.
-      const prFiles = await pullRequestChangedFiles(reader, number);
-      if (!prFiles || prFiles.length >= 3000) {
-        return await refuse('github_workflow_merge_check_unavailable', `Could not verify whether pull request #${number} modifies .github/workflows/ (${!prFiles ? 'failed to list PR files' : 'PR exceeds 3000-file API limit'}). Nothing was sent; a human maintainer must review and merge it on GitHub.`);
-      }
-      const touchedWorkflows = touchedWorkflowFiles(prFiles);
-      if (touchedWorkflows.length) {
-        return await refuse('github_workflow_write_forbidden', `Pull request #${number} modifies .github/workflows/ (${formatWorkflowPaths(touchedWorkflows)}). Workflow changes are never merged through github_write (even under auto_merge_policy=allow_all); a human maintainer must review and merge this pull request on GitHub.`, { files: touchedWorkflows });
+      const wfCheck = await verifyPullRequestNoWorkflowChanges(reader, number);
+      if (!wfCheck.ok) {
+        return await refuse(wfCheck.code, wfCheck.detail, wfCheck.files ? { files: wfCheck.files } : {});
       }
       const own = await isBotPullRequest(store, repositoryId, number, pr.user ?? null, reader.actorId), policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
       let request: string | null = null;
@@ -569,15 +581,53 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
         const checked = await verifyMergeRequest(context, reader, number, input.merge_request);
         if ('reason' in checked) return await policyRefusal(policy, own, number, checked.reason);
         request = checked.source;
+      } else if (typeof input.merge_request === 'string' && input.merge_request.trim()) {
+        // Under allow_all / non_bot_only, an explicit verified maintainer request still serves as Fork PR approval evidence.
+        const checked = await verifyMergeRequest(context, reader, number, input.merge_request);
+        if (!('reason' in checked)) request = checked.source;
       }
       const base = String(pr.base?.ref ?? '');
-      const queue = await baseMergeQueueState(reader, base);
+      const routeResult = await resolveMergeRoute(store, reader, repositoryId, base);
       // Not knowing whether the base branch requires a queue never becomes a direct merge GitHub may refuse halfway.
-      if (queue.state === 'unknown') return await refuse('merge_queue_unknown', `Could not read whether ${base} requires a merge queue (its rules, branch protection and GitHub's mergeQueue were unreadable with this installation's token). Nothing was sent; a person can merge it, or try again once the repository's rules can be read.`, { base });
-      merging = { number, pr, own, request, queued: queue.state === 'enabled' };
+      if (!routeResult.ok) return await refuse(routeResult.code, routeResult.detail, { base });
+      const head = typeof (input.body as any)?.sha === 'string' ? String((input.body as any).sha).toLowerCase() : String(pr.head?.sha ?? '').toLowerCase();
+      const explicitMaintainerApprover = request ? `explicit:merge_request:${request}` : null;
+
+      if (routeResult.route === 'platform_queue') {
+        if (pr.state !== 'open' || pr.merged === true) {
+          return await refuse('pr_not_open', `Pull request #${number} is not open and cannot enter the merge queue.`);
+        }
+        if (pr.draft === true) {
+          return await refuse('pr_is_draft', `Pull request #${number} is a draft and cannot enter the merge queue.`);
+        }
+        if (pr.mergeable === false) {
+          return await refuse('pr_has_conflicts', `Pull request #${number} has merge conflicts with ${base}; resolve conflicts before enqueueing.`);
+        }
+        const liveHead = String(pr.head?.sha ?? '').toLowerCase();
+        if (liveHead && head && liveHead !== head) {
+          return await refuse('head_sha_mismatch', `Pull request #${number} head is ${liveHead.slice(0, 12)}, not ${head.slice(0, 12)}.`);
+        }
+        const cfg = await readMergeQueueConfig(store, repositoryId, base);
+        if (cfg?.paused) {
+          return await refuse('merge_queue_paused', `The LaunchPad merge queue for ${base} is paused${cfg.paused_reason ? `: ${cfg.paused_reason}` : ''}.`);
+        }
+        if (!(await listRequiredChecks(store, repositoryId, base)).length) {
+          return await refuse('required_checks_empty', `Branch ${base} has no required checks configured for the LaunchPad merge queue.`);
+        }
+        if (isForkPullRequest(pr)) {
+          const forkCheck = await verifyForkPrMaintainerApproval(store, reader, repositoryId, number, head, {
+            explicitApprover: explicitMaintainerApprover,
+          });
+          if (!forkCheck.allowed) {
+            return await refuse('fork_pr_maintainer_approval_required', forkCheck.reason || `Fork PR #${number} requires a human maintainer's APPROVED review on ${head.slice(0, 12)} or explicit maintainer request.`);
+          }
+        }
+      }
+
+      merging = { number, pr, own, request, route: routeResult.route, base, head, explicitMaintainerApprover };
       // The approval gate: an enforced policy that does not allow this head's merge refuses the platform's merge, whether
-      // it would go through the merge queue or be a direct merge. Nothing is sent.
-      const gate = await approvalGateMergeDecision({ store, repositoryId, prNumber: number, headSha: String(pr.head?.sha ?? ''), initiator: 'github_write', via: queue.state === 'enabled' ? 'enqueue' : 'merge' });
+      // it would go through a merge queue or be a direct merge. Nothing is sent.
+      const gate = await approvalGateMergeDecision({ store, repositoryId, prNumber: number, headSha: String(pr.head?.sha ?? ''), initiator: 'github_write', via: routeResult.route === 'direct_merge' ? 'merge' : 'enqueue' });
       if (!gate.allowed) return await refuse('approval_gate_blocked', `Pull request #${number} is held back by the repository's approval policy: ${gate.detail} Nothing was sent.`, { approval_gate: gate.reason, ...(gate.detail_code ? { approval_gate_detail: gate.detail_code } : {}) });
     } else if (entry.move) {
       const reader = await client({ contents: 'read', issues: 'read', pull_requests: 'read' }, true);
@@ -636,7 +686,7 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     if (closed) return closed;
     if (merging) {
       // Read again right before sending: the head's evaluation, like the policy, may have changed while the merge was prepared.
-      const gate = await approvalGateMergeDecision({ store, repositoryId, prNumber: merging.number, headSha: String(merging.pr.head?.sha ?? ''), initiator: 'github_write', via: merging.queued ? 'enqueue' : 'merge' });
+      const gate = await approvalGateMergeDecision({ store, repositoryId, prNumber: merging.number, headSha: String(merging.pr.head?.sha ?? ''), initiator: 'github_write', via: merging.route === 'direct_merge' ? 'merge' : 'enqueue' });
       if (!gate.allowed) return await refuse('approval_gate_blocked', `Pull request #${merging.number} is held back by the repository's approval policy: ${gate.detail} Nothing was sent.`, { approval_gate: gate.reason, ...(gate.detail_code ? { approval_gate_detail: gate.detail_code } : {}) });
     }
     if (merging && !merging.request) {
@@ -656,11 +706,52 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       // Token issuance may have registered a new exact value since the idempotency digest was computed.
       const outgoing = () => sanitize(entry, effectiveBody, registeredRedactor(store, redactor), `<!-- dept-bot-write:${marker} -->`);
       let response: any, url: string | null = null, value: unknown;
-      if (merging?.queued) {
-        // The base branch requires a merge queue: the same merge is GitHub's enqueuePullRequest, pinned to the head the agent
-        // named (sha) or the one it read. The queue's own settings choose the merge method.
+      if (merging?.route === 'github_native_queue') {
+        // The base branch requires a GitHub native merge queue: enqueue via GraphQL pinned to expected head.
         const head = typeof (input.body as any)?.sha === 'string' ? (input.body as any).sha : String(merging.pr.head?.sha ?? '');
-        response = { number: merging.number, merged: false, queued: true, sha: head, merge_queue: await enqueuePullRequest(github, String(merging.pr.node_id), head) };
+        response = {
+          number: merging.number,
+          merged: false,
+          queued: true,
+          sha: head,
+          merge_queue: await enqueueNativeMergeQueue(store, github, {
+            repositoryId,
+            prNumber: merging.number,
+            prNodeId: String(merging.pr.node_id),
+            headSha: head,
+            baseBranch: merging.base,
+          }),
+        };
+      } else if (merging?.route === 'platform_queue') {
+        const queuedRes = await enqueuePlatformMergeQueue({
+          store,
+          reader: github,
+          repositoryId,
+          pr: merging.pr,
+          headSha: merging.head,
+          baseBranch: merging.base,
+          enqueuedBy: auditActor(context.actor),
+          enqueuedSource: 'github_write',
+          mergeRequestRef: merging.request,
+          explicitMaintainerApprover: merging.explicitMaintainerApprover,
+        });
+        if (!queuedRes.ok) {
+          await finishUnconfirmedWrite(store, id, 'refused', null, queuedRes.code);
+          audit('refused', null, null);
+          return { error: queuedRes.code, detail: queuedRes.detail };
+        }
+        response = {
+          number: merging.number,
+          merged: false,
+          queued: true,
+          sha: merging.head,
+          merge_queue: {
+            id: queuedRes.entry.id,
+            position: queuedRes.queueRank,
+            state: queuedRes.entry.state,
+            mode: queuedRes.entry.validation_mode,
+          },
+        };
       } else if (patchDraftTarget !== undefined) {
         // GitHub's REST PATCH /pulls/{n} does not accept `draft`; strip `draft` from REST fields and apply draft state
         // transitions via GitHub's official GraphQL markPullRequestReadyForReview / convertPullRequestToDraft mutation
@@ -713,7 +804,12 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       remoteReturned = true;
       if (moving?.request && response && typeof response === 'object' && !Array.isArray(response)) response = { ...response, merge_request: moving.request };
       if (merging) {
-        response = { ...response, via: merging.queued ? 'merge_queue' : 'merge', ...(merging.request ? { merge_request: merging.request } : {}) };
+        const via = merging.route === 'github_native_queue'
+          ? 'merge_queue'
+          : merging.route === 'platform_queue'
+            ? 'platform_merge_queue'
+            : 'merge';
+        response = { ...response, via, ...(merging.request ? { merge_request: merging.request } : {}) };
         url = typeof merging.pr.html_url === 'string' && /^https:\/\//.test(merging.pr.html_url) ? merging.pr.html_url : null;
       }
       const status = github.status || 200;

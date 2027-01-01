@@ -4,6 +4,7 @@
  * project/release-advice.js
  * project/settings-form.js
  * project/approval-policy.js
+ * project/merge-queue.js
  * project/page.js
  * project/basic.js
  * project/board.js

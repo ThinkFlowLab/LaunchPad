@@ -1,0 +1,184 @@
+import { test, expect } from '@playwright/test';
+import { identityFixture } from '../../fixtures/identity-fixture.mjs';
+import {
+  enqueuePlatformQueueEntry,
+  getPlatformMergeQueue,
+  pauseMergeQueue,
+  updateQueueEntry,
+} from '../../../dist/merge-queue/index.js';
+
+async function login(page, f, path, username = 'administrator', password = f.password) {
+  await page.goto(f.h.admin + path);
+  await page.getByLabel('用户名', { exact: true }).fill(username);
+  await page.getByLabel('密码', { exact: true }).fill(password);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
+}
+
+function wirePrivateRepoRoutes(state) {
+  state.route = (path, method, _body, send) => {
+    if (path === '/repos/fixture/project-101/installation') {
+      send({
+        id: 77,
+        account: { id: 10, login: 'fixture', type: 'Organization' },
+        permissions: { contents: 'read', metadata: 'read', pull_requests: 'read' },
+      });
+      return true;
+    }
+    if (path === '/repositories/101' || path === '/repos/fixture/project-101') {
+      send({
+        id: 101,
+        full_name: 'fixture/project-101',
+        default_branch: 'main',
+        private: true,
+        owner: { id: 10, login: 'fixture', type: 'Organization' },
+        allow_merge_commit: false,
+        allow_squash_merge: true,
+        allow_rebase_merge: false,
+      });
+      return true;
+    }
+    if (path === '/repos/fixture/project-101/rules/branches/main') {
+      send({ message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.' }, 403);
+      return true;
+    }
+    if (path === '/repos/fixture/project-101/branches/main') {
+      send({ name: 'main', protected: false });
+      return true;
+    }
+    if (path === '/graphql' && method === 'POST') {
+      send({ data: { repository: { mergeQueue: null } } });
+      return true;
+    }
+    if (path === '/repos/fixture/project-101/contents/.github/workflows/pr-operations.yml') {
+      const yaml = Buffer.from('name: PR Reverify\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\njobs: {}\n').toString('base64');
+      send({ name: 'pr-operations.yml', content: yaml });
+      return true;
+    }
+    return false;
+  };
+}
+
+test('platform merge queue settings card configures checks, validates compatibility, shows live queue/paused states, and keeps zero overflow across viewports', async ({ page }) => {
+  const f = await identityFixture(undefined, { github: true });
+  await getPlatformMergeQueue(f.h.store)?.close();
+  wirePrivateRepoRoutes(f.state);
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  try {
+    // Seed recent commit_checks (both status: Commit Status and check: Check Run) so the UI offers one-click picks.
+    const sha1 = '1'.repeat(40);
+    await f.h.store.pg.sql`
+      INSERT INTO commit_checks(repository_id, head_sha, check_key, name, status, conclusion, details_url, updated_at)
+      VALUES
+        ('101', ${sha1}, 'status:Gate / Merge', 'Gate / Merge', 'completed', 'success', 'https://github.invalid/status/1', now()),
+        ('101', ${sha1}, 'check:unit', 'unit', 'completed', 'success', 'https://github.invalid/runs/2', now())
+    `;
+
+    await login(page, f, '/#/projects/101/basic');
+    const card = page.getByTestId('project-merge-queue-card');
+    await expect(card).toBeVisible();
+    await expect(card.getByTestId('mq-boundary-notice')).toContainText('GitHub Free 私有仓无法阻止有权限者在 GitHub 上直接合入或推送');
+    await expect(card.getByTestId('mq-check-candidates')).toContainText('Gate / Merge');
+    await expect(card.getByTestId('mq-check-candidates')).toContainText('unit');
+
+    // Probe repository compatibility (DigitalMate-like Free private repo: squash only, native queue disabled).
+    await card.getByTestId('mq-probe-btn').click();
+    await expect(card.getByTestId('mq-probe-result')).toContainText('未启用 GitHub 原生队列');
+    await expect(card.getByTestId('mq-probe-result')).toContainText('压缩合并（Squash）');
+
+    // Switch to pr_checks_reverify mode, pick required checks, configure reverify workflow, enable & save.
+    await card.getByTestId('mq-mode-pr_checks_reverify').check();
+    await expect(card.getByTestId('mq-reverify-panel')).toBeVisible();
+    await card.getByTestId('mq-reverify-workflow').fill('pr-operations.yml');
+    await card.getByTestId('mq-reverify-input-key').fill('pr_number');
+    await card.getByTestId('mq-enabled-checkbox').check();
+
+    // Selecting candidate checks preserves unsaved mode/workflow draft.
+    await card.getByTestId('mq-check-candidates').getByRole('button', { name: /Gate \/ Merge/ }).click();
+    await card.getByTestId('mq-check-candidates').getByRole('button', { name: /unit/ }).click();
+    await expect(card.getByTestId('mq-reverify-workflow')).toHaveValue('pr-operations.yml');
+
+    // Attempt forbidden merge method (rebase) -> backend rejects clearly.
+    await card.getByTestId('mq-merge-method').selectOption('rebase');
+    await card.getByTestId('mq-save-btn').click();
+    await expect(card.getByTestId('mq-error')).toContainText('未启用 rebase 合入方式');
+
+    // Select allowed squash method -> save succeeds.
+    await card.getByTestId('mq-merge-method').selectOption('squash');
+    await card.getByTestId('mq-save-btn').click();
+    await expect(card.getByTestId('mq-flash')).toContainText('已保存并启用 main 平台合并队列');
+
+    // Seed active queue entries (including Fork maintainer-approved PR) + paused state + recent removed entry.
+    const enq1 = await enqueuePlatformQueueEntry(f.h.store, {
+      repositoryId: '101',
+      baseBranch: 'main',
+      prNumber: 71,
+      prTitle: 'Add squash tree-hash verification',
+      prUrl: 'https://github.invalid/fixture/project-101/pull/71',
+      isFork: false,
+      lockedHeadSha: 'a'.repeat(40),
+      enqueuedBy: 'user:admin',
+      enqueuedSource: 'console',
+    });
+    expect(enq1.ok).toBe(true);
+    const enq2 = await enqueuePlatformQueueEntry(f.h.store, {
+      repositoryId: '101',
+      baseBranch: 'main',
+      prNumber: 72,
+      prTitle: 'External contributor fix from fork',
+      prUrl: 'https://github.invalid/fixture/project-101/pull/72',
+      isFork: true,
+      forkApprovedBy: 'github_review:501:maintainer',
+      lockedHeadSha: 'b'.repeat(40),
+      enqueuedBy: 'github_write',
+      enqueuedSource: 'github_write',
+    });
+    expect(enq2.ok).toBe(true);
+    const enq3 = await enqueuePlatformQueueEntry(f.h.store, {
+      repositoryId: '101',
+      baseBranch: 'main',
+      prNumber: 70,
+      prTitle: 'Broken combination PR',
+      prUrl: 'https://github.invalid/fixture/project-101/pull/70',
+      isFork: false,
+      lockedHeadSha: 'c'.repeat(40),
+      enqueuedBy: 'github_write',
+      enqueuedSource: 'github_write',
+    });
+    expect(enq3.ok).toBe(true);
+    if (enq3.ok) {
+      await updateQueueEntry(f.h.store, enq3.entry.id, '101', 'main', {
+        state: 'removed',
+        failureCode: 'required_checks_failed',
+        failureReason: '必需检查未通过：Gate / Merge（failure），PR #70 已移出合并队列。',
+        finished: true,
+      });
+    }
+    await pauseMergeQueue(f.h.store, '101', 'main', '合入后树哈希不一致：已自动暂停队列等待维护者核查。', 'system');
+
+    await card.getByTestId('mq-refresh-btn').click();
+    await expect(card.getByTestId('mq-paused-banner')).toContainText('合入后树哈希不一致');
+    await expect(card.getByTestId('mq-entry-71')).toBeVisible();
+    await expect(card.getByTestId('mq-entry-72')).toContainText('Fork · 维护者已放行');
+
+    // Expand recent history fold and verify reason is rendered clearly.
+    await card.getByTestId('mq-recent-fold').locator('summary').click();
+    await expect(card.getByTestId('mq-recent-fold')).toContainText('Gate / Merge（failure）');
+
+    // Check zero horizontal overflow across Desktop (1920), Laptop (1440), and Mobile (390).
+    for (const [width, height] of [[1920, 1080], [1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => scrollTo(0, 0));
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+
+    // Resume queue from paused alert banner.
+    await card.getByTestId('mq-resume-btn').click();
+    await expect(card.getByTestId('mq-paused-banner')).toHaveCount(0);
+    await expect(card.getByTestId('mq-flash')).toContainText('已恢复 main 合并队列');
+    expect(errors).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});

@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseMergeQueueBranch,
+  isPlatformMergeQueueBranch,
+} from '../../../../dist/review/merge-queue.js';
+import {
+  buildTempQueueBranch,
+  isTempQueueBranch,
+  normalizeBaseBranch,
+  normalizeRequiredCheckInput,
+} from '../../../../dist/merge-queue/types.js';
+import {
+  evaluateRequiredChecks,
+  isForkPullRequest,
+  workflowHasWorkflowDispatch,
+  workflowTriggersLaunchpadQueue,
+} from '../../../../dist/merge-queue/validation.js';
+import { approvalGateTriggersFromWebhook } from '../../../../dist/approval/gate/trigger.js';
+
+test('parseMergeQueueBranch recognizes both gh-readonly-queue/ and launchpad-queue/ branches including slashed bases', () => {
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  const temp = buildTempQueueBranch('main', 42, sha);
+  assert.equal(temp, 'launchpad-queue/main/pr-42-0123456789ab');
+  assert.equal(isTempQueueBranch(temp), true);
+  assert.equal(isPlatformMergeQueueBranch(temp), true);
+  assert.equal(isPlatformMergeQueueBranch('gh-readonly-queue/main/pr-42-0123456789ab'), false);
+
+  assert.deepEqual(parseMergeQueueBranch(temp), {
+    branch: 'launchpad-queue/main/pr-42-0123456789ab',
+    baseRef: 'main',
+    prNumber: 42,
+    baseShaPrefix: '0123456789ab',
+  });
+  assert.deepEqual(parseMergeQueueBranch('launchpad-queue/release/v2/pr-109-ABCDEF1234'), {
+    branch: 'launchpad-queue/release/v2/pr-109-ABCDEF1234',
+    baseRef: 'release/v2',
+    prNumber: 109,
+    baseShaPrefix: 'abcdef1234',
+  });
+  assert.equal(parseMergeQueueBranch('launchpad-queue//pr-1-abcdef1'), null);
+  assert.equal(parseMergeQueueBranch('launchpad-queue/main/pr-0-abcdef1'), null);
+  assert.equal(parseMergeQueueBranch('launchpad-queue/main/pr-1-123456'), null);
+
+  // Approval gate webhook trigger also recognizes launchpad-queue/ check_suite events automatically.
+  const triggers = approvalGateTriggersFromWebhook('check_suite', {
+    action: 'completed',
+    check_suite: {
+      head_branch: temp,
+      head_sha: sha,
+      status: 'completed',
+      pull_requests: [],
+    },
+  });
+  assert.equal(triggers.length, 1);
+  assert.equal(triggers[0]?.prNumber, 42);
+  assert.equal(triggers[0]?.mergeGroup, true);
+});
+
+test('workflowTriggersLaunchpadQueue and workflowHasWorkflowDispatch accurately parse workflow triggers', () => {
+  assert.equal(
+    workflowTriggersLaunchpadQueue(`
+name: CI
+on:
+  push:
+    branches:
+      - main
+      - 'launchpad-queue/**'
+jobs: {}
+`, 'main'),
+    true,
+  );
+  assert.equal(
+    workflowTriggersLaunchpadQueue(`
+name: Slashed Base CI
+on:
+  push:
+    branches: ['launchpad-queue/**']
+jobs: {}
+`, 'release/2027'),
+    true,
+  );
+  assert.equal(
+    workflowTriggersLaunchpadQueue(`
+name: Wildcard Push
+on: [push, pull_request]
+jobs: {}
+`, 'main'),
+    true,
+  );
+  assert.equal(
+    workflowTriggersLaunchpadQueue(`
+name: Only Main
+on:
+  push:
+    branches: [main]
+jobs: {}
+`, 'main'),
+    false,
+  );
+  assert.equal(
+    workflowTriggersLaunchpadQueue(`
+name: Ignored Queue
+on:
+  push:
+    branches-ignore: ['launchpad-queue/**']
+jobs: {}
+`, 'main'),
+    false,
+  );
+  assert.equal(
+    workflowTriggersLaunchpadQueue(`
+name: Tags Only
+on:
+  push:
+    tags: ['v*']
+jobs: {}
+`, 'main'),
+    false,
+  );
+  assert.equal(
+    workflowHasWorkflowDispatch(`
+name: PR Reverify
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        required: true
+jobs: {}
+`),
+    true,
+  );
+  assert.equal(workflowHasWorkflowDispatch('name: Push\non: push\njobs: {}'), false);
+});
+
+test('evaluateRequiredChecks handles both status: and check: keys, never passes missing checks, and enforces minUpdatedAtMs', () => {
+  const required = [
+    { check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' },
+    { check_key: 'check:unit', display_name: 'unit' },
+  ];
+
+  // Missing required check stays pending (never passed).
+  const missingEval = evaluateRequiredChecks(
+    required,
+    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:00:00Z' }],
+    [],
+  );
+  assert.equal(missingEval.overall, 'pending');
+  assert.equal(missingEval.missing.length, 1);
+  assert.equal(missingEval.missing[0]?.check_key, 'status:Gate / Merge');
+
+  // Both present and passing -> passed.
+  const passedEval = evaluateRequiredChecks(
+    required,
+    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:05:00Z' }],
+    [{ context: 'Gate / Merge', state: 'success', updated_at: '2027-01-01T12:05:00Z' }],
+  );
+  assert.equal(passedEval.overall, 'passed');
+
+  // Old green checks predating minUpdatedAtMs (after base branch advance) stay pending/stale.
+  const staleEval = evaluateRequiredChecks(
+    required,
+    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:05:00Z' }],
+    [{ context: 'Gate / Merge', state: 'success', updated_at: '2027-01-01T12:05:00Z' }],
+    { minUpdatedAtMs: Date.parse('2027-01-01T12:10:00Z') },
+  );
+  assert.equal(staleEval.overall, 'pending');
+  assert.equal(staleEval.pending.length, 2);
+
+  // Failing commit status fails overall immediately.
+  const failedEval = evaluateRequiredChecks(
+    required,
+    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:15:00Z' }],
+    [{ context: 'Gate / Merge', state: 'failure', updated_at: '2027-01-01T12:15:00Z' }],
+    { minUpdatedAtMs: Date.parse('2027-01-01T12:10:00Z') },
+  );
+  assert.equal(failedEval.overall, 'failed');
+  assert.equal(failedEval.failed[0]?.check_key, 'status:Gate / Merge');
+});
+
+test('isForkPullRequest, normalizeBaseBranch, and normalizeRequiredCheckInput enforce strict boundaries', () => {
+  assert.equal(isForkPullRequest({ head: { repo: { id: 100 } }, base: { repo: { id: 100 } } }), false);
+  assert.equal(isForkPullRequest({ head: { repo: { id: 200 } }, base: { repo: { id: 100 } } }), true);
+  assert.equal(isForkPullRequest({ head: { repo: null }, base: { repo: { id: 100 } } }), true);
+  assert.equal(isForkPullRequest({ head: { label: 'ext:fix' }, base: { label: 'org:main' } }), true);
+  assert.equal(isForkPullRequest({ head: { sha: 'a'.repeat(40) }, base: { ref: 'main' } }), false);
+
+  assert.equal(normalizeBaseBranch('refs/heads/release/v1'), 'release/v1');
+  assert.equal(normalizeBaseBranch('main..bad'), null);
+  assert.equal(normalizeBaseBranch(''), null);
+
+  assert.deepEqual(normalizeRequiredCheckInput({ check_key: 'status:Gate / Merge' }), {
+    check_key: 'status:Gate / Merge',
+    display_name: 'Gate / Merge',
+    source: 'manual',
+  });
+  assert.equal(normalizeRequiredCheckInput({ check_key: 'workflow:CI' }), null);
+  assert.equal(normalizeRequiredCheckInput({ check_key: 'Gate / Merge' }), null);
+});
