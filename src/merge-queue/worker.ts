@@ -68,6 +68,43 @@ const REPAIRABLE_QUEUE_FAILURE_CODES = new Set([
 const BOT_REPAIR_REENQUEUE_WINDOW_MS = 24 * 60 * 60_000;
 const MAX_BOT_REPAIR_REENQUEUES_24H = 3;
 
+/**
+ * Explicit allowlist of queue failure codes whose internal `failure_reason` is authored solely from deterministic,
+ * public-safe domain fields (PR number, branch, SHA prefix, check names, workflow paths, maintainer login).
+ * Any code outside this set (such as `queue_execution_error` or `merge_rejected`, which may embed raw internal or
+ * upstream exception text) is replaced with a fixed generic console-pointer message before posting to GitHub.
+ */
+const SAFE_PUBLIC_EVICTION_CODES = new Set([
+  'required_checks_failed',
+  'required_checks_empty',
+  'max_reverify_attempts',
+  'base_branch_missing',
+  'merge_conflict',
+  'verified_tree_unavailable',
+  'base_advanced_reverify_required',
+  'unverified_status_origin',
+  'verification_timeout',
+  'pr_not_found',
+  'pr_closed',
+  'pr_converted_to_draft',
+  'head_sha_changed',
+  'base_branch_changed',
+  'github_workflow_merge_check_unavailable',
+  'github_workflow_write_forbidden',
+  'fork_approval_revoked',
+  'capability_ceiling_insufficient',
+  'approval_gate_blocked',
+  'merge_not_confirmed',
+]);
+
+function formatPublicEvictionNotice(entry: Pick<MergeQueueEntryRow, 'pr_number'>, code: string, internalReason: string): string {
+  if (SAFE_PUBLIC_EVICTION_CODES.has(code)) return internalReason;
+  if (code === 'merge_rejected') {
+    return `合入 PR #${entry.pr_number} 被 GitHub 拒绝，已移出合并队列。请在 LaunchPad 控制台查看队列失败原因与分支状态后重试。`;
+  }
+  return `PR #${entry.pr_number} 在合并队列处理过程中发生内部错误，已移出合并队列。请在 LaunchPad 控制台查看详细日志与队列状态后重试。`;
+}
+
 const registry = new WeakMap<Store, PlatformMergeQueueService>();
 
 export function registerPlatformMergeQueue(store: Store, service: PlatformMergeQueueService): void {
@@ -725,9 +762,16 @@ export class PlatformMergeQueueService {
     const updated = await removeActiveQueueEntry(this.store, entry.repository_id, { entryId: entry.id }, outcome, failureCode, failureReason);
     if (!updated) return null;
     this.store.audit('system', `merge_queue.${outcome}`, `${entry.repository_id}#${entry.pr_number}:${failureCode}`, entry.repository_id);
-    await this.settleUnmergedTaskMergeRequests(entry, outcome, failureCode);
-    if (entry.temp_branch) {
-      await this.cleanupTempBranchSafe(entry.repository_id, entry.temp_branch);
+    await this.settleUnmergedTaskMergeRequests(updated, outcome, failureCode);
+    const tempBranch = updated.temp_branch || entry.temp_branch;
+    if (tempBranch) {
+      await this.cleanupTempBranchSafe(entry.repository_id, tempBranch);
+    }
+    if (outcome === 'removed' && updated.merge_request_ref?.startsWith('github_comment:')) {
+      const repo = await readRepository(this.store, entry.repository_id);
+      if (repo) {
+        await this.postCommentEnqueuedEvictionNotice(repo, updated, failureCode, failureReason);
+      }
     }
     this.wake(entry.repository_id, entry.base_branch);
     return updated;
@@ -807,6 +851,14 @@ export class PlatformMergeQueueService {
           return;
         }
         const reason = error instanceof Error ? error.message : String(error);
+        this.log({
+          event: 'queue_execution_error',
+          repository_id: repositoryId,
+          base_branch: baseBranch,
+          pr_number: entry.pr_number,
+          state: entry.state,
+          error: reason,
+        });
         await this.failAndRemove(repo, entry, 'queue_execution_error', `合并队列处理失败：${reason}`);
         progressed = true;
       }
@@ -1444,8 +1496,13 @@ export class PlatformMergeQueueService {
       finished: true,
     });
     if (entry.temp_branch) {
-      if (github) await this.deleteTempBranch(github, entry.temp_branch);
-      else await this.cleanupTempBranchSafe(entry.repository_id, entry.temp_branch);
+      if (github) {
+        await this.deleteTempBranch(github, entry.temp_branch).catch(error => {
+          this.log({ event: 'temp_branch_cleanup_failed', repository_id: entry.repository_id, temp_branch: entry.temp_branch, error: String(error) });
+        });
+      } else {
+        await this.cleanupTempBranchSafe(entry.repository_id, entry.temp_branch);
+      }
     }
     await this.syncMergedTaskAndBotPr(entry, mergeCommitSha);
     this.wake(entry.repository_id, entry.base_branch);
@@ -1551,6 +1608,26 @@ export class PlatformMergeQueueService {
     `.catch(() => {});
   }
 
+  private async postCommentEnqueuedEvictionNotice(
+    repo: Row,
+    entry: MergeQueueEntryRow,
+    code: string,
+    internalReason: string,
+  ): Promise<void> {
+    if (!entry.merge_request_ref?.startsWith('github_comment:')) return;
+    const publicReason = formatPublicEvictionNotice(entry, code, internalReason);
+    const evictedMarker = `<!-- dept-bot:merge-queue-evicted:${entry.id} -->`;
+    await this.withGithub(repo, { metadata: 'read' }, async commentGh => {
+      const existing = await commentGh.pages(commentGh.path(`/issues/${entry.pr_number}/comments`)).catch(() => []);
+      if (Array.isArray(existing) && existing.some(c => typeof c?.body === 'string' && c.body.includes(evictedMarker))) return;
+      await commentGh.request('POST', commentGh.path(`/issues/${entry.pr_number}/comments`), {
+        body: `⚠️ **LaunchPad 平台合并队列移出通知**：${publicReason}\n\n${evictedMarker}`,
+      });
+    }, { issues: 'write', pull_requests: 'write' }).catch(error => {
+      this.log({ event: 'eviction_comment_failed', repository_id: entry.repository_id, pr_number: entry.pr_number, code, error: String(error) });
+    });
+  }
+
   private async failAndRemove(
     repo: Row,
     entry: MergeQueueEntryRow,
@@ -1558,45 +1635,47 @@ export class PlatformMergeQueueService {
     reason: string,
     github?: GitHub,
   ): Promise<void> {
-    await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
-      state: 'removed',
-      failureCode: code,
-      failureReason: reason,
-      finished: true,
-    });
+    // Only emit audits, bot-repair wakes, and PR notices when THIS call performed the terminal transition
+    // (never overwrite or contradict an entry already settled by `/dequeue`, webhook eviction, or merge).
+    const updated = await removeActiveQueueEntry(
+      this.store,
+      entry.repository_id,
+      { entryId: entry.id },
+      'removed',
+      code,
+      reason,
+      { allowMerging: true },
+    );
+    if (!updated) return;
     this.store.audit('system', 'merge_queue.removed', `${repo.id}#${entry.pr_number}:${code}`, String(repo.id));
-    await this.settleUnmergedTaskMergeRequests(entry, 'removed', code);
+    await this.settleUnmergedTaskMergeRequests(updated, 'removed', code);
     if (REPAIRABLE_QUEUE_FAILURE_CODES.has(code)) {
       await notifyPlatformMergeQueueFailure(this.store, entry.repository_id, {
         prNumber: entry.pr_number,
         headSha: entry.locked_head_sha,
         baseBranch: entry.base_branch,
-        baseSha: entry.candidate_base_sha,
+        baseSha: updated.candidate_base_sha,
         failureCode: code,
         failureReason: reason,
-        tempBranch: entry.temp_branch,
-        tempCommitSha: entry.temp_commit_sha,
+        tempBranch: updated.temp_branch,
+        tempCommitSha: updated.temp_commit_sha,
         entryId: entry.id,
       }).catch(error => {
         this.log({ event: 'bot_pr_wake_failed', repository_id: entry.repository_id, pr_number: entry.pr_number, error: String(error) });
       });
     }
-    if (entry.temp_branch) {
-      if (github) await this.deleteTempBranch(github, entry.temp_branch);
-      else await this.cleanupTempBranchSafe(entry.repository_id, entry.temp_branch);
-    }
-    if (entry.merge_request_ref?.startsWith('github_comment:')) {
-      const evictedMarker = `<!-- dept-bot:merge-queue-evicted:${entry.id} -->`;
-      await this.withGithub(repo, { metadata: 'read' }, async commentGh => {
-        const existing = await commentGh.pages(commentGh.path(`/issues/${entry.pr_number}/comments`)).catch(() => []);
-        if (Array.isArray(existing) && existing.some(c => typeof c?.body === 'string' && c.body.includes(evictedMarker))) return;
-        await commentGh.request('POST', commentGh.path(`/issues/${entry.pr_number}/comments`), {
-          body: `⚠️ **LaunchPad 平台合并队列移出通知**：${reason}\n\n${evictedMarker}`,
+    // Best-effort temp branch cleanup (orphan sweeper reconciles transient DELETE failures so the eviction notice is never lost).
+    const tempBranch = updated.temp_branch || entry.temp_branch;
+    if (tempBranch) {
+      if (github) {
+        await this.deleteTempBranch(github, tempBranch).catch(error => {
+          this.log({ event: 'temp_branch_cleanup_failed', repository_id: entry.repository_id, temp_branch: tempBranch, error: String(error) });
         });
-      }, { issues: 'write', pull_requests: 'write' }).catch(error => {
-        this.log({ event: 'eviction_comment_failed', repository_id: entry.repository_id, pr_number: entry.pr_number, code, error: String(error) });
-      });
+      } else {
+        await this.cleanupTempBranchSafe(entry.repository_id, tempBranch);
+      }
     }
+    await this.postCommentEnqueuedEvictionNotice(repo, updated, code, reason);
   }
 
   private async preflightLivePr(

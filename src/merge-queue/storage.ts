@@ -1070,23 +1070,60 @@ export async function removeActiveQueueEntry(
   failureReason: string,
   options: { allowMerging?: boolean } = {},
 ): Promise<MergeQueueEntryRow | null> {
-  const existing = selector.entryId
+  const initial = selector.entryId
     ? await readQueueEntryById(store, repositoryId, selector.entryId)
     : selector.prNumber
       ? await readActiveEntryForPr(store, repositoryId, selector.prNumber)
       : null;
-  if (!existing) return null;
-  if (existing.state === 'merged' || existing.state === 'removed' || existing.state === 'cancelled') {
+  if (!initial) return null;
+  if (initial.state === 'merged' || initial.state === 'removed' || initial.state === 'cancelled') {
     return null;
   }
-  if (existing.state === 'merging' && !options.allowMerging) {
+  if (initial.state === 'merging' && !options.allowMerging) {
     return null;
   }
-  return updateQueueEntry(store, existing.id, repositoryId, existing.base_branch, {
-    state: outcome,
-    failureCode,
-    failureReason,
-    finished: true,
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, initial.base_branch)}, 0))`;
+    const [current] = await sql`
+      SELECT * FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND id = ${initial.id}
+      FOR UPDATE
+    `;
+    if (!current) return null;
+    const mappedCur = mapEntry(current as Record<string, unknown>);
+    if (mappedCur.state === 'merged' || mappedCur.state === 'removed' || mappedCur.state === 'cancelled') {
+      return null;
+    }
+    if (mappedCur.state === 'merging' && !options.allowMerging) {
+      return null;
+    }
+    const reasonText = failureReason ? failureReason.slice(0, 1500) : null;
+    const [updated] = await sql`
+      UPDATE merge_queue_entries
+      SET
+        state = ${outcome},
+        failure_code = ${failureCode},
+        failure_reason = ${reasonText},
+        last_checked_at = now(),
+        updated_at = now(),
+        finished_at = COALESCE(finished_at, now())
+      WHERE id = ${initial.id}
+      RETURNING *
+    `;
+    const mappedNext = mapEntry(updated as Record<string, unknown>);
+    await upsertPrMergeQueueState(sql, {
+      repositoryId,
+      prNumber: mappedNext.pr_number,
+      source: 'launchpad',
+      state: outcome,
+      baseBranch: mappedNext.base_branch,
+      position: null,
+      lockedHeadSha: mappedNext.locked_head_sha,
+      tempBranch: mappedNext.temp_branch,
+      reason: mappedNext.failure_reason,
+    });
+    await syncQueueRankProjections(sql, repositoryId, mappedNext.base_branch);
+    return mappedNext;
   });
 }
 
