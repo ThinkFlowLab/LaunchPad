@@ -20,7 +20,7 @@ import {
 } from '../github/merge-dispatch.js';
 import { githubMaintainer } from '../github/merge-policy.js';
 import { resolvePersonalIdentityByPrincipal } from '../identity/personal-identity.js';
-import { readActiveEntryForPr, readLatestFinishedEntryForPrHead, removeActiveQueueEntry } from '../merge-queue/storage.js';
+import { readActiveEntryForPr, readActiveEntryRank, readLatestFinishedEntryForPrHead, readQueueEntryById, removeActiveQueueEntry } from '../merge-queue/storage.js';
 import { getPlatformMergeQueue } from '../merge-queue/worker.js';
 import {recordRetryFailure,resolveRetry} from '../tasks/retries.js';
 import {covers,projectCeiling} from '../projects/ceiling.js';
@@ -92,8 +92,19 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
      return fail(409,'merge_queue_entry_merging');
     }
     const mqSvc=getPlatformMergeQueue(s);
-    if(mqSvc)await mqSvc.evictEntry(activePlatform,'cancelled_by_user','由控制台用户取消合入请求。','cancelled');
-    else await removeActiveQueueEntry(s,String(task!.repository_id),{entryId:activePlatform.id},'cancelled','cancelled_by_user','由控制台用户取消合入请求。');
+    const removed=mqSvc
+     ? await mqSvc.evictEntry(activePlatform,'cancelled_by_user','由控制台用户取消合入请求。','cancelled')
+     : await removeActiveQueueEntry(s,String(task!.repository_id),{entryId:activePlatform.id},'cancelled','cancelled_by_user','由控制台用户取消合入请求。');
+    if(!removed){
+     const latest=await readQueueEntryById(s,String(task!.repository_id),activePlatform.id);
+     if(latest?.state==='merging'){
+      await s.pg.sql`UPDATE task_merge_requests SET state='queued',updated_at=now() WHERE task_id=${String(task!.id)} AND state='cancelling'`;
+      return fail(409,'merge_queue_entry_merging');
+     }
+     if(latest?.state==='merged'){
+      return evolved(s,task!,latest.locked_head_sha,{merged:true,sha:latest.merge_commit_sha||latest.locked_head_sha,pr_number:latest.pr_number},user);
+     }
+    }
    }
   }
   if((await s.pg.sql`SELECT 1 FROM github_effects WHERE task_id=${String(task!.id)} AND kind='merge_queue' AND state<>'pending'`).length){
@@ -186,7 +197,8 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
  if(routeResult.route==='platform_queue'){
   const activePlatform=await readActiveEntryForPr(s,String(task!.repository_id),pr.number);
   if(activePlatform&&activePlatform.locked_head_sha===head){
-   const event={pr_number:pr.number,head_sha:head,entry_id:activePlatform.id,position:activePlatform.position,state:activePlatform.state,base_sha:activePlatform.candidate_base_sha,combined_sha:activePlatform.temp_commit_sha,source:'launchpad'};
+   const queueRank=await readActiveEntryRank(s,activePlatform);
+   const event={pr_number:pr.number,head_sha:head,entry_id:activePlatform.id,position:queueRank,state:activePlatform.state,base_sha:activePlatform.candidate_base_sha,combined_sha:activePlatform.temp_commit_sha,source:'launchpad'};
    const [last]=await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='merge_queue' ORDER BY id DESC LIMIT 1`;
    if(last?.data!==JSON.stringify(event))await traceEvent(s,taskId,'merge_queue',event,null,'framework');
    await sql`UPDATE task_merge_requests SET state='queued',error=NULL,updated_at=now() WHERE task_id=${taskId}`;

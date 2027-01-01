@@ -31,13 +31,17 @@ import {
 } from './storage.js';
 import {
   evaluateRequiredChecks,
+  extractActionsRunId,
   isForkPullRequest,
+  statusContainsBaseSha,
   verifyForkPrMaintainerApproval,
 } from './validation.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_ORPHAN_SWEEP_MS = 15 * 60_000;
 const MAX_BASE_ADVANCE_ATTEMPTS = 20;
+const DEFAULT_TREE_READ_RETRY_DELAYS_MS = [250, 750];
+const FAILED_ACTION_RUN_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'startup_failure']);
 
 const registry = new WeakMap<Store, PlatformMergeQueueService>();
 
@@ -53,6 +57,7 @@ export interface PlatformMergeQueueOptions {
   githubUrl?: string;
   pollIntervalMs?: number;
   orphanSweepMs?: number;
+  treeReadRetryDelaysMs?: number[];
   now?: () => number;
   log?: (entry: Record<string, unknown>) => void;
   /** Optional GitHub client factory for deterministic unit/system tests. */
@@ -100,6 +105,7 @@ export class PlatformMergeQueueService {
   private readonly githubUrl: string;
   private readonly pollIntervalMs: number;
   private readonly orphanSweepMs: number;
+  private readonly treeReadRetryDelaysMs: number[];
   private readonly now: () => number;
   private readonly log: (entry: Record<string, unknown>) => void;
   private readonly githubFactory?: PlatformMergeQueueOptions['githubFactory'];
@@ -115,6 +121,7 @@ export class PlatformMergeQueueService {
     this.githubUrl = options.githubUrl || 'https://api.github.com';
     this.pollIntervalMs = Math.max(250, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
     this.orphanSweepMs = Math.max(10_000, options.orphanSweepMs ?? DEFAULT_ORPHAN_SWEEP_MS);
+    this.treeReadRetryDelaysMs = options.treeReadRetryDelaysMs ?? DEFAULT_TREE_READ_RETRY_DELAYS_MS;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (entry => console.log(JSON.stringify({ scope: 'merge_queue', ...entry })));
     this.githubFactory = options.githubFactory;
@@ -634,6 +641,9 @@ export class PlatformMergeQueueService {
     const permissions: Record<string, string> = entry.validation_mode === 'temp_branch'
       ? { contents: 'write', pull_requests: 'read', checks: 'read', statuses: 'read', metadata: 'read' }
       : { contents: 'read', pull_requests: 'read', checks: 'read', statuses: 'read', metadata: 'read' };
+    const optionalPermissions: Record<string, string> | undefined = entry.validation_mode === 'pr_checks_reverify'
+      ? { actions: 'read' }
+      : undefined;
 
     return this.withGithub(repo, permissions, async github => {
       const checkPr = await this.preflightLivePr(github, entry);
@@ -686,7 +696,18 @@ export class PlatformMergeQueueService {
       const minUpdatedAtMs = entry.validation_mode === 'pr_checks_reverify' && entry.reverify_dispatched_at
         ? Date.parse(entry.reverify_dispatched_at)
         : null;
-      const evalResult = evaluateRequiredChecks(requiredChecks, runs, statuses, { minUpdatedAtMs });
+      const expectedBaseSha = entry.validation_mode === 'pr_checks_reverify' && minUpdatedAtMs !== null
+        ? entry.candidate_base_sha
+        : null;
+      const verifiedActionRunIds = expectedBaseSha && minUpdatedAtMs !== null
+        ? await this.resolveVerifiedActionRunIds(github, entry, requiredChecks, statuses, minUpdatedAtMs, expectedBaseSha)
+        : undefined;
+      const evalResult = evaluateRequiredChecks(requiredChecks, runs, statuses, {
+        minUpdatedAtMs,
+        expectedBaseSha,
+        verifiedActionRunIds,
+        repoFullName: github.fullName,
+      });
 
       if (evalResult.overall === 'failed') {
         const failedNames = evalResult.failed.map(i => `${i.display_name}（${i.raw_conclusion || 'failure'}）`).join('、');
@@ -741,10 +762,22 @@ export class PlatformMergeQueueService {
       const timeoutMs = config.timeout_minutes * 60_000;
       if (Number.isFinite(startedMs) && this.now() - startedMs >= timeoutMs) {
         const missingNames = evalResult.missing.map(i => i.display_name);
-        const pendingNames = evalResult.pending.map(i => i.display_name);
+        const unverifiedOriginNames = evalResult.pending.filter(i => i.raw_status === 'unverified_origin').map(i => i.display_name);
+        const otherPendingNames = evalResult.pending.filter(i => i.raw_status !== 'unverified_origin').map(i => i.display_name);
+        if (!missingNames.length && unverifiedOriginNames.length && !otherPendingNames.length) {
+          await this.failAndRemove(
+            repo,
+            entry,
+            'unverified_status_origin',
+            `PR #${entry.pr_number} 复验后的必需 Commit Status（${unverifiedOriginNames.join('、')}）未携带可核验的主干提交（${entry.candidate_base_sha?.slice(0, 12) || 'latest'}）或新派发的 Actions 运行链接（target_url），无法确认其对应最新主干，已按安全策略移出合并队列。`,
+            github,
+          );
+          return true;
+        }
         const parts: string[] = [];
         if (missingNames.length) parts.push(`未上报：${missingNames.join('、')}`);
-        if (pendingNames.length) parts.push(`未完成：${pendingNames.join('、')}`);
+        if (otherPendingNames.length) parts.push(`未完成：${otherPendingNames.join('、')}`);
+        if (unverifiedOriginNames.length) parts.push(`来源不可核验：${unverifiedOriginNames.join('、')}`);
         await this.failAndRemove(
           repo,
           entry,
@@ -759,7 +792,81 @@ export class PlatformMergeQueueService {
         nextPollAt: new Date(this.now() + this.pollIntervalMs).toISOString(),
       });
       return false;
-    });
+    }, optionalPermissions);
+  }
+
+  /**
+   * Verifies GitHub Actions workflow runs referenced by `status:` Commit Status `target_url` links after a Mode B
+   * re-verification dispatch. Only runs that started at/after `minUpdatedAtMs`, match the dispatched base/PR target,
+   * and have not failed are returned as verified provenance.
+   */
+  private async resolveVerifiedActionRunIds(
+    github: GitHub,
+    entry: MergeQueueEntryRow,
+    requiredChecks: readonly RequiredCheckRow[],
+    commitStatuses: readonly any[],
+    minUpdatedAtMs: number,
+    expectedBaseSha: string,
+  ): Promise<Set<number>> {
+    const verified = new Set<number>();
+    const requiredStatusContexts = new Set(
+      requiredChecks.filter(c => c.check_key.startsWith('status:')).map(c => c.check_key.slice('status:'.length)),
+    );
+    if (!requiredStatusContexts.size) return verified;
+
+    // Pick newest status per required context (matching evaluateRequiredChecks selection).
+    const latestByContext = new Map<string, any>();
+    for (const st of commitStatuses) {
+      if (!st || typeof st !== 'object') continue;
+      const ctx = typeof st.context === 'string' ? st.context.trim() : '';
+      if (!ctx || !requiredStatusContexts.has(ctx)) continue;
+      const prev = latestByContext.get(ctx);
+      const curMs = Date.parse(String(st.updated_at || st.created_at || ''));
+      const prevMs = prev ? Date.parse(String(prev.updated_at || prev.created_at || '')) : -Infinity;
+      if (!prev || (Number.isFinite(curMs) && (!Number.isFinite(prevMs) || curMs >= prevMs))) {
+        latestByContext.set(ctx, st);
+      }
+    }
+
+    const candidateRunIds = new Set<number>();
+    for (const st of latestByContext.values()) {
+      const updatedMs = Date.parse(String(st.updated_at || st.created_at || ''));
+      if (!Number.isFinite(updatedMs) || updatedMs < minUpdatedAtMs) continue;
+      if (statusContainsBaseSha(st, expectedBaseSha)) continue;
+      const runId = extractActionsRunId(st.target_url, github.fullName);
+      if (runId !== null) candidateRunIds.add(runId);
+    }
+
+    for (const runId of candidateRunIds) {
+      try {
+        const run = await github.request('GET', github.path(`/actions/runs/${runId}`), undefined, true);
+        if (!run || typeof run !== 'object') continue;
+        const createdMs = Date.parse(String(run.created_at || ''));
+        const startedMs = run.run_started_at ? Date.parse(String(run.run_started_at)) : createdMs;
+        if (!Number.isFinite(createdMs) || createdMs < minUpdatedAtMs) continue;
+        if (Number.isFinite(startedMs) && startedMs < minUpdatedAtMs) continue;
+        const conclusion = typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : null;
+        if (conclusion && FAILED_ACTION_RUN_CONCLUSIONS.has(conclusion)) continue;
+
+        const runEvent = String(run.event || '').toLowerCase();
+        const runHeadSha = typeof run.head_sha === 'string' ? run.head_sha.toLowerCase() : '';
+        const runHeadBranch = typeof run.head_branch === 'string' ? run.head_branch : '';
+        if (runEvent === 'workflow_dispatch' || runEvent === 'pull_request_target' || runHeadBranch === entry.base_branch) {
+          if (runHeadSha !== expectedBaseSha) continue;
+        } else if (runEvent === 'pull_request') {
+          const prs = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+          const matchesPr = runHeadSha === entry.locked_head_sha || prs.some((p: any) => Number(p?.number) === entry.pr_number);
+          if (!matchesPr) continue;
+        } else if (runHeadSha && /^[0-9a-f]{40}$/.test(runHeadSha)) {
+          if (runHeadSha !== expectedBaseSha && runHeadSha !== entry.locked_head_sha) continue;
+        }
+
+        verified.add(runId);
+      } catch {
+        // Fail closed on API/permission errors: unverified run IDs stay excluded.
+      }
+    }
+    return verified;
   }
 
   private async stepMerge(
@@ -880,13 +987,20 @@ export class PlatformMergeQueueService {
   ): Promise<void> {
     let actualTreeSha: string | null = null;
     if (mergeCommitSha && /^[a-f0-9]{40}$/i.test(mergeCommitSha)) {
-      try {
-        const commit = await github.request('GET', github.path(`/git/commits/${mergeCommitSha}`), undefined, true);
-        if (typeof commit?.tree?.sha === 'string') {
-          actualTreeSha = commit.tree.sha.toLowerCase();
+      const delays = [0, ...this.treeReadRetryDelaysMs];
+      for (const delayMs of delays) {
+        if (delayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, delayMs));
         }
-      } catch {
-        actualTreeSha = null;
+        try {
+          const commit = await github.request('GET', github.path(`/git/commits/${mergeCommitSha}`), undefined, true);
+          if (typeof commit?.tree?.sha === 'string' && /^[a-f0-9]{40}$/i.test(commit.tree.sha)) {
+            actualTreeSha = commit.tree.sha.toLowerCase();
+            break;
+          }
+        } catch {
+          // Retry briefly on transient GitHub read failures before failing closed to pause the queue.
+        }
       }
     }
 
@@ -1213,6 +1327,7 @@ export class PlatformMergeQueueService {
     repo: Row,
     permissions: Record<string, string>,
     fn: (github: GitHub) => Promise<T>,
+    optionalPermissions?: Record<string, string>,
   ): Promise<T> {
     if (this.githubFactory) {
       const { github, close } = await this.githubFactory(repo, permissions);
@@ -1229,7 +1344,7 @@ export class PlatformMergeQueueService {
     await github.connect(
       false,
       isApp ? permissions : undefined,
-      undefined,
+      isApp ? optionalPermissions : undefined,
       false,
     );
     try {

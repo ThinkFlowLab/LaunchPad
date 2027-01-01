@@ -28,6 +28,52 @@ export interface RequiredChecksEvaluation {
 }
 
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+const HEX_TOKEN_RE = /(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])/gi;
+const ACTIONS_RUN_URL_RE = /\/actions\/runs\/(\d+)(?:\/|$|\?)/i;
+
+/**
+ * Whether a Commit Status carries the expected target base commit SHA (7–40 hex prefix) in its
+ * `description` or `target_url`, proving the status was produced against that exact base commit.
+ */
+export function statusContainsBaseSha(
+  status: { description?: unknown; target_url?: unknown },
+  expectedBaseSha: string,
+): boolean {
+  const base = expectedBaseSha.trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(base)) return false;
+  for (const field of [status.description, status.target_url]) {
+    if (typeof field !== 'string' || !field) continue;
+    const matches = field.match(HEX_TOKEN_RE);
+    if (!matches) continue;
+    for (const token of matches) {
+      if (base.startsWith(token.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts a GitHub Actions workflow run ID from a Commit Status `target_url`.
+ * When `repoFullName` is provided, requires the URL path to reference that exact repository so a URL
+ * pointing at another repository's Actions run cannot satisfy provenance.
+ */
+export function extractActionsRunId(targetUrl: unknown, repoFullName?: string | null): number | null {
+  if (typeof targetUrl !== 'string' || !/^https?:\/\//i.test(targetUrl)) return null;
+  let pathname: string;
+  try {
+    pathname = new URL(targetUrl).pathname;
+  } catch {
+    return null;
+  }
+  if (repoFullName) {
+    const expectedPrefix = `/${repoFullName.trim().toLowerCase()}/actions/runs/`;
+    if (!pathname.toLowerCase().includes(expectedPrefix)) return null;
+  }
+  const m = ACTIONS_RUN_URL_RE.exec(pathname);
+  if (!m) return null;
+  const id = Number(m[1]);
+  return Number.isSafeInteger(id) && id >= 1 ? id : null;
+}
 
 /**
  * Evaluates configured required checks (`status:<context>` and `check:<name>`) against GitHub check-runs
@@ -36,18 +82,30 @@ const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
  * Security / consistency invariants:
  * - A missing required check is NEVER treated as passing; it stays `missing` (causing overall `pending` until
  *   it appears or the queue timeout removes the PR).
- * - When `minUpdatedAtMs` is provided (mode B after base branch advance / reverify dispatch), checks whose
- *   recorded completion/update timestamp predates `minUpdatedAtMs` are treated as stale (`pending`) so old green
- *   checks from a prior base commit cannot pass the new base.
+ * - When `minUpdatedAtMs` is provided (mode B after base branch advance / reverify dispatch):
+ *   - Check Runs (`check:`) must have BOTH `started_at >= minUpdatedAtMs` and `completed_at >= minUpdatedAtMs`.
+ *   - Commit Statuses (`status:`) must have `updated_at >= minUpdatedAtMs` AND, when `expectedBaseSha` is set,
+ *     provable provenance for the dispatched base (either carrying `expectedBaseSha` in `description`/`target_url`
+ *     or linking `target_url` to a verified GitHub Actions run in `verifiedActionRunIds`). Statuses lacking
+ *     provenance fail closed (`pending` / `unverified_origin`) so an older base's run finishing after dispatch
+ *     can never pass verification for the newer base.
  */
 export function evaluateRequiredChecks(
   requiredChecks: readonly Pick<RequiredCheckRow, 'check_key' | 'display_name'>[],
   checkRuns: readonly any[],
   commitStatuses: readonly any[],
-  options: { minUpdatedAtMs?: number | null } = {},
+  options: {
+    minUpdatedAtMs?: number | null;
+    expectedBaseSha?: string | null;
+    verifiedActionRunIds?: ReadonlySet<number>;
+    repoFullName?: string | null;
+  } = {},
 ): RequiredChecksEvaluation {
   const minUpdatedAtMs = typeof options.minUpdatedAtMs === 'number' && Number.isFinite(options.minUpdatedAtMs)
     ? options.minUpdatedAtMs
+    : null;
+  const expectedBaseSha = typeof options.expectedBaseSha === 'string' && /^[0-9a-f]{40}$/i.test(options.expectedBaseSha.trim())
+    ? options.expectedBaseSha.trim().toLowerCase()
     : null;
 
   // Pick the newest check run per exact name.
@@ -109,6 +167,39 @@ export function evaluateRequiredChecks(
           updated_at: updatedIso,
         });
         continue;
+      }
+      if (minUpdatedAtMs !== null && expectedBaseSha) {
+        const hasBaseToken = statusContainsBaseSha(st, expectedBaseSha);
+        const linkedRunId = extractActionsRunId(st.target_url, options.repoFullName);
+        const linkedRunVerified = linkedRunId !== null && Boolean(options.verifiedActionRunIds?.has(linkedRunId));
+        // If the status explicitly links to an Actions run that failed freshness/base verification, ignore it as stale
+        // (even if it posted success or failure after our dispatch, because it ran on an older base).
+        if (!hasBaseToken && linkedRunId !== null && !linkedRunVerified) {
+          items.push({
+            check_key: key,
+            display_name: req.display_name,
+            state: 'pending',
+            raw_status: 'stale',
+            raw_conclusion: stateRaw,
+            details_url: detailsUrl,
+            updated_at: updatedIso,
+          });
+          continue;
+        }
+        // A passing status without base-SHA binding or a verified Actions run link cannot be attributed to the
+        // dispatched base and MUST fail closed instead of merging on a potentially stale run.
+        if (stateRaw === 'success' && !hasBaseToken && !linkedRunVerified) {
+          items.push({
+            check_key: key,
+            display_name: req.display_name,
+            state: 'pending',
+            raw_status: 'unverified_origin',
+            raw_conclusion: stateRaw,
+            details_url: detailsUrl,
+            updated_at: updatedIso,
+          });
+          continue;
+        }
       }
       const state: CheckEvaluationItem['state'] = stateRaw === 'success'
         ? 'passed'

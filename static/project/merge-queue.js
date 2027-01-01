@@ -55,6 +55,7 @@ function mqErrorMessage(err) {
     merge_queue_unknown: detail || '无法读取目标分支的 GitHub 合并队列状态，已按安全策略拒绝操作。',
     merge_queue_paused: detail || '当前分支的平台合并队列处于暂停状态，请先核查并恢复队列。',
     merge_queue_entry_merging: detail || '该 PR 正在执行合入，暂不可取消或移出队列。',
+    unverified_status_origin: detail || '复验后的 Commit Status 缺少可核验的主干提交或新派发的 Actions 运行链接（target_url），已按安全策略移出队列。',
     capability_ceiling_insufficient: detail || '当前项目权限上限低于「可合并」（或项目已停用），请先调高权限上限。',
     github_workflow_write_forbidden: detail || '修改 .github/workflows/ 的 PR 严禁进入自动合并队列，请由维护者在 GitHub 亲自合入。',
     fork_pr_maintainer_approval_required: detail || 'Fork PR 需要具备写权限的人类维护者对精确提交批准或显式入队。',
@@ -389,7 +390,7 @@ function projectMergeQueueCard() {
     );
     reverifyPanel.append(
       reverifyGrid,
-      note('主干未前进且原 PR 必需检查已绿灯时可直接按设定方式合入；主干前进后将自动派发上述工作流并等待新基线下的必需检查刷新通过（复验工作流须将新检查结果回写到原 PR 的 head_sha）。'),
+      note('主干未前进且原 PR 必需检查已绿灯时可直接按设定方式合入；主干前进后将自动派发上述工作流并等待新基线下的必需检查刷新通过（复验工作流须将结果回写到原 PR 的 head_sha，且 Commit Status 须经 target_url 关联新 Actions 运行或在 description/target_url 包含新主干 SHA）。'),
     );
     reverifyPanel.hidden = currentMode !== 'pr_checks_reverify';
 
