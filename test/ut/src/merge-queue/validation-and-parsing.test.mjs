@@ -438,6 +438,13 @@ test('parseMergeQueueCommentCommand parses deterministic slash commands while ig
   assert.equal(parseMergeQueueCommentCommand('```\n/enqueue\n```'), null);
   assert.equal(parseMergeQueueCommentCommand('~~~\n/dequeue\n~~~'), null);
   assert.equal(parseMergeQueueCommentCommand('<!-- /enqueue -->\nThanks!'), null);
+  assert.equal(parseMergeQueueCommentCommand('<!--\n/enqueue\n'), null, 'unterminated HTML comment hides remainder to EOF');
+  assert.equal(parseMergeQueueCommentCommand('<!<!-- hidden -->/enqueue'), null, 'adjacent malformed comment tokens cannot smuggle command');
+  assert.deepEqual(parseMergeQueueCommentCommand('<!-- header -->\n/enqueue\n<!-- footer -->'), {
+    action: 'enqueue',
+    raw: '/enqueue',
+    expectedSha: null,
+  });
   assert.equal(parseMergeQueueCommentCommand('Please run /enqueue after CI passes'), null);
   assert.equal(parseMergeQueueCommentCommand('/enqueue 12345'), null, 'SHA shorter than 7 hex chars is ignored');
   assert.equal(parseMergeQueueCommentCommand('/enqueue not-a-sha'), null);

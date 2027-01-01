@@ -144,6 +144,7 @@ export class PlatformMergeQueueService {
   private readonly inFlightQueues = new Map<string, Promise<void>>();
   private readonly pendingRewake = new Set<string>();
   private readonly activeWork = new Map<string, Set<Promise<void>>>();
+  private readonly handledCommentKeys = new Set<string>();
 
   constructor(readonly store: Store, options: PlatformMergeQueueOptions = {}) {
     this.githubUrl = options.githubUrl || 'https://api.github.com';
@@ -432,12 +433,34 @@ export class PlatformMergeQueueService {
     }
 
     const commentId = comment.id != null ? String(comment.id) : `${prNumber}:${Date.now()}`;
+    const commentKey = `${repositoryId}:${commentId}`;
     const refTag = `github_comment:${commentId}`;
     const marker = `<!-- dept-bot:merge-queue-cmd:${commentId} -->`;
     const repo = await readRepository(this.store, repositoryId);
     if (!repo) return;
 
+    // Fast in-process idempotency for redelivered webhooks across enqueue, refusal, and dequeue paths.
+    if (this.handledCommentKeys.has(commentKey)) return;
+
+    const markHandled = () => {
+      this.handledCommentKeys.add(commentKey);
+      if (this.handledCommentKeys.size > 2000) {
+        const oldest = this.handledCommentKeys.values().next().value;
+        if (oldest !== undefined) this.handledCommentKeys.delete(oldest);
+      }
+    };
+
+    const alreadyRepliedOnGithub = async (github: GitHub): Promise<boolean> => {
+      const existing = await github.pages(github.path(`/issues/${prNumber}/comments`)).catch(() => []);
+      if (Array.isArray(existing) && existing.some(c => typeof c?.body === 'string' && c.body.includes(marker))) {
+        markHandled();
+        return true;
+      }
+      return false;
+    };
+
     const postReply = async (github: GitHub, text: string) => {
+      markHandled();
       await github.request('POST', github.path(`/issues/${prNumber}/comments`), {
         body: `${text}\n\n${marker}`,
       }).catch(() => {});
@@ -445,6 +468,7 @@ export class PlatformMergeQueueService {
 
     if (cmd.action === 'dequeue') {
       await this.withGithub(repo, { metadata: 'read' }, async github => {
+        if (await alreadyRepliedOnGithub(github)) return;
         if (!existingActive) {
           await postReply(github, `PR #${prNumber} 当前不在 LaunchPad 平台合并队列中。`);
           return;
@@ -479,9 +503,13 @@ export class PlatformMergeQueueService {
       WHERE repository_id = ${repositoryId} AND merge_request_ref = ${refTag}
       LIMIT 1
     `;
-    if (dup.length) return;
+    if (dup.length) {
+      markHandled();
+      return;
+    }
 
     await this.withGithub(repo, { pull_requests: 'read', contents: 'read', metadata: 'read' }, async github => {
+      if (await alreadyRepliedOnGithub(github)) return;
       if (!covers(projectCeiling(this.store, repositoryId, policy), 'merge')) {
         await postReply(github, `无法将 PR #${prNumber} 加入平台合并队列：当前项目权限上限低于「可合并」，请先在控制台「能力与交付权限」调整上限。`);
         return;
@@ -544,12 +572,14 @@ export class PlatformMergeQueueService {
         return;
       }
 
-      // Fork PR TOCTOU defense: a bare `/enqueue` comment cannot prove which head SHA the maintainer viewed if the
-      // fork pushed right before the webhook fired. Allow explicit maintainer override on a Fork PR ONLY when the
-      // comment explicitly pins `headSha` (e.g. `/enqueue <sha>`); otherwise require an existing GitHub `APPROVED`
-      // review pinned to `headSha`.
+      // Fork PR TOCTOU & prefix-collision defense: a bare `/enqueue` or short-prefix comment cannot prove which
+      // exact commit the maintainer reviewed (a fork author could craft a colliding short prefix and push before
+      // webhook delivery). Allow explicit comment override on a Fork PR ONLY when the comment pins the full
+      // 40-character commit SHA matching `headSha`; otherwise require an existing GitHub `APPROVED` review pinned
+      // to `headSha`. Same-repository PRs may still use short 7–40 char prefixes or bare `/enqueue`.
       const isFork = isForkPullRequest(pr);
-      const explicitApprover = !isFork || Boolean(cmd.expectedSha)
+      const hasFullExactSha = Boolean(cmd.expectedSha && /^[0-9a-f]{40}$/.test(cmd.expectedSha) && cmd.expectedSha === headSha);
+      const explicitApprover = !isFork || hasFullExactSha
         ? `explicit:comment:${commenterId}:${commenterLogin}`
         : null;
 
@@ -567,7 +597,7 @@ export class PlatformMergeQueueService {
       });
       if (!enqueued.ok) {
         const extraHint = isFork && enqueued.code === 'fork_pr_maintainer_approval_required'
-          ? `（请先对该提交提交 APPROVED 检视，或评论 \`/enqueue ${headSha.slice(0, 12)}\` 锁定精确提交后入队。）`
+          ? `（请先对该提交提交 APPROVED 检视，或评论 \`/enqueue ${headSha}\` 锁定完整 40 位提交哈希后入队。）`
           : '';
         await postReply(github, `无法将 PR #${prNumber} 加入平台合并队列：${enqueued.detail}${extraHint}`);
         return;

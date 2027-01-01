@@ -833,6 +833,30 @@ const ENQUEUE_CMD_RE = /^\/(?:enqueue|mq|merge-queue(?:\s+(?:add|enqueue))?)(?:\
 const DEQUEUE_CMD_RE = /^\/(?:dequeue|unqueue|merge-queue\s+(?:remove|cancel))$/i;
 
 /**
+ * Strips HTML comment spans (`<!-- ... -->`) using an index scanner rather than regex replacement so
+ * nested/adjacent comment tokens cannot survive sanitization and unterminated `<!--` hides everything to EOF
+ * (matching GitHub Markdown rendering).
+ */
+function stripHtmlComments(input: string): string {
+  let out = '';
+  let i = 0;
+  while (i < input.length) {
+    const start = input.indexOf('<!--', i);
+    if (start < 0) {
+      out += input.slice(i);
+      break;
+    }
+    out += input.slice(i, start);
+    const end = input.indexOf('-->', start + 4);
+    if (end < 0) {
+      break;
+    }
+    i = end + 3;
+  }
+  return out;
+}
+
+/**
  * Parses deterministic slash commands from a GitHub PR comment (`issue_comment.created`),
  * ignoring HTML comments, fenced code blocks, and `>` blockquotes so quoting a command in
  * discussion or documentation never triggers queue mutations.
@@ -844,7 +868,7 @@ const DEQUEUE_CMD_RE = /^\/(?:dequeue|unqueue|merge-queue\s+(?:remove|cancel))$/
  */
 export function parseMergeQueueCommentCommand(body: unknown): MergeQueueCommentCommand | null {
   if (typeof body !== 'string' || !body.trim()) return null;
-  const withoutComments = body.replace(/<!--[\s\S]*?-->/g, '');
+  const withoutComments = stripHtmlComments(body);
   const lines = withoutComments.split(/\r?\n/);
   let inFence: string | null = null;
   let found: MergeQueueCommentCommand | null = null;
