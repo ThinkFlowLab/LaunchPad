@@ -100,6 +100,12 @@ function fullValidSubmission(goalId, extra = {}) {
 
 async function fakeGitHubServer(t, baseSha) {
   const calls = [];
+  const dayMs = 86_400_000;
+  const minMs = 60_000;
+  const nowMs = Date.now();
+  const isoAt = offsetMs => new Date(nowMs + offsetMs).toISOString();
+  const run1StartMs = nowMs - 2 * dayMs;
+  const run2StartMs = nowMs - 3 * dayMs;
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     calls.push(`${req.method} ${url.pathname}${url.search}`);
@@ -116,40 +122,40 @@ async function fakeGitHubServer(t, baseSha) {
     }
     if (url.pathname === '/repos/fixture/project-101/commits') {
       return send([
-        { sha: baseSha, commit: { message: 'feat: latest base commit', author: { date: '2026-12-04T00:00:00Z', name: 'dev' } }, author: { login: 'dev' } },
+        { sha: baseSha, commit: { message: 'feat: latest base commit', author: { date: isoAt(-1 * dayMs), name: 'dev' } }, author: { login: 'dev' } },
       ]);
     }
     if (url.pathname === '/repos/fixture/project-101/issues') {
       if (url.searchParams.get('state') === 'open') {
         return send([
-          { number: 1564, title: 'Repository overview & caretaking', state: 'open', labels: [{ name: 'enhancement' }], updated_at: '2026-12-04T00:00:00Z', created_at: '2026-12-01T00:00:00Z', user: { login: 'owner' } },
-          { number: 1001, title: 'Old stale issue', state: 'open', labels: [], updated_at: '2026-09-01T00:00:00Z', created_at: '2026-08-01T00:00:00Z', user: { login: 'someone' } },
+          { number: 1564, title: 'Repository overview & caretaking', state: 'open', labels: [{ name: 'enhancement' }], updated_at: isoAt(-1 * dayMs), created_at: isoAt(-4 * dayMs), user: { login: 'owner' } },
+          { number: 1001, title: 'Old stale issue', state: 'open', labels: [], updated_at: isoAt(-120 * dayMs), created_at: isoAt(-150 * dayMs), user: { login: 'someone' } },
         ]);
       }
       return send([
-        { number: 1564, title: 'Repository overview & caretaking', state: 'open', labels: [{ name: 'enhancement' }], updated_at: '2026-12-04T00:00:00Z', created_at: '2026-12-01T00:00:00Z', user: { login: 'owner' } },
-        { number: 202, title: 'PR 1 caretaking engine', state: 'closed', pull_request: {}, updated_at: '2026-12-03T00:00:00Z', user: { login: 'dev' } },
+        { number: 1564, title: 'Repository overview & caretaking', state: 'open', labels: [{ name: 'enhancement' }], updated_at: isoAt(-1 * dayMs), created_at: isoAt(-4 * dayMs), user: { login: 'owner' } },
+        { number: 202, title: 'PR 1 caretaking engine', state: 'closed', pull_request: {}, updated_at: isoAt(-2 * dayMs), user: { login: 'dev' } },
       ]);
     }
     if (url.pathname === '/repos/fixture/project-101/pulls') {
       return send([
-        { number: 202, title: 'PR 1 caretaking engine', state: 'closed', merged_at: '2026-12-03T12:00:00Z', draft: false, head: { ref: 'feat/pr1' }, base: { ref: 'main' }, labels: [], updated_at: '2026-12-03T12:00:00Z', user: { login: 'dev' } },
-        { number: 205, title: 'Open follow-up PR', state: 'open', merged_at: null, draft: false, head: { ref: 'feat/pr2' }, base: { ref: 'main' }, labels: [], updated_at: '2026-12-04T00:00:00Z', user: { login: 'dev' } },
+        { number: 202, title: 'PR 1 caretaking engine', state: 'closed', merged_at: isoAt(-2 * dayMs + 12 * 3600_000), draft: false, head: { ref: 'feat/pr1' }, base: { ref: 'main' }, labels: [], updated_at: isoAt(-2 * dayMs + 12 * 3600_000), user: { login: 'dev' } },
+        { number: 205, title: 'Open follow-up PR', state: 'open', merged_at: null, draft: false, head: { ref: 'feat/pr2' }, base: { ref: 'main' }, labels: [], updated_at: isoAt(-1 * dayMs), user: { login: 'dev' } },
       ]);
     }
     if (url.pathname === '/repos/fixture/project-101/pulls/150') {
-      return send({ number: 150, title: 'Older pinned PR', state: 'closed', merged_at: '2026-11-10T00:00:00Z' });
+      return send({ number: 150, title: 'Older pinned PR', state: 'closed', merged_at: isoAt(-45 * dayMs) });
     }
     if (url.pathname === '/repos/fixture/project-101/actions/runs') {
       return send({
         workflow_runs: [
-          { id: 1, name: 'CI', event: 'push', status: 'completed', conclusion: 'success', head_sha: baseSha, created_at: '2026-12-03T00:00:00Z', run_started_at: '2026-12-03T00:00:00Z', updated_at: '2026-12-03T00:03:00Z', html_url: 'https://github.com/fixture/project-101/actions/runs/1' },
-          { id: 2, name: 'CI', event: 'push', status: 'completed', conclusion: 'success', head_sha: baseSha, created_at: '2026-12-02T00:00:00Z', run_started_at: '2026-12-02T00:00:00Z', updated_at: '2026-12-02T00:05:00Z', html_url: 'https://github.com/fixture/project-101/actions/runs/2' },
+          { id: 1, name: 'CI', event: 'push', status: 'completed', conclusion: 'success', head_sha: baseSha, created_at: new Date(run1StartMs).toISOString(), run_started_at: new Date(run1StartMs).toISOString(), updated_at: new Date(run1StartMs + 3 * minMs).toISOString(), html_url: 'https://github.com/fixture/project-101/actions/runs/1' },
+          { id: 2, name: 'CI', event: 'push', status: 'completed', conclusion: 'success', head_sha: baseSha, created_at: new Date(run2StartMs).toISOString(), run_started_at: new Date(run2StartMs).toISOString(), updated_at: new Date(run2StartMs + 5 * minMs).toISOString(), html_url: 'https://github.com/fixture/project-101/actions/runs/2' },
         ],
       });
     }
     if (url.pathname === '/repos/fixture/project-101/releases') {
-      return send([{ tag_name: 'v1.2.0', name: 'v1.2.0', draft: false, prerelease: false, published_at: '2026-11-30T00:00:00Z' }]);
+      return send([{ tag_name: 'v1.2.0', name: 'v1.2.0', draft: false, prerelease: false, published_at: isoAt(-5 * dayMs) }]);
     }
     send({ message: 'Not Found' }, 404);
   });

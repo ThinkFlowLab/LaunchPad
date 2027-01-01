@@ -275,7 +275,7 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
 
   const snoozeRes = await collab(`/api/repositories/101/overview/findings/${encodeURIComponent(fp)}`, 'PATCH', {
     state: 'snoozed',
-    snoozed_until: '2027-01-01T00:00:00.000Z',
+    snoozed_until: new Date(Date.now() + 30 * 86_400_000).toISOString(),
   });
   assert.equal(snoozeRes.status, 200);
   assert.equal(snoozeRes.value.finding.snooze_active, true);
