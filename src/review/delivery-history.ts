@@ -455,7 +455,7 @@ export async function recordPullRequestObservation(store: Store, repositoryId: s
 }
 
 /** Persist a same-repo Issue's open/closed observation and close reason (completed vs not_planned). */
-export async function recordIssueObservation(store: Store, repositoryId: string, issue: any): Promise<boolean> {
+export async function recordIssueObservation(store: Store, repositoryId: string, issue: any, observedAt?: string | Date | null): Promise<boolean> {
   const number = Number(issue?.number);
   if (!Number.isSafeInteger(number) || number < 1) return false;
   const rawState = String(issue?.state ?? '').toLowerCase();
@@ -464,13 +464,17 @@ export async function recordIssueObservation(store: Store, repositoryId: string,
     ? issue.state_reason.trim().toLowerCase().slice(0, 64)
     : null;
   const htmlUrl = typeof issue?.html_url === 'string' && /^https?:\/\//.test(issue.html_url) ? issue.html_url.slice(0, 500) : null;
+  const observedDate = observedAt != null && Number.isFinite(Date.parse(String(observedAt))) ? new Date(String(observedAt)) : null;
   await store.pg.sql`INSERT INTO issue_observations(repository_id,number,state,state_reason,html_url,observed_at)
-    VALUES(${repositoryId},${number},${rawState},${stateReason},${htmlUrl},now())
+    VALUES(${repositoryId},${number},${rawState},${stateReason},${htmlUrl},coalesce(${observedDate}::timestamptz,now()))
     ON CONFLICT (repository_id,number) DO UPDATE SET
-      state=excluded.state,
-      state_reason=CASE WHEN excluded.state='closed' THEN coalesce(excluded.state_reason,issue_observations.state_reason) ELSE NULL END,
-      html_url=coalesce(excluded.html_url,issue_observations.html_url),
-      observed_at=excluded.observed_at`;
+      state=CASE WHEN excluded.observed_at>=issue_observations.observed_at THEN excluded.state ELSE issue_observations.state END,
+      state_reason=CASE WHEN excluded.observed_at>=issue_observations.observed_at
+        THEN (CASE WHEN excluded.state='closed' THEN coalesce(excluded.state_reason,issue_observations.state_reason) ELSE NULL END)
+        ELSE issue_observations.state_reason END,
+      html_url=CASE WHEN excluded.observed_at>=issue_observations.observed_at
+        THEN coalesce(excluded.html_url,issue_observations.html_url) ELSE issue_observations.html_url END,
+      observed_at=greatest(issue_observations.observed_at,excluded.observed_at)`;
   return true;
 }
 
@@ -502,9 +506,16 @@ function issueResolutionFromObservation(number: number, state: string, reason: s
   return { number, resolved: false, state: 'unknown' };
 }
 
-async function historicalIssueFromDeliveries(store: Store, repositoryId: string, number: number): Promise<{ state: 'open' | 'closed'; state_reason: string | null; html_url: string | null } | null> {
+interface HistoricalIssueObservation {
+  state: 'open' | 'closed';
+  state_reason: string | null;
+  html_url: string | null;
+  observed_at: string | null;
+}
+
+async function historicalIssueFromDeliveries(store: Store, repositoryId: string, number: number): Promise<HistoricalIssueObservation | null> {
   try {
-    const rows = await store.pg.sql<Row[]>`SELECT payload,payload_ref,payload_removed_at,body_complete FROM deliveries
+    const rows = await store.pg.sql<Row[]>`SELECT payload,received_at,payload_ref,payload_removed_at,body_complete FROM deliveries
       WHERE repository_id=${repositoryId} AND event='issues' AND body_complete=1 AND payload_removed_at IS NULL AND payload_ref IS NULL
       ORDER BY received_at DESC,seq DESC LIMIT 250`;
     for (const row of rows) {
@@ -523,41 +534,23 @@ async function historicalIssueFromDeliveries(store: Store, repositoryId: string,
       if (state !== 'open' && state !== 'closed') continue;
       const reason = state === 'closed' ? normalizedIssueReason(issue.state_reason) : null;
       const htmlUrl = typeof issue.html_url === 'string' && /^https?:\/\//.test(issue.html_url) ? issue.html_url.slice(0, 500) : null;
-      return { state, state_reason: reason, html_url: htmlUrl };
+      return { state, state_reason: reason, html_url: htmlUrl, observed_at: row.received_at ? String(row.received_at) : null };
     }
   } catch { /* historical fallback is best effort */ }
   return null;
 }
 
-async function historicalIssueFromLifecycleEvents(store: Store, repositoryId: string, number: number): Promise<{ state: 'open' | 'closed'; state_reason: string | null; html_url: string | null } | null> {
-  try {
-    const [event] = await store.pg.sql<Row[]>`SELECT event_type,meta FROM issue_lifecycle_events
-      WHERE repository_id=${repositoryId} AND issue_number=${number} AND event_type IN ('opened','closed','reopened')
-      ORDER BY occurred_at DESC,seq DESC LIMIT 1`;
-    if (!event) return null;
-    const eventType = String(event.event_type ?? '').toLowerCase();
-    if (eventType === 'opened' || eventType === 'reopened') return { state: 'open', state_reason: null, html_url: null };
-    if (eventType === 'closed') {
-      let meta: any = {};
-      try { meta = typeof event.meta === 'string' ? JSON.parse(event.meta) : event.meta; } catch { meta = {}; }
-      const rawReason = normalizedIssueReason(meta?.state_reason ?? meta?.close_reason ?? meta?.reason);
-      const reason = rawReason && rawReason !== 'closed' && rawReason !== 'close' ? rawReason : null;
-      return { state: 'closed', state_reason: reason, html_url: null };
-    }
-  } catch { /* best effort */ }
+function lifecycleIssueObservation(event: Row | undefined): HistoricalIssueObservation | null {
+  if (!event) return null;
+  const eventType = String(event.event_type ?? '').trim().toLowerCase();
+  let meta: any = {};
+  try { meta = typeof event.meta === 'string' ? JSON.parse(event.meta) : event.meta; } catch { meta = {}; }
+  const rawReason = normalizedIssueReason(meta?.state_reason ?? meta?.close_reason ?? meta?.reason);
+  const reason = rawReason && rawReason !== 'closed' && rawReason !== 'close' ? rawReason : null;
+  const observed_at = event.occurred_at ? String(event.occurred_at) : null;
+  if (eventType === 'opened' || eventType === 'reopened') return { state: 'open', state_reason: null, html_url: null, observed_at };
+  if (eventType === 'closed') return { state: 'closed', state_reason: reason, html_url: null, observed_at };
   return null;
-}
-
-async function persistHistoricalIssueObservation(
-  store: Store,
-  repositoryId: string,
-  number: number,
-  observed: { state: 'open' | 'closed'; state_reason: string | null; html_url: string | null } | null,
-): Promise<void> {
-  if (!observed) return;
-  await recordIssueObservation(store, repositoryId, {
-    number, state: observed.state, state_reason: observed.state_reason, html_url: observed.html_url,
-  }).catch(() => false);
 }
 
 async function connectDependencyGitHub(store: Store, repositoryId: string, options: DeliveryDependencyReadOptions): Promise<GitHub | null> {
@@ -628,83 +621,112 @@ export async function resolveDeliveryDependency(
     ? (prMetric.merged_at != null || String(prMetric.state ?? '').toLowerCase() === 'merged'
       ? 'merged' : String(prMetric.state ?? '').toLowerCase())
     : null;
+  // board_objects stores GitHub's PR state only: a merged PR is also 'closed', so a closed board row never proves
+  // closed_unmerged; unknown pre-existing PRs are resolved through the controlled GitHub read fallback instead.
   const prBoardState = prBoard ? String(prBoard.github_state ?? '').toLowerCase() : null;
-  if (Number(botPr?.merged ?? 0) === 1 || prObservedState === 'merged' || metricState === 'merged') {
+  if (Number(botPr?.merged ?? 0) === 1 || prObservedState === 'merged' || metricState === 'merged' || prBoardState === 'merged') {
     return { number, resolved: true, state: 'merged' };
   }
   const [link] = await sql`SELECT state FROM pull_request_links WHERE repository_id=${repositoryId} AND pr_number=${number}
     ORDER BY CASE state WHEN 'merged' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, last_seen_at DESC LIMIT 1`;
   if (String(link?.state) === 'merged') return { number, resolved: true, state: 'merged' };
-  if (botPrState === 'closed' || prObservedState === 'closed' || metricState === 'closed' || String(link?.state) === 'closed' || prBoardState === 'closed') {
+  if (botPrState === 'closed' || prObservedState === 'closed' || metricState === 'closed' || String(link?.state) === 'closed') {
     return { number, resolved: false, state: 'closed_unmerged' };
   }
-  if (botPr || prObservation || prMetric || link || prBoard) return { number, resolved: false, state: 'open' };
+  if (botPr || prObservation || prMetric || link || prBoardState === 'open') return { number, resolved: false, state: 'open' };
 
   const [[issueObservation], [issueBoard], [issueMetric], [issueLifecycle]] = await Promise.all([
     sql`SELECT state,state_reason,observed_at FROM issue_observations WHERE repository_id=${repositoryId} AND number=${number}`,
-    sql`SELECT github_state,coalesce(state_at,last_seen) AS state_at FROM board_objects
+    sql`SELECT github_state,coalesce(state_at,last_seen) AS observed_at FROM board_objects
       WHERE repository_id=${repositoryId} AND object_type='issue' AND object_number=${number}`,
-    sql`SELECT state FROM issue_lifecycle_metrics WHERE repository_id=${repositoryId} AND issue_number=${number}`,
+    sql`SELECT state,coalesce(closed_at,updated_at) AS observed_at FROM issue_lifecycle_metrics
+      WHERE repository_id=${repositoryId} AND issue_number=${number}`,
     sql`SELECT event_type,meta,occurred_at FROM issue_lifecycle_events
       WHERE repository_id=${repositoryId} AND issue_number=${number} AND event_type IN ('opened','closed','reopened')
       ORDER BY occurred_at DESC,seq DESC LIMIT 1`,
   ]);
-  const boardState = issueBoard ? String(issueBoard.github_state ?? '').trim().toLowerCase() : null;
-  const observationState = issueObservation ? String(issueObservation.state ?? '').trim().toLowerCase() : null;
-  const observationReason = normalizedIssueReason(issueObservation?.state_reason);
-  const observationAt = issueObservation?.observed_at ? Date.parse(String(issueObservation.observed_at)) : NaN;
-  const boardAt = issueBoard?.state_at ? Date.parse(String(issueBoard.state_at)) : NaN;
-  const lifecycleAt = issueLifecycle?.occurred_at ? Date.parse(String(issueLifecycle.occurred_at)) : NaN;
-  const boardNewer = Number.isFinite(boardAt) && (!Number.isFinite(observationAt) || boardAt >= observationAt);
-  const lifecycleType = String(issueLifecycle?.event_type ?? '').trim().toLowerCase();
-  const lifecycleNewer = Number.isFinite(lifecycleAt) && (!Number.isFinite(observationAt) || lifecycleAt >= observationAt);
-  if (observationState === 'open') return { number, resolved: false, state: 'open' };
-  if (lifecycleNewer && (lifecycleType === 'open' || lifecycleType === 'reopened')) return { number, resolved: false, state: 'open' };
-  if (observationState === 'closed') {
-    // Reconcile against a newer board projection or lifecycle event: a reopened Issue must not trust a stale completed observation.
-    if (boardState === 'open' && (boardNewer || !Number.isFinite(observationAt))) return { number, resolved: false, state: 'open' };
-    if (observationReason) return issueResolutionFromObservation(number, 'closed', observationReason);
-  }
-  if (boardState === 'open') return { number, resolved: false, state: 'open' };
 
-  const knownClosedIssue = Boolean(
-    observationState === 'closed' || boardState === 'closed'
-    || String(issueMetric?.state ?? '').toLowerCase() === 'closed'
-    || String(issueLifecycle?.event_type ?? '').toLowerCase() === 'closed',
-  );
-  if (observationState === 'closed' || knownClosedIssue || issueBoard || issueMetric || issueLifecycle) {
-    const lifecycleObserved = await historicalIssueFromLifecycleEvents(store, repositoryId, number);
-    const deliveryObserved = await historicalIssueFromDeliveries(store, repositoryId, number);
-    const observed = deliveryObserved ?? lifecycleObserved;
-    if (observed) {
-      await persistHistoricalIssueObservation(store, repositoryId, number, observed);
-      if (observed.state === 'open') return { number, resolved: false, state: 'open' };
-      if (observed.state_reason) return issueResolutionFromObservation(number, 'closed', observed.state_reason);
+  type IssueCandidate = { state: 'open' | 'closed'; reason: string | null; at: number; source: string };
+  const ranked: { current: IssueCandidate | null } = { current: null };
+  const consider = (
+    stateRaw: unknown,
+    reason: string | null,
+    observedAt: unknown,
+    source: string,
+    allowEqualStateOverride = true,
+  ) => {
+    const state = String(stateRaw ?? '').trim().toLowerCase();
+    if (state !== 'open' && state !== 'closed') return;
+    const at = observedAt != null ? Date.parse(String(observedAt)) : NaN;
+    const current = ranked.current;
+    if (!current) {
+      ranked.current = { state, reason, at, source };
+      return;
     }
-    if (knownClosedIssue || observationState === 'closed') {
+    if (Number.isFinite(at) && (!Number.isFinite(current.at) || at > current.at)) {
+      const nextReason = state === current.state ? (reason ?? current.reason) : reason;
+      ranked.current = { state, reason: nextReason, at, source };
+      return;
+    }
+    if (Number.isFinite(at) && Number.isFinite(current.at) && at === current.at) {
+      if (state === 'closed' && current.state === 'closed') {
+        if (reason && !current.reason) current.reason = reason;
+        return;
+      }
+      if (allowEqualStateOverride && state !== current.state) {
+        ranked.current = { state, reason, at, source };
+      }
+    }
+  };
+
+  consider(issueObservation?.state, normalizedIssueReason(issueObservation?.state_reason), issueObservation?.observed_at, 'issue_observation');
+  consider(issueMetric?.state, null, issueMetric?.observed_at, 'issue_lifecycle_metrics');
+  consider(issueBoard?.github_state, null, issueBoard?.observed_at, 'board_objects');
+  const lifecycle = lifecycleIssueObservation(issueLifecycle);
+  if (lifecycle) consider(lifecycle.state, lifecycle.state_reason, lifecycle.observed_at, 'issue_lifecycle_events');
+
+  // Reconcile against historical delivery payloads too: when an older inline open payload was superseded by a newer
+  // closed board/lifecycle state (or an observation is missing), the close reason may still be found in deliveries.
+  const beforeHistorical = ranked.current;
+  if (!beforeHistorical || beforeHistorical.state === 'open' || !beforeHistorical.reason) {
+    const historicalDelivery = await historicalIssueFromDeliveries(store, repositoryId, number);
+    if (historicalDelivery) {
+      consider(historicalDelivery.state, historicalDelivery.state_reason, historicalDelivery.observed_at, 'historical_delivery', false);
+    }
+  }
+
+  const effective = ranked.current;
+  if (effective) {
+    const observationState = issueObservation ? String(issueObservation.state ?? '').trim().toLowerCase() : null;
+    const observationReason = normalizedIssueReason(issueObservation?.state_reason);
+    if (!issueObservation || observationState !== effective.state
+      || (effective.state === 'closed' && effective.reason && observationReason !== effective.reason)) {
+      await recordIssueObservation(store, repositoryId, {
+        number, state: effective.state, state_reason: effective.state === 'closed' ? effective.reason : null,
+      }, Number.isFinite(effective.at) ? new Date(effective.at) : null).catch(() => false);
+    }
+  }
+  if (effective?.state === 'open') {
+    if (options.github || options.githubUrl) {
       const githubRead = await readGitHubIssue(store, repositoryId, number, options);
       if (githubRead) return githubRead;
-      return { number, resolved: false, state: 'issue_closed_incomplete' };
     }
     return { number, resolved: false, state: 'open' };
   }
-
-  // No local PR/Issue projection: historical issue webhook payloads/lifecycle events still carry the close reason.
-  const historical = await historicalIssueFromDeliveries(store, repositoryId, number)
-    ?? await historicalIssueFromLifecycleEvents(store, repositoryId, number);
-  if (historical) {
-    await persistHistoricalIssueObservation(store, repositoryId, number, historical);
-    if (historical.state === 'open') return { number, resolved: false, state: 'open' };
-    if (historical.state_reason) return issueResolutionFromObservation(number, 'closed', historical.state_reason);
+  if (effective?.state === 'closed') {
+    if (effective.reason) return issueResolutionFromObservation(number, 'closed', effective.reason);
+    const githubRead = await readGitHubIssue(store, repositoryId, number, options);
+    if (githubRead) return githubRead;
+    return { number, resolved: false, state: 'issue_closed_incomplete' };
   }
-  // No local projection yet (for example a dependency only known after deployment): controlled read fallback if configured.
+
+  // No local PR/Issue projection: controlled read fallback if configured.
   if (options.github || options.githubUrl) {
     const prRead = await readGitHubPullRequest(store, repositoryId, number, options);
     if (prRead) return prRead;
     const issueRead = await readGitHubIssue(store, repositoryId, number, options);
     if (issueRead) return issueRead;
   }
-  if (historical) return { number, resolved: false, state: 'issue_closed_incomplete' };
   return { number, resolved: false, state: 'unknown' };
 }
 
