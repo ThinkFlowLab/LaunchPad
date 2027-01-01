@@ -49,12 +49,13 @@ test('undeclared legacy PRs and blocked rows do not get partial-delivery badges 
     number: 24, title: 'Legacy PR issue', status: 'developing', pr: { number: 124, url: 'https://github.invalid/pull/124' },
     delivery: { status: 'partial', declared: false, remaining_items: [], blocked_by: [], pr_number: 124, closing_keyword: null },
     reason: '已开出 PR #124（未声明交付完整度，按不完整处理 · 开放中）',
-    next_step: '补充 completed 里程碑的 delivery_status（完整交付需 PR 正文含 Closes #24，部分交付需 remaining_items）',
+    next_step: '请确认该 PR 是否完整解决本 Issue（完整交付需在 PR 正文写 Closes #24，部分交付请说明剩余事项）',
   });
   assert.match(legacy.text, /未声明交付完整度/);
   assert.doesNotMatch(legacy.text, /已开部分 PR|已完整开 PR/);
   assert.match(legacy.text, /→ PR #124/);
-  assert.match(legacy.text, /下一步：补充 completed 里程碑的 delivery_status/);
+  assert.match(legacy.text, /下一步：请确认该 PR 是否完整解决本 Issue/);
+  assert.doesNotMatch(legacy.text, /delivery_status|remaining_items/);
 
   const blocked = render({
     number: 25, title: 'Blocked issue with old PR', status: 'blocked', pr: { number: 125, url: 'https://github.invalid/pull/125' },

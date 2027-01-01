@@ -233,7 +233,14 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     await expect(undeclaredRow).not.toContainText('→ 部分 PR');
     await expect(undeclaredRow).not.toContainText('Refs #110');
     await expect(undeclaredRow).toContainText('已开出 PR #208（未声明交付完整度，按不完整处理');
-    await expect(undeclaredRow).toContainText('下一步：补充 completed 里程碑的 delivery_status');
+    await expect(undeclaredRow).toContainText('下一步：请确认该 PR 是否完整解决本 Issue');
+    await expect(undeclaredRow).not.toContainText('delivery_status');
+    await expect(undeclaredRow).not.toContainText('remaining_items');
+    // Expanding Issue #101 shows its bot PR #205 even without a closing-keyword webhook row (#608)
+    await page.locator('[data-issue-toggle="101"]').click();
+    await expect(page.locator('[data-issue-chain="101"]')).toContainText('关联 PR（1）');
+    await expect(page.locator('[data-issue-chain="101"]')).toContainText('#205');
+    await page.locator('[data-issue-toggle="101"]').click();
     await expect(page.locator('[data-issue-number="103"]')).toContainText('请补充浏览器报错日志');
     await expect(page.locator('[data-issue-number="104"]')).toContainText('决定是否保留旧长期令牌');
 

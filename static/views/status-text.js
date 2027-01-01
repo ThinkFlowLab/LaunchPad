@@ -2,6 +2,18 @@
 const terminalStates = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
 const kindLabels = { 'review.issue': '检视 Issue', 'review.pr': '检视 PR', 'development.issue': '开发 Issue', 'development.pr': '跟进 bot PR', 'release.observe': 'CI 观察', 'release.notes': '发行说明', 'actions.failures': 'Actions 失败分析',
   'workflow.issue': '通用回复 Issue', 'workflow.pr': '通用回复 PR', 'task.request': '普通任务', 'task.development': '开发任务' };
+function humanTaskTitle(item) {
+  const raw = String(item?.summary || '').trim();
+  const kind = String(item?.kind || '').trim();
+  const bareKind = /^(review\.(?:pr|issue)|development\.(?:pr|issue)|workflow\.(?:pr|issue)|task\.(?:request|development))(?:\s+#(\d+))?$/.exec(raw);
+  if (bareKind) {
+    const label = own(kindLabels, bareKind[1]) || bareKind[1];
+    return bareKind[2] ? `${label} #${bareKind[2]}` : label;
+  }
+  if (raw) return raw;
+  const fallbackLabel = own(kindLabels, kind);
+  return fallbackLabel ? `${fallbackLabel}${item?.object_number ? ' #' + item.object_number : ''}` : `任务 ${shortId(item?.id)}`;
+}
 const modeLabels = { 'review.issue': '检视', 'review.pr': '检视', 'development.issue': '开发', 'development.pr': '跟进' };
 const phaseLabels = { prepare: '准备工作区', model: '模型执行', validate: '测试验证', acceptance: '独立验收', publish: '发布', done: '完成' };
 const own = (map, key) => Object.hasOwn(map, key) ? map[key] : undefined;

@@ -50,7 +50,7 @@ function renderTaskProgress(progress) {
   const fileBox = element('div', '', 'task-progress-files');
   fileBox.dataset.testid = 'task-progress-files';
   const fileList = (title, items, state) => {
-    const row = element('div', 'task-progress-file-row');
+    const row = element('div', '', 'task-progress-file-row');
     row.append(element('span', title, 'task-progress-key'));
     if (!items.length) { row.append(element('span', '尚无记录', 'muted')); return row; }
     const list = element('ul', '', 'task-progress-file-list');

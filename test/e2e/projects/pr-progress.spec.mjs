@@ -86,8 +86,23 @@ async function fixture() {
   // #206: pending PR (open, no tasks)
   await seedPr('101', 206, 'Update contributor documentation links', 'open', 0, '2026-11-22T07:40:00.000Z');
 
-  // #207: closed PR
+  // #207: closed unmerged PR
   await seedPr('101', 207, 'Historical closed PR', 'closed', 0, '2026-11-22T06:00:00.000Z');
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,mergeable_state,created_at,merged_at,closed_at,updated_at)
+    VALUES('101',207,'Historical closed PR','closed',0,0,'alice','main','feat/closed','clean','2026-11-21T06:00:00.000Z',NULL,'2026-11-22T06:00:00.000Z','2026-11-22T06:00:00.000Z')`;
+
+  // #208: merged PR with an older human_decision_required review (must show 已合入, not 待检视/需人工处理)
+  await seedPr('101', 208, 'Merged delivery PR', 'closed', 0, '2026-11-22T07:00:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+     VALUES('t-pr-208-rev','101','review.pr','succeeded','review.pr #208',?,208,'5555555555555555555555555555555555555555','2026-11-21T08:00:00.000Z','2026-11-21T08:10:00.000Z')`,
+    JSON.stringify({
+      conclusion: 'human_decision_required',
+      recommendation: 'Old pre-merge note.',
+      findings: [{ id: 'F1', format: 'discussion', body: 'Old gate note', requires_human_decision: true, human_action: '旧提交上需要决定' }],
+    }),
+  );
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,merged_at,closed_at,updated_at)
+    VALUES('101',208,'Merged delivery PR','merged',0,1,'bot','main','bot/issue-208','6666666666666666666666666666666666666666','clean','2026-11-21T07:00:00.000Z','2026-11-22T07:00:00.000Z','2026-11-22T07:00:00.000Z','2026-11-22T07:00:00.000Z')`;
 
   // Foreign repo #301
   await seedPr('202', 301, 'Secret repo PR', 'open', 0, '2026-11-22T08:00:00.000Z');
@@ -158,6 +173,8 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await page.locator('[data-pr-toggle="204"]').click();
     const chain204 = page.locator('[data-pr-chain="204"]');
     await expect(chain204).toBeVisible();
+    await expect(chain204).not.toContainText('关联 PR（0）');
+    await expect(chain204).not.toContainText('暂无关联 PR');
     await expect(chain204).toContainText('检视 PR #204');
     await expect(chain204).toContainText('事件分派记录（显示 20 / 共 22 条）');
     await expect(chain204).toContainText('仅展示最近 20 条分派记录（共 22 条）。');
@@ -191,8 +208,23 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
 
     await page.getByLabel('含已关闭').check();
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(7);
-    await expect(page.locator('[data-pr-number="207"]')).toContainText('已关闭');
+    await expect(page.locator('.workbench-pr-row')).toHaveCount(8);
+    await expect(page.locator('[data-pr-number="207"]')).toContainText('已关闭，未合入');
+    await expect(page.locator('[data-pr-number="208"]')).toContainText('已合入');
+    await expect(page.locator('[data-pr-number="208"]')).toContainText('合入于');
+    // Terminal PRs never inflate open 待检视 or 需人工处理 counts (#608)
+    await expect(page.locator('[data-pr-group="pending"] strong')).toHaveText('1');
+    await expect(page.locator('[data-pr-group="needs_attention"] strong')).toHaveText('1');
+    await expect(page.locator('[data-pr-group="merged"] strong')).toHaveText('1');
+    await expect(page.locator('[data-pr-group="closed_unmerged"] strong')).toHaveText('1');
+    await page.locator('[data-pr-toggle="208"]').click();
+    const chain208 = page.locator('[data-pr-chain="208"]');
+    await expect(chain208).toContainText('旧版本结论');
+    await expect(chain208).toContainText('当时指出：旧提交上需要决定');
+    await expect(chain208).not.toContainText('需人工处理：旧提交上需要决定');
+    await expect(chain208).toContainText('检视 PR #208');
+    await expect(chain208).not.toContainText('review.pr #208');
+    await page.locator('[data-pr-toggle="208"]').click();
     await page.getByLabel('含已关闭').uncheck();
     await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
 

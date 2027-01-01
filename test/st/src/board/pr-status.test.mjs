@@ -107,6 +107,8 @@ test('board prs projects all 7 statuses including ready_for_human_review, Bot PR
     reviewed: 1,
     draft: 1,
     pending: 1,
+    merged: 0,
+    closed_unmerged: 0,
     bot_pr: 2,
     high_risk_stale: 0,
     conflicted: 0,
@@ -384,4 +386,131 @@ test('board prs links Bot PR source_task_id into status and detail chain and lis
   assert.equal(pr2152CiFail.checks.failed, 4);
   assert.deepEqual(pr2152CiFail.checks.failed_names, ['CI', 'L1 (static checks)', 'merge-gate', 'z-lint']);
   assert.match(pr2152CiFail.reason, /必需检查存在 4 项失败（共 5 项）：CI、L1 \(static checks\)、merge-gate 等/);
+});
+
+test('board prs distinguishes merged and closed_unmerged terminal states, excludes them from open queues, and marks stale reviews (#608)', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+  const shaOld = 'a'.repeat(40);
+  const shaNew = 'b'.repeat(40);
+
+  // #40: merged PR with an older human_decision_required review -> status=merged (never pending / needs_attention), human_decision=null
+  await seedPr(store, '101', 40, 'Merged bot delivery PR', { state: 'closed', lastSeen: '2026-11-20T11:00:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+     VALUES('t-pr-40-rev','101','review.pr','succeeded','review.pr #40',?,40,?,'2026-11-20T09:00:00.000Z','2026-11-20T09:10:00.000Z')`,
+    JSON.stringify({
+      conclusion: 'human_decision_required',
+      recommendation: 'Old blocker before merge.',
+      findings: [{ id: 'F1', format: 'discussion', body: 'Old gate concern', requires_human_decision: true, human_action: '请决定是否放行 gate 检查' }],
+    }),
+    shaOld,
+  );
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,merged_at,closed_at,updated_at)
+    VALUES('101',40,'Merged bot delivery PR','merged',0,1,'bot','main','bot/issue-4',${shaNew},'clean','2026-11-20T08:00:00.000Z','2026-11-20T12:00:00.000Z','2026-11-20T12:00:00.000Z','2026-11-20T12:00:00.000Z')`;
+
+  // #41: closed without merge -> status=closed_unmerged (never pending / needs_attention)
+  await seedPr(store, '101', 41, 'Abandoned PR closed unmerged', { state: 'closed', lastSeen: '2026-11-20T10:00:00.000Z' });
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,merged_at,closed_at,updated_at)
+    VALUES('101',41,'Abandoned PR closed unmerged','closed',0,0,'alice','main','feat/abandoned',${shaOld},'clean','2026-11-20T08:00:00.000Z',NULL,'2026-11-20T10:30:00.000Z','2026-11-20T10:30:00.000Z')`;
+
+  // #42: board_objects still says 'open', but pr_lifecycle_metrics knows it is merged -> hidden when include_closed=0, merged when include_closed=1
+  await seedPr(store, '101', 42, 'Stale board_objects merged PR', { state: 'open', lastSeen: '2026-11-20T11:30:00.000Z' });
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,merged_at,closed_at,updated_at)
+    VALUES('101',42,'Stale board_objects merged PR','merged',0,0,'bob','main','feat/stale',${shaNew},'clean','2026-11-20T08:00:00.000Z','2026-11-20T11:45:00.000Z','2026-11-20T11:45:00.000Z','2026-11-20T11:45:00.000Z')`;
+
+  // #43: open Bot PR whose old review (shaOld) asked for human action, then dev finished on shaNew with passing CI -> ready_for_human_review & review.stale=true
+  await seedPr(store, '101', 43, 'Bot PR revised after old review', { state: 'open', lastSeen: '2026-11-20T11:20:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
+     VALUES('t-iss-43','101','development.issue','pr_opened','开发 Issue #3',3,'2026-11-20T08:00:00.000Z','2026-11-20T11:10:00.000Z')`);
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+     VALUES('101',43,'pr-43','999','101','bot/issue-3',?,'t-iss-43',2)`, shaNew);
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+     VALUES('t-pr-43-rev','101','review.pr','succeeded','review.pr #43',?,43,?,'2026-11-20T09:00:00.000Z','2026-11-20T09:10:00.000Z')`,
+    JSON.stringify({
+      conclusion: 'human_decision_required',
+      recommendation: 'Gate failed on first commit.',
+      findings: [{ id: 'F1', format: 'discussion', body: 'Gate check', requires_human_decision: true, human_action: '请决定如何处理 gate 检查' }],
+    }),
+    shaOld,
+  );
+  await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+     VALUES('101',?,'status:gate','gate','completed','success','https://github.com/org/repo/runs/43','2026-11-20T11:15:00.000Z')`, shaNew);
+
+  // #44: open human PR with old review on shaOld and newer head shaNew in pr_lifecycle_metrics -> pending re-review & review.stale=true
+  await seedPr(store, '101', 44, 'Human PR pushed new commit', { state: 'open', lastSeen: '2026-11-20T11:25:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+     VALUES('t-pr-44-rev','101','review.pr','succeeded','review.pr #44',?,44,?,'2026-11-20T09:00:00.000Z','2026-11-20T09:10:00.000Z')`,
+    JSON.stringify({
+      conclusion: 'human_decision_required',
+      recommendation: 'Old review comment.',
+      findings: [{ id: 'F1', format: 'discussion', body: 'Old issue', requires_human_decision: true, human_action: '旧提交上需要决定' }],
+    }),
+    shaOld,
+  );
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,updated_at)
+    VALUES('101',44,'Human PR pushed new commit','open',0,0,'alice','main','feat/new-commit',${shaNew},'clean','2026-11-20T08:00:00.000Z','2026-11-20T11:25:00.000Z')`;
+
+  // Default open view excludes #40, #41, #42 (including stale board_objects #42)
+  const openList = await admin('/api/board/prs?repository_id=101');
+  assert.equal(openList.status, 200);
+  assert.deepEqual(openList.value.prs.map(p => p.number).sort((a, b) => a - b), [43, 44]);
+  assert.equal(openList.value.counts.merged, 0);
+  assert.equal(openList.value.counts.closed_unmerged, 0);
+  assert.equal(openList.value.counts.needs_attention, 0);
+  assert.equal(openList.value.counts.ready_for_human_review, 1);
+  assert.equal(openList.value.counts.pending, 1);
+
+  const openByNum = new Map(openList.value.prs.map(p => [p.number, p]));
+  assert.equal(openByNum.get(43).status, 'ready_for_human_review');
+  assert.equal(openByNum.get(43).review.stale, true);
+  assert.equal(openByNum.get(43).review.stale_reason, 'newer_commit');
+  assert.equal(openByNum.get(43).review.head_sha, shaOld);
+  assert.equal(openByNum.get(43).review.current_head_sha, shaNew);
+  assert.equal(openByNum.get(43).human_decision, null);
+
+  assert.equal(openByNum.get(44).status, 'pending');
+  assert.match(openByNum.get(44).reason, /已推送新提交（bbbbbbb），等待重新检视/);
+  assert.equal(openByNum.get(44).review.stale, true);
+  assert.equal(openByNum.get(44).review.stale_reason, 'newer_commit');
+  assert.equal(openByNum.get(44).human_decision, null);
+
+  // include_closed=1 classifies #40 & #42 as merged and #41 as closed_unmerged, without polluting pending/needs_attention
+  const allList = await admin('/api/board/prs?repository_id=101&include_closed=1');
+  assert.equal(allList.status, 200);
+  assert.equal(allList.value.counts.all, 5);
+  assert.equal(allList.value.counts.merged, 2);
+  assert.equal(allList.value.counts.closed_unmerged, 1);
+  assert.equal(allList.value.counts.pending, 1);
+  assert.equal(allList.value.counts.needs_attention, 0);
+  assert.equal(allList.value.counts.ready_for_human_review, 1);
+
+  const allByNum = new Map(allList.value.prs.map(p => [p.number, p]));
+  assert.equal(allByNum.get(40).status, 'merged');
+  assert.equal(allByNum.get(40).merged, true);
+  assert.equal(allByNum.get(40).merged_at, '2026-11-20T12:00:00.000Z');
+  assert.equal(allByNum.get(40).human_decision, null);
+  assert.equal(allByNum.get(40).review.stale, true);
+  assert.equal(allByNum.get(40).review.stale_reason, 'pr_closed');
+
+  assert.equal(allByNum.get(41).status, 'closed_unmerged');
+  assert.equal(allByNum.get(41).merged, false);
+  assert.equal(allByNum.get(41).closed_at, '2026-11-20T10:30:00.000Z');
+
+  assert.deepEqual((await admin('/api/board/prs?repository_id=101&include_closed=1&status=merged')).value.prs.map(p => p.number).sort((a, b) => a - b), [40, 42]);
+  assert.deepEqual((await admin('/api/board/prs?repository_id=101&include_closed=1&status=closed_unmerged')).value.prs.map(p => p.number), [41]);
+  assert.deepEqual((await admin('/api/board/prs?repository_id=101&include_closed=1&status=needs_attention')).value.prs, []);
+  assert.deepEqual((await admin('/api/board/prs?repository_id=101&include_closed=1&status=pending')).value.prs.map(p => p.number), [44]);
+
+  // PR detail returns merged status, stale review metadata, head_sha on tasks, and linked_issues (never linked_pull_requests)
+  const detail43 = await admin('/api/board/prs/101/43');
+  assert.equal(detail43.status, 200);
+  assert.equal(detail43.value.pr.review.stale, true);
+  assert.equal(detail43.value.linked_pull_requests, undefined);
+  assert.deepEqual(detail43.value.linked_issues.map(i => [i.number, i.linked_by]), [[3, 'bot_source_issue']]);
+  assert.equal(detail43.value.tasks.find(tk => tk.id === 't-pr-43-rev').head_sha, shaOld);
+
+  const detail40 = await admin('/api/board/prs/101/40');
+  assert.equal(detail40.status, 200);
+  assert.equal(detail40.value.pr.status, 'merged');
+  assert.equal(detail40.value.pr.merged_at, '2026-11-20T12:00:00.000Z');
 });

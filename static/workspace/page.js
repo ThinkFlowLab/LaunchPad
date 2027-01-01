@@ -332,6 +332,8 @@ function workspaceOverview() {
   const prPills = element('nav', '', 'workspace-metrics workbench-filter-pills');
   prPills.setAttribute('aria-label', 'PR 进展状态范围');
   const prCounts = new Map();
+  const prTerminalPillNodes = [];
+  const isTerminalPrGroup = isPrsView && (group === 'merged' || group === 'closed_unmerged');
   for (const [key, caption] of workspacePrGroups) {
     const a = element('a', '', 'workbench-filter-pill');
     a.href = prAddress(key, 0);
@@ -340,6 +342,18 @@ function workspaceOverview() {
     const count = element('strong', '—');
     a.append(element('span', caption), count);
     prCounts.set(key, count);
+    prPills.append(a);
+  }
+  for (const [key, caption] of workspacePrTerminalGroups) {
+    const a = element('a', '', 'workbench-filter-pill');
+    a.href = prAddress(key, 0);
+    a.dataset.prGroup = key;
+    a.hidden = !isTerminalPrGroup;
+    if (isPrsView && key === group) a.setAttribute('aria-current', 'page');
+    const count = element('strong', '—');
+    a.append(element('span', caption), count);
+    prCounts.set(key, count);
+    prTerminalPillNodes.push(a);
     prPills.append(a);
   }
 
@@ -352,7 +366,7 @@ function workspaceOverview() {
   let prBotOnly = false;
   let prHighRiskStaleOnly = isPrsView && initialPrFilter === 'high_risk_stale';
   let prConflictedOnly = isPrsView && initialPrFilter === 'conflicted';
-  let prIncludeClosed = false;
+  let prIncludeClosed = isTerminalPrGroup;
   let prSearchTimer = null;
   const prSearchInput = element('input', '', 'workbench-task-search');
   prSearchInput.type = 'search';
@@ -403,9 +417,10 @@ function workspaceOverview() {
   const prClosedLabel = element('label', '', 'workbench-issue-closed-check');
   const prClosedCheck = document.createElement('input');
   prClosedCheck.type = 'checkbox';
-  prClosedCheck.checked = false;
+  prClosedCheck.checked = prIncludeClosed;
   prClosedCheck.addEventListener('change', () => {
     prIncludeClosed = prClosedCheck.checked;
+    for (const node of prTerminalPillNodes) node.hidden = !prIncludeClosed && !isTerminalPrGroup;
     prSignature = '';
     void loadPrs();
   });
@@ -777,7 +792,10 @@ function workspaceOverview() {
       prStatus.setAttribute('role', 'status');
       const total = data.total ?? 0;
       const shown = data.prs?.length ? `显示 ${effectiveOffset + 1}–${effectiveOffset + data.prs.length} 项 · ` : '';
-      prStatus.textContent = `${total} 个 PR · 高风险超 24h ${data.counts?.high_risk_stale ?? 0} · 有冲突 ${data.counts?.conflicted ?? 0} · Bot PR ${data.counts?.bot_pr ?? 0} · 待检视 ${data.counts?.ready_for_human_review ?? 0} · ${shown}更新于 ${timestamp(lastPrs)}`;
+      const closedSummary = prIncludeClosed
+        ? ` · 已合入 ${data.counts?.merged ?? 0} · 已关闭未合入 ${data.counts?.closed_unmerged ?? 0}`
+        : '';
+      prStatus.textContent = `${total} 个 PR · 高风险超 24h ${data.counts?.high_risk_stale ?? 0} · 有冲突 ${data.counts?.conflicted ?? 0} · Bot PR ${data.counts?.bot_pr ?? 0} · 待检视 ${data.counts?.ready_for_human_review ?? 0}${closedSummary} · ${shown}更新于 ${timestamp(lastPrs)}`;
 
       const nextSig = JSON.stringify(data.prs || []);
       if (prSignature !== nextSig || !prRows.childElementCount) {

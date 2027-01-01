@@ -5,6 +5,7 @@ import { explainFailure } from '../agent/failures.js';
 import { boardDetailHistory, boardObject, boardObjects, checkSummaries, latestBoardTasks, latestDispatch, objectKeys, type CheckSummary } from './projection-reads.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 import { synthesizeHumanDecision } from './decision.js';
+import { pullRequestLinkedIssuesForDetail } from './pull-request-links.js';
 import { DEFAULT_HIGH_RISK_SLA_HOURS } from '../pr-metrics/types.js';
 import { safeJsonArray } from '../pr-metrics/storage.js';
 import { oldRows } from '../tasks/repo/shape.js';
@@ -16,7 +17,9 @@ export type PrProgressStatus =
   | 'reviewing'
   | 'reviewed'
   | 'draft'
-  | 'pending';
+  | 'pending'
+  | 'merged'
+  | 'closed_unmerged';
 
 export const prProgressStatuses: { id: PrProgressStatus; name: string; tone: string }[] = [
   { id: 'needs_attention', name: '需人工处理', tone: 'danger' },
@@ -26,6 +29,8 @@ export const prProgressStatuses: { id: PrProgressStatus; name: string; tone: str
   { id: 'reviewed', name: '已检视', tone: 'success' },
   { id: 'draft', name: '草稿', tone: 'neutral' },
   { id: 'pending', name: '待检视', tone: 'neutral' },
+  { id: 'merged', name: '已合入', tone: 'success' },
+  { id: 'closed_unmerged', name: '已关闭，未合入', tone: 'neutral' },
 ];
 
 const validFilters = new Set(['all', ...prProgressStatuses.map(s => s.id)]);
@@ -62,6 +67,14 @@ export interface BotPrInfo {
   head_updated_at?: string | null;
 }
 
+export interface PrLifecycleInfo {
+  state: 'open' | 'closed' | 'merged' | null;
+  merged: boolean;
+  merged_at: string | null;
+  closed_at: string | null;
+  head_sha: string | null;
+}
+
 function checkSummaryLabel(checks: CheckSummary | null): string {
   if (!checks || checks.total === 0) return '';
   if (checks.failed > 0) return `CI ${checks.failed} 项失败`;
@@ -95,6 +108,7 @@ export function derivePrRow(
   checks: CheckSummary | null,
   reviewDispatch: Row | undefined,
   intakeDispatch: Row | undefined,
+  lifecycle: PrLifecycleInfo | null = null,
 ): Json {
   const repoId = String(obj.repository_id);
   const fullName = String(obj.full_name || '');
@@ -104,7 +118,10 @@ export function derivePrRow(
     ? `https://github.com/${fullName}/issues/${botPr.source_issue_number}`
     : null;
   const isDraft = Number(obj.draft) === 1;
-  const isClosed = String(obj.github_state || 'open') === 'closed';
+  const mergedAt = lifecycle?.merged_at ? String(lifecycle.merged_at) : null;
+  const closedAt = lifecycle?.closed_at ? String(lifecycle.closed_at) : null;
+  const isMerged = Boolean(lifecycle?.merged || lifecycle?.state === 'merged' || mergedAt);
+  const isClosed = isMerged || String(obj.github_state || 'open') === 'closed' || lifecycle?.state === 'closed' || Boolean(closedAt);
 
   const devStatus = dev ? String(dev.status) : '';
   const reviewStatus = review ? String(review.status) : '';
@@ -118,6 +135,13 @@ export function derivePrRow(
     : undefined;
   const governingDispatch = review ? activeReviewDispatch : intakeDispatch;
 
+  const reviewHeadSha = review && typeof review.head_sha === 'string' && review.head_sha ? review.head_sha : null;
+  const devHeadSha = dev && typeof dev.head_sha === 'string' && dev.head_sha ? dev.head_sha : null;
+  const newestTaskHeadSha = reviewHeadSha && devHeadSha
+    ? (reviewTime >= devTime ? reviewHeadSha : devHeadSha)
+    : (reviewHeadSha || devHeadSha);
+  const currentHeadSha = botPr?.sha || lifecycle?.head_sha || newestTaskHeadSha || null;
+
   const devBlocked = !!dev && (
     attentionStates.has(devStatus)
     || (devStatus === 'cancelled' && !autoStopCodes.has(String(dev.error_code ?? '')))
@@ -128,6 +152,14 @@ export function derivePrRow(
     || (!!review.human_action && !['ready_for_development', 'no_code_change'].includes(String(review.conclusion ?? '')))
   );
   const devCompletedNewerThanReview = !!dev && doneStates.has(devStatus) && devNewerThanReview;
+  const reviewCommitMismatch = Boolean(reviewHeadSha && currentHeadSha && reviewHeadSha !== currentHeadSha);
+  const reviewStaleReason: 'pr_closed' | 'newer_commit' | 'newer_revision' | 'revising' | null = !review ? null
+    : (isMerged || isClosed) ? 'pr_closed'
+      : reviewCommitMismatch ? 'newer_commit'
+        : devCompletedNewerThanReview ? 'newer_revision'
+          : (dev && activeDevStates.has(devStatus) && devTime >= reviewTime) ? 'revising'
+            : null;
+  const reviewStale = reviewStaleReason !== null;
 
   const rawDiffCount = dev?.diff_files_count ?? review?.diff_files_count ?? null;
   const diffFilesCount = rawDiffCount !== null && rawDiffCount !== undefined && Number.isSafeInteger(Number(rawDiffCount))
@@ -143,7 +175,15 @@ export function derivePrRow(
   let reason = isDraft ? '草稿 PR，bot 默认不触发自动检视' : '等待 AI 检视';
   let nextStep: string | null = null;
 
-  if (dev && activeDevStates.has(devStatus)) {
+  if (isMerged) {
+    status = 'merged';
+    reason = botPr ? '已由 bot 交付并合入' : 'PR 已合入';
+    nextStep = null;
+  } else if (isClosed) {
+    status = 'closed_unmerged';
+    reason = 'PR 已关闭，未合入';
+    nextStep = null;
+  } else if (dev && activeDevStates.has(devStatus)) {
     status = 'revising';
     const stageText = devStateNames[devStatus] || devStatus;
     const ciLabel = checks && checks.failed > 0 ? checkSummaryLabel(checks) : '';
@@ -168,7 +208,7 @@ export function derivePrRow(
       ? `必需检查存在 ${checks.failed} 项失败（共 ${checks.total} 项）：${preview}`
       : `必需检查存在 ${checks.failed} 项失败（共 ${checks.total} 项）`;
     nextStep = botPr ? '查看失败日志，可由维护者处理或指示 bot 继续修复' : '查看 GitHub Actions 失败检查并推送修复提交';
-  } else if (reviewNeedsHuman && review && !devCompletedNewerThanReview) {
+  } else if (reviewNeedsHuman && review && !reviewStale) {
     status = 'needs_attention';
     const humanAction = review.human_action ? clip(review.human_action, 220) : '';
     const rec = review.recommendation ? clip(review.recommendation, 220) : '';
@@ -178,7 +218,7 @@ export function derivePrRow(
     status = 'draft';
     if (devCompletedNewerThanReview) {
       reason = '草稿 PR，已完成跟进修改，转为 Ready for review 后将重新检视';
-    } else if (review && doneStates.has(reviewStatus)) {
+    } else if (review && doneStates.has(reviewStatus) && !reviewStale) {
       const rec = review.recommendation ? clip(review.recommendation, 200) : '';
       const ciLabel = checkSummaryLabel(checks);
       reason = rec
@@ -196,7 +236,7 @@ export function derivePrRow(
     const notes: string[] = [];
     if (workflowsTouched) notes.push('含 CI 改动 · 须人工合入');
     if (ciLabel) notes.push(ciLabel);
-    if (review && doneStates.has(reviewStatus) && review.recommendation) {
+    if (review && doneStates.has(reviewStatus) && !reviewStale && review.recommendation) {
       const rec = clip(review.recommendation, 180);
       reason = notes.length ? `${rec}（${notes.join('，')}）` : rec;
     } else if (intakeDispatch && (String(intakeDispatch.state) === 'filtered' || String(intakeDispatch.decision) === 'ignore') && intakeDispatch.reason) {
@@ -219,6 +259,11 @@ export function derivePrRow(
     status = 'pending';
     const ciLabel = checkSummaryLabel(checks);
     reason = ciLabel ? `已完成跟进修改，等待重新检视（${ciLabel}）` : '已完成跟进修改，等待重新检视';
+  } else if (review && doneStates.has(reviewStatus) && reviewCommitMismatch) {
+    status = 'pending';
+    const ciLabel = checkSummaryLabel(checks);
+    const shortSha = currentHeadSha!.slice(0, 7);
+    reason = ciLabel ? `已推送新提交（${shortSha}），等待重新检视（${ciLabel}）` : `已推送新提交（${shortSha}），等待重新检视`;
   } else if (review && doneStates.has(reviewStatus)) {
     status = 'reviewed';
     const rec = review.recommendation ? clip(review.recommendation, 200) : '';
@@ -243,26 +288,28 @@ export function derivePrRow(
     reason = clip(intakeDispatch.reason, 220) || 'Manager 暂未启动检视';
   }
 
-  const humanDecision = reviewNeedsHuman && review && !devCompletedNewerThanReview
-    ? synthesizeHumanDecision({
-        humanDecisionJson: review.human_decision_json,
-        conclusion: review.conclusion,
-        humanAction: review.human_action,
-        recommendation: review.recommendation,
-        sourceUrl: prUrl,
-      })
-    : devBlocked && dev && ['needs_help', 'needs_replan'].includes(devStatus)
+  const humanDecision = (isMerged || isClosed)
+    ? null
+    : reviewNeedsHuman && review && !reviewStale
       ? synthesizeHumanDecision({
-          humanDecisionJson: dev.human_decision_json,
-          humanAction: dev.human_action,
-          recommendation: dev.recommendation,
-          taskStatus: devStatus,
-          taskSummary: dev.summary,
+          humanDecisionJson: review.human_decision_json,
+          conclusion: review.conclusion,
+          humanAction: review.human_action,
+          recommendation: review.recommendation,
           sourceUrl: prUrl,
         })
-      : null;
+      : devBlocked && dev && ['needs_help', 'needs_replan'].includes(devStatus)
+        ? synthesizeHumanDecision({
+            humanDecisionJson: dev.human_decision_json,
+            humanAction: dev.human_action,
+            recommendation: dev.recommendation,
+            taskStatus: devStatus,
+            taskSummary: dev.summary,
+            sourceUrl: prUrl,
+          })
+        : null;
 
-  const lastActivity = [obj.last_seen, reviewTime, devTime, governingDispatch?.decided_at || governingDispatch?.created_at]
+  const lastActivity = [obj.last_seen, mergedAt, closedAt, reviewTime, devTime, governingDispatch?.decided_at || governingDispatch?.created_at]
     .filter((v): v is string => typeof v === 'string' && !!v)
     .sort()
     .at(-1) || String(obj.last_seen || '');
@@ -273,7 +320,11 @@ export function derivePrRow(
     number,
     title: obj.title ? String(obj.title) : null,
     url: prUrl,
-    github_state: obj.github_state ? String(obj.github_state) : 'open',
+    github_state: isClosed ? 'closed' : (obj.github_state ? String(obj.github_state) : 'open'),
+    merged: isMerged,
+    merged_at: mergedAt,
+    closed_at: closedAt,
+    head_sha: currentHeadSha,
     draft: isDraft,
     status,
     reason,
@@ -301,6 +352,10 @@ export function derivePrRow(
           conclusion: review.conclusion ? String(review.conclusion) : null,
           recommendation: review.recommendation ? String(review.recommendation) : null,
           human_action: review.human_action ? String(review.human_action) : null,
+          head_sha: reviewHeadSha,
+          stale: reviewStale,
+          stale_reason: reviewStaleReason,
+          current_head_sha: currentHeadSha,
           findings_count: Number(review.findings_count ?? 0),
           actionable_findings_count: Number(review.actionable_findings_count ?? 0),
           updated_at: String(review.updated_at || review.created_at),
@@ -336,7 +391,8 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
   const sql = store.pg.sql, keys = objectKeys(objects);
   const botPrMap = new Map<string, BotPrInfo>();
   const checksByPr = new Map<string, CheckSummary>();
-  const [{ review: latestReview, development: latestDev }, dispatch, botRows] = await Promise.all([
+  const lifecycleByPr = new Map<string, PrLifecycleInfo>();
+  const [{ review: latestReview, development: latestDev }, dispatch, botRows, lifecycleRows, linkRows] = await Promise.all([
     latestBoardTasks(sql, 'board_pr_tasks', keys),
     latestDispatch(sql, 'pr', keys, ['pull_request.opened', 'pull_request.reopened', 'pull_request.ready_for_review', 'pull_request.synchronize']),
     // The bot's own PRs among the objects, with the Issue the development that opened each worked on and that task's state.
@@ -354,7 +410,49 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
       JOIN unnest(${keys.repos}::text[], ${keys.numbers}::bigint[]) AS k(r, n) ON p.repository_id=k.r AND p.number=k.n
       LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number
       LEFT JOIN board_issue_tasks it ON it.task_id=p.source_task_id AND it.role_kind='development'` : Promise.resolve([]),
+    keys.repos.length ? sql`SELECT m.repository_id, m.pr_number, m.state, m.merged_at, m.closed_at, m.head_sha
+      FROM pr_lifecycle_metrics m
+      JOIN unnest(${keys.repos}::text[], ${keys.numbers}::integer[]) AS k(r, n) ON m.repository_id=k.r AND m.pr_number=k.n` : Promise.resolve([]),
+    keys.repos.length ? sql`SELECT DISTINCT ON (l.repository_id, l.pr_number) l.repository_id, l.pr_number, l.state, l.head_sha
+      FROM pull_request_links l
+      JOIN unnest(${keys.repos}::text[], ${keys.numbers}::bigint[]) AS k(r, n) ON l.repository_id=k.r AND l.pr_number=k.n
+      ORDER BY l.repository_id, l.pr_number, CASE l.state WHEN 'merged' THEN 0 WHEN 'closed' THEN 1 ELSE 2 END, l.last_seen_at DESC` : Promise.resolve([]),
   ]);
+
+  for (const r of oldRows(lifecycleRows)) {
+    const key = `${r.repository_id}:${r.pr_number}`;
+    const state = r.state === 'merged' ? 'merged' : r.state === 'closed' ? 'closed' : r.state === 'open' ? 'open' : null;
+    const mergedAt = r.merged_at ? String(r.merged_at) : null;
+    const closedAt = r.closed_at ? String(r.closed_at) : null;
+    lifecycleByPr.set(key, {
+      state,
+      merged: state === 'merged' || Boolean(mergedAt),
+      merged_at: mergedAt,
+      closed_at: closedAt,
+      head_sha: r.head_sha ? String(r.head_sha) : null,
+    });
+  }
+  for (const r of oldRows(linkRows)) {
+    const key = `${r.repository_id}:${r.pr_number}`;
+    const existing = lifecycleByPr.get(key);
+    const linkState = r.state === 'merged' ? 'merged' : r.state === 'closed' ? 'closed' : r.state === 'open' ? 'open' : null;
+    const linkSha = r.head_sha ? String(r.head_sha) : null;
+    if (!existing) {
+      lifecycleByPr.set(key, {
+        state: linkState,
+        merged: linkState === 'merged',
+        merged_at: null,
+        closed_at: null,
+        head_sha: linkSha,
+      });
+    } else {
+      if (!existing.merged && linkState === 'merged') {
+        existing.merged = true;
+        existing.state = 'merged';
+      }
+      if (!existing.head_sha && linkSha) existing.head_sha = linkSha;
+    }
+  }
 
   const shaByPr = new Map<string, { repoId: string; sha: string }>();
   // Source tasks of bot PRs that the Issue projection does not hold (scheduled or manual requests): read by id below.
@@ -419,7 +517,13 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
     }
   }
 
-  // Fallback head SHA from the newest PR review/dev task (by updated_at, review wins ties) when not a bot PR
+  // Prefer lifecycle head SHA (latest webhook/sync) when not a bot PR, else fallback to newest PR review/dev task.
+  for (const [key, lc] of lifecycleByPr.entries()) {
+    if (!shaByPr.has(key) && lc.head_sha) {
+      const repoId = key.slice(0, key.lastIndexOf(':'));
+      shaByPr.set(key, { repoId, sha: lc.head_sha });
+    }
+  }
   const taskKeys = new Set([...latestDev.keys(), ...latestReview.keys()]);
   for (const key of taskKeys) {
     if (shaByPr.has(key)) continue;
@@ -442,7 +546,7 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
     if (found) checksByPr.set(key, found);
   }
 
-  return { latestReview, latestDev, botPrMap, checksByPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake };
+  return { latestReview, latestDev, botPrMap, checksByPr, lifecycleByPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake };
 }
 
 function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadPrContextMaps>>): Json {
@@ -455,6 +559,7 @@ function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadPrContextM
     maps.checksByPr.get(key) ?? null,
     maps.latestReviewDispatch.get(key),
     maps.latestIntakeDispatch.get(key),
+    maps.lifecycleByPr.get(key) ?? null,
   );
 }
 
@@ -574,7 +679,10 @@ export async function listBoardPrs(store: Store, user: Actor, url: URL): Promise
     };
   });
 
-  const botScoped = botOnly ? allDerived.filter(item => item.is_bot_pr === true) : allDerived;
+  const visibleDerived = includeClosed
+    ? allDerived
+    : allDerived.filter(item => item.status !== 'merged' && item.status !== 'closed_unmerged');
+  const botScoped = botOnly ? visibleDerived.filter(item => item.is_bot_pr === true) : visibleDerived;
   const counts: Record<string, number> = {
     all: 0,
     needs_attention: 0,
@@ -584,9 +692,11 @@ export async function listBoardPrs(store: Store, user: Actor, url: URL): Promise
     reviewed: 0,
     draft: 0,
     pending: 0,
+    merged: 0,
+    closed_unmerged: 0,
     high_risk_stale: botScoped.filter(item => item.high_risk_stale === true).length,
     conflicted: botScoped.filter(item => item.has_conflict === true).length,
-    bot_pr: allDerived.filter(item => item.is_bot_pr === true).length,
+    bot_pr: visibleDerived.filter(item => item.is_bot_pr === true).length,
   };
   for (const item of botScoped) {
     const st = String(item.status) as PrProgressStatus;
@@ -620,11 +730,14 @@ export async function boardPrDetail(store: Store, user: Actor, repoId: string, p
   const botPr = maps.botPrMap.get(`${repoId}:${prNumber}`) ?? null;
   const pr = deriveWithMaps(obj, maps);
   type Task = { id: string; created_at: string; updated_at: string } & Record<string, unknown>;
-  const history = await boardDetailHistory(store, 'pr', repoId, prNumber) as Json & { tasks: Task[]; tasks_total: number };
+  const [history, linkedIssues] = await Promise.all([
+    boardDetailHistory(store, 'pr', repoId, prNumber) as Promise<Json & { tasks: Task[]; tasks_total: number }>,
+    pullRequestLinkedIssuesForDetail(store, repoId, prNumber, String(obj.full_name || ''), botPr?.source_issue_number ?? null),
+  ]);
   // A bot PR's source task (often an Issue task kept alive for the PR's follow-up rounds) is part of its chain, though
   // it is not one of the PR's own tasks.
   if (botPr?.source_task_id) {
-    const srcTask = oldRows(await store.pg.sql`SELECT id, repository_id, kind, status, summary, error_code, object_number, target_type, created_at, updated_at
+    const srcTask = oldRows(await store.pg.sql`SELECT id, repository_id, kind, status, summary, head_sha, error_code, object_number, target_type, created_at, updated_at
       FROM tasks WHERE id=${botPr.source_task_id}`)[0];
     if (srcTask && String(srcTask.repository_id) === repoId) {
       const srcKind = String(srcTask.kind || '');
@@ -640,6 +753,8 @@ export async function boardPrDetail(store: Store, user: Actor, repoId: string, p
             role_kind: 'development',
             status: String(srcTask.status),
             summary: srcTask.summary ? String(srcTask.summary) : null,
+            head_sha: srcTask.head_sha ? String(srcTask.head_sha) : null,
+            object_number: srcTask.object_number == null ? null : Number(srcTask.object_number),
             error_code: srcTask.error_code ? String(srcTask.error_code) : null,
             error_cause: explainFailure(srcTask.error_code as string | null, String(srcTask.status)),
             created_at: String(srcTask.created_at),
@@ -656,5 +771,5 @@ export async function boardPrDetail(store: Store, user: Actor, repoId: string, p
   // The PR's own thread may have no summary yet while the Issue that opened it has one.
   if (!history.thread_summary && botPr?.source_issue_number)
     history.thread_summary = (await readDispatchThread(store, `${repoId}:issue:${botPr.source_issue_number}`, repoId)).summary;
-  return { pr, ...history };
+  return { pr, linked_issues: linkedIssues as unknown as Json[], ...history };
 }

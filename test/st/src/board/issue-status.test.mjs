@@ -278,7 +278,8 @@ test('board issues shows legacy undeclared PRs explicitly and keeps blocked rows
   assert.equal(legacy.status, 'developing');
   assert.deepEqual([legacy.delivery.declared, legacy.delivery.status, legacy.delivery.remaining_items], [false, 'partial', []]);
   assert.match(legacy.reason, /未声明交付完整度，按不完整处理/);
-  assert.match(legacy.next_step, /补充 completed 里程碑的 delivery_status/);
+  assert.match(legacy.next_step, /请确认该 PR 是否完整解决本 Issue/);
+  assert.doesNotMatch(legacy.next_step, /delivery_status|remaining_items|completed 里程碑/);
   assert.equal(blocked.status, 'blocked');
   assert.equal(blocked.delivery.status, 'partial');
   assert.equal(blocked.delivery.pr_number, 132);
@@ -380,4 +381,39 @@ test('board issues ignores unrelated reviewer reply tasks, ignored comments, and
   assert.equal(detail.value.tasks_truncated, false);
   assert.equal(detail.value.dispatch_events_total, 2);
   assert.equal(detail.value.dispatch_events_truncated, false);
+});
+
+test('board issues marks earlier human_decision_required review as stale once development or partial PR is underway (#608)', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+
+  await seedIssue(store, '101', 9124, 'Partial delivery after earlier human decision', 'open', '2026-11-23T12:00:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+    't-rev-9124', '101', 'review.issue', 'succeeded', 'review.issue #9124',
+    JSON.stringify({
+      conclusion: 'human_decision_required',
+      recommendation: 'Earlier design question.',
+      findings: [{ id: 'F1', format: 'discussion', body: 'Need decision', requires_human_decision: true, human_action: '请确认拆分方案' }],
+    }),
+    9124, '2026-11-22T10:00:00.000Z', '2026-11-22T10:05:00.000Z',
+  );
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    't-dev-9124', '101', 'task.request', 'pr_opened', '开发 Issue #9124',
+    JSON.stringify({ target: { type: 'issue', number: 9124 }, executor_role: 'dev' }),
+    JSON.stringify({ pr_number: 9125, pr_url: 'https://github.com/org/repo/pull/9125' }),
+    9124, '2026-11-23T10:00:00.000Z', '2026-11-23T11:30:00.000Z',
+  );
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-dev-9124', JSON.stringify(['pull_request']), '2026-11-23T10:00:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+    VALUES('101',9125,'pr-9125','999','101','bot/issue-9124','cccccccccccccccccccccccccccccccccccccccc','t-dev-9124',0)`);
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,created_at,updated_at)
+    VALUES('t-dev-9124','101',9124,'zh',${JSON.stringify({ completed: { changes: ['Stage 1'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Item A', 'Item B'] } })},'2026-11-23T10:00:00.000Z','2026-11-23T11:30:00.000Z')`;
+
+  const detail = await admin('/api/board/issues/101/9124');
+  assert.equal(detail.status, 200);
+  assert.equal(detail.value.issue.status, 'developing');
+  assert.equal(detail.value.issue.review.stale, true);
+  assert.equal(detail.value.issue.review.stale_reason, 'pr_opened');
+  assert.equal(detail.value.linked_pull_requests_total, 1);
+  assert.equal(detail.value.linked_pull_requests[0].number, 9125);
 });

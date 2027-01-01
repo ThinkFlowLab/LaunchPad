@@ -77,3 +77,46 @@ test('a PR that closes another repository Issue is not linked to this repository
   assert.equal(detail.status, 200);
   assert.equal(detail.value.linked_pull_requests_total, 0);
 });
+
+test('the Issue detail also lists bot PRs from bot_pull_requests without duplicating closing-keyword links (#608)', async t => {
+  const h = await harness(t), { admin } = await setup(h), a = await account(admin);
+  await repository(admin, a.id, '101');
+  await seed(h.store, `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','issue',3,'出库数量超过库存时库存会变成负数','open',0,'2026-12-01T00:00:00Z')`);
+  await seed(h.store, `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','pr',10,'fix: clamp outgoing stock','open',0,'2026-12-02T00:00:00Z')`);
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at)
+    VALUES('t-dev-3','101','development.issue','pr_opened','开发 Issue #3','{}',?,3,'2026-12-01T00:00:00Z','2026-12-02T00:00:00Z')`,
+    JSON.stringify({ pr_number: 10, pr_url: 'https://github.com/acme/widgets/pull/10' }));
+  await seed(h.store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+    VALUES('101',10,'pr-10','999','101','bot/issue-3',?,'t-dev-3',1)`, 'b'.repeat(40));
+  await seed(h.store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+    VALUES('101',?,'status:gate','gate','completed','success',NULL,'2026-12-02T01:00:00Z')`, 'b'.repeat(40));
+
+  // Even without a pull_request_links row (e.g., partial PR using Refs #3), the Issue detail includes PR #10.
+  let detail = await admin('/api/board/issues/101/3');
+  assert.equal(detail.status, 200);
+  assert.equal(detail.value.issue.pr.number, 10);
+  assert.equal(detail.value.linked_pull_requests_total, 1);
+  assert.equal(detail.value.linked_pull_requests[0].number, 10);
+  assert.equal(detail.value.linked_pull_requests[0].linked_by, 'bot_source_issue');
+  assert.equal(detail.value.linked_pull_requests[0].is_bot_pr, true);
+  assert.deepEqual(detail.value.linked_pull_requests[0].checks, { total: 1, passed: 1, failed: 0, running: 0 });
+
+  // Once a closing-keyword webhook arrives for the same PR #10, it is deduplicated into a single row.
+  await h.hook(a.path, a.secret, 'pr-bot-close-kw', {
+    repository: { id: 101, full_name: 'acme/widgets' },
+    action: 'opened',
+    pull_request: {
+      number: 10, title: 'fix: clamp outgoing stock', state: 'open', draft: false, merged: false,
+      body: 'Closes #3', user: { login: 'launchpad-bot' }, additions: 12, deletions: 4, changed_files: 2,
+      head: { sha: 'b'.repeat(40), ref: 'bot/issue-3' }, base: { ref: 'main' }, mergeable: true, mergeable_state: 'clean',
+      html_url: 'https://github.com/acme/widgets/pull/10',
+    },
+  }, PR_HEADERS);
+  detail = await admin('/api/board/issues/101/3');
+  assert.equal(detail.status, 200);
+  assert.equal(detail.value.linked_pull_requests_total, 1);
+  assert.equal(detail.value.linked_pull_requests[0].linked_by, 'closing_keyword');
+  assert.equal(detail.value.linked_pull_requests[0].additions, 12);
+});

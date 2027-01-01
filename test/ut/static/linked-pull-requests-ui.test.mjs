@@ -90,3 +90,64 @@ test('without a linked PR the block states the closing keyword rule, and a trunc
   });
   assert.match(truncated, /关联 PR（显示 1 \/ 共 51 个）/);
 });
+
+test('PR detail omits the Issue-only linked PR block, marks stale reviews, and humanizes legacy task kinds (#608)', () => {
+  const text = panel({
+    pr: {
+      number: 10,
+      status: 'ready_for_human_review',
+      bot_pr: { source_issue_number: 3, source_issue_url: 'https://github.com/acme/widgets/issues/3' },
+      review: {
+        task_id: 't-rev-1',
+        status: 'succeeded',
+        conclusion: 'human_decision_required',
+        human_action: '请决定如何处理 gate 检查',
+        recommendation: '较早提交上 gate 失败。',
+        head_sha: 'aaaaaaa111111111111111111111111111111111',
+        current_head_sha: 'bbbbbbb222222222222222222222222222222222',
+        stale: true,
+        stale_reason: 'newer_commit',
+        updated_at: '2026-11-06T08:00:00Z',
+      },
+    },
+    linked_issues: [{ number: 3, title: '出库数量超过库存', url: 'https://github.com/acme/widgets/issues/3', linked_by: 'bot_source_issue' }],
+    tasks: [
+      { id: 't-1', kind: 'review.pr', role_kind: 'review', status: 'succeeded', summary: 'review.pr #10', head_sha: 'aaaaaaa111111111111111111111111111111111', updated_at: '2026-11-06T08:00:00Z' },
+      { id: 't-2', kind: 'development.issue', role_kind: 'development', status: 'pr_opened', summary: 'development.issue #3', updated_at: '2026-11-20T08:00:00Z' },
+    ],
+    dispatch_events: [{ id: 'ev-1', type: 'pull_request.synchronize', state: 'decided', decision: 'continue', summary: '', reason: '新提交已推送' }],
+  });
+
+  assert.doesNotMatch(text, /关联 PR（0）|暂无关联 PR/);
+  assert.match(text, /关联 Issue（1）/);
+  assert.match(text, /#3 出库数量超过库存/);
+  assert.match(text, /旧版本结论/);
+  assert.match(text, /对应旧提交 aaaaaaa（当前提交 bbbbbbb）/);
+  assert.match(text, /当时指出：请决定如何处理 gate 检查/);
+  assert.doesNotMatch(text, /需人工处理：请决定如何处理 gate 检查/);
+  assert.match(text, /检视 PR #10/);
+  assert.match(text, /开发 Issue #3/);
+  assert.doesNotMatch(text, /review\.pr #10|development\.issue #3/);
+  assert.match(text, /PR 推送新提交/);
+});
+
+test('merged and closed_unmerged PR rows render explicit terminal badges and timestamps (#608)', () => {
+  const page = loadConsole(scripts, () => [200, {}]);
+  const mergedRow = page.run(`renderWorkbenchPrRow(${JSON.stringify({
+    number: 24, title: 'Merged feature', status: 'merged', github_state: 'closed', merged: true,
+    merged_at: '2026-11-20T12:00:00Z', reason: 'PR 已合入', last_activity: '2026-11-20T12:00:00Z',
+  })}, { expanded: false, detail: null, loading: false, err: null, onToggle() {} })`);
+  const mergedText = textOf(mergedRow);
+  assert.match(mergedText, /已合入/);
+  assert.match(mergedText, /合入于/);
+  assert.doesNotMatch(mergedText, /等待 AI 检视|已关闭，未合入/);
+
+  const closedRow = page.run(`renderWorkbenchPrRow(${JSON.stringify({
+    number: 21, title: 'Closed unmerged PR', status: 'closed_unmerged', github_state: 'closed', merged: false,
+    closed_at: '2026-11-19T09:00:00Z', reason: 'PR 已关闭，未合入', last_activity: '2026-11-19T09:00:00Z',
+  })}, { expanded: false, detail: null, loading: false, err: null, onToggle() {} })`);
+  const closedText = textOf(closedRow);
+  assert.match(closedText, /已关闭，未合入/);
+  assert.match(closedText, /关闭于/);
+  assert.doesNotMatch(closedText, /等待 AI 检视|已合入/);
+});

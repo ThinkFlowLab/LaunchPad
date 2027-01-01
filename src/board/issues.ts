@@ -64,6 +64,8 @@ export interface PrInfo {
   number: number;
   url: string | null;
   github_state: string | null;
+  merged?: boolean;
+  merged_at?: string | null;
   draft: boolean;
   sha: string | null;
   checks: { total: number; passed: number; failed: number; running: number } | null;
@@ -129,7 +131,7 @@ export function deriveIssueRow(
       ? `正在开发（${stageText}）：${clip(progress.plan.conclusion, 180)}`
       : `正在开发（${stageText}）`;
   } else if (effectivePr && !devBlocked) {
-    const stateLabel = effectivePr.github_state === 'closed' ? '已关闭/合入' : effectivePr.draft ? '草稿' : '开放中';
+    const stateLabel = effectivePr.merged ? '已合入' : effectivePr.github_state === 'closed' ? '已关闭，未合入' : effectivePr.draft ? '草稿' : '开放中';
     const checkLabel = effectivePr.checks && effectivePr.checks.total > 0
       ? (effectivePr.checks.failed > 0 ? ` · 检查 ${effectivePr.checks.failed} 项失败` : effectivePr.checks.running > 0 ? ' · 检查运行中' : ` · 检查 ${effectivePr.checks.passed}/${effectivePr.checks.total} 通过`)
       : '';
@@ -146,7 +148,7 @@ export function deriveIssueRow(
       // Legacy/undeclared PRs fail safe as incomplete and are not implied to be intentional partial deliveries.
       status = 'developing';
       reason = `已开出 PR #${effectivePr.number}（未声明交付完整度，按不完整处理 · ${stateLabel}${checkLabel}）`;
-      nextStep = `补充 completed 里程碑的 delivery_status（完整交付需 PR 正文含 Closes #${number}，部分交付需 remaining_items）`;
+      nextStep = `请确认该 PR 是否完整解决本 Issue（完整交付需在 PR 正文写 Closes #${number}，部分交付请说明剩余事项）`;
     } else {
       // A partial delivery is still in progress: it is not the green terminal "PR opened" state.
       status = 'developing';
@@ -257,6 +259,15 @@ export function deriveIssueRow(
         })
       : null;
 
+  const issueClosed = String(obj.github_state || 'open') === 'closed';
+  const reviewStaleReason: 'issue_closed' | 'developing' | 'pr_opened' | 'newer_development' | null = !review ? null
+    : issueClosed ? 'issue_closed'
+      : activeDevelopment ? 'developing'
+        : (effectivePr && !reviewNewerThanDev) ? 'pr_opened'
+          : (dev && devTime > reviewTime && !reviewNewerThanDev) ? 'newer_development'
+            : null;
+  const reviewStale = reviewStaleReason !== null;
+
   return {
     repository_id: repoId,
     full_name: fullName,
@@ -288,6 +299,8 @@ export function deriveIssueRow(
           conclusion: review.conclusion ? String(review.conclusion) : null,
           recommendation: review.recommendation ? String(review.recommendation) : null,
           human_action: review.human_action ? String(review.human_action) : null,
+          stale: reviewStale,
+          stale_reason: reviewStaleReason,
           updated_at: String(review.updated_at || review.created_at),
         }
       : null,
@@ -323,12 +336,13 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
     latestBoardTasks(sql, 'board_issue_tasks', keys),
     latestDispatch(sql, 'issue', keys, ['issue.opened', 'issue.reopened', 'issue.labeled']),
     // The bot PRs each Issue's development tasks opened, newest first, with what the PR board knows of each.
-    keys.repos.length ? sql`SELECT p.repository_id, t.object_number AS issue_number, p.number AS pr_number, p.sha, r.full_name, o.github_state, o.draft
+    keys.repos.length ? sql`SELECT p.repository_id, t.object_number AS issue_number, p.number AS pr_number, p.sha, r.full_name, o.github_state, o.draft, m.state AS metric_state, m.merged_at
       FROM board_issue_tasks t
       JOIN unnest(${keys.repos}::text[], ${keys.numbers}::bigint[]) AS k(r, n) ON t.repository_id=k.r AND t.object_number=k.n
       JOIN bot_pull_requests p ON p.source_task_id=t.task_id AND p.repository_id=t.repository_id
       JOIN repositories r ON r.id=t.repository_id
       LEFT JOIN board_objects o ON o.repository_id=p.repository_id AND o.object_type='pr' AND o.object_number=p.number
+      LEFT JOIN pr_lifecycle_metrics m ON m.repository_id=p.repository_id AND m.pr_number=p.number
       WHERE t.role_kind='development'
       ORDER BY p.number DESC` : Promise.resolve([]),
     // Each project's ceiling, from its policy as the console's other reads of it.
@@ -344,10 +358,14 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
     if (latestPr.has(key)) continue;
     const fullName = String(row.full_name || '');
     const sha = row.sha ? String(row.sha) : null;
+    const mergedAt = row.merged_at ? (row.merged_at instanceof Date ? row.merged_at.toISOString() : String(row.merged_at)) : null;
+    const merged = row.metric_state === 'merged' || Boolean(mergedAt);
     latestPr.set(key, {
       number: Number(row.pr_number),
       url: /^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/pull/${row.pr_number}` : null,
-      github_state: row.github_state ? String(row.github_state) : null,
+      github_state: merged || row.metric_state === 'closed' ? 'closed' : (row.github_state ? String(row.github_state) : null),
+      merged,
+      merged_at: mergedAt,
       draft: Number(row.draft) === 1,
       sha,
       checks: sha ? (checksBySha.get(`${row.repository_id}:${sha}`) ?? null) : null,

@@ -815,7 +815,8 @@ test('a missing delivery declaration is treated as incomplete and never labels b
   assert.match(issueComment, /Partial pull request #12 opened/);
   assert.doesNotMatch(issueComment, /Refs #5/);
   assert.match(issueComment, /Delivery declaration missing \(treated as incomplete\)/);
-  assert.match(issueComment, /Add delivery_status to the completed milestone/);
+  assert.match(issueComment, /Confirm whether this pull request completes Issue #5/);
+  assert.doesNotMatch(issueComment, /delivery_status|remaining_items/);
   const prCard = f.state.comments.find(c => c.issue === 12).body;
   assert.doesNotMatch(prCard, /Refs #5/);
   assert.match(prCard, /Delivery declaration missing \(treated as incomplete\)/);
