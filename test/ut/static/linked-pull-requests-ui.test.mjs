@@ -151,3 +151,138 @@ test('merged and closed_unmerged PR rows render explicit terminal badges and tim
   assert.match(closedText, /关闭于/);
   assert.doesNotMatch(closedText, /等待 AI 检视|已合入/);
 });
+
+test('terminal PR reviews distinguish pre-merge/pre-close final-commit reviews from older-commit reviews (#608)', () => {
+  const sameCommitMerged = panel({
+    pr: {
+      number: 30,
+      status: 'merged',
+      merged: true,
+      review: {
+        task_id: 't-rev-30',
+        status: 'succeeded',
+        conclusion: 'ready_for_development',
+        recommendation: 'Final commit looks good.',
+        head_sha: 'c'.repeat(40),
+        current_head_sha: 'c'.repeat(40),
+        stale: true,
+        stale_reason: 'pr_closed',
+        updated_at: '2026-11-20T08:00:00Z',
+      },
+    },
+    linked_issues: [],
+    tasks: [],
+    dispatch_events: [],
+  });
+  assert.match(sameCommitMerged, /合入前结论/);
+  assert.doesNotMatch(sameCommitMerged, /旧版本结论/);
+  assert.match(sameCommitMerged, /对应提交 ccccccc，该 PR 已合入/);
+
+  const olderCommitMerged = panel({
+    pr: {
+      number: 31,
+      status: 'merged',
+      merged: true,
+      review: {
+        task_id: 't-rev-31',
+        status: 'succeeded',
+        conclusion: 'human_decision_required',
+        human_action: '旧提交上需要决定',
+        recommendation: 'Older commit note.',
+        head_sha: 'a'.repeat(40),
+        current_head_sha: 'b'.repeat(40),
+        stale: true,
+        stale_reason: 'pr_closed',
+        updated_at: '2026-11-20T08:00:00Z',
+      },
+    },
+    linked_issues: [],
+    tasks: [],
+    dispatch_events: [],
+  });
+  assert.match(olderCommitMerged, /旧版本结论/);
+  assert.doesNotMatch(olderCommitMerged, /合入前结论/);
+  assert.match(olderCommitMerged, /对应旧提交 aaaaaaa（最终提交 bbbbbbb），该 PR 已合入/);
+  assert.match(olderCommitMerged, /当时指出：旧提交上需要决定/);
+
+  const sameCommitClosed = panel({
+    pr: {
+      number: 32,
+      status: 'closed_unmerged',
+      merged: false,
+      review: {
+        task_id: 't-rev-32',
+        status: 'succeeded',
+        conclusion: 'ready_for_development',
+        recommendation: 'Closed commit note.',
+        head_sha: 'd'.repeat(40),
+        current_head_sha: 'd'.repeat(40),
+        stale: true,
+        stale_reason: 'pr_closed',
+        updated_at: '2026-11-20T08:00:00Z',
+      },
+    },
+    linked_issues: [],
+    tasks: [],
+    dispatch_events: [],
+  });
+  assert.match(sameCommitClosed, /关闭前结论/);
+  assert.doesNotMatch(sameCommitClosed, /旧版本结论/);
+  assert.match(sameCommitClosed, /对应提交 ddddddd，该 PR 已关闭/);
+});
+
+test('terminal PR groups (merged / closed_unmerged) keep pagination links active (#608)', async t => {
+  const seenUrls = [];
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workbench.js', 'static/overview.js', 'static/workspace.js'], (_method, url) => {
+    seenUrls.push(url);
+    if (url.startsWith('/api/board/prs?')) {
+      const qs = new URLSearchParams(url.split('?')[1] || '');
+      const off = Number(qs.get('offset') || 0);
+      return [200, {
+        prs: [{ number: 40 - off, title: `Merged PR #${40 - off}`, status: 'merged', github_state: 'closed', merged: true, merged_at: '2026-11-20T12:00:00Z', reason: 'PR 已合入', last_activity: '2026-11-20T12:00:00Z' }],
+        counts: { all: 25, merged: 25, closed_unmerged: 0 },
+        total: 25,
+        has_more: off + 20 < 25,
+        limit: 20,
+        offset: off,
+        sampled_at: '2026-11-20T12:00:00Z',
+      }];
+    }
+    if (url.startsWith('/api/board/issues?')) return [200, { issues: [], counts: { all: 0 }, total: 0, has_more: false, sampled_at: '2026-11-20T12:00:00Z' }];
+    if (url.startsWith('/api/repositories/101/pr-metrics/issue-pr-flow')) return [200, { window: '30d', complete: true, issues: { available: false }, prs: { available: false }, generated_at: '2026-11-20T12:00:00Z' }];
+    if (url.startsWith('/api/repositories/101/role-board')) return [200, { roles: [], project: {} }];
+    if (url.startsWith('/api/environments/101')) return [200, { environment: { state: 'ready' } }];
+    if (url.startsWith('/api/repositories/101')) return [200, { policy: { enabled: true } }];
+    return [200, {}];
+  });
+  page.run(`
+    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
+    document.createTextNode = text => Object.assign(document.createElement('#text'), { textContent: String(text) });
+    window.__pollTimers = [];
+    const __origSetTimeout = setTimeout;
+    setTimeout = (fn, ms, ...args) => { const id = __origSetTimeout(fn, ms, ...args); window.__pollTimers.push(id); return id; };
+  `);
+  t.after(() => page.run('current = null; for (const id of window.__pollTimers || []) clearTimeout(id);'));
+
+  const settle = () => new Promise(r => setTimeout(r, 25));
+  const [root1] = page.run(`(() => {
+    me = { id: 'u1' };
+    current = { id: '101', section: 'overview', item: 'prs.merged' };
+    location.hash = '#/projects/101/overview/prs.merged';
+    return workspaceOverview();
+  })()`);
+  await settle();
+  const page1Links = root1.querySelectorAll('nav.console-inbox-paging a').map(a => ({ text: textOf(a).trim(), href: a.href }));
+  assert.deepEqual(page1Links, [{ text: '下一页', href: '#/projects/101/overview/prs.merged.20' }]);
+  assert.ok(seenUrls.some(u => u.includes('/api/board/prs?') && u.includes('status=merged') && u.includes('include_closed=1') && u.includes('offset=0')));
+
+  const [root2] = page.run(`(() => {
+    current = { id: '101', section: 'overview', item: 'prs.merged.20' };
+    location.hash = '#/projects/101/overview/prs.merged.20';
+    return workspaceOverview();
+  })()`);
+  await settle();
+  const page2Links = root2.querySelectorAll('nav.console-inbox-paging a').map(a => ({ text: textOf(a).trim(), href: a.href }));
+  assert.deepEqual(page2Links, [{ text: '上一页', href: '#/projects/101/overview/prs.merged' }]);
+  assert.ok(seenUrls.some(u => u.includes('/api/board/prs?') && u.includes('status=merged') && u.includes('include_closed=1') && u.includes('offset=20')));
+});

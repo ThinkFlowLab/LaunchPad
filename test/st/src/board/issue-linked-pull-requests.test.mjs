@@ -119,4 +119,21 @@ test('the Issue detail also lists bot PRs from bot_pull_requests without duplica
   assert.equal(detail.value.linked_pull_requests_total, 1);
   assert.equal(detail.value.linked_pull_requests[0].linked_by, 'closing_keyword');
   assert.equal(detail.value.linked_pull_requests[0].additions, 12);
+
+  // A reopened bot PR with historical closed_at in pr_lifecycle_metrics stays 'open' in linked_pull_requests.
+  await seed(h.store, `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','issue',4,'重开 Bot PR 的 Issue','open',0,'2026-12-01T00:00:00Z')`);
+  await seed(h.store, `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','pr',11,'fix: reopened bot PR','open',0,'2026-12-02T00:00:00Z')`);
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at)
+    VALUES('t-dev-4','101','development.issue','pr_opened','开发 Issue #4','{}',?,4,'2026-12-01T00:00:00Z','2026-12-02T00:00:00Z')`,
+    JSON.stringify({ pr_number: 11, pr_url: 'https://github.com/acme/widgets/pull/11' }));
+  await seed(h.store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+    VALUES('101',11,'pr-11','999','101','bot/issue-4',?,'t-dev-4',0)`, 'c'.repeat(40));
+  await h.store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,merged_at,closed_at,updated_at)
+    VALUES('101',11,'fix: reopened bot PR','open',0,1,'launchpad-bot','main','bot/issue-4',${'c'.repeat(40)},'clean','2026-12-01T00:00:00Z',NULL,'2026-12-01T12:00:00Z','2026-12-02T00:00:00Z')`;
+  const detailReopened = await admin('/api/board/issues/101/4');
+  assert.equal(detailReopened.status, 200);
+  assert.equal(detailReopened.value.linked_pull_requests_total, 1);
+  assert.equal(detailReopened.value.linked_pull_requests[0].state, 'open');
 });
