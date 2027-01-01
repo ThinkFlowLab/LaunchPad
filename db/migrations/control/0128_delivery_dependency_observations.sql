@@ -47,7 +47,7 @@ WITH candidates AS (
   SELECT repository_id, object_number,
     lower(github_state), coalesce(state_at, last_seen), NULL::text, 3
   FROM board_objects
-  WHERE object_type = 'pr' AND lower(coalesce(github_state, '')) IN ('open', 'closed', 'merged')
+  WHERE object_type = 'pr' AND lower(coalesce(github_state, '')) IN ('open', 'merged')
 ), ranked AS (
   SELECT repository_id, number, state, html_url, coalesce(observed_at, now()) AS observed_at,
     row_number() OVER (
@@ -62,8 +62,14 @@ INSERT INTO pull_request_observations(repository_id, number, state, html_url, ob
 SELECT repository_id, number, state, html_url, observed_at
 FROM ranked WHERE rn = 1
 ON CONFLICT (repository_id, number) DO UPDATE SET
-  state = CASE WHEN pull_request_observations.state = 'merged' THEN 'merged' ELSE excluded.state END,
-  html_url = coalesce(excluded.html_url, pull_request_observations.html_url),
+  state = CASE
+    WHEN pull_request_observations.state = 'merged' THEN 'merged'
+    WHEN excluded.observed_at > pull_request_observations.observed_at THEN excluded.state
+    ELSE pull_request_observations.state
+  END,
+  html_url = CASE WHEN excluded.observed_at >= pull_request_observations.observed_at
+    THEN coalesce(excluded.html_url, pull_request_observations.html_url)
+    ELSE pull_request_observations.html_url END,
   observed_at = greatest(pull_request_observations.observed_at, excluded.observed_at);
 
 WITH candidates AS (
@@ -87,8 +93,25 @@ INSERT INTO issue_observations(repository_id, number, state, state_reason, obser
 SELECT repository_id, number, state, state_reason, observed_at
 FROM ranked WHERE rn = 1
 ON CONFLICT (repository_id, number) DO UPDATE SET
-  state = excluded.state,
+  state = CASE WHEN excluded.observed_at > issue_observations.observed_at
+    THEN excluded.state ELSE issue_observations.state END,
   observed_at = greatest(issue_observations.observed_at, excluded.observed_at);
+
+-- Exception-safe UTF-8/JSON decoding for historical delivery bodies (invalid byte sequences or malformed JSON are
+-- skipped rather than aborting the migration).
+CREATE OR REPLACE FUNCTION pg_temp.safe_payload_jsonb(data bytea) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  text_value text;
+BEGIN
+  IF data IS NULL OR octet_length(data) = 0 THEN RETURN NULL; END IF;
+  text_value := convert_from(data, 'UTF8');
+  IF NOT pg_input_is_valid(text_value, 'jsonb') THEN RETURN NULL; END IF;
+  RETURN text_value::jsonb;
+EXCEPTION WHEN others THEN
+  RETURN NULL;
+END
+$$;
 
 WITH payload_issues AS (
   SELECT DISTINCT ON (d.repository_id, (x.issue->>'number')::bigint)
@@ -105,8 +128,7 @@ WITH payload_issues AS (
     SELECT CASE
       WHEN d.body_complete = 1 AND d.payload_removed_at IS NULL AND d.payload_ref IS NULL
         AND octet_length(d.payload) > 0
-        AND pg_input_is_valid(convert_from(d.payload, 'UTF8'), 'jsonb')
-      THEN convert_from(d.payload, 'UTF8')::jsonb -> 'issue'
+      THEN pg_temp.safe_payload_jsonb(d.payload) -> 'issue'
     END AS issue
   ) x
   WHERE d.repository_id IS NOT NULL AND d.event = 'issues'
@@ -120,6 +142,15 @@ SELECT repository_id, number, state, state_reason, html_url, received_at
 FROM payload_issues
 ON CONFLICT (repository_id, number) DO UPDATE SET
   state = excluded.state,
-  state_reason = CASE WHEN excluded.state = 'closed' THEN excluded.state_reason ELSE NULL END,
+  state_reason = CASE WHEN excluded.state = 'closed'
+    THEN coalesce(excluded.state_reason, issue_observations.state_reason) ELSE NULL END,
   html_url = coalesce(excluded.html_url, issue_observations.html_url),
-  observed_at = greatest(issue_observations.observed_at, excluded.observed_at);
+  observed_at = excluded.observed_at
+WHERE excluded.observed_at > issue_observations.observed_at
+  OR (
+    excluded.observed_at = issue_observations.observed_at
+    AND excluded.state = 'closed' AND issue_observations.state = 'closed'
+    AND issue_observations.state_reason IS NULL AND excluded.state_reason IS NOT NULL
+  );
+
+DROP FUNCTION IF EXISTS pg_temp.safe_payload_jsonb(bytea);

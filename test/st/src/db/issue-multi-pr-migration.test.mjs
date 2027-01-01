@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import postgres from 'postgres';
+import { readFileSync } from 'node:fs';
 import { loadMigrations, migrate, migrationsDir } from '../../../../dist/db/migrate.js';
 import { testDatabase } from '../../../fixtures/postgres.mjs';
 
@@ -31,13 +32,29 @@ test('0127 resets legacy non-complete handed-off progress rows and adds policy/e
   // Pre-migration projections for ordinary merged PRs and Issue close reasons backfill the new observation tables.
   await sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,
       mergeable_state,created_at,updated_at,merged_at) VALUES('101',1767,'Old PR','merged',0,0,'alice','main','feature','clean',now(),now(),now())`;
-  await sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
-    VALUES('101','issue',5,'Issue 5','closed',0,now()),('101','issue',6,'Issue 6','closed',0,now()),('101','issue',7,'Issue 7','closed',0,now())`;
-  const issuePayload = (number, reason) => Buffer.from(JSON.stringify({ action: 'closed', issue: { number, state: 'closed', state_reason: reason } }));
+  await sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,state_at,last_seen)
+    VALUES
+      ('101','issue',5,'Issue 5','closed',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z'),
+      ('101','issue',6,'Issue 6','closed',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z'),
+      ('101','issue',7,'Issue 7','closed',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z'),
+      ('101','issue',8,'Issue 8','closed',0,'2027-01-02T00:00:00Z','2027-01-02T00:00:00Z'),
+      ('101','pr',1768,'Merged PR closed board','closed',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z'),
+      ('101','pr',1769,'Merged PR board','merged',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z')`;
+  const issuePayload = (number, reason, state = 'closed') => Buffer.from(JSON.stringify({
+    action: state === 'closed' ? 'closed' : 'reopened',
+    issue: { number, state, ...(state === 'closed' ? { state_reason: reason } : {}) },
+  }));
+  const insDelivery = (id, payload, receivedAt) => sql`INSERT INTO deliveries(id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
+    VALUES(${id},'101',${id},'issues','github','accepted',0,${receivedAt},200,'{}',${payload},1,'{}')`;
   for (const [id, number, reason] of [['del-5', 5, 'completed'], ['del-6', 6, 'not_planned']]) {
-    await sql`INSERT INTO deliveries(id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
-      VALUES(${id},'101',${id},'issues','github','accepted',0,now(),200,'{}',${issuePayload(number, reason)},1,'{}')`;
+    await insDelivery(id, issuePayload(number, reason), '2027-01-01T00:00:00Z');
   }
+  // An older inline open payload must not overwrite the newer closed board projection (#8), while malformed/empty/
+  // invalid UTF-8 payloads are skipped without aborting the migration.
+  await insDelivery('del-8-old-open', issuePayload(8, null, 'open'), '2027-01-01T00:00:00Z');
+  await insDelivery('del-bad-utf8', Buffer.from([0xff, 0xfe, 0x00, 0x7b]), '2027-01-01T00:00:00Z');
+  await insDelivery('del-malformed', Buffer.from('{"issue":{"number":20,"state":"closed"'), '2027-01-01T00:00:00Z');
+  await insDelivery('del-empty', Buffer.alloc(0), '2027-01-01T00:00:00Z');
 
   const result = await migrate(sql, all, () => {});
   assert.deepEqual(result.applied, ['0127_issue_multi_pr_continuation.sql', '0128_delivery_dependency_observations.sql']);
@@ -54,12 +71,28 @@ test('0127 resets legacy non-complete handed-off progress rows and adds policy/e
   // Dependency observation projections exist and are backfilled from pre-migration projections/payloads.
   assert.deepEqual(
     (await sql`SELECT number,state FROM pull_request_observations WHERE repository_id='101' ORDER BY number`).map(r => [Number(r.number), r.state]),
-    [[1767, 'merged']],
+    [[1767, 'merged'], [1769, 'merged']],
+    'closed board PR 1768 is not backfilled as closed_unmerged; merged board row 1769 is backfilled',
   );
   assert.deepEqual(
     (await sql`SELECT number,state,state_reason FROM issue_observations WHERE repository_id='101' ORDER BY number`)
       .map(r => [Number(r.number), r.state, r.state_reason]),
-    [[5, 'closed', 'completed'], [6, 'closed', 'not_planned'], [7, 'closed', null]],
+    [[5, 'closed', 'completed'], [6, 'closed', 'not_planned'], [7, 'closed', null], [8, 'closed', null]],
+  );
+  const issue8 = (await sql`SELECT state,state_reason,to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD') AS observed_day
+    FROM issue_observations WHERE repository_id='101' AND number=8`)[0];
+  assert.deepEqual([issue8.state, issue8.state_reason, issue8.observed_day], ['closed', null, '2027-01-02'],
+    'older open payload must not overwrite the newer closed board projection');
+  // Re-running the migration SQL is safe/idempotent and keeps temporal decisions.
+  await sql.unsafe(readFileSync(new URL('../../../../db/migrations/control/0128_delivery_dependency_observations.sql', import.meta.url), 'utf8'));
+  assert.deepEqual(
+    (await sql`SELECT number,state,state_reason FROM issue_observations WHERE repository_id='101' ORDER BY number`)
+      .map(r => [Number(r.number), r.state, r.state_reason]),
+    [[5, 'closed', 'completed'], [6, 'closed', 'not_planned'], [7, 'closed', null], [8, 'closed', null]],
+  );
+  assert.deepEqual(
+    (await sql`SELECT number,state FROM pull_request_observations WHERE repository_id='101' ORDER BY number`).map(r => [Number(r.number), r.state]),
+    [[1767, 'merged'], [1769, 'merged']],
   );
   // Budget check constraint refuses out-of-range values.
   await assert.rejects(sql`UPDATE policies SET max_partial_prs=0 WHERE repository_id='101'`);

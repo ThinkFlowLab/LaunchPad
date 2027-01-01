@@ -522,6 +522,8 @@ test('pre-existing dependency projections and historical payloads resolve withou
     if (req.url === '/repositories/101') body = { id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' };
     else if (req.url === '/repos/fixture/project-101/issues/60') body = { number: 60, state: 'closed', state_reason: 'completed', html_url: 'https://github.invalid/issues/60' };
     else if (req.url === '/repos/fixture/project-101/issues/61') body = { number: 61, state: 'closed', state_reason: 'not_planned' };
+    else if (req.url === '/repos/fixture/project-101/pulls/1768') body = { number: 1768, state: 'closed', merged: true, merged_at: '2027-01-02T00:00:00Z', html_url: 'https://github.invalid/pull/1768' };
+    else if (req.url === '/repos/fixture/project-101/pulls/1769') body = { number: 1769, state: 'closed', merged: false, html_url: 'https://github.invalid/pull/1769' };
     if (!body) { res.statusCode = 404; res.end(JSON.stringify({ message: 'Not Found' })); return; }
     res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body));
   });
@@ -536,4 +538,49 @@ test('pre-existing dependency projections and historical payloads resolve withou
   assert.ok(requests.every(line => !line.includes('/issues/60/comments') && !line.includes('PATCH') && !line.includes('POST')));
   const notPlannedRead = await resolveDeliveryDependency(store, '101', 61, new Map(), { githubUrl });
   assert.deepEqual([notPlannedRead.resolved, notPlannedRead.state], [false, 'issue_closed_incomplete']);
+
+  // A closed board PR row does not prove closed_unmerged (merged PRs are also GitHub state=closed): without a merged
+  // projection it stays unknown locally and resolves via controlled GitHub read fallback when available.
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','pr',1768,'Merged old PR','closed',0,now()),('101','pr',1769,'Closed old PR','closed',0,now())
+    ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state='closed',last_seen=now()`;
+  const localClosedBoard = await resolveDeliveryDependency(store, '101', 1768);
+  assert.deepEqual([localClosedBoard.resolved, localClosedBoard.state], [false, 'unknown'], 'board closed PR alone is not closed_unmerged');
+  const githubMerged = await resolveDeliveryDependency(store, '101', 1768, new Map(), { githubUrl });
+  assert.deepEqual([githubMerged.resolved, githubMerged.state], [true, 'merged']);
+  const githubClosed = await resolveDeliveryDependency(store, '101', 1769, new Map(), { githubUrl });
+  assert.deepEqual([githubClosed.resolved, githubClosed.state], [false, 'closed_unmerged']);
+});
+
+test('an older open observation is reconciled against newer closed board/lifecycle state and GitHub fallback', async t => {
+  const { store } = await fixture(t);
+  // Observation state=open from an older payload; a newer board projection says closed. Without GitHub fallback this is
+  // closed with unknown reason (not open), and a controlled GitHub read supplies the completed close reason.
+  await store.pg.sql`INSERT INTO issue_observations(repository_id,number,state,state_reason,observed_at)
+    VALUES('101',62,'open',NULL,'2027-01-01T00:00:00Z')`;
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,state_at,last_seen)
+    VALUES('101','issue',62,'Issue 62','closed',0,'2027-01-02T00:00:00Z','2027-01-02T00:00:00Z')
+    ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state='closed',state_at=excluded.state_at,last_seen=excluded.last_seen`;
+  const withoutGitHub = await resolveDeliveryDependency(store, '101', 62);
+  assert.deepEqual([withoutGitHub.resolved, withoutGitHub.state], [false, 'issue_closed_incomplete'], 'newer closed board overrides older open observation');
+  assert.equal((await resolveDeliveryDependency(store, '101', 62, new Map(), { github: {
+    path: (suffix = '') => `/repo${suffix}`,
+    request: async (_method, path) => path === '/repo/issues/62'
+      ? { number: 62, state: 'closed', state_reason: 'completed', html_url: 'https://github.invalid/issues/62' }
+      : null,
+  } })).resolved, true, 'GitHub read fallback is consulted even when an existing observation is open');
+
+  // Conversely an observation newer than an old closed board row remains open and does not treat the old board row as current.
+  await store.pg.sql`INSERT INTO issue_observations(repository_id,number,state,state_reason,observed_at)
+    VALUES('101',63,'open',NULL,'2027-01-03T00:00:00Z')
+    ON CONFLICT(repository_id,number) DO UPDATE SET state='open',state_reason=NULL,observed_at=excluded.observed_at`;
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,state_at,last_seen)
+    VALUES('101','issue',63,'Issue 63','closed',0,'2027-01-02T00:00:00Z','2027-01-02T00:00:00Z')`;
+  let githubCalls = 0;
+  const newerOpen = await resolveDeliveryDependency(store, '101', 63, new Map(), { github: {
+    path: (suffix = '') => `/repo${suffix}`,
+    request: async () => { githubCalls++; return { number: 63, state: 'open' }; },
+  } });
+  assert.deepEqual([newerOpen.resolved, newerOpen.state], [false, 'open']);
+  assert.equal(githubCalls, 1, 'open observation still consults controlled GitHub read when configured to confirm current state');
 });
