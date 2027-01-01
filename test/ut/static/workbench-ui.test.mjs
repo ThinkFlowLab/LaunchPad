@@ -23,12 +23,14 @@ test('parseWorkbenchRoute maps 3 primary tabs, redirects retired overview/delive
 
   const parse = item => structuredClone(parseWorkbenchRoute(item));
 
-  // Default & 3 primary tabs (Role Pool lives in AI 团队 -> 角色池; delivery metrics live on public board)
+  // Default & 3 primary tabs (协作看板, 交付进展, 项目体检; Role Pool lives in AI 团队 -> 角色池; delivery metrics live on public board)
   assert.deepEqual(parse(''), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse(undefined), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('workbench'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.equal(parse('roles'), null);
-  assert.deepEqual(parse('objects'), { view: 'objects', subview: 'issues', group: 'all', offset: 0 });
+  assert.deepEqual(parse('delivery-progress'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
+  assert.deepEqual(parse('delivery-progress.needs_human.20'), { view: 'delivery', subview: null, group: 'needs_human', offset: 20 });
+  assert.deepEqual(parse('objects'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('delivery'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('health'), { view: 'health', subview: null, group: 'all', offset: 0 });
 
@@ -36,6 +38,9 @@ test('parseWorkbenchRoute maps 3 primary tabs, redirects retired overview/delive
   assert.equal(normalizeProjectHash('#/projects/101/overview/roles'), null);
   assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/delivery?window=30d&metric=ci_first_pass')), { hash: '#/projects/101/overview' });
   assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/ops')), { hash: '#/projects/101/overview' });
+  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/objects')), { hash: '#/projects/101/overview/delivery-progress' });
+  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/issues.needs_human')), { hash: '#/projects/101/overview/delivery-progress.needs_human' });
+  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/prs.merged')), { hash: '#/projects/101/overview/delivery-progress.done' });
 
   // Shared role capacity formatter used by Role Pool split view
   assert.equal(roleCapacityMeta({ enabled: false, limit: 1, running: [], ready: [] }, 3).text, '已停用');
@@ -44,14 +49,14 @@ test('parseWorkbenchRoute maps 3 primary tabs, redirects retired overview/delive
   assert.equal(roleCapacityMeta({ enabled: true, limit: 2, running: [], ready: [] }, 4).text, '空闲 0/2');
   assert.equal(roleCapacityMeta({ enabled: true, limit: null, running: [{ delegated_active: true }], ready: [{}] }, 3).text, '待调度 · 排队 1');
 
-  // Legacy route compatibility
+  // Legacy route compatibility (mapped smoothly onto unified delivery buckets)
   assert.deepEqual(parse('summary'), { view: 'health', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('ops'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
-  assert.deepEqual(parse('issues'), { view: 'objects', subview: 'issues', group: 'all', offset: 0 });
-  assert.deepEqual(parse('issues.needs_human.20'), { view: 'objects', subview: 'issues', group: 'needs_human', offset: 20 });
-  assert.deepEqual(parse('prs'), { view: 'objects', subview: 'prs', group: 'all', offset: 0 });
-  assert.deepEqual(parse('prs.ready_for_human_review'), { view: 'objects', subview: 'prs', group: 'ready_for_human_review', offset: 0 });
-  assert.deepEqual(parse('prs.needs_attention.40'), { view: 'objects', subview: 'prs', group: 'needs_attention', offset: 40 });
+  assert.deepEqual(parse('issues'), { view: 'delivery', subview: 'issues', group: 'all', offset: 0 });
+  assert.deepEqual(parse('issues.needs_human.20'), { view: 'delivery', subview: 'issues', group: 'needs_human', offset: 20 });
+  assert.deepEqual(parse('prs'), { view: 'delivery', subview: 'prs', group: 'all', offset: 0 });
+  assert.deepEqual(parse('prs.ready_for_human_review'), { view: 'delivery', subview: 'prs', group: 'needs_human', offset: 0 });
+  assert.deepEqual(parse('prs.needs_attention.40'), { view: 'delivery', subview: 'prs', group: 'needs_human', offset: 40 });
   assert.deepEqual(parse('tasks'), { view: 'tasks', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('tasks.active.10'), { view: 'tasks', subview: null, group: 'active', offset: 10 });
   assert.deepEqual(parse('attention.20'), { view: 'tasks', subview: null, group: 'attention', offset: 20 });

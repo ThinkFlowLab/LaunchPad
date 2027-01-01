@@ -2,6 +2,7 @@
 // Loaded after app.js and views.js and reuses their helpers.
 const projectSections = [
   ['overview', '项目总览'],
+  ['delivery', '交付主线'],
   ['management', '管理助手'],
   ['inbox', '待处理'],
   ['ai', 'AI 团队'],
@@ -89,8 +90,41 @@ function normalizeProjectHash(hash = location.hash) {
   const [, id, section, item] = match;
   if (!section) return null;
   const params = new URLSearchParams(query);
+  if (section === 'delivery' && !item) {
+    return { hash: `#/projects/${id}/overview/delivery-progress` };
+  }
   if (section === 'overview' && (item === 'delivery' || item === 'ops')) {
     return { hash: `#/projects/${id}/overview` };
+  }
+  if (section === 'overview' && item) {
+    if (item === 'objects' || item === 'issues' || item === 'prs') {
+      const nextParams = new URLSearchParams();
+      const f = params.get('filter') || '';
+      if (f === 'high_risk_stale' || params.get('high_risk') === '1') nextParams.set('high_risk', '1');
+      if (f === 'conflicted' || params.get('conflicted') === '1') nextParams.set('conflicted', '1');
+      if (params.get('only_bot') === '1') nextParams.set('only_bot', '1');
+      return { hash: `#/projects/${id}/overview/delivery-progress${nextParams.size ? '?' + nextParams : ''}` };
+    }
+    const issueLegacy = /^issues\.(all|pr_opened|developing|needs_human|needs_information|human_decision_required|blocked|skipped|pending)(?:\.(\d+))?$/.exec(item);
+    if (issueLegacy) {
+      const bucket = ['needs_human', 'needs_information', 'human_decision_required', 'blocked'].includes(issueLegacy[1]) ? 'needs_human'
+        : issueLegacy[1] === 'developing' ? 'bot_working'
+          : issueLegacy[1] === 'skipped' ? 'done' : 'all';
+      return { hash: bucket === 'all' ? `#/projects/${id}/overview/delivery-progress` : `#/projects/${id}/overview/delivery-progress.${bucket}` };
+    }
+    const prLegacy = /^prs\.(all|ready_for_human_review|needs_attention|revising|reviewing|reviewed|draft|pending|merged|closed_unmerged)(?:\.(\d+))?$/.exec(item);
+    if (prLegacy) {
+      const bucket = ['ready_for_human_review', 'needs_attention', 'reviewed'].includes(prLegacy[1]) ? 'needs_human'
+        : ['revising', 'reviewing'].includes(prLegacy[1]) ? 'bot_working'
+          : ['draft', 'pending'].includes(prLegacy[1]) ? 'waiting_ci_or_queue'
+            : ['merged', 'closed_unmerged'].includes(prLegacy[1]) ? 'done' : 'all';
+      const nextParams = new URLSearchParams();
+      const f = params.get('filter') || '';
+      if (f === 'high_risk_stale' || params.get('high_risk') === '1') nextParams.set('high_risk', '1');
+      if (f === 'conflicted' || params.get('conflicted') === '1') nextParams.set('conflicted', '1');
+      const base = bucket === 'all' ? `#/projects/${id}/overview/delivery-progress` : `#/projects/${id}/overview/delivery-progress.${bucket}`;
+      return { hash: `${base}${nextParams.size ? '?' + nextParams : ''}` };
+    }
   }
   if (section === 'notes') return { hash: `#/projects/${id}/knowledge` + (query ? '?' + query : '') };
   if (section === 'triggers') return { hash: `#/projects/${id}/automation`, focus: 'automation-event-intake' };
@@ -99,6 +133,9 @@ function normalizeProjectHash(hash = location.hash) {
     const focus = params.get('focus') || '';
     if (tab === 'events' || focus === 'project-events' || focus === 'events') {
       return { hash: `#/projects/${id}/automation`, focus: 'automation-event-intake' };
+    }
+    if (focus === 'required-checks') {
+      return { hash: `#/projects/${id}/basic`, focus: 'required-checks' };
     }
   }
   if (section === 'schedules') {

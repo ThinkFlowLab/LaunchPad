@@ -5,15 +5,20 @@ function workspaceOverview() {
 
   const id = current.id, owner = me.id;
   let routeKey = location.hash, { offset } = parsed;
-  const { view: viewMode, subview, group } = parsed;
-  const isIssuesView = viewMode === 'objects' && subview === 'issues';
-  const isPrsView = viewMode === 'objects' && subview === 'prs';
-  const taskParams = new URLSearchParams(routeKey.split('?')[1]);
-  const scheduledOnly = viewMode === 'tasks' && taskParams.get('trigger') === 'scheduled';
-  let searchQuery = viewMode === 'tasks' ? (taskParams.get('q') ?? '').trim().slice(0, 200) : '';
+  const { view: viewMode, group } = parsed;
+  const isDeliveryView = viewMode === 'delivery';
+  const queryParams = new URLSearchParams(routeKey.split('?')[1] || '');
+  const scheduledOnly = viewMode === 'tasks' && queryParams.get('trigger') === 'scheduled';
+  let searchQuery = viewMode === 'tasks' ? (queryParams.get('q') ?? '').trim().slice(0, 200) : '';
   const size = 10;
-  const issueSize = 20;
-  const prSize = 20;
+  const deliverySize = 20;
+
+  let deliverySearchQuery = isDeliveryView ? (queryParams.get('q') ?? '').trim().slice(0, 200) : '';
+  let deliveryHighRisk = isDeliveryView && (queryParams.get('high_risk') === '1' || queryParams.get('filter') === 'high_risk_stale');
+  let deliveryConflicted = isDeliveryView && (queryParams.get('conflicted') === '1' || queryParams.get('filter') === 'conflicted');
+  let deliveryBotOnly = isDeliveryView && queryParams.get('only_bot') === '1';
+  let deliveryIncludeDone = isDeliveryView && (group === 'done' || queryParams.get('include_done') === '1');
+
   const taskAddress = (key, next = 0, scheduled = scheduledOnly) => {
     const path = key === 'all' && !next ? 'tasks' : key + (next ? '.' + next : '');
     const params = new URLSearchParams();
@@ -21,25 +26,31 @@ function workspaceOverview() {
     if (searchQuery) params.set('q', searchQuery);
     return `#/projects/${id}/overview/${path}${params.size ? '?' + params : ''}`;
   };
-  const issueAddress = (key, next = 0) => key === 'all' && !next
-    ? `#/projects/${id}/overview/issues`
-    : `#/projects/${id}/overview/issues.${key}${next ? '.' + next : ''}`;
-  const prAddress = (key, next = 0) => key === 'all' && !next
-    ? `#/projects/${id}/overview/prs`
-    : `#/projects/${id}/overview/prs.${key}${next ? '.' + next : ''}`;
+  const deliveryAddress = (key, next = 0) => {
+    const base = key === 'all' && !next
+      ? `#/projects/${id}/overview/delivery-progress`
+      : `#/projects/${id}/overview/delivery-progress.${key}${next ? '.' + next : ''}`;
+    const params = new URLSearchParams();
+    if (deliveryHighRisk) params.set('high_risk', '1');
+    if (deliveryConflicted) params.set('conflicted', '1');
+    if (deliveryBotOnly) params.set('only_bot', '1');
+    if (deliveryIncludeDone && key !== 'done') params.set('include_done', '1');
+    if (deliverySearchQuery) params.set('q', deliverySearchQuery);
+    return `${base}${params.size ? '?' + params : ''}`;
+  };
 
   const root = element('section', '', 'workspace-overview');
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'overview' && location.hash === routeKey;
 
-  // Three primary tabs: 协作看板, Issue 与 PR, 项目体检 (角色并发视图已合并至 AI 团队 → 角色池；交付指标已收口至公开看板).
+  // Three primary tabs: 协作看板, 交付进展, 项目体检 (角色并发视图已合并至 AI 团队 → 角色池；交付指标已收口至公开看板).
   const topBar = element('div', '', 'workbench-top');
   const viewTabs = element('nav', '', 'workbench-tabs');
   viewTabs.setAttribute('aria-label', '项目工作台视图');
   viewTabs.dataset.projectId = id;
 
   const taskTotalBadge = element('span', '—', 'workbench-tab-count');
-  const issueTotalBadge = element('span', '—', 'workbench-tab-count');
-  const prTotalBadge = element('span', '—', 'workbench-tab-count');
+  const deliveryTotalBadge = element('span', '', 'workbench-tab-count');
+  deliveryTotalBadge.hidden = true;
 
   const workbenchTab = element('a', '', 'workbench-tab');
   workbenchTab.href = `#/projects/${id}/overview`;
@@ -49,11 +60,11 @@ function workspaceOverview() {
   workbenchTab.append(element('span', '协作看板'), workbenchPendingBadge);
   if (viewMode === 'workbench') workbenchTab.setAttribute('aria-current', 'page');
 
-  const objectsTab = element('a', '', 'workbench-tab');
-  objectsTab.href = `#/projects/${id}/overview/objects`;
-  objectsTab.dataset.workbenchView = 'objects';
-  objectsTab.append(element('span', 'Issue 与 PR'));
-  if (viewMode === 'objects') objectsTab.setAttribute('aria-current', 'page');
+  const deliveryTab = element('a', '', 'workbench-tab');
+  deliveryTab.href = `#/projects/${id}/overview/delivery-progress`;
+  deliveryTab.dataset.workbenchView = 'delivery';
+  deliveryTab.append(element('span', '交付进展'), deliveryTotalBadge);
+  if (isDeliveryView) deliveryTab.setAttribute('aria-current', 'page');
 
   const healthTab = element('a', '', 'workbench-tab');
   healthTab.href = `#/projects/${id}/overview/health`;
@@ -63,7 +74,7 @@ function workspaceOverview() {
   healthTab.append(element('span', '项目体检'), summaryScoreBadge);
   if (viewMode === 'health') healthTab.setAttribute('aria-current', 'page');
 
-  viewTabs.append(workbenchTab, objectsTab, healthTab);
+  viewTabs.append(workbenchTab, deliveryTab, healthTab);
 
   const rightBar = element('div', '', 'workbench-right-bar');
   const liveSummary = element('div', '', 'workbench-live-stats');
@@ -79,23 +90,15 @@ function workspaceOverview() {
   topBar.append(viewTabs, rightBar);
   root.append(topBar);
 
-  // Sub-toggle bar for "Issue 与 PR" tab (keeps overview/issues and overview/prs deep links first-class).
-  const objectsSwitch = element('nav', '', 'wb-objects-switch');
-  objectsSwitch.setAttribute('aria-label', 'Issue 与 PR 切换');
-  objectsSwitch.hidden = viewMode !== 'objects';
-  const subIssueLink = element('a', '', 'wb-objects-btn');
-  subIssueLink.href = `#/projects/${id}/overview/issues`;
-  subIssueLink.dataset.workbenchSubview = 'issues';
-  subIssueLink.append(element('span', 'Issue 进展'), issueTotalBadge);
-  if (isIssuesView) subIssueLink.setAttribute('aria-current', 'page');
-  const subPrLink = element('a', '', 'wb-objects-btn');
-  subPrLink.href = `#/projects/${id}/overview/prs`;
-  subPrLink.dataset.workbenchSubview = 'prs';
-  subPrLink.append(element('span', 'PR 进展'), prTotalBadge);
-  if (isPrsView) subPrLink.setAttribute('aria-current', 'page');
-  objectsSwitch.append(subIssueLink, subPrLink);
+  // Internal Issue/PR daily flow (#54), default-collapsed under 交付进展 so the mainline list stays above the fold (#608).
+  const objectsFlowFold = element('details', '', 'wb-objects-flow-fold');
+  objectsFlowFold.dataset.testid = 'objects-flow-fold';
+  const objectsFlowSummary = element('summary', '', 'wb-objects-flow-summary');
+  objectsFlowSummary.append(
+    element('span', 'Issue 与 PR 趋势统计', 'wb-objects-flow-summary-title'),
+    element('span', '默认收起 · 展开查看近 7/30/90 天新增、合入与存量趋势', 'muted wb-objects-flow-summary-hint'),
+  );
 
-  // Internal Issue/PR daily flow (#54), shown above the detail lists in the Issue & PR tab.
   const objectsFlow = element('section', '', 'wb-objects-flow');
   objectsFlow.dataset.testid = 'objects-flow-stats';
   objectsFlow.setAttribute('aria-label', 'Issue 与 PR 统计');
@@ -119,14 +122,14 @@ function workspaceOverview() {
     flowRanges.append(btn);
   }
   flowHead.append(flowRanges);
-  const flowStatus = note('正在读取 Issue 与 PR 统计…');
+  const flowStatus = note('展开后加载 Issue 与 PR 趋势统计…');
   flowStatus.classList.add('wb-objects-flow-status');
   flowStatus.setAttribute('role', 'status');
   const flowCards = element('div', '', 'wb-objects-flow-cards');
   const makeFlowGroup = (kind, title, specs) => {
-    const group = element('div', '', 'wb-objects-flow-group');
-    group.dataset.flowGroup = kind;
-    group.append(element('h3', title, 'wb-objects-flow-group-title'));
+    const grp = element('div', '', 'wb-objects-flow-group');
+    grp.dataset.flowGroup = kind;
+    grp.append(element('h3', title, 'wb-objects-flow-group-title'));
     const stats = element('div', '', 'wb-objects-flow-stats');
     for (const [key, label] of specs) {
       const tile = element('div', '', 'wb-objects-flow-stat');
@@ -136,8 +139,8 @@ function workspaceOverview() {
       tile.append(element('span', label), value);
       stats.append(tile);
     }
-    group.append(stats);
-    return group;
+    grp.append(stats);
+    return grp;
   };
   flowCards.append(
     makeFlowGroup('issues', 'Issue', [['opened', '新增'], ['closed', '关闭'], ['open', '存量']]),
@@ -145,6 +148,10 @@ function workspaceOverview() {
   );
   const flowNote = element('p', '', 'wb-objects-flow-note');
   objectsFlow.append(flowHead, flowStatus, flowCards, flowNote);
+  objectsFlowFold.append(objectsFlowSummary, objectsFlow);
+  objectsFlowFold.addEventListener('toggle', () => {
+    if (objectsFlowFold.open && !flowLoadedAt) void loadFlow();
+  });
 
   // Drill-down bar for full task list route (overview/tasks) with direct return to 协作看板 and AI 团队 → 角色池.
   const drillBar = element('div', '', 'wb-drill-bar');
@@ -163,7 +170,6 @@ function workspaceOverview() {
   drillNav.append(drillTasksLink, drillPoolLink);
   drillBar.append(backToOverview, drillNav);
 
-  if (viewMode === 'objects') root.append(objectsSwitch);
   if (viewMode === 'tasks') root.append(drillBar);
 
   // Filter pills (rendered in Task View, and kept in DOM with counts updated so deep links & tests work seamlessly)
@@ -244,208 +250,145 @@ function workspaceOverview() {
   paging.setAttribute('aria-label', '总览任务分页');
   taskSection.append(taskToolbar, taskStatus, taskHead, rows, paging);
 
-  // Issue Auto-Development Progress Section (#1215)
-  const issueSection = element('section', '', 'workbench-issue-section');
-  issueSection.hidden = !isIssuesView;
-  issueSection.append(element('h2', 'Issue 进展', 'sr-only'));
-  const issuePills = element('nav', '', 'workspace-metrics workbench-filter-pills');
-  issuePills.setAttribute('aria-label', 'Issue 自动开发状态范围');
-  const issueCounts = new Map();
-  const inNeedsHumanGroup = ['needs_human', 'needs_information', 'human_decision_required', 'blocked'].includes(group);
-  for (const [key, caption] of workspaceIssueGroups) {
+  // Unified Delivery Progress Section (#608 Step 2): one thing per row (Issue -> PR -> Gate -> Review -> Merge)
+  const deliverySection = element('section', '', 'workbench-delivery-section');
+  deliverySection.dataset.testid = 'project-delivery-progress';
+  deliverySection.hidden = !isDeliveryView;
+  deliverySection.append(element('h2', '交付进展', 'sr-only'));
+
+  const deliveryPills = element('nav', '', 'workspace-metrics workbench-filter-pills');
+  deliveryPills.setAttribute('aria-label', '交付主线分组筛选');
+  const deliveryCounts = new Map();
+  for (const [key, caption] of DELIVERY_BUCKET_GROUPS) {
     const a = element('a', '', 'workbench-filter-pill');
-    a.href = issueAddress(key, 0);
-    a.dataset.issueGroup = key;
-    if (isIssuesView && (key === group || (key === 'needs_human' && inNeedsHumanGroup))) a.setAttribute('aria-current', 'page');
+    a.href = deliveryAddress(key, 0);
+    a.dataset.deliveryBucket = key;
+    if (isDeliveryView && key === group) a.setAttribute('aria-current', 'page');
     const count = element('strong', '—');
     a.append(element('span', caption), count);
-    issueCounts.set(key, count);
-    issuePills.append(a);
+    deliveryCounts.set(key, count);
+    deliveryPills.append(a);
   }
 
-  const issueSubPills = element('nav', '', 'workbench-issue-subpills');
-  issueSubPills.setAttribute('aria-label', '不可开发原因细分');
-  issueSubPills.hidden = !(isIssuesView && inNeedsHumanGroup);
-  for (const [key, caption] of workspaceIssueSubGroups) {
-    const a = element('a', '', 'workbench-filter-pill workbench-sub-pill');
-    a.href = issueAddress(key, 0);
-    a.dataset.issueGroup = key;
-    if (isIssuesView && key === group) a.setAttribute('aria-current', 'page');
-    const count = element('strong', '—');
-    a.append(element('span', caption), count);
-    issueCounts.set(key, count);
-    issueSubPills.append(a);
-  }
+  const syncDeliveryUrl = () => {
+    const nextUrl = deliveryAddress(group, offset);
+    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+      try { history.replaceState(history.state, '', nextUrl); } catch {}
+    }
+    if (location.hash === nextUrl) routeKey = nextUrl;
+    for (const a of deliveryPills.querySelectorAll('[data-delivery-bucket]')) {
+      a.href = deliveryAddress(a.dataset.deliveryBucket, 0);
+    }
+  };
 
-  let issueSearchQuery = '';
-  let issueIncludeClosed = false;
-  let issueSearchTimer = null;
-  const issueSearchInput = element('input', '', 'workbench-task-search');
-  issueSearchInput.type = 'search';
-  issueSearchInput.placeholder = '搜索 Issue 编号或标题…';
-  issueSearchInput.setAttribute('aria-label', '搜索 Issue');
-  issueSearchInput.addEventListener('input', () => {
-    clearTimeout(issueSearchTimer);
-    issueSearchTimer = setTimeout(() => {
-      issueSearchQuery = issueSearchInput.value.trim();
-      issueSignature = '';
-      void loadIssues();
+  let deliverySearchTimer = null;
+  const deliverySearchInput = element('input', '', 'workbench-task-search');
+  deliverySearchInput.type = 'search';
+  deliverySearchInput.value = deliverySearchQuery;
+  deliverySearchInput.placeholder = '搜索 Issue / PR 编号或标题…';
+  deliverySearchInput.setAttribute('aria-label', '搜索交付事项');
+  deliverySearchInput.addEventListener('input', () => {
+    clearTimeout(deliverySearchTimer);
+    deliverySearchTimer = setTimeout(() => {
+      const nextQ = deliverySearchInput.value.trim().slice(0, 200);
+      if (!alive() || nextQ === deliverySearchQuery) return;
+      deliverySearchQuery = nextQ;
+      offset = 0;
+      syncDeliveryUrl();
+      delete deliveryPaging.dataset.pageKey;
+      deliverySignature = '';
+      void loadDelivery();
     }, 180);
   });
 
-  const closedLabel = element('label', '', 'workbench-issue-closed-check');
-  const closedCheck = document.createElement('input');
-  closedCheck.type = 'checkbox';
-  closedCheck.checked = false;
-  closedCheck.addEventListener('change', () => {
-    issueIncludeClosed = closedCheck.checked;
-    issueSignature = '';
-    void loadIssues();
-  });
-  closedLabel.append(closedCheck, document.createTextNode('含已关闭'));
-
-  const issueControls = element('div', '', 'workbench-issue-controls');
-  issueControls.append(issueSearchInput, closedLabel);
-
-  const issueToolbar = element('div', '', 'workbench-task-toolbar');
-  issueToolbar.append(issuePills, issueControls);
-
-  const issueStatus = note('正在读取 Issue 自动开发进展…');
-  issueStatus.classList.add('workspace-issue-status');
-  issueStatus.setAttribute('role', 'status');
-  const issueHead = element('div', '', 'workbench-issue-head');
-  issueHead.append(
-    element('span', 'Issue'),
-    element('span', '自动开发状态'),
-    element('span', '结果与原因'),
-    element('span', '最近活动 / 链路'),
-  );
-  const issueRows = element('div', '', 'workspace-issue-rows');
-  const issuePaging = element('nav', '', 'console-inbox-paging');
-  issuePaging.setAttribute('aria-label', 'Issue 进展分页');
-  issueSection.append(issueToolbar, issueSubPills, issueStatus, issueHead, issueRows, issuePaging);
-
-  // Pull Request Progress Section (#1222)
-  const prSection = element('section', '', 'workbench-pr-section');
-  prSection.hidden = !isPrsView;
-  prSection.append(element('h2', 'PR 进展', 'sr-only'));
-  const prPills = element('nav', '', 'workspace-metrics workbench-filter-pills');
-  prPills.setAttribute('aria-label', 'PR 进展状态范围');
-  const prCounts = new Map();
-  const prTerminalPillNodes = [];
-  const isTerminalPrGroup = isPrsView && (group === 'merged' || group === 'closed_unmerged');
-  for (const [key, caption] of workspacePrGroups) {
-    const a = element('a', '', 'workbench-filter-pill');
-    a.href = prAddress(key, 0);
-    a.dataset.prGroup = key;
-    if (isPrsView && key === group) a.setAttribute('aria-current', 'page');
-    const count = element('strong', '—');
-    a.append(element('span', caption), count);
-    prCounts.set(key, count);
-    prPills.append(a);
-  }
-  for (const [key, caption] of workspacePrTerminalGroups) {
-    const a = element('a', '', 'workbench-filter-pill');
-    a.href = prAddress(key, 0);
-    a.dataset.prGroup = key;
-    a.hidden = !isTerminalPrGroup;
-    if (isPrsView && key === group) a.setAttribute('aria-current', 'page');
-    const count = element('strong', '—');
-    a.append(element('span', caption), count);
-    prCounts.set(key, count);
-    prTerminalPillNodes.push(a);
-    prPills.append(a);
-  }
-
-  const initialPrFilter = (() => {
-    const qIdx = String(location.hash || '').indexOf('?');
-    if (qIdx < 0) return '';
-    return new URLSearchParams(String(location.hash).slice(qIdx + 1)).get('filter') || '';
-  })();
-  let prSearchQuery = '';
-  let prBotOnly = false;
-  let prHighRiskStaleOnly = isPrsView && initialPrFilter === 'high_risk_stale';
-  let prConflictedOnly = isPrsView && initialPrFilter === 'conflicted';
-  let prIncludeClosed = isTerminalPrGroup;
-  let prSearchTimer = null;
-  const prSearchInput = element('input', '', 'workbench-task-search');
-  prSearchInput.type = 'search';
-  prSearchInput.placeholder = '搜索 PR 编号或标题…';
-  prSearchInput.setAttribute('aria-label', '搜索 PR');
-  prSearchInput.addEventListener('input', () => {
-    clearTimeout(prSearchTimer);
-    prSearchTimer = setTimeout(() => {
-      prSearchQuery = prSearchInput.value.trim();
-      prSignature = '';
-      void loadPrs();
-    }, 180);
-  });
-
-  const prHighRiskCount = element('strong', '0');
-  const prHighRiskBtn = button('', () => {
-    prHighRiskStaleOnly = !prHighRiskStaleOnly;
-    prHighRiskBtn.setAttribute('aria-pressed', String(prHighRiskStaleOnly));
-    prSignature = '';
-    void loadPrs();
+  const deliveryHighRiskCount = element('strong', '0');
+  const deliveryHighRiskBtn = button('', () => {
+    deliveryHighRisk = !deliveryHighRisk;
+    deliveryHighRiskBtn.setAttribute('aria-pressed', String(deliveryHighRisk));
+    offset = 0;
+    syncDeliveryUrl();
+    delete deliveryPaging.dataset.pageKey;
+    deliverySignature = '';
+    void loadDelivery();
   }, 'quiet workbench-filter-pill');
-  prHighRiskBtn.dataset.prFilter = 'high_risk_stale';
-  prHighRiskBtn.setAttribute('aria-pressed', String(prHighRiskStaleOnly));
-  prHighRiskBtn.append(element('span', '高风险超 24h'), prHighRiskCount);
+  deliveryHighRiskBtn.dataset.deliveryFilter = 'high_risk';
+  deliveryHighRiskBtn.dataset.prFilter = 'high_risk_stale';
+  deliveryHighRiskBtn.setAttribute('aria-pressed', String(deliveryHighRisk));
+  deliveryHighRiskBtn.append(element('span', '高风险超 24h'), deliveryHighRiskCount);
 
-  const prConflictCount = element('strong', '0');
-  const prConflictBtn = button('', () => {
-    prConflictedOnly = !prConflictedOnly;
-    prConflictBtn.setAttribute('aria-pressed', String(prConflictedOnly));
-    prSignature = '';
-    void loadPrs();
+  const deliveryConflictCount = element('strong', '0');
+  const deliveryConflictBtn = button('', () => {
+    deliveryConflicted = !deliveryConflicted;
+    deliveryConflictBtn.setAttribute('aria-pressed', String(deliveryConflicted));
+    offset = 0;
+    syncDeliveryUrl();
+    delete deliveryPaging.dataset.pageKey;
+    deliverySignature = '';
+    void loadDelivery();
   }, 'quiet workbench-filter-pill');
-  prConflictBtn.dataset.prFilter = 'conflicted';
-  prConflictBtn.setAttribute('aria-pressed', String(prConflictedOnly));
-  prConflictBtn.append(element('span', '有冲突'), prConflictCount);
+  deliveryConflictBtn.dataset.deliveryFilter = 'conflicted';
+  deliveryConflictBtn.dataset.prFilter = 'conflicted';
+  deliveryConflictBtn.setAttribute('aria-pressed', String(deliveryConflicted));
+  deliveryConflictBtn.append(element('span', '有冲突'), deliveryConflictCount);
 
-  const prBotLabel = element('label', '', 'workbench-issue-closed-check');
-  const prBotCheck = document.createElement('input');
-  prBotCheck.type = 'checkbox';
-  prBotCheck.checked = false;
-  prBotCheck.addEventListener('change', () => {
-    prBotOnly = prBotCheck.checked;
-    prSignature = '';
-    void loadPrs();
+  const deliveryBotLabel = element('label', '', 'workbench-issue-closed-check');
+  const deliveryBotCheck = document.createElement('input');
+  deliveryBotCheck.type = 'checkbox';
+  deliveryBotCheck.checked = deliveryBotOnly;
+  deliveryBotCheck.addEventListener('change', () => {
+    deliveryBotOnly = deliveryBotCheck.checked;
+    offset = 0;
+    syncDeliveryUrl();
+    delete deliveryPaging.dataset.pageKey;
+    deliverySignature = '';
+    void loadDelivery();
   });
-  prBotLabel.append(prBotCheck, document.createTextNode('仅 Bot PR'));
+  deliveryBotLabel.append(deliveryBotCheck, document.createTextNode('仅 Bot PR'));
 
-  const prClosedLabel = element('label', '', 'workbench-issue-closed-check');
-  const prClosedCheck = document.createElement('input');
-  prClosedCheck.type = 'checkbox';
-  prClosedCheck.checked = prIncludeClosed;
-  prClosedCheck.addEventListener('change', () => {
-    prIncludeClosed = prClosedCheck.checked;
-    for (const node of prTerminalPillNodes) node.hidden = !prIncludeClosed && !isTerminalPrGroup;
-    prSignature = '';
-    void loadPrs();
+  const deliveryDoneLabel = element('label', '', 'workbench-issue-closed-check');
+  const deliveryDoneCheck = document.createElement('input');
+  deliveryDoneCheck.type = 'checkbox';
+  deliveryDoneCheck.checked = deliveryIncludeDone;
+  deliveryDoneCheck.disabled = group === 'done';
+  deliveryDoneCheck.addEventListener('change', () => {
+    deliveryIncludeDone = deliveryDoneCheck.checked;
+    offset = 0;
+    syncDeliveryUrl();
+    delete deliveryPaging.dataset.pageKey;
+    deliverySignature = '';
+    void loadDelivery();
   });
-  prClosedLabel.append(prClosedCheck, document.createTextNode('含已关闭'));
+  deliveryDoneLabel.append(deliveryDoneCheck, document.createTextNode('含已完成'));
 
-  const prControls = element('div', '', 'workbench-issue-controls');
-  prControls.append(prSearchInput, prHighRiskBtn, prConflictBtn, prBotLabel, prClosedLabel);
+  const deliveryControls = element('div', '', 'workbench-issue-controls dm-controls');
+  deliveryControls.append(deliverySearchInput, deliveryHighRiskBtn, deliveryConflictBtn, deliveryBotLabel, deliveryDoneLabel);
 
-  const prToolbar = element('div', '', 'workbench-task-toolbar');
-  prToolbar.append(prPills, prControls);
+  const deliveryToolbar = element('div', '', 'workbench-task-toolbar dm-toolbar');
+  deliveryToolbar.append(deliveryPills, deliveryControls);
 
-  const prStatus = note('正在读取 PR 进展…');
-  prStatus.classList.add('workspace-pr-status');
-  prStatus.setAttribute('role', 'status');
-  const prHead = element('div', '', 'workbench-issue-head');
-  prHead.append(
-    element('span', 'PR'),
-    element('span', '当前状态'),
-    element('span', '检视与检查情况'),
-    element('span', '最近活动 / 链路'),
+  const deliveryStatus = note('正在读取交付进展…');
+  deliveryStatus.classList.add('workspace-issue-status');
+  deliveryStatus.setAttribute('role', 'status');
+
+  const requiredChecksHint = element('div', '', 'dm-required-hint');
+  requiredChecksHint.dataset.testid = 'delivery-required-checks-hint';
+  requiredChecksHint.hidden = true;
+  const hintCopy = element('span', '当前项目尚未配置必需检查，门禁阶段无法自动确认是否满足仓库合入条件。');
+  const hintLink = element('a', '配置必需检查 →', 'dm-inline-detail-link');
+  hintLink.href = `#/projects/${id}/basic?focus=required-checks`;
+  requiredChecksHint.append(hintCopy, hintLink);
+
+  const deliveryHead = element('div', '', 'dm-list-head');
+  deliveryHead.append(
+    element('span', '交付事项（Issue / PR）'),
+    element('span', '五阶段交付主线'),
+    element('span', '当前状态 · 卡点 · 轮到谁'),
+    element('span', '操作'),
   );
-  const prRows = element('div', '', 'workspace-issue-rows workspace-pr-rows');
-  const prPaging = element('nav', '', 'console-inbox-paging');
-  prPaging.setAttribute('aria-label', 'PR 进展分页');
-  prSection.append(prToolbar, prStatus, prHead, prRows, prPaging);
+  const deliveryRows = element('div', '', 'dm-list-rows');
+  const deliveryPaging = element('nav', '', 'console-inbox-paging');
+  deliveryPaging.setAttribute('aria-label', '交付进展分页');
+  deliverySection.append(deliveryToolbar, deliveryStatus, requiredChecksHint, deliveryHead, deliveryRows, deliveryPaging, objectsFlowFold);
 
   // Compact Workbench Footer (quick links + honest environment status)
   const footer = element('footer', '', 'workbench-footer');
@@ -456,6 +399,7 @@ function workspaceOverview() {
   const footerLinkSpec = [
     ['角色池 →', `#/projects/${id}/ai/roles`],
     ['全部任务 →', `#/projects/${id}/overview/tasks`],
+    ['必需检查配置 →', `#/projects/${id}/basic?focus=required-checks`],
     ['公开看板设置 →', `#/projects/${id}/integrations?tab=board`],
     ['角色与并发配置 →', `#/projects/${id}/roles`],
     ['待处理中心 →', consolePageAddress('inbox', id)],
@@ -471,28 +415,21 @@ function workspaceOverview() {
   footer.append(healthStatus, quickLinks);
 
   root.append(
-    ...(viewMode === 'objects' ? [objectsFlow] : []),
     ...(viewMode === 'workbench' ? [workbenchSection] : []),
+    ...(isDeliveryView ? [deliverySection] : []),
     ...(viewMode === 'health' ? [summarySection] : []),
     ...(viewMode === 'tasks' ? [taskSection] : []),
-    ...(isIssuesView ? [issueSection] : []),
-    ...(isPrsView ? [prSection] : []),
     footer,
   );
 
-  let pending = false, lastTasks = null, lastIssues = null, lastPrs = null, lastHealth = null;
-  let signature = '', issueSignature = '', prSignature = '', taskReqSeq = 0, issueReqSeq = 0, prReqSeq = 0;
-  let latestIssuesList = [];
-  let latestPrsList = [];
+  let pending = false, lastTasks = null, lastDelivery = null, lastHealth = null;
+  let signature = '', deliverySignature = '', taskReqSeq = 0, deliveryReqSeq = 0;
+  let latestDeliveryList = [];
   let flowReqSeq = 0, flowLoadedAt = null;
-  const expandedIssues = new Set();
-  const issueDetails = new Map();
-  const issueDetailLoading = new Set();
-  const issueDetailErrors = new Map();
-  const expandedPrs = new Set();
-  const prDetails = new Map();
-  const prDetailLoading = new Set();
-  const prDetailErrors = new Map();
+  const expandedDelivery = new Set();
+  const deliveryDetails = new Map();
+  const deliveryDetailLoading = new Set();
+  const deliveryDetailErrors = new Map();
 
   const rowKey = row => JSON.stringify([row.id, row.repository_id, row.kind, row.object_number, row.target, row.status, row.priority, row.summary, row.error_code, row.updated_at, row.external, row.role_flow]);
 
@@ -603,48 +540,6 @@ function workspaceOverview() {
     } finally { if (req === taskReqSeq) rows.removeAttribute('aria-busy'); }
   }
 
-  function renderIssueListNodes() {
-    const focusedToggle = issueRows.contains(document.activeElement) ? document.activeElement.dataset?.issueToggle : null;
-    if (!latestIssuesList.length) {
-      issueRows.replaceChildren(consoleState(
-        offset ? '本页已没有 Issue' : (issueSearchQuery ? '没有匹配搜索条件的 Issue' : '当前筛选下没有 Issue'),
-        offset ? 'Issue 状态可能已变化，可返回上一页。' : '这里只统计系统已接收事件或任务关联过的 Issue；没有条目不代表仓库没有开放 Issue。',
-      ));
-      return;
-    }
-    issueRows.replaceChildren(...latestIssuesList.map(item => renderWorkbenchIssueRow(item, {
-      expanded: expandedIssues.has(item.number),
-      detail: issueDetails.get(item.number) || null,
-      loading: issueDetailLoading.has(item.number),
-      err: issueDetailErrors.get(item.number) || null,
-      onToggle: toggleIssueChain,
-    })));
-    if (focusedToggle) issueRows.querySelector(`[data-issue-toggle="${CSS.escape(focusedToggle)}"]`)?.focus({ preventScroll: true });
-  }
-
-  async function toggleIssueChain(issueNumber) {
-    if (expandedIssues.has(issueNumber)) {
-      expandedIssues.delete(issueNumber);
-      renderIssueListNodes();
-      return;
-    }
-    expandedIssues.add(issueNumber);
-    issueDetailLoading.add(issueNumber);
-    issueDetailErrors.delete(issueNumber);
-    renderIssueListNodes();
-    try {
-      const detail = await api(`/api/board/issues/${encodeURIComponent(id)}/${issueNumber}`);
-      if (!alive()) return;
-      issueDetails.set(issueNumber, detail);
-    } catch (err) {
-      if (!alive() || revoke(err)) return;
-      issueDetailErrors.set(issueNumber, err);
-    } finally {
-      issueDetailLoading.delete(issueNumber);
-      if (alive() && isIssuesView) renderIssueListNodes();
-    }
-  }
-
   async function loadFlow() {
     const req = ++flowReqSeq;
     objectsFlow.setAttribute('aria-busy', 'true');
@@ -674,149 +569,123 @@ function workspaceOverview() {
     } finally { if (req === flowReqSeq) objectsFlow.removeAttribute('aria-busy'); }
   }
 
-  async function loadIssues() {
-    const req = ++issueReqSeq;
-    if (isIssuesView) issueRows.setAttribute('aria-busy', 'true');
-    try {
-      const effectiveOffset = (issueSearchQuery || issueIncludeClosed) ? 0 : offset;
-      const params = new URLSearchParams({
-        repository_id: id,
-        status: isIssuesView ? group : 'all',
-        limit: isIssuesView ? String(issueSize) : '1',
-        offset: isIssuesView ? String(effectiveOffset) : '0',
-      });
-      if (isIssuesView && issueIncludeClosed) params.set('include_closed', '1');
-      if (isIssuesView && issueSearchQuery) params.set('q', issueSearchQuery);
-      const data = await api('/api/board/issues?' + params);
-      if (!alive() || req !== issueReqSeq) return;
-      lastIssues = data.sampled_at;
-      if (!issueSearchQuery && !issueIncludeClosed) issueTotalBadge.textContent = String(data.counts?.all ?? '—');
-      for (const [key, count] of issueCounts) count.textContent = String(data.counts?.[key] ?? 0);
-      if (!isIssuesView) return;
-
-      issueStatus.classList.remove('view-error');
-      issueStatus.setAttribute('role', 'status');
-      const total = data.total ?? 0;
-      const shown = data.issues?.length ? `显示 ${effectiveOffset + 1}–${effectiveOffset + data.issues.length} 项 · ` : '';
-      issueStatus.textContent = `${total} 个 Issue · 已完整开 PR ${data.counts?.pr_opened ?? 0} · 部分交付 ${data.counts?.partial_pr ?? 0} · 需人工 ${data.counts?.needs_human ?? 0} · ${shown}更新于 ${timestamp(lastIssues)}`;
-
-      const nextSig = JSON.stringify(data.issues || []);
-      if (issueSignature !== nextSig || !issueRows.childElementCount) {
-        issueSignature = nextSig;
-        latestIssuesList = data.issues || [];
-        renderIssueListNodes();
-      } else {
-        refreshWorkbenchTimes(issueRows);
-      }
-
-      const hasNext = Boolean(data.has_more), pageKey = `issues:${group}:${effectiveOffset}:${hasNext}`;
-      if (issuePaging.dataset.pageKey !== pageKey) {
-        issuePaging.dataset.pageKey = pageKey; issuePaging.replaceChildren();
-        if (effectiveOffset) issuePaging.append(consoleLink(issueAddress(group, Math.max(0, effectiveOffset - issueSize)), '上一页'));
-        if (hasNext && !issueSearchQuery && !issueIncludeClosed) issuePaging.append(consoleLink(issueAddress(group, effectiveOffset + issueSize), '下一页'));
-      }
-    } catch (err) {
-      if (!alive() || req !== issueReqSeq || revoke(err)) return;
-      expired(issueStatus, err, lastIssues);
-    } finally { if (req === issueReqSeq) issueRows.removeAttribute('aria-busy'); }
-  }
-
-  function renderPrListNodes() {
-    const focusedToggle = prRows.contains(document.activeElement) ? document.activeElement.dataset?.prToggle : null;
-    if (!latestPrsList.length) {
-      prRows.replaceChildren(consoleState(
-        offset ? '本页已没有 PR' : ((prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly) ? '没有匹配筛选条件的 PR' : '当前筛选下没有 PR'),
-        offset ? 'PR 状态可能已变化，可返回上一页。' : '这里只统计系统已接收事件或任务关联过的 PR；没有条目不代表仓库没有开放 PR。',
+  function renderDeliveryListNodes() {
+    const focusedToggle = deliveryRows.contains(document.activeElement) ? document.activeElement.dataset?.deliveryToggle : null;
+    if (!latestDeliveryList.length) {
+      const hasFilter = Boolean(deliverySearchQuery || deliveryHighRisk || deliveryConflicted || deliveryBotOnly || group !== 'all');
+      deliveryRows.replaceChildren(consoleState(
+        offset ? '本页已没有交付事项' : (hasFilter ? '没有匹配筛选条件的交付事项' : '当前没有进行中的交付事项'),
+        offset ? '交付状态可能已变化，可返回上一页。' : '这里只统计系统已接收事件或任务关联过的 Issue 与 PR；没有条目不代表仓库没有开放对象。',
       ));
       return;
     }
-    prRows.replaceChildren(...latestPrsList.map(item => renderWorkbenchPrRow(item, {
-      expanded: expandedPrs.has(item.number),
-      detail: prDetails.get(item.number) || null,
-      loading: prDetailLoading.has(item.number),
-      err: prDetailErrors.get(item.number) || null,
-      onToggle: togglePrChain,
-    })));
-    if (focusedToggle) prRows.querySelector(`[data-pr-toggle="${CSS.escape(focusedToggle)}"]`)?.focus({ preventScroll: true });
+    deliveryRows.replaceChildren(...latestDeliveryList.map(item => {
+      const key = `${item.object_type}:${item.number}`;
+      return renderDeliveryProgressRow(item, {
+        expanded: expandedDelivery.has(key),
+        detail: deliveryDetails.get(key) || null,
+        loading: deliveryDetailLoading.has(key),
+        err: deliveryDetailErrors.get(key) || null,
+        onToggle: toggleDeliveryChain,
+      });
+    }));
+    if (focusedToggle) deliveryRows.querySelector(`[data-delivery-toggle="${CSS.escape(focusedToggle)}"]`)?.focus({ preventScroll: true });
   }
 
-  async function togglePrChain(prNumber) {
-    if (expandedPrs.has(prNumber)) {
-      expandedPrs.delete(prNumber);
-      renderPrListNodes();
+  async function toggleDeliveryChain(key, item) {
+    if (expandedDelivery.has(key)) {
+      expandedDelivery.delete(key);
+      renderDeliveryListNodes();
       return;
     }
-    expandedPrs.add(prNumber);
-    prDetailLoading.add(prNumber);
-    prDetailErrors.delete(prNumber);
-    renderPrListNodes();
+    expandedDelivery.add(key);
+    deliveryDetailLoading.add(key);
+    deliveryDetailErrors.delete(key);
+    renderDeliveryListNodes();
     try {
-      const detail = await api(`/api/board/prs/${encodeURIComponent(id)}/${prNumber}`);
+      const detail = await api(`/api/board/delivery-progress/${encodeURIComponent(id)}/${item.object_type}/${item.number}`);
       if (!alive()) return;
-      prDetails.set(prNumber, detail);
+      deliveryDetails.set(key, detail);
     } catch (err) {
       if (!alive() || revoke(err)) return;
-      prDetailErrors.set(prNumber, err);
+      deliveryDetailErrors.set(key, err);
     } finally {
-      prDetailLoading.delete(prNumber);
-      if (alive() && isPrsView) renderPrListNodes();
+      deliveryDetailLoading.delete(key);
+      if (alive() && isDeliveryView) renderDeliveryListNodes();
     }
   }
 
-  async function loadPrs() {
-    const req = ++prReqSeq;
-    if (isPrsView) prRows.setAttribute('aria-busy', 'true');
+  async function loadDelivery({ refreshExpanded = false } = {}) {
+    const req = ++deliveryReqSeq;
+    if (isDeliveryView) deliveryRows.setAttribute('aria-busy', 'true');
     try {
-      const hasTransientFilter = Boolean(prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly || (prIncludeClosed && !isTerminalPrGroup));
-      const effectiveOffset = hasTransientFilter ? 0 : offset;
       const params = new URLSearchParams({
         repository_id: id,
-        status: isPrsView ? group : 'all',
-        limit: isPrsView ? String(prSize) : '1',
-        offset: isPrsView ? String(effectiveOffset) : '0',
+        bucket: isDeliveryView ? group : 'all',
+        limit: isDeliveryView ? String(deliverySize) : '1',
+        offset: isDeliveryView ? String(offset) : '0',
       });
-      if (isPrsView && prBotOnly) params.set('bot_only', '1');
-      if (isPrsView && prHighRiskStaleOnly) params.set('high_risk_stale', '1');
-      if (isPrsView && prConflictedOnly) params.set('conflicted', '1');
-      if (isPrsView && prIncludeClosed) params.set('include_closed', '1');
-      if (isPrsView && prSearchQuery) params.set('q', prSearchQuery);
-      const data = await api('/api/board/prs?' + params);
-      if (!alive() || req !== prReqSeq) return;
-      lastPrs = data.sampled_at;
-      if (!prSearchQuery && !prBotOnly && !prHighRiskStaleOnly && !prConflictedOnly && !prIncludeClosed) prTotalBadge.textContent = String(data.counts?.all ?? '—');
-      for (const [key, count] of prCounts) count.textContent = String(data.counts?.[key] ?? 0);
-      prHighRiskCount.textContent = String(data.counts?.high_risk_stale ?? 0);
-      prConflictCount.textContent = String(data.counts?.conflicted ?? 0);
-      if (!isPrsView) return;
+      if (isDeliveryView && deliveryIncludeDone) params.set('include_done', '1');
+      if (isDeliveryView && deliveryBotOnly) params.set('only_bot', '1');
+      if (isDeliveryView && deliveryHighRisk) params.set('high_risk', '1');
+      if (isDeliveryView && deliveryConflicted) params.set('conflicted', '1');
+      if (isDeliveryView && deliverySearchQuery) params.set('q', deliverySearchQuery);
 
-      prStatus.classList.remove('view-error');
-      prStatus.setAttribute('role', 'status');
+      const data = await api('/api/board/delivery-progress?' + params);
+      if (!alive() || req !== deliveryReqSeq) return;
+      lastDelivery = data.sampled_at;
+      const allCount = data.counts?.all;
+      if (Number.isSafeInteger(allCount)) {
+        deliveryTotalBadge.textContent = String(allCount);
+        deliveryTotalBadge.hidden = false;
+      }
+      for (const [key, count] of deliveryCounts) count.textContent = String(data.counts?.[key] ?? 0);
+      deliveryHighRiskCount.textContent = String(data.counts?.high_risk_stale ?? 0);
+      deliveryConflictCount.textContent = String(data.counts?.conflicted ?? 0);
+      if (!isDeliveryView) return;
+
+      requiredChecksHint.hidden = data.required_checks_configured !== false;
+      deliveryStatus.classList.remove('view-error');
+      deliveryStatus.setAttribute('role', 'status');
       const total = data.total ?? 0;
-      const shown = data.prs?.length ? `显示 ${effectiveOffset + 1}–${effectiveOffset + data.prs.length} 项 · ` : '';
-      const closedSummary = prIncludeClosed
-        ? ` · 已合入 ${data.counts?.merged ?? 0} · 已关闭未合入 ${data.counts?.closed_unmerged ?? 0}`
-        : '';
-      prStatus.textContent = `${total} 个 PR · 高风险超 24h ${data.counts?.high_risk_stale ?? 0} · 有冲突 ${data.counts?.conflicted ?? 0} · Bot PR ${data.counts?.bot_pr ?? 0} · 待检视 ${data.counts?.ready_for_human_review ?? 0}${closedSummary} · ${shown}更新于 ${timestamp(lastPrs)}`;
+      const shown = data.items?.length ? `显示 ${offset + 1}–${offset + data.items.length} 项 · ` : '';
+      deliveryStatus.textContent = `${total} 项交付主线 · 需人工 ${data.counts?.needs_human ?? 0} · bot 处理中 ${data.counts?.bot_working ?? 0} · 等 CI/队列 ${data.counts?.waiting_ci_or_queue ?? 0} · 已完成 ${data.counts?.done ?? 0} · ${shown}更新于 ${timestamp(lastDelivery)}`;
 
-      const nextSig = JSON.stringify(data.prs || []);
-      if (prSignature !== nextSig || !prRows.childElementCount) {
-        prSignature = nextSig;
-        latestPrsList = data.prs || [];
-        renderPrListNodes();
+      const nextSig = JSON.stringify(data.items || []);
+      if (deliverySignature !== nextSig || !deliveryRows.childElementCount) {
+        deliverySignature = nextSig;
+        latestDeliveryList = data.items || [];
+        renderDeliveryListNodes();
       } else {
-        refreshWorkbenchTimes(prRows);
+        refreshWorkbenchTimes(deliveryRows);
       }
 
-      const hasNext = Boolean(data.has_more), pageKey = `prs:${group}:${effectiveOffset}:${hasNext}`;
-      if (prPaging.dataset.pageKey !== pageKey) {
-        prPaging.dataset.pageKey = pageKey; prPaging.replaceChildren();
-        if (effectiveOffset) prPaging.append(consoleLink(prAddress(group, Math.max(0, effectiveOffset - prSize)), '上一页'));
-        if (hasNext && !hasTransientFilter) prPaging.append(consoleLink(prAddress(group, effectiveOffset + prSize), '下一页'));
+      if (refreshExpanded && expandedDelivery.size) {
+        for (const item of latestDeliveryList) {
+          const key = `${item.object_type}:${item.number}`;
+          if (!expandedDelivery.has(key)) continue;
+          api(`/api/board/delivery-progress/${encodeURIComponent(id)}/${item.object_type}/${item.number}`)
+            .then(detail => {
+              if (!alive() || !expandedDelivery.has(key)) return;
+              deliveryDetails.set(key, detail);
+              renderDeliveryListNodes();
+            })
+            .catch(() => {});
+        }
+      }
+
+      const hasNext = Boolean(data.has_more);
+      const pageKey = `delivery:${group}:${offset}:${hasNext}:${deliveryHighRisk}:${deliveryConflicted}:${deliveryBotOnly}:${deliveryIncludeDone}:${deliverySearchQuery}`;
+      if (deliveryPaging.dataset.pageKey !== pageKey) {
+        deliveryPaging.dataset.pageKey = pageKey;
+        deliveryPaging.replaceChildren();
+        if (offset) deliveryPaging.append(consoleLink(deliveryAddress(group, Math.max(0, offset - deliverySize)), '上一页'));
+        if (hasNext) deliveryPaging.append(consoleLink(deliveryAddress(group, offset + deliverySize), '下一页'));
       }
     } catch (err) {
-      if (!alive() || req !== prReqSeq || revoke(err)) return;
-      expired(prStatus, err, lastPrs);
-    } finally { if (req === prReqSeq) prRows.removeAttribute('aria-busy'); }
+      if (!alive() || req !== deliveryReqSeq || revoke(err)) return;
+      expired(deliveryStatus, err, lastDelivery);
+    } finally { if (req === deliveryReqSeq) deliveryRows.removeAttribute('aria-busy'); }
   }
 
   async function environment() {
@@ -931,9 +800,11 @@ function workspaceOverview() {
           // 5s background poll in health mode strictly hits ONLY GET /api/repositories/:id/overview/status (zero disk JSON IO).
           await summaryCtrl.pollStatus();
         }
-      } else if (viewMode === 'objects') {
+      } else if (isDeliveryView) {
         initialLoaded = true;
-        await Promise.all([loadIssues(), loadPrs(), loadFlow(), loadRoleBoard(), environment()]);
+        const jobs = [loadDelivery({ refreshExpanded: manual }), loadRoleBoard(), environment()];
+        if (objectsFlowFold.open) jobs.push(loadFlow());
+        await Promise.all(jobs);
       } else {
         initialLoaded = true;
         await Promise.all([tasks(), loadRoleBoard(), environment()]);

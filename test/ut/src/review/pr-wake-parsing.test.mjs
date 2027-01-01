@@ -83,6 +83,16 @@ test('parseMergeQueueBranch extracts simple and slashed base branches, PR number
       baseShaPrefix: '1234567',
     },
   );
+  // Real GitHub `merge_group` webhooks send full `refs/heads/...` refs.
+  assert.deepEqual(
+    parseMergeQueueBranch('refs/heads/gh-readonly-queue/main/pr-104-a1b2c3d4e5'),
+    {
+      branch: 'gh-readonly-queue/main/pr-104-a1b2c3d4e5',
+      baseRef: 'main',
+      prNumber: 104,
+      baseShaPrefix: 'a1b2c3d4e5',
+    },
+  );
 
   for (const invalid of [
     null,

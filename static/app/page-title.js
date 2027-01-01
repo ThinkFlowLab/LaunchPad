@@ -11,7 +11,11 @@ const pageTitleKeys = {
 function pageTitleFor(missing, target) {
   if (missing) return t('page.not_found');
   if (target) {
-    const caption = target.section === 'ai' ? projectAiCaption(target.item) : projectSectionCaption(target.section);
+    let caption = target.section === 'ai' ? projectAiCaption(target.item) : projectSectionCaption(target.section);
+    if (target.section === 'delivery' && target.item) {
+      const dm = /^(issue|pr)\/([1-9]\d*)$/.exec(target.item);
+      if (dm) caption = `交付主线 · ${dm[1] === 'pr' ? 'PR' : 'Issue'} #${dm[2]}`;
+    }
     if (!caption) return t('page.not_found');
     // The heading is only the name of the project the address asks for when that project is the one drawn: a project
     // the reader cannot start or reach leaves the previous page's header in place, and its name is not this page's.

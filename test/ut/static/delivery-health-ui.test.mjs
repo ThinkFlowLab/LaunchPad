@@ -149,8 +149,8 @@ test('collaboration workbench renders top delivery guardrails strip pointing mai
   assert.equal(mainCi.href, 'https://boards.example.test/boards/acme/app/#ci');
   assert.equal(mainCi.target, '_blank');
   assert.equal(mainCi.rel, 'noopener');
-  assert.equal(findByTestId(container, 'wb-guard-high-risk').href, '#/projects/101/overview/prs?filter=high_risk_stale');
-  assert.equal(findByTestId(container, 'wb-guard-conflicts').href, '#/projects/101/overview/prs?filter=conflicted');
+  assert.equal(findByTestId(container, 'wb-guard-high-risk').href, '#/projects/101/overview/delivery-progress?high_risk=1');
+  assert.equal(findByTestId(container, 'wb-guard-conflicts').href, '#/projects/101/overview/delivery-progress?conflicted=1');
 
   const boardText = textOf(container);
   assert.ok(boardText.includes('高风险滞留 >24h'));
@@ -325,10 +325,10 @@ test('project overview primary navigation renders strictly 3 tabs and redirects 
   const [root] = page.run('workspaceOverview()');
   await settle();
   const tabs = root.querySelectorAll('.workbench-tabs [data-workbench-view]');
-  assert.deepEqual(tabs.map(t => t.dataset.workbenchView), ['workbench', 'objects', 'health']);
+  assert.deepEqual(tabs.map(t => t.dataset.workbenchView), ['workbench', 'delivery', 'health']);
   assert.equal(findByTestId(root, 'project-delivery-metrics'), null);
   const allLinks = anchors(root);
-  assert.ok(allLinks.every(a => !String(a.href).includes('/overview/delivery')), 'no dead overview/delivery links in workspace overview');
+  assert.ok(allLinks.every(a => !/\/overview\/delivery(?:$|\?)/.test(String(a.href))), 'no dead overview/delivery links in workspace overview');
   const quickBoard = allLinks.find(a => a.classList.contains('workbench-quick-link') && a.href.startsWith('https://boards.example.test/'));
   assert.ok(quickBoard, 'footer quick link upgrades to published public board');
   assert.equal(quickBoard.href, 'https://boards.example.test/boards/acme/app/#overview');

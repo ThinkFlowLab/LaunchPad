@@ -146,87 +146,76 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
     await expect(page.locator('.workspace-overview')).toBeVisible();
 
-    // 2. Open Issue & PR tab -> PR Progress subview and check counts, badges, CI and statuses
-    await page.locator('[data-workbench-view="objects"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/objects$/);
-    await page.locator('[data-workbench-subview="prs"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/prs$/);
-    await expect(page.locator('[data-workbench-view="objects"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-workbench-subview="prs"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-workbench-subview="prs"] .workbench-tab-count')).toHaveText('6');
-    await expect(page.locator('[data-pr-group="all"] strong')).toHaveText('6');
-    await expect(page.locator('[data-pr-group="needs_attention"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="revising"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="reviewing"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="reviewed"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="draft"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="pending"] strong')).toHaveText('1');
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
-    await expect(page.locator('[data-pr-number="201"]')).toContainText('Bot PR');
-    await expect(page.locator('[data-pr-number="201"]')).toContainText('← Issue #101');
-    await expect(page.locator('[data-pr-number="201"]')).toContainText('CI 1 失败');
-    await expect(page.locator('[data-pr-number="202"]')).toContainText('← Issue #102');
-    await expect(page.locator('[data-pr-number="202"]')).toContainText('CI 运行中');
-    await expect(page.locator('[data-pr-number="204"]')).toContainText('逻辑清晰、索引命中良好');
+    // 2. Legacy overview/prs bookmark redirects smoothly to overview/delivery-progress
+    await page.goto(h.admin + '/#/projects/101/overview/prs');
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
+    await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('[data-delivery-bucket="all"] strong')).toHaveText('6');
+    await expect(page.locator('a[data-delivery-bucket="done"] strong')).toHaveText('2');
+    await expect(page.locator('.dm-row')).toHaveCount(6);
+    // Bot PRs #201 & #202 fold cleanly into their source Issues (#101 & #102) on the unified mainline
+    await expect(page.locator('.dm-row[data-issue-number="101"]')).toContainText('PR #201');
+    await expect(page.locator('.dm-row[data-issue-number="101"]')).toContainText('Bot PR');
+    await expect(page.locator('.dm-row[data-issue-number="102"]')).toContainText('PR #202');
+    await expect(page.locator('.dm-row[data-issue-number="102"]')).toContainText('Bot PR');
+    await expect(page.locator('.dm-row[data-pr-number="204"]')).toContainText('待人工检视');
 
-    // 3. Expand PR #204 chain: shows review summary + truncated dispatch events (>20) + expand button
-    await page.locator('[data-pr-toggle="204"]').click();
-    const chain204 = page.locator('[data-pr-chain="204"]');
+    // 3. Expand PR #204 inline mainline drawer: no bogus Issue "关联 PR（0）", shows collapsed stage history
+    await page.locator('[data-delivery-toggle="pr:204"]').click();
+    const chain204 = page.locator('[data-delivery-chain="pr:204"]');
     await expect(chain204).toBeVisible();
     await expect(chain204).not.toContainText('关联 PR（0）');
     await expect(chain204).not.toContainText('暂无关联 PR');
     await expect(chain204).toContainText('检视 PR #204');
-    await expect(chain204).toContainText('事件分派记录（显示 20 / 共 22 条）');
-    await expect(chain204).toContainText('仅展示最近 20 条分派记录（共 22 条）。');
-    const expandBtn = chain204.getByRole('button', { name: '展开其余 12 条分派记录', exact: true });
-    await expect(expandBtn).toBeVisible();
-    await chain204.scrollIntoViewIfNeeded();
-    await expandBtn.click();
-    await expect(chain204.locator('.issue-chain-block').last().locator('.issue-chain-item')).toHaveCount(20);
-    await expect(expandBtn).toHaveCount(0);
+    await chain204.locator('[data-stage-history="review"] summary').click();
+    await expect(chain204.locator('[data-stage-history="review"]')).toContainText('检视已通过，无需额外修订');
 
-    // 4. Filter by status, Bot-only, search, and include_closed
-    await page.locator('[data-pr-group="needs_attention"]').click();
-    await expect(page).toHaveURL(/overview\/prs\.needs_attention$/);
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(1);
-    await expect(page.locator('[data-pr-number="201"]')).toBeVisible();
+    // Open dedicated fixed mainline detail page for PR #204
+    await page.locator('.dm-row[data-pr-number="204"] .dm-title-link').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/delivery\/pr\/204$/);
+    await expect(page.getByTestId('delivery-mainline-detail')).toBeVisible();
+    await expect(page.getByTestId('delivery-mainline-detail')).toContainText('现在在做什么');
+    await page.getByRole('link', { name: '← 返回交付进展' }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
 
-    await page.locator('[data-pr-group="all"]').click();
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
+    // 4. Filter by bucket, Bot-only, search, and include_done (terminal PRs #207 & #208)
+    await page.locator('[data-delivery-bucket="needs_human"]').click();
+    await expect(page).toHaveURL(/overview\/delivery-progress\.needs_human$/);
+    await expect(page.locator('.dm-row[data-issue-number="101"]')).toBeVisible();
+
+    await page.locator('[data-delivery-bucket="all"]').click();
+    await expect(page.locator('.dm-row')).toHaveCount(6);
     await page.getByLabel('仅 Bot PR').check();
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(2);
-    await expect(page.locator('[data-pr-number="201"]')).toBeVisible();
-    await expect(page.locator('[data-pr-number="202"]')).toBeVisible();
+    await expect(page.locator('.dm-row')).toHaveCount(2);
+    await expect(page.locator('.dm-row[data-issue-number="101"]')).toBeVisible();
+    await expect(page.locator('.dm-row[data-issue-number="102"]')).toBeVisible();
     await page.getByLabel('仅 Bot PR').uncheck();
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
+    await expect(page.locator('.dm-row')).toHaveCount(6);
 
-    const search = page.getByLabel('搜索 PR');
+    const search = page.getByLabel('搜索交付事项');
     await search.fill('#205');
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(1);
-    await expect(page.locator('[data-pr-number="205"]')).toBeVisible();
+    await expect(page.locator('.dm-row')).toHaveCount(1);
+    await expect(page.locator('.dm-row[data-pr-number="205"]')).toBeVisible();
     await search.fill('');
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
+    await expect(page.locator('.dm-row')).toHaveCount(6);
 
-    await page.getByLabel('含已关闭').check();
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(8);
-    await expect(page.locator('[data-pr-number="207"]')).toContainText('已关闭，未合入');
-    await expect(page.locator('[data-pr-number="208"]')).toContainText('已合入');
-    await expect(page.locator('[data-pr-number="208"]')).toContainText('合入于');
-    // Terminal PRs never inflate open 待检视 or 需人工处理 counts (#608)
-    await expect(page.locator('[data-pr-group="pending"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="needs_attention"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="merged"] strong')).toHaveText('1');
-    await expect(page.locator('[data-pr-group="closed_unmerged"] strong')).toHaveText('1');
-    await page.locator('[data-pr-toggle="208"]').click();
-    const chain208 = page.locator('[data-pr-chain="208"]');
+    await page.getByLabel('含已完成').check();
+    await expect(page.locator('.dm-row')).toHaveCount(8);
+    await expect(page.locator('.dm-row[data-pr-number="207"]')).toContainText('已关闭，未合入');
+    await expect(page.locator('.dm-row[data-pr-number="208"]')).toContainText('已合入');
+    await expect(page.locator('.dm-row[data-pr-number="208"]')).toContainText('合入于');
+    // Terminal PRs stay in done bucket and never inflate needs_human counts (#608)
+    await expect(page.locator('a[data-delivery-bucket="done"] strong')).toHaveText('2');
+    await page.locator('[data-delivery-toggle="pr:208"]').click();
+    const chain208 = page.locator('[data-delivery-chain="pr:208"]');
     await expect(chain208).toContainText('旧版本结论');
     await expect(chain208).toContainText('当时指出：旧提交上需要决定');
     await expect(chain208).not.toContainText('需人工处理：旧提交上需要决定');
     await expect(chain208).toContainText('检视 PR #208');
     await expect(chain208).not.toContainText('review.pr #208');
-    await page.locator('[data-pr-toggle="208"]').click();
-    await page.getByLabel('含已关闭').uncheck();
-    await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
+    await page.locator('[data-delivery-toggle="pr:208"]').click();
+    await page.getByLabel('含已完成').uncheck();
+    await expect(page.locator('.dm-row')).toHaveCount(6);
 
     // 5. Mobile 390px, 320px, 768px: zero horizontal overflow, 3-item bottom nav, >=44px touch targets
     for (const width of [390, 320, 768]) {
@@ -240,13 +229,13 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
       expect(box.height).toBeGreaterThanOrEqual(44);
       expect(box.width).toBeGreaterThanOrEqual(44);
     }
-    const toggleBox = await page.locator('[data-pr-toggle="201"]').boundingBox();
+    const toggleBox = await page.locator('[data-delivery-toggle="issue:101"]').boundingBox();
     expect(toggleBox.height).toBeGreaterThanOrEqual(44);
 
-    // Capture expanded chain on 390px
-    await page.locator('[data-pr-toggle="204"]').click();
-    await expect(page.locator('[data-pr-chain="204"]')).toBeVisible();
-    await page.locator('[data-pr-chain="204"]').scrollIntoViewIfNeeded();
+    // Expand chain on 390px without overflow
+    await page.locator('[data-delivery-toggle="pr:204"]').click();
+    await expect(page.locator('[data-delivery-chain="pr:204"]')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     // 6. Project admin role view & scope isolation (cannot see repo 202)
     const memberCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -254,10 +243,11 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     memberPage.on('pageerror', e => errors.push(e.message));
     try {
       await login(memberPage, h, memberPassword, 'proj-admin', '#/projects/101/overview/prs');
+      await expect(memberPage).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
       await expect(memberPage.locator('#tabs').getByRole('link', { name: '任务看板', exact: true })).toHaveCount(0);
-      await expect(memberPage.locator('.workbench-pr-row')).toHaveCount(6);
-      await expect(memberPage.locator('.workspace-pr-rows')).not.toContainText('Secret repo PR');
-      await memberPage.goto(h.admin + '/#/projects/202/overview/prs');
+      await expect(memberPage.locator('.dm-row')).toHaveCount(6);
+      await expect(memberPage.locator('.dm-list-rows')).not.toContainText('Secret repo PR');
+      await memberPage.goto(h.admin + '/#/projects/202/overview/delivery-progress');
       await expect(memberPage.locator('#project-page')).toContainText('403');
     } finally {
       await memberCtx.close();

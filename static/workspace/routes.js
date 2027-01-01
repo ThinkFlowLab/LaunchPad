@@ -81,17 +81,34 @@ const roleDutyLabels = {
   evaluator: '独立验收',
 };
 
+function mapLegacyIssueGroupToDeliveryBucket(legacyGroup) {
+  if (['needs_human', 'needs_information', 'human_decision_required', 'blocked'].includes(legacyGroup)) return 'needs_human';
+  if (legacyGroup === 'developing') return 'bot_working';
+  if (legacyGroup === 'skipped') return 'done';
+  return 'all';
+}
+
+function mapLegacyPrGroupToDeliveryBucket(legacyGroup) {
+  if (['ready_for_human_review', 'needs_attention', 'reviewed'].includes(legacyGroup)) return 'needs_human';
+  if (['revising', 'reviewing'].includes(legacyGroup)) return 'bot_working';
+  if (['draft', 'pending'].includes(legacyGroup)) return 'waiting_ci_or_queue';
+  if (['merged', 'closed_unmerged'].includes(legacyGroup)) return 'done';
+  return 'all';
+}
+
 function parseWorkbenchRoute(item) {
   if (!item || item === 'workbench' || item === 'delivery' || item === 'ops') return { view: 'workbench', subview: null, group: 'all', offset: 0 };
-  if (item === 'objects') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
+  if (item === 'delivery-progress' || item === 'objects') return { view: 'delivery', subview: null, group: 'all', offset: 0 };
+  const deliveryRoute = /^delivery-progress\.(all|needs_human|bot_working|waiting_ci_or_queue|done)(?:\.(\d+))?$/.exec(item);
+  if (deliveryRoute) return { view: 'delivery', subview: null, group: deliveryRoute[1], offset: Number(deliveryRoute[2] || 0) };
   if (item === 'health' || item === 'summary') return { view: 'health', subview: null, group: 'all', offset: 0 };
   if (item === 'tasks') return { view: 'tasks', subview: null, group: 'all', offset: 0 };
-  if (item === 'issues') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
-  if (item === 'prs') return { view: 'objects', subview: 'prs', group: 'all', offset: 0 };
+  if (item === 'issues') return { view: 'delivery', subview: 'issues', group: 'all', offset: 0 };
+  if (item === 'prs') return { view: 'delivery', subview: 'prs', group: 'all', offset: 0 };
   const issueRoute = /^issues\.(all|pr_opened|developing|needs_human|needs_information|human_decision_required|blocked|skipped|pending)(?:\.(\d+))?$/.exec(item);
-  if (issueRoute) return { view: 'objects', subview: 'issues', group: issueRoute[1], offset: Number(issueRoute[2] || 0) };
+  if (issueRoute) return { view: 'delivery', subview: 'issues', group: mapLegacyIssueGroupToDeliveryBucket(issueRoute[1]), offset: Number(issueRoute[2] || 0) };
   const prRoute = /^prs\.(all|ready_for_human_review|needs_attention|revising|reviewing|reviewed|draft|pending|merged|closed_unmerged)(?:\.(\d+))?$/.exec(item);
-  if (prRoute) return { view: 'objects', subview: 'prs', group: prRoute[1], offset: Number(prRoute[2] || 0) };
+  if (prRoute) return { view: 'delivery', subview: 'prs', group: mapLegacyPrGroupToDeliveryBucket(prRoute[1]), offset: Number(prRoute[2] || 0) };
   const prefixed = /^tasks\.(all|active|queued|attention|completed)(?:\.(\d+))?$/.exec(item);
   if (prefixed) return { view: 'tasks', subview: null, group: prefixed[1], offset: Number(prefixed[2] || 0) };
   const legacy = /^(all|active|queued|attention|completed)(?:\.(\d+))?$/.exec(item);

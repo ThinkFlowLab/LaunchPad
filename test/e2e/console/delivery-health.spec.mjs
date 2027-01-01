@@ -149,17 +149,18 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(page.getByTestId('wb-guard-high-risk')).toContainText('1 个滞留告警');
     await expect(page.getByTestId('wb-guard-conflicts')).toContainText('100%');
 
-    // 3. Click high-risk guardrail link -> jumps to PR Progress pre-filtered by high_risk_stale
+    // 3. Click high-risk guardrail link -> jumps to unified Delivery Progress pre-filtered by high_risk=1
     await page.getByTestId('wb-guard-high-risk').click();
-    await expect(page.locator('[data-pr-filter="high_risk_stale"]')).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('.workbench-pr-row[data-pr-number="42"]')).toBeVisible();
-    await expect(page.locator('.workbench-pr-row[data-pr-number="42"]')).toContainText('高风险滞留');
-    await expect(page.locator('.workbench-pr-row[data-pr-number="42"]')).toContainText('有合并冲突');
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress\?high_risk=1$/);
+    await expect(page.locator('[data-delivery-filter="high_risk"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.dm-row[data-pr-number="42"]')).toBeVisible();
+    await expect(page.locator('.dm-row[data-pr-number="42"]')).toContainText('高风险滞留');
+    await expect(page.locator('.dm-row[data-pr-number="42"]')).toContainText('有合并冲突');
 
     // Toggle conflicted filter as well
-    await page.locator('[data-pr-filter="conflicted"]').click();
-    await expect(page.locator('[data-pr-filter="conflicted"]')).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('.workbench-pr-row[data-pr-number="42"]')).toBeVisible();
+    await page.locator('[data-delivery-filter="conflicted"]').click();
+    await expect(page.locator('[data-delivery-filter="conflicted"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.dm-row[data-pr-number="42"]')).toBeVisible();
 
     // 4. Project Checkup crosslink points to board settings while unpublished; retired overview/delivery redirects to overview
     await page.locator('[data-workbench-view="health"]').click();

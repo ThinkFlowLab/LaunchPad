@@ -604,8 +604,8 @@ function createCollaborationWorkbenchController({
 
       guardBar.append(
         makeGuardLink(mainCiTarget.href, `默认分支 ${dg.default_branch || 'main'} CI`, ciVal, ciTone, 'wb-guard-main-ci', mainCiTarget.external),
-        makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=high_risk_stale`, `高风险 PR 滞留 >${hr.sla_hours || 24}h`, hrVal, hrTone, 'wb-guard-high-risk'),
-        makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=conflicted`, '开放 PR 冲突占比', cfVal, cfTone, 'wb-guard-conflicts'),
+        makeGuardLink(`#/projects/${repositoryId}/overview/delivery-progress?high_risk=1`, `高风险 PR 滞留 >${hr.sla_hours || 24}h`, hrVal, hrTone, 'wb-guard-high-risk'),
+        makeGuardLink(`#/projects/${repositoryId}/overview/delivery-progress?conflicted=1`, '开放 PR 冲突占比', cfVal, cfTone, 'wb-guard-conflicts'),
       );
       root.append(guardBar);
     }
@@ -649,8 +649,8 @@ function createCollaborationWorkbenchController({
       element('h2', '需要人检视与合入', 'wb-section-title'),
       element('span', String(revTotal), `wb-section-count${revTotal ? ' is-info' : ''}`),
     );
-    const allPrLink = element('a', '全部 PR →', 'wb-section-link');
-    allPrLink.href = `#/projects/${repositoryId}/overview/prs`;
+    const allPrLink = element('a', '全部交付进展 →', 'wb-section-link');
+    allPrLink.href = `#/projects/${repositoryId}/overview/delivery-progress`;
     revHead.append(revTitleGroup, allPrLink);
     revSec.append(revHead);
 

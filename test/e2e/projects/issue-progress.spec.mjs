@@ -173,7 +173,7 @@ async function login(page, h, password, username = 'administrator', hash = '#/pr
   await expect(page.locator('.workspace-overview')).toBeVisible();
 }
 
-test('Issue Progress view displays clear auto-dev statuses, filters, expandable chain and works across desktop & mobile', async ({ page, browser }) => {
+test('Delivery Progress unifies Issue→PR→Gate→Review→Merge mainline, collapses flow stats, opens fixed mainline detail, and configures required checks across desktop & mobile', async ({ page, browser }) => {
   const { h, admin, password } = await fixture();
   const memberPassword = testPassword();
   await admin('/api/users', 'POST', { username: 'proj-admin', password: memberPassword, repository_ids: ['101'] });
@@ -182,18 +182,21 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
 
   try {
     await page.setViewportSize({ width: 1440, height: 900 });
+    // Legacy bookmark #/projects/101/overview/issues redirects smoothly to #/projects/101/overview/delivery-progress
     await login(page, h, password);
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
 
-    // Tab active and counts accurate
-    await expect(page.locator('[data-workbench-view="objects"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-workbench-subview="issues"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-workbench-subview="issues"] .workbench-tab-count')).toHaveText('9');
-    await expect(page.locator('[data-issue-group="all"] strong')).toHaveText('9');
-    await expect(page.locator('[data-issue-group="pr_opened"] strong')).toHaveText('2');
-    await expect(page.locator('[data-issue-group="developing"] strong')).toHaveText('3');
-    await expect(page.locator('[data-issue-group="needs_human"] strong')).toHaveText('3');
-    await expect(page.locator('[data-issue-group="skipped"] strong')).toHaveText('1');
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
+    // Unified Delivery Progress tab active; Issue #106 (skipped), #107 (closed) and flow PRs #601/#602 are in done -> 8 active rows
+    await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('[data-delivery-bucket="all"] strong')).toHaveText('8');
+    await expect(page.locator('[data-delivery-bucket="done"] strong')).toHaveText('4');
+    await expect(page.locator('.dm-row')).toHaveCount(8);
+
+    // Issue & PR trend stats are collapsed by default; expanding loads & displays metrics
+    const flowFold = page.getByTestId('objects-flow-fold');
+    await expect(flowFold).toBeVisible();
+    await expect(flowFold).not.toHaveAttribute('open', '');
+    await flowFold.locator('summary').click();
     const flow = page.locator('[data-testid="objects-flow-stats"]');
     await expect(flow).toBeVisible();
     await expect(flow.locator('[data-flow-stat="issues:opened"]')).toHaveText('2');
@@ -207,110 +210,89 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     await flow.locator('[data-flow-window="7d"]').click();
     await expect(flow.locator('[data-flow-window="7d"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(flow.locator('[data-flow-stat="issues:opened"]')).toHaveText('2');
-    await expect(page.locator('.workspace-issue-status')).toContainText('9 个 Issue · 已完整开 PR 2 · 部分交付 1 · 需人工 3');
-    const completeRow = page.locator('[data-issue-number="101"]');
-    await expect(completeRow).toContainText('→ PR #205');
-    await expect(completeRow).toContainText('已完整开 PR');
-    await expect(completeRow).toContainText('已完整开出 PR #205（合入关单');
-    await expect(completeRow).toContainText('下一步：PR 合入后自动关闭本 Issue');
-    const missingKeywordRow = page.locator('[data-issue-number="108"]');
-    await expect(missingKeywordRow).toHaveAttribute('data-issue-status', 'pr_opened');
-    await expect(missingKeywordRow).toContainText('待补关单关键词');
-    await expect(missingKeywordRow).toContainText('→ PR #206');
-    await expect(missingKeywordRow).toContainText('缺少 Closes #108');
-    await expect(missingKeywordRow).toContainText('下一步：在 PR 正文补充 Closes #108');
-    const partialRow = page.locator('[data-issue-number="109"]');
-    await expect(partialRow).toHaveAttribute('data-issue-status', 'developing');
-    await expect(partialRow).toContainText('已开部分 PR');
-    await expect(partialRow).toContainText('→ 部分 PR #207');
-    await expect(partialRow).toContainText('剩余项：Wire session reload；Add retry backoff');
-    await expect(partialRow).toContainText('阻塞依赖：#77');
-    await expect(partialRow).toContainText('下一步：等待前置 #77 合入后继续剩余开发');
-    const undeclaredRow = page.locator('[data-issue-number="110"]');
-    await expect(undeclaredRow).toHaveAttribute('data-issue-status', 'developing');
-    await expect(undeclaredRow).toContainText('未声明交付完整度');
-    await expect(undeclaredRow).toContainText('→ PR #208');
-    await expect(undeclaredRow).not.toContainText('→ 部分 PR');
-    await expect(undeclaredRow).not.toContainText('Refs #110');
-    await expect(undeclaredRow).toContainText('已开出 PR #208（未声明交付完整度，按不完整处理');
-    await expect(undeclaredRow).toContainText('下一步：请确认该 PR 是否完整解决本 Issue');
+    await flowFold.locator('summary').click();
+
+    // Unconfigured required checks banner is visible and links directly to #/projects/101/basic?focus=required-checks
+    await expect(page.getByTestId('delivery-required-checks-hint')).toBeVisible();
+
+    // Complete Issue #101 folds bot PR #205 into one row with 5-stage track
+    const completeRow = page.locator('.dm-row[data-issue-number="101"]');
+    await expect(completeRow).toContainText('PR #205');
+    await expect(completeRow.locator('.dm-stage-pill')).toHaveCount(5);
+
+    // #108 missing closing keyword -> needs_human with explicit Closes #108 blocker
+    const missingKeywordRow = page.locator('.dm-row[data-issue-number="108"]');
+    await expect(missingKeywordRow).toHaveAttribute('data-delivery-bucket', 'needs_human');
+    await expect(missingKeywordRow).toContainText('PR #206');
+    await expect(missingKeywordRow).toContainText('Closes #108');
+
+    // #109 declared partial delivery & #110 undeclared fail-safe (zero internal field names leaked)
+    const partialRow = page.locator('.dm-row[data-issue-number="109"]');
+    await expect(partialRow).toContainText('部分交付');
+    await expect(partialRow).toContainText('PR #207');
+    const undeclaredRow = page.locator('.dm-row[data-issue-number="110"]');
+    await expect(undeclaredRow).toContainText('完整度待确认');
+    await expect(undeclaredRow).toContainText('PR #208');
     await expect(undeclaredRow).not.toContainText('delivery_status');
     await expect(undeclaredRow).not.toContainText('remaining_items');
-    // Expanding Issue #101 shows its bot PR #205 even without a closing-keyword webhook row (#608)
-    await page.locator('[data-issue-toggle="101"]').click();
-    await expect(page.locator('[data-issue-chain="101"]')).toContainText('关联 PR（1）');
-    await expect(page.locator('[data-issue-chain="101"]')).toContainText('#205');
-    await page.locator('[data-issue-toggle="101"]').click();
-    await expect(page.locator('[data-issue-number="103"]')).toContainText('请补充浏览器报错日志');
-    await expect(page.locator('[data-issue-number="104"]')).toContainText('决定是否保留旧长期令牌');
 
-    // Desktop 1440x900 and mobile 390x844 must render all four delivery states without horizontal overflow.
-    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
-      await page.setViewportSize(viewport);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await expect(page.locator('[data-issue-number="108"]')).toBeVisible();
-      await expect(page.locator('[data-issue-number="109"]')).toBeVisible();
-      await expect(page.locator('[data-issue-number="110"]')).toBeVisible();
-    }
-    await page.setViewportSize({ width: 1440, height: 900 });
+    // Expanding Issue #101 inline shows its bot PR #205 and 5-stage detail
+    await page.locator('[data-delivery-toggle="issue:101"]').click();
+    await expect(page.locator('[data-delivery-chain="issue:101"]')).toContainText('关联 PR（1）');
+    await expect(page.locator('[data-delivery-chain="issue:101"]')).toContainText('PR #205');
+    await page.locator('[data-delivery-toggle="issue:101"]').click();
 
+    await expect(page.locator('.dm-row[data-issue-number="103"]')).toContainText('请补充浏览器报错日志');
+    await expect(page.locator('.dm-row[data-issue-number="104"]')).toContainText('决定是否保留旧长期令牌');
 
-    // Filter to "开发不了 · 需人工" and check sub-pills + expand chain
-    await page.locator('[data-issue-group="needs_human"]').click();
-    await expect(page).toHaveURL(/overview\/issues\.needs_human$/);
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(3);
-    const subPills = page.locator('.workbench-issue-subpills');
-    await expect(subPills).toBeVisible();
-    const needsInformation = subPills.getByRole('link', { name: /^需补充信息/ });
-    await expect(needsInformation).toHaveCSS('border-top-style', 'solid');
-    await expect(needsInformation).toHaveCSS('text-decoration-line', 'none');
-    const unselectedBackground = await needsInformation.evaluate(link => getComputedStyle(link).backgroundColor);
-    await expect(page.locator('[data-issue-group="needs_information"] strong')).toHaveText('1');
-    await expect(page.locator('[data-issue-group="human_decision_required"] strong')).toHaveText('1');
-    await expect(page.locator('[data-issue-group="blocked"] strong')).toHaveText('1');
+    // Fixed mainline detail page (#/projects/101/delivery/issue/109)
+    await page.locator('.dm-row[data-issue-number="109"] .dm-title-link').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/delivery\/issue\/109$/);
+    await expect(page.getByTestId('delivery-mainline-detail')).toBeVisible();
+    await expect(page.getByTestId('delivery-mainline-detail')).toContainText('Wire session reload');
+    await expect(page.getByTestId('delivery-mainline-detail')).toContainText('#77');
+    await page.getByRole('link', { name: '← 返回交付进展' }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
 
-    // Expand chain on Issue #104
-    await page.locator('[data-issue-toggle="104"]').click();
-    await expect(page.locator('[data-issue-chain="104"]')).toBeVisible();
-    await expect(page.locator('[data-issue-chain="104"]')).toContainText('检视结论为需要人决定');
-    await expect(page.locator('[data-issue-chain="104"]')).toContainText('检视 Issue #104');
+    // Filter to needs_human bucket + search by linked PR number #205 + include_done
+    await page.locator('[data-delivery-bucket="needs_human"]').click();
+    await expect(page).toHaveURL(/overview\/delivery-progress\.needs_human$/);
+    await expect(page.locator('.dm-row[data-issue-number="103"]')).toBeVisible();
+    await expect(page.locator('.dm-row[data-issue-number="104"]')).toBeVisible();
+    await expect(page.locator('.dm-row[data-issue-number="105"]')).toBeVisible();
+    await expect(page.locator('.dm-row[data-issue-number="108"]')).toBeVisible();
 
-    // Sub-filter to needs_information
-    await needsInformation.click();
-    await expect(page).toHaveURL(/overview\/issues\.needs_information$/);
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(1);
-    await expect(page.locator('[data-issue-number="103"]')).toBeVisible();
-    await expect(needsInformation).toHaveAttribute('aria-current', 'page');
-    await expect(needsInformation).not.toHaveCSS('background-color', unselectedBackground);
-    await page.setViewportSize({ width: 390, height: 640 });
-    await expect(needsInformation).toBeVisible();
-    await expect(needsInformation).not.toHaveCSS('background-color', unselectedBackground);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.setViewportSize({ width: 1440, height: 900 });
-
-    // Return to all, test search & include_closed
-    await page.locator('[data-issue-group="all"]').click();
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
-    const search = page.getByLabel('搜索 Issue');
-    await search.fill('#101');
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(1);
+    await page.locator('[data-delivery-bucket="all"]').click();
+    await expect(page.locator('.dm-row')).toHaveCount(8);
+    const search = page.getByLabel('搜索交付事项');
+    await search.fill('#205');
+    await expect(page.locator('.dm-row')).toHaveCount(1);
+    await expect(page.locator('.dm-row[data-issue-number="101"]')).toBeVisible();
     await search.fill('');
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
-    await page.getByLabel('含已关闭').check();
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(10);
-    await expect(page.locator('[data-issue-number="107"]')).toContainText('已关闭');
-    await page.getByLabel('含已关闭').uncheck();
-    await expect(page.locator('.workbench-issue-row')).toHaveCount(9);
+    await expect(page.locator('.dm-row')).toHaveCount(8);
 
-    // Desktop 1440px, mobile 390px and narrow 320/768px: no horizontal overflow
+    await page.getByLabel('含已完成').check();
+    await expect(page.locator('.dm-row')).toHaveCount(12);
+    await expect(page.locator('.dm-row[data-issue-number="107"]')).toContainText('已关闭');
+    await page.getByLabel('含已完成').uncheck();
+    await expect(page.locator('.dm-row')).toHaveCount(8);
+
+    // Desktop 1440px, mobile 390px, 320px and 768px: zero horizontal overflow
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 844 }, { width: 768, height: 844 }]) {
       await page.setViewportSize(viewport);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
 
-    // Basic settings needs_human_label field saves cleanly
+    // Basic settings: required checks card + needs_human_label field save cleanly
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(h.admin + '/#/projects/101/basic');
+    await page.goto(h.admin + '/#/projects/101/basic?focus=required-checks');
+    const reqCard = page.getByTestId('project-required-checks-card');
+    await expect(reqCard).toBeVisible();
+    await reqCard.getByTestId('required-checks-custom-input').fill('status:Gate / L1');
+    await reqCard.getByTestId('required-checks-add-btn').click();
+    await reqCard.getByTestId('required-checks-save-btn').click();
+    await expect(reqCard).toContainText('已保存 1 项手动必需检查');
+
     const nhInput = page.getByLabel('需人工标签');
     await expect(nhInput).toHaveValue('bot-needs-human');
     await nhInput.fill('triage-human');
@@ -328,10 +310,10 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     const memberPage = await memberCtx.newPage();
     memberPage.on('pageerror', e => errors.push(e.message));
     try {
-      await login(memberPage, h, memberPassword, 'proj-admin', '#/projects/101/overview/issues');
-      await expect(memberPage.locator('.workbench-issue-row')).toHaveCount(9);
-      await expect(memberPage.locator('.workspace-issue-rows')).not.toContainText('Secret repo issue');
-      await memberPage.goto(h.admin + '/#/projects/202/overview/issues');
+      await login(memberPage, h, memberPassword, 'proj-admin', '#/projects/101/overview/delivery-progress');
+      await expect(memberPage.locator('.dm-row')).toHaveCount(8);
+      await expect(memberPage.locator('.dm-list-rows')).not.toContainText('Secret repo issue');
+      await memberPage.goto(h.admin + '/#/projects/202/overview/delivery-progress');
       await expect(memberPage.locator('#project-page')).toContainText('403');
     } finally {
       await memberCtx.close();

@@ -231,25 +231,47 @@ test('terminal PR reviews distinguish pre-merge/pre-close final-commit reviews f
   assert.match(sameCommitClosed, /对应提交 ddddddd，该 PR 已关闭/);
 });
 
-test('terminal PR groups (merged / closed_unmerged) keep pagination links active (#608)', async t => {
+test('completed delivery progress bucket (done) keeps pagination links active (#608)', async t => {
   const seenUrls = [];
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workbench.js', 'static/overview.js', 'static/workspace.js'], (_method, url) => {
     seenUrls.push(url);
-    if (url.startsWith('/api/board/prs?')) {
+    if (url.startsWith('/api/board/delivery-progress?')) {
       const qs = new URLSearchParams(url.split('?')[1] || '');
       const off = Number(qs.get('offset') || 0);
       return [200, {
-        prs: [{ number: 40 - off, title: `Merged PR #${40 - off}`, status: 'merged', github_state: 'closed', merged: true, merged_at: '2026-11-20T12:00:00Z', reason: 'PR 已合入', last_activity: '2026-11-20T12:00:00Z' }],
-        counts: { all: 25, merged: 25, closed_unmerged: 0 },
+        items: [{
+          repository_id: '101',
+          full_name: 'org/repo',
+          object_type: 'pr',
+          number: 40 - off,
+          title: `Merged PR #${40 - off}`,
+          url: `https://github.com/org/repo/pull/${40 - off}`,
+          detail_url: `#/projects/101/delivery/pr/${40 - off}`,
+          github_state: 'closed',
+          merged: true,
+          merged_at: '2026-11-20T12:00:00Z',
+          bucket: 'done',
+          stages: [
+            { key: 'issue', title: 'Issue', state: 'skipped', label: '无关联 Issue' },
+            { key: 'pr', title: 'PR', state: 'done', label: 'PR 已合入' },
+            { key: 'gate', title: '门禁', state: 'done', label: '已合入' },
+            { key: 'review', title: '检视', state: 'done', label: '已合入' },
+            { key: 'merge', title: '合入', state: 'done', label: '已合入' },
+          ],
+          headline: { now: 'PR 已合入', blocked_on: null, waiting_on: { actor: 'none', label: '已完成', since: null }, primary_action: null },
+          pull_requests: [],
+          linked_issues: [],
+          last_activity: '2026-11-20T12:00:00Z',
+        }],
+        counts: { all: 25, needs_human: 0, bot_working: 0, waiting_ci_or_queue: 0, done: 25, high_risk_stale: 0, conflicted: 0, only_bot: 0 },
         total: 25,
         has_more: off + 20 < 25,
         limit: 20,
         offset: off,
+        required_checks_configured: true,
         sampled_at: '2026-11-20T12:00:00Z',
       }];
     }
-    if (url.startsWith('/api/board/issues?')) return [200, { issues: [], counts: { all: 0 }, total: 0, has_more: false, sampled_at: '2026-11-20T12:00:00Z' }];
-    if (url.startsWith('/api/repositories/101/pr-metrics/issue-pr-flow')) return [200, { window: '30d', complete: true, issues: { available: false }, prs: { available: false }, generated_at: '2026-11-20T12:00:00Z' }];
     if (url.startsWith('/api/repositories/101/role-board')) return [200, { roles: [], project: {} }];
     if (url.startsWith('/api/environments/101')) return [200, { environment: { state: 'ready' } }];
     if (url.startsWith('/api/repositories/101')) return [200, { policy: { enabled: true } }];
@@ -267,22 +289,22 @@ test('terminal PR groups (merged / closed_unmerged) keep pagination links active
   const settle = () => new Promise(r => setTimeout(r, 25));
   const [root1] = page.run(`(() => {
     me = { id: 'u1' };
-    current = { id: '101', section: 'overview', item: 'prs.merged' };
-    location.hash = '#/projects/101/overview/prs.merged';
+    current = { id: '101', section: 'overview', item: 'delivery-progress.done' };
+    location.hash = '#/projects/101/overview/delivery-progress.done';
     return workspaceOverview();
   })()`);
   await settle();
   const page1Links = root1.querySelectorAll('nav.console-inbox-paging a').map(a => ({ text: textOf(a).trim(), href: a.href }));
-  assert.deepEqual(page1Links, [{ text: '下一页', href: '#/projects/101/overview/prs.merged.20' }]);
-  assert.ok(seenUrls.some(u => u.includes('/api/board/prs?') && u.includes('status=merged') && u.includes('include_closed=1') && u.includes('offset=0')));
+  assert.deepEqual(page1Links, [{ text: '下一页', href: '#/projects/101/overview/delivery-progress.done.20' }]);
+  assert.ok(seenUrls.some(u => u.includes('/api/board/delivery-progress?') && u.includes('bucket=done') && u.includes('include_done=1') && u.includes('offset=0')));
 
   const [root2] = page.run(`(() => {
-    current = { id: '101', section: 'overview', item: 'prs.merged.20' };
-    location.hash = '#/projects/101/overview/prs.merged.20';
+    current = { id: '101', section: 'overview', item: 'delivery-progress.done.20' };
+    location.hash = '#/projects/101/overview/delivery-progress.done.20';
     return workspaceOverview();
   })()`);
   await settle();
   const page2Links = root2.querySelectorAll('nav.console-inbox-paging a').map(a => ({ text: textOf(a).trim(), href: a.href }));
-  assert.deepEqual(page2Links, [{ text: '上一页', href: '#/projects/101/overview/prs.merged' }]);
-  assert.ok(seenUrls.some(u => u.includes('/api/board/prs?') && u.includes('status=merged') && u.includes('include_closed=1') && u.includes('offset=20')));
+  assert.deepEqual(page2Links, [{ text: '上一页', href: '#/projects/101/overview/delivery-progress.done' }]);
+  assert.ok(seenUrls.some(u => u.includes('/api/board/delivery-progress?') && u.includes('bucket=done') && u.includes('include_done=1') && u.includes('offset=20')));
 });

@@ -14,6 +14,7 @@ import { actionsWebhook } from '../actions/storage.js';
 import { scheduleGuardWebhook } from '../actions/schedule-guard-storage.js';
 import { recordCheckWebhook } from '../tasks/external-links.js';
 import { recordPullRequestLinks } from '../board/pull-request-links.js';
+import { recordMergeQueueWebhook } from '../board/merge-queue-state.js';
 import { collectPrMetricsWebhook } from '../pr-metrics/collector.js';
 import { approvalGateWebhook } from '../approval/gate/trigger.js';
 import { platformMergeQueueWebhook } from '../merge-queue/worker.js';
@@ -308,6 +309,7 @@ export async function processWebhookDelivery(
     boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs, normalized: boardNormalized }),
     freshOwner ? recordCheckWebhook(store, String(freshOwner.id), item.event, payload) : Promise.resolve(),
     freshOwner ? recordPullRequestLinks(store, String(freshOwner.id), payload, nowMs) : Promise.resolve(),
+    freshOwner ? recordMergeQueueWebhook(store, String(freshOwner.id), item.event, payload, nowMs) : Promise.resolve(),
   ] as const);
   if (freshOwner) {
     await platformMergeQueueWebhook(store, String(freshOwner.id), item.event, payload);

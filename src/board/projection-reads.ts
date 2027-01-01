@@ -6,6 +6,7 @@ import { explainFailure } from '../agent/failures.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import type { Json } from '../core/security.js';
+import { checkKeyKind, displayNameForCheckKey, type RequiredCheckConfigSource, type RequiredCheckEntry } from './required-checks.js';
 
 // The PostgreSQL reads the Issue and PR progress boards share (design/postgresql W9a). The projections (board_objects,
 // board_issue_tasks, board_pr_tasks) are kept by triggers in the transaction that writes a task, its grant or a delivery;
@@ -15,6 +16,59 @@ import type { Json } from '../core/security.js';
 export type BoardType = 'issue' | 'pr';
 /** `failed_names` only when asked for (the PR board names the failed checks); sorted, at most 20. */
 export type CheckSummary = { total: number; passed: number; failed: number; running: number; failed_names?: string[] };
+
+export interface RawCommitCheck {
+  check_key: string;
+  name: string;
+  kind: 'status' | 'check' | 'workflow' | 'other';
+  status: string;
+  conclusion: string | null;
+  details_url: string | null;
+  updated_at: string;
+}
+
+export type GateCheckOutcome = 'passed' | 'failed' | 'running' | 'skipped' | 'missing';
+
+export interface GateCheckItem {
+  check_key: string;
+  name: string;
+  kind: 'status' | 'check' | 'workflow' | 'other';
+  required: boolean;
+  outcome: GateCheckOutcome;
+  status: string;
+  conclusion: string | null;
+  details_url: string | null;
+  updated_at: string | null;
+}
+
+export interface GateChecksSummary {
+  configured: boolean;
+  config_source: RequiredCheckConfigSource;
+  base_branch: string;
+  required: {
+    total: number;
+    passed: number;
+    failed: number;
+    running: number;
+    skipped: number;
+    missing: number;
+    items: GateCheckItem[];
+  };
+  other: {
+    total: number;
+    passed: number;
+    failed: number;
+    running: number;
+    skipped: number;
+    items: GateCheckItem[];
+  };
+  all_non_skipped_total: number;
+  all_passed: number;
+  all_failed: number;
+  all_running: number;
+  all_skipped: number;
+  failed_names: string[];
+}
 
 /** The objects of a board a user may see: open ones unless `includeClosed`, matching `q` (`#123` or a title fragment). */
 export async function boardObjects(store: Store, user: Actor, type: BoardType, options: { repoId: string; includeClosed: boolean; q: string }): Promise<Row[]> {
@@ -87,6 +141,187 @@ const clipName = (value: unknown, limit = 80): string => {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
   return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
 };
+
+/**
+ * Batch-reads full `commit_checks` rows (preserving `status:`/`check:`/`workflow:` prefixes and `details_url`)
+ * for each `(repository_id, head_sha)` pair. Case-insensitively normalizes `head_sha` so callers match reliably.
+ */
+export async function detailedCommitChecks(
+  sql: Queryable,
+  pairs: { repoId: string; sha: string }[],
+): Promise<Map<string, RawCommitCheck[]>> {
+  const out = new Map<string, RawCommitCheck[]>();
+  const dedup = new Map<string, { repoId: string; sha: string }>();
+  for (const p of pairs) {
+    const sha = String(p.sha || '').trim().toLowerCase();
+    if (!p.repoId || !sha) continue;
+    dedup.set(`${p.repoId}:${sha}`, { repoId: p.repoId, sha });
+  }
+  if (!dedup.size) return out;
+  const list = [...dedup.values()];
+  const rows = await sql`SELECT c.repository_id, c.head_sha, c.check_key, c.name, c.status, c.conclusion, c.details_url, c.updated_at
+    FROM commit_checks c
+    JOIN unnest(${list.map(p => p.repoId)}::text[], ${list.map(p => p.sha)}::text[]) AS k(r, s)
+      ON c.repository_id=k.r AND lower(c.head_sha)=k.s
+    ORDER BY c.repository_id, c.head_sha, c.check_key`;
+  for (const r of rows) {
+    const key = `${r.repository_id}:${String(r.head_sha).toLowerCase()}`;
+    let bucket = out.get(key);
+    if (!bucket) out.set(key, bucket = []);
+    const checkKey = String(r.check_key || '');
+    bucket.push({
+      check_key: checkKey,
+      name: String(r.name || displayNameForCheckKey(checkKey)),
+      kind: checkKeyKind(checkKey),
+      status: String(r.status || '').toLowerCase(),
+      conclusion: r.conclusion ? String(r.conclusion).toLowerCase() : null,
+      details_url: typeof r.details_url === 'string' && r.details_url ? r.details_url : null,
+      updated_at: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at || ''),
+    });
+  }
+  return out;
+}
+
+function classifySingleOutcome(status: string, conclusion: string | null): Exclude<GateCheckOutcome, 'missing'> {
+  if (status !== 'completed') return 'running';
+  if (conclusion === 'success') return 'passed';
+  if (conclusion === 'skipped' || conclusion === 'neutral') return 'skipped';
+  return 'failed';
+}
+
+const outcomeRank: Record<GateCheckOutcome, number> = { failed: 0, running: 1, missing: 2, passed: 3, skipped: 4 };
+
+function matchesRequiredEntry(check: RawCommitCheck, entry: RequiredCheckEntry): boolean {
+  const reqKey = entry.check_key.trim();
+  const reqKeyLower = reqKey.toLowerCase();
+  const reqDisplayLower = entry.display_name.trim().toLowerCase();
+  const checkKeyLower = check.check_key.toLowerCase();
+  const checkNameLower = check.name.trim().toLowerCase();
+
+  if (reqKey.startsWith('status:') || reqKey.startsWith('check:') || reqKey.startsWith('workflow:')) {
+    return checkKeyLower === reqKeyLower;
+  }
+  return checkKeyLower === reqKeyLower || checkNameLower === reqKeyLower || checkNameLower === reqDisplayLower;
+}
+
+/**
+ * Classifies one head commit's checks into Required vs Other, keeping `skipped`/`neutral` strictly separate from
+ * `passed` and surfacing configured required checks that have not reported yet as `missing` (#608).
+ */
+export function classifyCommitChecks(
+  checks: readonly RawCommitCheck[],
+  requiredConfig: { base_branch: string; configured: boolean; source: RequiredCheckConfigSource; items: readonly RequiredCheckEntry[] },
+): GateChecksSummary {
+  const requiredItems: GateCheckItem[] = [];
+  const otherItems: GateCheckItem[] = [];
+  const matchedCheckKeys = new Set<string>();
+
+  if (requiredConfig.configured && requiredConfig.items.length > 0) {
+    for (const req of requiredConfig.items) {
+      const matches = checks.filter(c => matchesRequiredEntry(c, req));
+      if (!matches.length) {
+        requiredItems.push({
+          check_key: req.check_key,
+          name: req.display_name || displayNameForCheckKey(req.check_key),
+          kind: checkKeyKind(req.check_key),
+          required: true,
+          outcome: 'missing',
+          status: 'missing',
+          conclusion: null,
+          details_url: null,
+          updated_at: null,
+        });
+        continue;
+      }
+      // Prefer Commit Status over Check Run when a bare context matches both; if multiple match, worst outcome wins.
+      const sorted = [...matches].sort((a, b) => {
+        const oa = outcomeRank[classifySingleOutcome(a.status, a.conclusion)];
+        const ob = outcomeRank[classifySingleOutcome(b.status, b.conclusion)];
+        if (oa !== ob) return oa - ob;
+        if (a.kind !== b.kind) return a.kind === 'status' ? -1 : b.kind === 'status' ? 1 : 0;
+        return b.updated_at.localeCompare(a.updated_at);
+      });
+      const chosen = sorted[0]!;
+      for (const m of matches) matchedCheckKeys.add(m.check_key);
+      requiredItems.push({
+        check_key: chosen.check_key,
+        name: req.display_name || chosen.name,
+        kind: chosen.kind || checkKeyKind(chosen.check_key),
+        required: true,
+        outcome: classifySingleOutcome(chosen.status, chosen.conclusion),
+        status: chosen.status,
+        conclusion: chosen.conclusion,
+        details_url: chosen.details_url,
+        updated_at: chosen.updated_at || null,
+      });
+    }
+  }
+
+  for (const c of checks) {
+    if (matchedCheckKeys.has(c.check_key)) continue;
+    otherItems.push({
+      check_key: c.check_key,
+      name: c.name || displayNameForCheckKey(c.check_key),
+      kind: c.kind || checkKeyKind(c.check_key),
+      required: false,
+      outcome: classifySingleOutcome(c.status, c.conclusion),
+      status: c.status,
+      conclusion: c.conclusion,
+      details_url: c.details_url,
+      updated_at: c.updated_at || null,
+    });
+  }
+
+  requiredItems.sort((a, b) => outcomeRank[a.outcome] - outcomeRank[b.outcome] || a.name.localeCompare(b.name));
+  otherItems.sort((a, b) => outcomeRank[a.outcome] - outcomeRank[b.outcome] || a.name.localeCompare(b.name));
+
+  const countGroup = (items: GateCheckItem[]) => {
+    let passed = 0, failed = 0, running = 0, skipped = 0, missing = 0;
+    for (const item of items) {
+      if (item.outcome === 'passed') passed++;
+      else if (item.outcome === 'failed') failed++;
+      else if (item.outcome === 'running') running++;
+      else if (item.outcome === 'skipped') skipped++;
+      else if (item.outcome === 'missing') missing++;
+    }
+    return { total: items.length, passed, failed, running, skipped, missing };
+  };
+
+  const reqCounts = countGroup(requiredItems);
+  const otherCounts = countGroup(otherItems);
+  const failedNames: string[] = [];
+  for (const item of [...requiredItems, ...otherItems]) {
+    if (item.outcome !== 'failed') continue;
+    const name = clipName(item.name);
+    if (name && failedNames.length < 20 && !failedNames.includes(name)) failedNames.push(name);
+  }
+
+  const allPassed = reqCounts.passed + otherCounts.passed;
+  const allFailed = reqCounts.failed + otherCounts.failed;
+  const allRunning = reqCounts.running + otherCounts.running;
+  const allSkipped = reqCounts.skipped + otherCounts.skipped;
+
+  return {
+    configured: requiredConfig.configured,
+    config_source: requiredConfig.source,
+    base_branch: requiredConfig.base_branch,
+    required: { ...reqCounts, items: requiredItems },
+    other: {
+      total: otherCounts.total,
+      passed: otherCounts.passed,
+      failed: otherCounts.failed,
+      running: otherCounts.running,
+      skipped: otherCounts.skipped,
+      items: otherItems,
+    },
+    all_non_skipped_total: allPassed + allFailed + allRunning,
+    all_passed: allPassed,
+    all_failed: allFailed,
+    all_running: allRunning,
+    all_skipped: allSkipped,
+    failed_names: failedNames,
+  };
+}
 
 /** Each object's newest review publication and newest intake event of `types`, as the Manager decided them. */
 export async function latestDispatch(sql: Queryable, type: BoardType, keys: { repos: string[]; numbers: number[] }, types: string[]) {
