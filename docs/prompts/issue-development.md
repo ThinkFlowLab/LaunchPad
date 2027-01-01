@@ -70,7 +70,8 @@ comment yourself). Write milestones in the Issue's language:
   changes/tests are kept; start/plan/stopped stay as first reported). Progress comments/cards show `Refs`/`Closes`,
   remaining items, blockers and the next step.
 - **Multi-PR continuation stages**: when the task input carries `delivery_continuation` (a partial PR opened/merged or
-  a recorded same-repo `blocked_by` PR merged), implement only the remaining acceptance items from that metadata on a
+  a recorded same-repo `blocked_by` PR merged; the bounded metadata is also in `delivery_continuation` and
+  `../context/continuation.json`), implement only the remaining acceptance items from that metadata on a
   fresh stage branch (`bot/issue-<N>-stage-<K>`) from the latest base branch; never adopt or rewrite the older partial
   PR, and never put `Closes #<N>` on a partial stage. Report `completed` with `delivery_status: partial` and the updated
   `remaining_items`/`blocked_by` until the final stage PR contains `Closes #<N>` with `delivery_status: complete`.

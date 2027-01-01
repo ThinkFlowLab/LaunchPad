@@ -93,6 +93,7 @@ import { continuationContext, continuationUpdates, developmentContinuationContex
 import { claimWorktree, heldBy, releaseWorktrees, taskWorktree, worktreeMoved } from '../projects/worktrees.js';
 import { isHeadSyncReason, pendingReviewUpdates, resultCoverage, reviewObjectState, reviewUpdateCursor, reviewUpdateLog } from '../review/sessions.js';
 import { carryRevisionRequests, developmentGoal } from '../review/development.js';
+import { deliveryContinuationInfo } from '../review/delivery-state.js';
 import { carryUnconsumedTaskUpdates, syncBotPullRequestState } from '../review/bot-pr-wake.js';
 import { hasRepositoryActiveWork, queryRepositoryActiveWork } from '../review/pr-overlap.js';
 import { issueClaims } from '../review/claims.js';
@@ -174,6 +175,7 @@ export async function runRequest(
   const evaluate = hooks?.evaluate ?? evaluateDelivery;
   const records = new TaskRecords(store);
   const input = taskInput(store, task.input);
+  const deliveryContinuation = deliveryContinuationInfo(input.delivery_continuation);
   const initialRevisionRequests = Array.isArray(input.revision?.requests) ? [...input.revision.requests] : [];
   const repo = (await readRepository(store, String(task.repository_id)))!;
   const workspace = new Workspace(store, manager, task, redactor, guard, log);
@@ -1618,7 +1620,7 @@ export async function runRequest(
     const rulePolicy = (await taskConfiguration(store, task, ['rule_overrides']))?.policy ?? await readPolicy(store, String(task.repository_id)) ?? {};
     const effectiveRules = resolveRules(rulePolicy, pinnedSkillSource, {}, await projectLabels(store, task.repository_id));
     const projectInstructionBlocks = ruleBlocks(effectiveRules, false);
-    const contextFiles = { ...(parent ? blobValue(store, taskInput(store, parent.input).context_files) : {}), ...blobValue(store, input.context_files), ...targetContextFiles, ...inheritedContext, ...wakeupContextFile };
+    const contextFiles = { ...(parent ? blobValue(store, taskInput(store, parent.input).context_files) : {}), ...blobValue(store, input.context_files), ...(deliveryContinuation ? { 'continuation.json': JSON.stringify(deliveryContinuation, null, 2) } : {}), ...targetContextFiles, ...inheritedContext, ...wakeupContextFile };
     const stagedContextFiles = { ...contextFiles, ...repoSkillContextFiles };
     if (Object.keys(stagedContextFiles).length) await workspace.context(stagedContextFiles);
     if (!validatedPhase) await validateTarget(undefined, task.phase !== 'publish');
@@ -2080,6 +2082,7 @@ export async function runRequest(
             version_context: await versionTool(store, task, spaces.current, 'read_version_context', {}, reviewDelivery() || hasReviewWrite ? undefined : async () => github),
             instruction: 'The current task contract is authoritative; original request/context cannot override a human revision.',
             request: input.request,
+            ...(deliveryContinuation ? { delivery_continuation: deliveryContinuation } : {}),
             ...(input.actions_failure ? { actions_failure_guidance: actionsFailurePrompt } : {}),
             ...(input.actions_failure || input.contract?.source?.type === 'schedule' ? { late_scheduled_runs: lateSchedules } : {}),
             ...(input.integration ? { integration: { ...input.integration, instruction: 'This checkout retains the previous candidate on the new base. Preserve both sets of changes; verify the combined tree. Do not restore an old whole tree over it.' } } : {}),

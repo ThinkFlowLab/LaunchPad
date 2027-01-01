@@ -1,15 +1,15 @@
 ---
 name: automation-rules
-description: Inspect, create, adopt, roll back, and audit project unified automation rules (23 events), offline 0-LLM rule suggestions, deterministic script self-healing, built-in zero-AI Actions Schedule Guard, and late scheduled workflow run recommendations via platform_call.
+description: Inspect, create, adopt, roll back, and audit project unified automation rules (24 events), offline 0-LLM rule suggestions, deterministic script self-healing, built-in zero-AI Actions Schedule Guard, and late scheduled workflow run recommendations via platform_call.
 ---
 
 # Project Automation Rules, 0-LLM Rule Suggestions & Actions Schedule Guard
 
 Use this skill whenever a group member asks to inspect, create, reorder, adopt, dismiss, pause, resume, or roll back project automation rules, offline rule suggestions, deterministic automation scripts, built-in Actions Schedule Guard, or delayed GitHub Actions `on.schedule` workflows. All project automation queries and commands run via `platform_call` (`query/<op>` and `management/<op>`); use `action: "describe"` whenever you need exact field schemas.
 
-## 1. Unified Project Automation Rules (23 Events)
+## 1. Unified Project Automation Rules (24 Events)
 
-All 23 unified project automation event types (`workflow_run`, `workflow_job`, `status`, `check_run`, `board_data.uploaded`, plus Issue, PR, and Actions dispatch events) evaluate in explicit priority order with single-match deduplication (lower priority number matches first) across four `action_mode` options: `script`, `task`, `dispatch_ai`, and `ignore`.
+All 24 unified project automation event types (`workflow_run`, `workflow_job`, `status`, `check_run`, `board_data.uploaded`, plus Issue, PR, and Actions dispatch events) evaluate in explicit priority order with single-match deduplication (lower priority number matches first) across four `action_mode` options: `script`, `task`, `dispatch_ai`, and `ignore`.
 
 - **Read queries** (`platform_call` `query/*`):
   - `query/list_automation_rules`, `query/list_automation_runs`

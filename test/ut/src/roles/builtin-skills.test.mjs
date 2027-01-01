@@ -136,7 +136,7 @@ test('group assistant built-in service skills preserve migrated SOP contracts (#
 
   const automation = readFile('automation-rules');
   for (const rule of [
-    /23 unified project automation event types/i,
+    /24 unified project automation event types/i,
     /list_automation_rules/,
     /list_rule_suggestions/,
     /get_rule_suggestion/,

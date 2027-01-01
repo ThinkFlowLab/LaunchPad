@@ -9,7 +9,7 @@ import { boardDetailHistory, boardObject, boardObjects, checkSummaries, latestBo
 import { synthesizeHumanDecision } from './decision.js';
 import { issuePullRequests } from './pull-request-links.js';
 import { deliveryDeclaration, type DeliveryDeclaration } from '../review/delivery-state.js';
-import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from '../review/delivery-history.js';
+import { partialDeliveryBudgetStates, type IssueDeliveryPr } from '../review/delivery-history.js';
 
 export type IssueDevStatus =
   | 'pr_opened'
@@ -405,16 +405,11 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
       });
     }
   }
-  await Promise.all(keys.repos.map(async (repoId, index) => {
-    const number = keys.numbers[index]!;
-    const key = `${repoId}:${number}`;
-    const [deliveries, budget] = await Promise.all([
-      listIssueDeliveries(store, repoId, number).catch(() => []),
-      partialDeliveryBudgetState(store, repoId, number, policyOf.get(repoId)).catch(() => null),
-    ]);
-    if (deliveries.length) deliveriesByIssue.set(key, deliveries);
-    if (budget) budgetByIssue.set(key, { count: budget.count, budget: budget.budget, exceeded: budget.exceeded });
-  }));
+  const issueKeys = keys.repos.map((repoId, index) => ({ repositoryId: repoId, issueNumber: keys.numbers[index]! }));
+  for (const [key, state] of await partialDeliveryBudgetStates(store, issueKeys, policyOf).catch(() => new Map())) {
+    if (state.deliveries.length) deliveriesByIssue.set(key, state.deliveries);
+    budgetByIssue.set(key, { count: state.count, budget: state.budget, exceeded: state.exceeded });
+  }
   return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake, progressByTask, deliveriesByIssue, budgetByIssue };
 }
 

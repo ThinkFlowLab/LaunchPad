@@ -5,6 +5,7 @@ import { recordEvent, type CreateOption } from '../dispatch/store.js';
 import { deliveryDeclaration } from './delivery-state.js';
 import {
   escalatePartialDeliveryBudget,
+  hasClosingCompleteDelivery,
   issueHasActiveDevelopment,
   issueIsClosed,
   issuesBlockedBy,
@@ -72,6 +73,7 @@ export async function emitContinuation(store: Store, context: ContinuationContex
   }
   const budget = await partialDeliveryBudgetState(store, repositoryId, issueNumber, policy);
   const deliveries = budget.deliveries;
+  if (hasClosingCompleteDelivery(deliveries)) return { emitted: false, escalated: false, eventKey: null };
   const previousPr = context.previousPr
     ?? (context.dependencyNumber != null ? null : deliveries.at(-1) ?? null)
     ?? deliveries.at(-1)

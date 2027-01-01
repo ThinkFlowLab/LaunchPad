@@ -4,7 +4,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { configureDispatch } from '../../../../dist/dispatch/worker.js';
 import { applyDecision, continuations, dispatchContext, genericRefusal } from '../../../../dist/dispatch/store.js';
 import { afterPartialDeliverySettled, handleClosedIssueContinuation, handleMergedPullRequestContinuation } from '../../../../dist/review/delivery-continuation.js';
-import { partialDeliveryBudgetState } from '../../../../dist/review/delivery-history.js';
+import { partialDeliveryBudgetState, partialDeliveryBudgetStates } from '../../../../dist/review/delivery-history.js';
 import { defaultTaskBotBranch, resolveTaskBotBranch } from '../../../../dist/github/git-push.js';
 import { taskPermissions } from '../../../../dist/tasks/configuration.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
@@ -30,7 +30,7 @@ async function seedIssue(store, issue, state = 'open') {
     ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state=excluded.github_state,title=excluded.title,last_seen=excluded.last_seen`;
 }
 
-async function seedPartial(store, { issue, taskId, prNumber, remaining = ['Stage 2'], blockedBy = [], basis = 'project_rule', prState = 'open', merged = 0, status = 'pr_opened' }) {
+async function seedPartial(store, { issue, taskId, prNumber, remaining = ['Stage 2'], blockedBy = [], basis = 'project_rule', prState = 'open', merged = 0, status = 'pr_opened', delivery = 'partial', closingKeywordPr = null, closingKeywordOk = 0 }) {
   await seedIssue(store, issue);
   const at = stamp();
   const url = `https://github.invalid/pull/${prNumber}`;
@@ -48,11 +48,11 @@ async function seedPartial(store, { issue, taskId, prNumber, remaining = ['Stage
     VALUES('101',${prNumber},${`pr-${prNumber}`},'999','101',${`bot/issue-${issue}-stage`},${'a'.repeat(40)},${taskId},0)
     ON CONFLICT(repository_id,number) DO UPDATE SET source_task_id=excluded.source_task_id,branch=excluded.branch`;
   await seedPrState(store, prNumber, prState, merged);
-  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,handoff_pr,settled_status,pending,final,created_at,updated_at)
+  await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,handoff_pr,closing_keyword_pr,closing_keyword_ok,settled_status,pending,final,created_at,updated_at)
     VALUES(${taskId},'101',${issue},'en',
-      ${JSON.stringify({ completed: { changes: [`Stage ${prNumber}`], tests: ['npm test'], delivery_status: 'partial', remaining_items: remaining, blocked_by: blockedBy } })},
-      ${prNumber},'pr_opened',0,1,${at},${at})
-    ON CONFLICT(task_id) DO UPDATE SET milestones=excluded.milestones,handoff_pr=excluded.handoff_pr,pending=0,final=1`;
+      ${JSON.stringify({ completed: { changes: [`Stage ${prNumber}`], tests: ['npm test'], delivery_status: delivery, remaining_items: delivery === 'complete' ? [] : remaining, blocked_by: blockedBy } })},
+      ${prNumber},${closingKeywordPr},${closingKeywordOk},'pr_opened',0,1,${at},${at})
+    ON CONFLICT(task_id) DO UPDATE SET milestones=excluded.milestones,handoff_pr=excluded.handoff_pr,closing_keyword_pr=excluded.closing_keyword_pr,closing_keyword_ok=excluded.closing_keyword_ok,pending=0,final=1`;
 }
 
 async function seedPrState(store, number, state, merged = 0) {
@@ -235,4 +235,40 @@ test('a continuation event starts a new stage development task with metadata ins
   assert.equal(branch.ok, true, JSON.stringify(branch));
   assert.equal(branch.branch, 'bot/issue-30-stage-2');
   assert.equal(branch.existingPr, null, 'stage task does not adopt the older partial PR');
+});
+
+
+test('a newer complete closing PR suppresses stale partial and dependency merge wakes, while a complete PR missing Closes still wakes', async t => {
+  const { store } = await fixture(t);
+  // Issue 8: partial PR #201 blocked by #88, then a newer complete closing PR #202 with Closes #8.
+  await seedPartial(store, { issue: 8, taskId: 't8-1', prNumber: 201, remaining: ['Old stage 2'], blockedBy: ['#88'] });
+  await seedPartial(store, { issue: 8, taskId: 't8-2', prNumber: 202, delivery: 'complete', closingKeywordPr: 202, closingKeywordOk: 1 });
+  assert.equal(await handleMergedPullRequestContinuation(store, '101', { pull_request: { number: 201, merged: true, html_url: 'https://github.invalid/pull/201' } }), 0);
+  assert.equal((await continuationEvents(store, 8)).length, 0, 'stale partial merge must not wake');
+  assert.equal(await handleMergedPullRequestContinuation(store, '101', { pull_request: { number: 88, merged: true } }), 0);
+  assert.equal((await continuationEvents(store, 8)).length, 0, 'dependency merge must not wake after a closing complete PR exists');
+
+  // Issue 9: closed dependency Issue #89 does not wake when a newer complete closing PR exists.
+  await seedPartial(store, { issue: 9, taskId: 't9-1', prNumber: 203, blockedBy: ['#89'] });
+  await seedPartial(store, { issue: 9, taskId: 't9-2', prNumber: 204, delivery: 'complete', closingKeywordPr: 204, closingKeywordOk: 1 });
+  assert.equal(await handleClosedIssueContinuation(store, '101', { issue: { number: 89, state: 'closed', state_reason: 'completed' } }), 0);
+  assert.equal((await continuationEvents(store, 9)).length, 0);
+
+  // Issue 10: a complete PR without the closing keyword is not a closing PR, so the dependency wake still fires.
+  await seedPartial(store, { issue: 10, taskId: 't10-1', prNumber: 205, blockedBy: ['#90'] });
+  await seedPartial(store, { issue: 10, taskId: 't10-2', prNumber: 206, delivery: 'complete', closingKeywordPr: 206, closingKeywordOk: 0 });
+  assert.equal(await handleMergedPullRequestContinuation(store, '101', { pull_request: { number: 90, merged: true } }), 1);
+  assert.equal((await continuationEvents(store, 10)).length, 1);
+
+  // Board batch projection: one query returns every requested Issue's deliveries and budget (duplicates deduped).
+  const states = await partialDeliveryBudgetStates(store, [
+    { repositoryId: '101', issueNumber: 8 }, { repositoryId: '101', issueNumber: 10 },
+    { repositoryId: '101', issueNumber: 8 }, { repositoryId: '101', issueNumber: 999 },
+  ]);
+  assert.deepEqual([...states.keys()].sort(), ['101:10', '101:8', '101:999']);
+  const state8 = states.get('101:8');
+  assert.deepEqual(state8.deliveries.map(pr => pr.number), [201, 202]);
+  assert.deepEqual([state8.count, state8.budget, state8.exceeded], [1, 3, false]);
+  const state999 = states.get('101:999');
+  assert.deepEqual([state999.deliveries.length, state999.count, state999.budget], [0, 0, 3]);
 });
