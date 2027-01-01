@@ -198,6 +198,7 @@ export function buildPersonalMergeConfirmationCard(input: {
   requesterLogin?: string | null;
   sharedCard?: boolean;
   platformQueue?: { mergeMethod: string; paused: boolean } | null;
+  routeUnknown?: boolean;
 }): Json {
   const label = `${input.repositoryFullName}#${input.prNumber}`;
   const isPlatformQueue = Boolean(input.platformQueue);
@@ -210,6 +211,9 @@ export function buildPersonalMergeConfirmationCard(input: {
     `**合入方式**：${effectiveMethodText}`,
     ...(isPlatformQueue && input.platformQueue!.paused
       ? ['⚠️ 当前目标分支的平台合并队列处于**暂停**状态，目前无法入队；请先在控制台恢复队列后再点击确认。']
+      : []),
+    ...(input.routeUnknown
+      ? ['ℹ️ 暂未能读取目标分支的合并队列配置；点击确认时将以你的个人 GitHub 权限实时核验路由（若已启用队列会自动入队，不会绕过队列）。']
       : []),
     input.sharedCard
       ? '点击下方按钮将使用**点击人本人**的 GitHub 原生权限与个人源头权限表实时校验后执行（不受项目 Bot 上限限制）。'
@@ -587,6 +591,7 @@ export async function executePreparePersonalPrMerge(
     requesterLogin,
     sharedCard,
     platformQueue,
+    routeUnknown: livePr.mergeRoute === null,
   });
 
   await options.deliverCard?.(card, `pmerge-confirm-${ticketId}`);

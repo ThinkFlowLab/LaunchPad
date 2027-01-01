@@ -218,6 +218,20 @@ export type AutoEnqueueResult = { enqueued: true; position: number | null } | { 
 const DECISION_REASONS = new Set<string>(['policy_unreadable', 'blocked', 'evaluation_failed', 'evaluation_unreadable', 'not_evaluated', 'evaluation_stale', 'auto_enqueue_not_allowed']);
 
 /**
+ * Platform-queue `removed` failure codes that reflect temporary, recoverable PR/policy preconditions rather than a
+ * failed verification or merge attempt on the commit. Every code here is gated again before re-entry (so it cannot
+ * loop); all verification/merge failures and unknown/null codes fail closed as `prior_queue_failure`.
+ */
+const RECOVERABLE_PRECONDITION_REMOVAL_CODES = new Set<string>([
+  'approval_gate_blocked',
+  'pr_converted_to_draft',
+  'fork_approval_revoked',
+  'capability_ceiling_insufficient',
+  'pr_closed',
+  'base_branch_changed',
+]);
+
+/**
  * Whether a client the gate opened itself may enqueue. An installation token carries the permissions GitHub granted
  * and is refused without pull request write; the token of a bot account declares none, so it is judged by GitHub's
  * answer to the enqueue alone.
@@ -337,8 +351,13 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
       const priorFinished = await readLatestFinishedEntryForPrHead(store, repositoryId, prNumber, headSha);
       if (priorFinished) {
         if (priorFinished.state === 'cancelled') return await decline('cancelled_by_user');
-        if (priorFinished.state === 'removed') return await decline('prior_queue_failure');
         if (priorFinished.state === 'merged') return await decline('pull_request_changed');
+        if (
+          priorFinished.state === 'removed'
+          && (!priorFinished.failure_code || !RECOVERABLE_PRECONDITION_REMOVAL_CODES.has(priorFinished.failure_code))
+        ) {
+          return await decline('prior_queue_failure');
+        }
       }
       // Automatic approval-gate enqueue never bypasses Fork PR human maintainer approval (`explicitMaintainerApprover: null`).
       const enqueued = await enqueuePlatformMergeQueue({

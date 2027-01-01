@@ -25,6 +25,7 @@ async function mockGitHubForMerge(t) {
     prState: 'open',
     draft: false,
     nativeQueueEnabled: false,
+    routeProbeForbidden: false,
     tokenSeq: 0,
     tokenPerms: new Map(),
   };
@@ -85,14 +86,14 @@ async function mockGitHubForMerge(t) {
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/rules/branches/main') {
       const auth = String(req.headers.authorization || '');
-      if (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read') {
+      if (state.routeProbeForbidden || (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read')) {
         return send({ message: 'Resource not accessible by integration' }, 403);
       }
       return send(state.nativeQueueEnabled ? [{ type: 'merge_queue', ruleset_id: 42 }] : []);
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/branches/main') {
       const auth = String(req.headers.authorization || '');
-      if (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read') {
+      if (state.routeProbeForbidden || (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read')) {
         return send({ message: 'Resource not accessible by integration' }, 403);
       }
       return send({ name: 'main', protected: false });
@@ -119,7 +120,7 @@ async function mockGitHubForMerge(t) {
       const q = String(body?.query || '');
       if (q.includes('mergeQueue(branch')) {
         const auth = String(req.headers.authorization || '');
-        if (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read') {
+        if (state.routeProbeForbidden || (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read')) {
           return send({ errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
         }
         return send({ data: { repository: { mergeQueue: state.nativeQueueEnabled ? { id: 'MQ_NATIVE' } : null } } });
@@ -413,4 +414,21 @@ test('Feishu interactive personal PR merge obeys source personal_github_permissi
   assert.equal(nativePrep.platform_merge_queue, false);
   assert.doesNotMatch(JSON.stringify(deliveredCards.at(-1)), /LaunchPad 平台合并队列/);
   assert.doesNotMatch(JSON.stringify(deliveredCards.at(-1)), /目前无法入队/);
+
+  // 8. When queue route cannot be read during card preparation, card clearly notes that confirmation will re-check live routing.
+  gh.state.routeProbeForbidden = true;
+  const unkPrep = await executePreparePersonalPrMerge({
+    store: h.store,
+    connectorId: 'conn-1',
+    connectorAppId: 'cli_app1',
+    chatId: 'oc_group1',
+    actorOpenId: 'ou_alice',
+    actorTenant: 'tenant-1',
+    resolveRepository: () => repoRow,
+    deliverCard: async card => { deliveredCards.push(card); },
+    githubUrl: gh.url,
+    consoleOrigin: 'https://bot.example',
+  }, { repository: repo.full_name, pr_number: 22 });
+  assert.equal(unkPrep.status, 'confirmation_sent');
+  assert.match(JSON.stringify(deliveredCards.at(-1)), /暂未能读取目标分支的合并队列配置/);
 });
