@@ -1726,7 +1726,8 @@ export async function applyDecision(store: Store, event: Row, decision: Decision
               declined.push('pull_request');
             } else {
               let budgetRefused = false;
-              if (isIssueDev && basis && (basis.kind === 'project_rule' || basis.kind === 'own_issue')) {
+              const continuationDerived = context.event.type === 'development.continuation' || Boolean((context.facts as any)?.continuation);
+              if (isIssueDev && basis && (basis.kind === 'project_rule' || basis.kind === 'own_issue' || continuationDerived)) {
                 const budgetPolicy = context.configuration?.policy ?? await readPolicy(store, String(current.repository_id));
                 const budget = await partialDeliveryBudgetState(store, String(current.repository_id), Number(checked.target!.number), budgetPolicy);
                 if (budget.exceeded) {
