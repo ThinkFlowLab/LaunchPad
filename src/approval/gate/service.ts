@@ -459,8 +459,8 @@ export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions)
     // Low-watermark quota stays reserved for interactive work.
     client.priority = 'background';
     try {
-      // `issues: write` only posts the invalidation comment; without it the evaluation still completes.
-      await client.connect(false, { metadata: 'read', pull_requests: 'read' }, { contents: 'read', checks: 'read', issues: 'write' }, false);
+      // `issues: write` + `pull_requests: write` only post the invalidation comment on PRs; without them the evaluation still completes.
+      await client.connect(false, { metadata: 'read', pull_requests: 'read' }, { contents: 'read', checks: 'read', issues: 'write', pull_requests: 'write' }, false);
     } catch {
       // The installation token may have been minted before a later step of the connection failed; it is not left alive.
       if (client.token) await revokeInstallationToken(githubUrl, client.token).catch(() => false);

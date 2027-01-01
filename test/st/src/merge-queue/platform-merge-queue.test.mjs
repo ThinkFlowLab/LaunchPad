@@ -7,6 +7,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { Redactor, sha as sha256 } from '../../../../dist/agent/common.js';
+import { GitHub } from '../../../../dist/github/client.js';
 import { githubWrite } from '../../../../dist/github/write.js';
 import { defaultPermissions, githubWriteTier } from '../../../../dist/roles/permissions.js';
 import { mergeApi } from '../../../../dist/roles/merge.js';
@@ -74,6 +75,8 @@ async function startMockGithub(t, options = {}) {
     onBeforeMerge: null,
     /** Optional hook invoked right when POST /git/refs creates a temp branch (for testing Should-Fix #1). */
     onCreateRef: null,
+    /** Optional hook invoked when GET /commits/{sha}/check-runs is read (for interleaving / error-injection tests). */
+    onCheckRunsRead: null,
     /** When true, DELETE /git/refs/heads/launchpad-queue/* returns HTTP 502 (for testing R1 atomic pause). */
     failDeleteTempBranch: false,
     /** Map of prNumber -> forced merged tree sha (to simulate squash tree mismatch or missing tree). */
@@ -323,6 +326,10 @@ async function startMockGithub(t, options = {}) {
     // Check runs & Commit statuses
     const runsMatch = new RegExp(`^/repos/${fullName}/commits/([a-f0-9]{40})/check-runs$`).exec(p);
     if (req.method === 'GET' && runsMatch) {
+      if (state.onCheckRunsRead) {
+        const override = await state.onCheckRunsRead(runsMatch[1]);
+        if (override) return send(override.body, override.status);
+      }
       return send({ check_runs: state.checkRunsBySha.get(runsMatch[1]) || [] });
     }
     const statusMatch = new RegExp(`^/repos/${fullName}/commits/([a-f0-9]{40})/status$`).exec(p);
@@ -1682,7 +1689,7 @@ test('Step 2: GitHub PR comment /enqueue & /dequeue enforces maintainer auth, Fo
 
   // 8. When a comment-enqueued PR fails verification and is evicted, LaunchPad posts a single eviction notice comment on the PR.
   await sql`UPDATE merge_queue_entries SET state = 'cancelled', finished_at = now() WHERE id = ${forkEntry.id}`;
-  const prFailing = gh.addPr(905, { title: 'Comment enqueue failing check' });
+  gh.addPr(905, { title: 'Comment enqueue failing check' });
   await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(905, 1011, 7001, 'alice-maint', '/enqueue'));
   await queue.tick();
   const verifying905 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 905);
@@ -1695,6 +1702,155 @@ test('Step 2: GitHub PR comment /enqueue & /dequeue enforces maintainer auth, Fo
   assert.equal(evictedComments.length, 1, 'comment-enqueued PR evicted on check failure must receive an eviction comment');
   assert.match(evictedComments[0].body, /移出通知/);
   assert.match(evictedComments[0].body, /unit/);
+
+  // 8b. Duplicate-marker idempotency: if the eviction marker already exists on GitHub, no duplicate eviction comment is posted.
+  gh.addPr(906, { title: 'Duplicate eviction marker guard' });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(906, 1012, 7001, 'alice-maint', '/enqueue'));
+  await queue.tick();
+  const verifying906 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 906);
+  assert.equal(verifying906?.state, 'verifying');
+  const marker906 = `<!-- dept-bot:merge-queue-evicted:${verifying906.id} -->`;
+  gh.state.comments.push({ prNumber: 906, body: `⚠️ pre-existing notice\n\n${marker906}` });
+  const countBefore906 = gh.state.comments.filter(c => c.prNumber === 906).length;
+  gh.state.checkRunsBySha.set(verifying906.temp_commit_sha, [{ name: 'unit', status: 'completed', conclusion: 'failure' }]);
+  fakeNow += 20_000;
+  await queue.tick();
+  assert.equal(
+    gh.state.comments.filter(c => c.prNumber === 906).length,
+    countBefore906,
+    'existing eviction marker must suppress duplicate eviction comment',
+  );
+
+  // 8c. Concurrent /dequeue race: if maintainer runs /dequeue while stepVerify is mid-flight reading a failing check,
+  // the row stays `cancelled / cancelled_by_user` and NO contradictory "evicted / required check failed" notice is posted.
+  gh.addPr(907, { title: 'Interleaving dequeue while verifying' });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(907, 1013, 7001, 'alice-maint', '/enqueue'));
+  await queue.tick();
+  const verifying907 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 907);
+  assert.equal(verifying907?.state, 'verifying');
+  gh.state.checkRunsBySha.set(verifying907.temp_commit_sha, [{ name: 'unit', status: 'completed', conclusion: 'failure' }]);
+  let injectedDequeue = false;
+  gh.state.onCheckRunsRead = async sha => {
+    if (!injectedDequeue && sha === verifying907.temp_commit_sha) {
+      injectedDequeue = true;
+      await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(907, 1014, 7001, 'alice-maint', '/dequeue'));
+    }
+    return null;
+  };
+  fakeNow += 20_000;
+  await queue.tick();
+  gh.state.onCheckRunsRead = null;
+  assert.equal(injectedDequeue, true);
+  const settled907 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.id === verifying907.id);
+  assert.equal(settled907?.state, 'cancelled');
+  assert.equal(settled907?.failure_code, 'cancelled_by_user');
+  const comments907 = gh.state.comments.filter(c => c.prNumber === 907);
+  assert.equal(comments907.some(c => c.body.includes('<!-- dept-bot:merge-queue-cmd:1014 -->')), true, '/dequeue confirmation must be posted');
+  assert.equal(
+    comments907.some(c => c.body.includes(`<!-- dept-bot:merge-queue-evicted:${verifying907.id} -->`)),
+    false,
+    'already-dequeued entry must NEVER receive a contradictory eviction notice',
+  );
+
+  // 8d. Raw internal exception redaction (`queue_execution_error` & `merge_rejected`):
+  // internal error details stay in DB/logs and NEVER appear in public GitHub PR comments.
+  gh.addPr(908, { title: 'Internal exception redaction' });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(908, 1015, 7001, 'alice-maint', '/enqueue'));
+  await queue.tick();
+  const verifying908 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 908);
+  assert.equal(verifying908?.state, 'verifying');
+  let faultInjection = null;
+  const faultQueue = new PlatformMergeQueueService(h.store, {
+    githubUrl: gh.url,
+    automatic: false,
+    now: () => fakeNow,
+    log: () => {},
+    githubFactory: async (repositoryRow, perms, optPerms) => {
+      const client = new GitHub(h.store, repositoryRow, new Redactor(), async () => {}, gh.url);
+      await client.connect(false, perms, optPerms, false);
+      const origRequest = client.request.bind(client);
+      client.request = async (method, path, body, allowMissing, ...rest) => {
+        if (faultInjection) {
+          const err = faultInjection(method, path);
+          if (err) throw err;
+        }
+        return origRequest(method, path, body, allowMissing, ...rest);
+      };
+      return { github: client, close: async () => {} };
+    },
+  });
+  faultInjection = (method, path) => (
+    method === 'GET' && path.includes(`/commits/${verifying908.temp_commit_sha}/check-runs`)
+      ? new Error('connect ECONNREFUSED 198.51.100.88:5432 secret-internal-host')
+      : null
+  );
+  fakeNow += 20_000;
+  await faultQueue.tick();
+  faultInjection = null;
+  const settled908 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.id === verifying908.id);
+  assert.equal(settled908?.state, 'removed');
+  assert.equal(settled908?.failure_code, 'queue_execution_error');
+  assert.match(settled908?.failure_reason || '', /198\.51\.100\.88:5432/, 'DB row keeps diagnostic detail for operators');
+  const evicted908 = gh.state.comments.filter(c => c.prNumber === 908 && c.body.includes(`<!-- dept-bot:merge-queue-evicted:${verifying908.id} -->`));
+  assert.equal(evicted908.length, 1);
+  assert.match(evicted908[0].body, /LaunchPad 控制台/);
+  assert.doesNotMatch(evicted908[0].body, /198\.51\.100\.88|5432|secret-internal-host|ECONNREFUSED/, 'PR comment must NEVER leak raw internal error text');
+
+  gh.addPr(9081, { title: 'Merge rejected redaction' });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(9081, 10151, 7001, 'alice-maint', '/enqueue'));
+  await queue.tick();
+  const verifying9081 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 9081);
+  assert.equal(verifying9081?.state, 'verifying');
+  gh.state.checkRunsBySha.set(verifying9081.temp_commit_sha, [{ name: 'unit', status: 'completed', conclusion: 'success' }]);
+  faultInjection = (method, path) => (
+    method === 'PUT' && path.endsWith('/pulls/9081/merge')
+      ? new Error('raw-upstream-secret-405 203.0.113.77:8443')
+      : null
+  );
+  fakeNow += 20_000;
+  await faultQueue.tick();
+  faultInjection = null;
+  const settled9081 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.id === verifying9081.id);
+  assert.equal(settled9081?.state, 'removed');
+  assert.equal(settled9081?.failure_code, 'merge_rejected');
+  assert.match(settled9081?.failure_reason || '', /raw-upstream-secret-405/, 'DB row keeps upstream rejection detail for operators');
+  const evicted9081 = gh.state.comments.filter(c => c.prNumber === 9081 && c.body.includes(`<!-- dept-bot:merge-queue-evicted:${verifying9081.id} -->`));
+  assert.equal(evicted9081.length, 1);
+  assert.match(evicted9081[0].body, /被 GitHub 拒绝/);
+  assert.doesNotMatch(evicted9081[0].body, /raw-upstream-secret-405|203\.0\.113\.77/, 'merge_rejected PR comment must not leak raw upstream error text');
+
+  // 8e. Transient 502 deleting temp branch must NOT lose the eviction notice (best-effort cleanup; orphan sweeper cleans leftovers).
+  gh.addPr(909, { title: 'Eviction notice survives 502 temp branch cleanup' });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(909, 1016, 7001, 'alice-maint', '/enqueue'));
+  await queue.tick();
+  const verifying909 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 909);
+  assert.equal(verifying909?.state, 'verifying');
+  gh.state.checkRunsBySha.set(verifying909.temp_commit_sha, [{ name: 'unit', status: 'completed', conclusion: 'failure' }]);
+  gh.state.failDeleteTempBranch = true;
+  fakeNow += 20_000;
+  await queue.tick();
+  gh.state.failDeleteTempBranch = false;
+  const settled909 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.id === verifying909.id);
+  assert.equal(settled909?.state, 'removed');
+  assert.equal(settled909?.failure_code, 'required_checks_failed');
+  const evicted909 = gh.state.comments.filter(c => c.prNumber === 909 && c.body.includes(`<!-- dept-bot:merge-queue-evicted:${verifying909.id} -->`));
+  assert.equal(evicted909.length, 1, '502 during temp-branch cleanup must not drop eviction notice');
+
+  // 8f. Webhook-driven eviction (`converted_to_draft` via evictEntry) also posts an idempotent eviction notice for comment-enqueued entries.
+  const prDraft = gh.addPr(910, { title: 'Webhook draft eviction notice' });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(910, 1017, 7001, 'alice-maint', '/enqueue'));
+  const active910 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 910);
+  assert.ok(active910);
+  await queue.handleWebhook(repo.id, 'pull_request', {
+    action: 'converted_to_draft',
+    pull_request: { number: 910, state: 'open', draft: true, head: { sha: prDraft.head.sha }, base: { ref: 'main' } },
+  });
+  const settled910 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.id === active910.id);
+  assert.equal(settled910?.state, 'removed');
+  assert.equal(settled910?.failure_code, 'pr_converted_to_draft');
+  const evicted910 = gh.state.comments.filter(c => c.prNumber === 910 && c.body.includes(`<!-- dept-bot:merge-queue-evicted:${active910.id} -->`));
+  assert.equal(evicted910.length, 1, 'webhook eviction of comment-enqueued PR must post eviction notice');
+  assert.match(evicted910[0].body, /草稿/);
 });
 
 test('Step 2: approval-gate auto-enqueue routes to platform queue while enforcing auto_merge_policy, pause, and Fork approval', async t => {

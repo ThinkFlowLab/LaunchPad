@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { saveApprovalPolicy } from '../../../../dist/approval/index.js';
 import { evaluateApprovalGate } from '../../../../dist/approval/gate/service.js';
@@ -258,4 +261,107 @@ test('approval stickiness: the gate keeps a listing and a decision per head, dro
   github.state.closed = false;
   assert.equal((await evaluate('review_changed', NEXT)).ok, true);
   assert.equal((await h.store.pg.sql`SELECT 1 FROM approval_sweep_closed_prs WHERE repository_id = '201'`).length, 0);
+});
+
+test('approval gate GitHub App client requests optional pull_requests:write alongside issues:write for PR invalidation comments and still connects with pull_requests:read', async (t) => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '42', private_key: privateKey, token: undefined });
+  await repository(admin, acc.id, '301');
+  await saveApprovalPolicy(h.store, '301', POLICY, 'admin');
+  await h.store.pg.sql`INSERT INTO github_repository_collaborators(installation_ref, repository_id, github_user_id, login, role)
+    VALUES ('11', '301', '111', 'maint', 'write')`;
+
+  let installPerms = { metadata: 'read', contents: 'read', checks: 'write', issues: 'write', pull_requests: 'write' };
+  const minted = [];
+  const comments = [];
+  const tokenPermsByToken = new Map();
+  let tokenSeq = 0;
+
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : null;
+    const url = new URL(req.url, 'http://gh.local');
+    const p = url.pathname;
+    const send = (val, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(val)); };
+
+    if (p === '/repos/fixture/project-301/installation') {
+      return send({ id: 11, account: { id: 10, login: 'fixture', type: 'Organization' }, permissions: installPerms });
+    }
+    if (req.method === 'POST' && p === '/app/installations/11/access_tokens') {
+      const perms = body?.permissions || {};
+      minted.push(perms);
+      const token = `ghs_gate_${++tokenSeq}`;
+      tokenPermsByToken.set(token, perms);
+      return send({ token, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: perms }, 201);
+    }
+    if (req.method === 'DELETE' && p === '/installation/token') { res.writeHead(204); return res.end(); }
+    if (p === '/repositories/301') return send({ id: 301, full_name: 'fixture/project-301', owner: { id: 10, login: 'fixture' }, default_branch: 'main' });
+    if (p === '/repos/fixture/project-301/pulls/7') {
+      return send({ number: 7, state: 'open', merged: false, draft: false, title: 'PR', user: { login: 'author' }, head: { sha: NEXT }, base: { ref: 'main' }, changed_files: 1 });
+    }
+    if (p === '/repos/fixture/project-301/pulls/7/files') return send([CHANGED]);
+    if (p === '/repos/fixture/project-301/pulls/7/reviews') {
+      return send([{ user: { login: 'maint', id: 111, type: 'User' }, state: 'APPROVED', commit_id: HEAD, submitted_at: new Date(NOW - DAY).toISOString(), body: 'LGTM' }]);
+    }
+    if (p === `/repos/fixture/project-301/commits/${NEXT}/check-runs`) return send({ check_runs: [] });
+    if (req.method === 'POST' && p === '/repos/fixture/project-301/check-runs') return send({ id: 901, ...body }, 201);
+    if (req.method === 'POST' && p === '/repos/fixture/project-301/issues/7/comments') {
+      const auth = String(req.headers.authorization || '').replace(/^(?:Bearer|token)\s+/i, '').trim();
+      const perms = tokenPermsByToken.get(auth) || {};
+      if (perms.issues !== 'write' || perms.pull_requests !== 'write') {
+        return send({ message: 'Resource not accessible by integration' }, 403);
+      }
+      comments.push(body);
+      return send({ id: comments.length, ...body }, 201);
+    }
+    return send({ message: `Unexpected ${req.method} ${p}` }, 404);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
+  const githubUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // Seed prior head snapshot so pushing NEXT triggers an invalidation comment.
+  const firstSnap = buildStickySnapshot(HEAD, [{ ...FIRST, patch_clipped: false }], 1, 3000);
+  await h.store.pg.sql`INSERT INTO approval_head_snapshots(repository_id, pr_number, head_sha, complete, fingerprint, file_count, changed_paths, files)
+    VALUES ('301', 7, ${HEAD}, 1, ${firstSnap.fingerprint}, 1, ${JSON.stringify(['src/report.ts'])}::text::jsonb, ${JSON.stringify(firstSnap.files)}::text::jsonb)`;
+
+  const resWrite = await evaluateApprovalGate({
+    store: h.store,
+    repositoryId: '301',
+    prNumber: 7,
+    trigger: 'pr_synchronize',
+    eventHeadSha: NEXT,
+    githubUrl,
+    classifierFactory: async () => async messages => (messages.user.includes('change_since_approval') ? '{"keep":false}' : '{"matched_risk_type_ids":["routine"]}'),
+    now: () => NOW,
+    log: () => {},
+  });
+  assert.equal(resWrite.ok, true);
+  const gateTokensAfterWrite = minted.filter(p => 'pull_requests' in p);
+  assert.equal(gateTokensAfterWrite.length, 1);
+  assert.equal(gateTokensAfterWrite[0].issues, 'write');
+  assert.equal(gateTokensAfterWrite[0].pull_requests, 'write', 'GitHub App gate token must request optional pull_requests:write for PR invalidation comments');
+  assert.equal(comments.length, 1, 'PR invalidation comment must succeed under strict GitHub App dual-permission enforcement');
+
+  // When installation only grants pull_requests:read, connect still succeeds and evaluation completes.
+  installPerms = { metadata: 'read', contents: 'read', checks: 'write', issues: 'read', pull_requests: 'read' };
+  const resReadOnly = await evaluateApprovalGate({
+    store: h.store,
+    repositoryId: '301',
+    prNumber: 7,
+    trigger: 'pr_synchronize',
+    eventHeadSha: NEXT,
+    githubUrl,
+    classifierFactory: async () => async () => '{"matched_risk_type_ids":["routine"]}',
+    now: () => NOW,
+    log: () => {},
+  });
+  assert.equal(resReadOnly.ok, true);
+  const gateTokensAfterRead = minted.filter(p => 'pull_requests' in p);
+  assert.equal(gateTokensAfterRead.length, 2);
+  assert.equal(gateTokensAfterRead[1].pull_requests, 'read');
 });
