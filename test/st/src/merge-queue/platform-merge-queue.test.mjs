@@ -63,6 +63,8 @@ async function startMockGithub(t, options = {}) {
     prReviews: new Map(),
     checkRunsBySha: new Map(),
     statusesBySha: new Map(),
+    actionRuns: new Map(),
+    failCommitReadOnce: new Set(),
     conflictCombos: new Set(), // `${baseSha}:${headSha}`
     /** Optional hook invoked right when POST /merges succeeds, allowing tests to inject checks or simulate failure. */
     onTempMerge: null,
@@ -281,6 +283,10 @@ async function startMockGithub(t, options = {}) {
     }
     const commitMatch = new RegExp(`^/repos/${fullName}/git/commits/([a-f0-9]{40})$`).exec(p);
     if (req.method === 'GET' && commitMatch) {
+      if (state.failCommitReadOnce.has(commitMatch[1])) {
+        state.failCommitReadOnce.delete(commitMatch[1]);
+        return send({ message: 'Bad Gateway' }, 502);
+      }
       const c = state.commits.get(commitMatch[1]);
       if (!c) return send({ message: 'Not Found' }, 404);
       return send({
@@ -290,6 +296,12 @@ async function startMockGithub(t, options = {}) {
         committer: { date: c.date },
         author: { date: c.date },
       });
+    }
+    const actionRunMatch = new RegExp(`^/repos/${fullName}/actions/runs/(\\d+)$`).exec(p);
+    if (req.method === 'GET' && actionRunMatch) {
+      const run = state.actionRuns.get(Number(actionRunMatch[1]));
+      if (!run) return send({ message: 'Not Found' }, 404);
+      return send(run);
     }
     const compareMatch = new RegExp(`^/repos/${fullName}/compare/([a-f0-9]{40})\\.\\.\\.([a-f0-9]{40})$`).exec(p);
     if (req.method === 'GET' && compareMatch) {
@@ -805,8 +817,11 @@ test('mode B (pr_checks_reverify / DigitalMate): verifies status: + check: on or
   assert.equal(gh.state.prs.get(402).merged, false);
 
   // R2: A Check Run that STARTED before dispatch (staleIso) and COMPLETED after dispatch MUST NOT pass PR #402!
+  const newMainAfter401 = gh.state.refs.get('main');
   const freshIso = new Date(fakeNow + 1000).toISOString();
-  gh.state.statusesBySha.set(pr402.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: freshIso }]);
+  gh.state.statusesBySha.set(pr402.head.sha, [{
+    context: 'Gate / Merge', state: 'success', description: `Verified on ${newMainAfter401.slice(0, 12)}`, updated_at: freshIso,
+  }]);
   gh.state.checkRunsBySha.set(pr402.head.sha, [{
     id: 4019, name: 'L1 Lint', status: 'completed', conclusion: 'success', started_at: staleIso, completed_at: freshIso,
   }]);
@@ -814,10 +829,12 @@ test('mode B (pr_checks_reverify / DigitalMate): verifies status: + check: on or
   await queue.tick();
   assert.equal(gh.state.prs.get(402).merged, false, 'run started on old base and completed after dispatch must NOT pass');
 
-  // Fresh post-dispatch green checks (started_at AND completed_at after dispatch) arrive -> PR #402 squash-merges cleanly!
+  // Fresh post-dispatch green checks (started_at AND completed_at after dispatch, plus base-bound status) arrive -> PR #402 squash-merges cleanly!
   const freshStartIso = new Date(fakeNow + 500).toISOString();
   const freshDoneIso = new Date(fakeNow + 1500).toISOString();
-  gh.state.statusesBySha.set(pr402.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: freshDoneIso }]);
+  gh.state.statusesBySha.set(pr402.head.sha, [{
+    context: 'Gate / Merge', state: 'success', description: `Verified on ${newMainAfter401.slice(0, 12)}`, updated_at: freshDoneIso,
+  }]);
   gh.state.checkRunsBySha.set(pr402.head.sha, [{
     id: 4020, name: 'L1 Lint', status: 'completed', conclusion: 'success', started_at: freshStartIso, completed_at: freshDoneIso,
   }]);
@@ -1204,9 +1221,11 @@ test('review hardening (F1-F7): backdated base commit forces reverify, missing t
   assert.equal(gh.state.prs.get(705).merged, false, 'backdated base commit MUST NOT bypass reverify');
   assert.equal(gh.state.dispatchCalls.some(d => d.body?.inputs?.pr_number === '705'), true, 'reverify workflow dispatched despite backdated base commit date');
 
-  // Fresh green check arrives, but PR merge_commit_sha is STILL null -> MUST wait in verifying (never merge with null verified_tree_sha)!
+  // Fresh green check arrives (carrying backdatedBaseSha provenance), but PR merge_commit_sha is STILL null -> MUST wait in verifying!
   const freshAfterDispatch = new Date(fakeNow + 2000).toISOString();
-  gh.state.statusesBySha.set(pr705.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: freshAfterDispatch }]);
+  gh.state.statusesBySha.set(pr705.head.sha, [{
+    context: 'Gate / Merge', state: 'success', description: `Verified on ${backdatedBaseSha.slice(0, 12)}`, updated_at: freshAfterDispatch,
+  }]);
   fakeNow += 5000;
   await queue.tick();
   assert.equal(gh.state.prs.get(705).merged, false, 'must NOT merge while verified_tree_sha is unavailable');
@@ -1302,4 +1321,190 @@ test('review hardening (F1-F7): backdated base commit forces reverify, missing t
   fakeNow += 5000;
   await queue.tick();
   assert.equal(gh.state.prs.get(708).merged, true);
+});
+
+test('review round 2 hardening: Mode B b1->b2 stale status race blocked, unverified status removed on timeout, contiguous rank in roles/merge, DELETE merging race, transient tree-read retry', async t => {
+  const gh = await startMockGithub(t, { allowMergeCommit: false, allowSquashMerge: true, allowRebaseMerge: false });
+  const h = await harness(t, undefined, { githubUrl: gh.url });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId);
+  const sql = h.store.pg.sql;
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge', auto_merge_policy='allow_all' WHERE repository_id=?", repo.id);
+
+  const { getPlatformMergeQueue } = await import('../../../../dist/merge-queue/index.js');
+  await getPlatformMergeQueue(h.store)?.close();
+  let fakeNow = Date.now();
+  const queue = new PlatformMergeQueueService(h.store, {
+    githubUrl: gh.url,
+    now: () => fakeNow,
+    pollIntervalMs: 1000,
+    treeReadRetryDelaysMs: [10, 20],
+    log: () => {},
+  });
+  t.after(() => queue.close());
+
+  await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'pr_checks_reverify',
+    merge_method: 'squash',
+    timeout_minutes: 10,
+    reverify_workflow: 'pr-operations.yml',
+    reverify_workflow_inputs: { pr_number: '{{pr_number}}' },
+    required_checks: [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+  });
+
+  // === Blocking: exact b1 -> b2 -> b1 finishes stale Commit Status race ===
+  const base0 = gh.state.refs.get('main');
+  const pr801 = gh.addPr(801, { baseSha: base0 });
+  const baseB1 = hex40('base-b1');
+  const baseB2 = hex40('base-b2');
+
+  // Step 1: main moves to b1 -> dispatch #1 at t1 (Actions run #9001 on b1).
+  gh.advanceBase('main', baseB1, new Date(fakeNow).toISOString());
+  const t1 = fakeNow;
+  await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 801 });
+  await queue.tick();
+  assert.equal(gh.state.dispatchCalls.length, 1);
+  gh.state.actionRuns.set(9001, {
+    id: 9001, event: 'workflow_dispatch', head_branch: 'main', head_sha: baseB1,
+    created_at: new Date(t1 + 100).toISOString(), run_started_at: new Date(t1 + 200).toISOString(),
+    status: 'completed', conclusion: 'success',
+  });
+  // Also seed an earlier normal PR run #9000 that started before b2.
+  gh.state.actionRuns.set(9000, {
+    id: 9000, event: 'pull_request', head_branch: pr801.head.ref, head_sha: pr801.head.sha,
+    created_at: new Date(t1 - 60_000).toISOString(), run_started_at: new Date(t1 - 59_000).toISOString(),
+    status: 'completed', conclusion: 'success',
+  });
+
+  // Step 2: main moves to b2 -> dispatch #2 at t2 (Actions run #9002 on b2).
+  fakeNow += 10_000;
+  const t2 = fakeNow;
+  gh.advanceBase('main', baseB2, new Date(t2).toISOString());
+  await queue.tick();
+  assert.equal(gh.state.dispatchCalls.length, 2);
+
+  // Step 3a: b1's run posts a BARE status after t2 (no target_url, no base_sha) -> MUST NOT merge onto b2!
+  fakeNow += 5000;
+  gh.state.statusesBySha.set(pr801.head.sha, [{
+    context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow).toISOString(),
+  }]);
+  await queue.tick();
+  assert.equal(gh.state.prs.get(801).merged, false, 'bare post-dispatch status without provenance MUST NOT merge onto b2');
+
+  // Step 3b: b1's run posts status linking to run #9001 (created at t1 < t2, head_sha=b1) -> MUST NOT merge onto b2!
+  fakeNow += 5000;
+  gh.state.statusesBySha.set(pr801.head.sha, [{
+    context: 'Gate / Merge', state: 'success',
+    target_url: `https://github.invalid/${gh.fullName}/actions/runs/9001`,
+    updated_at: new Date(fakeNow).toISOString(),
+  }]);
+  await queue.tick();
+  assert.equal(gh.state.prs.get(801).merged, false, 'status from b1 Actions run #9001 finishing after t2 MUST NOT merge onto b2');
+
+  // Step 3c: pre-dispatch normal PR run #9000 posts status after t2 -> MUST NOT merge onto b2!
+  fakeNow += 5000;
+  gh.state.statusesBySha.set(pr801.head.sha, [{
+    context: 'Gate / Merge', state: 'success',
+    target_url: `https://github.invalid/${gh.fullName}/actions/runs/9000`,
+    updated_at: new Date(fakeNow).toISOString(),
+  }]);
+  await queue.tick();
+  assert.equal(gh.state.prs.get(801).merged, false, 'status from pre-dispatch PR run #9000 MUST NOT merge onto b2');
+
+  // Step 3d: status referencing b1 in description -> MUST NOT merge onto b2!
+  fakeNow += 5000;
+  gh.state.statusesBySha.set(pr801.head.sha, [{
+    context: 'Gate / Merge', state: 'success',
+    description: `Verified against ${baseB1.slice(0, 12)}`,
+    updated_at: new Date(fakeNow).toISOString(),
+  }]);
+  await queue.tick();
+  assert.equal(gh.state.prs.get(801).merged, false, 'status mentioning b1 SHA MUST NOT merge onto b2');
+
+  // Step 4: b2's genuine run #9002 (created >= t2, head_sha=b2) posts status with target_url -> merges onto b2!
+  // Also test Non-blocking #3: first GET /git/commits/:mergedSha returns transient 502, second succeeds -> NO false pause!
+  fakeNow += 5000;
+  gh.state.actionRuns.set(9002, {
+    id: 9002, event: 'workflow_dispatch', head_branch: 'main', head_sha: baseB2,
+    created_at: new Date(t2 + 500).toISOString(), run_started_at: new Date(t2 + 600).toISOString(),
+    status: 'completed', conclusion: 'success',
+  });
+  gh.state.statusesBySha.set(pr801.head.sha, [{
+    context: 'Gate / Merge', state: 'success',
+    target_url: `https://github.invalid/${gh.fullName}/actions/runs/9002`,
+    updated_at: new Date(fakeNow).toISOString(),
+  }]);
+  const expectedMerged801Sha = hex40(`merged:main:${baseB2}:${pr801.head.sha}:squash`);
+  gh.state.failCommitReadOnce.add(expectedMerged801Sha);
+  await queue.tick();
+  assert.equal(gh.state.prs.get(801).merged, true, 'verified b2 Actions run #9002 merges PR #801 cleanly');
+  assert.equal((await readMergeQueueConfig(h.store, repo.id, 'main'))?.paused, false, 'transient single 502 reading merged commit is retried without false-pausing queue');
+
+  // === Unverifiable bare status repo never merges and is removed with unverified_status_origin on timeout ===
+  const pr802 = gh.addPr(802, { baseSha: base0 }); // behind current main -> triggers reverify dispatch
+  await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 802 });
+  await queue.tick();
+  fakeNow += 5000;
+  gh.state.statusesBySha.set(pr802.head.sha, [{
+    context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow).toISOString(),
+  }]);
+  await queue.tick();
+  assert.equal(gh.state.prs.get(802).merged, false);
+  fakeNow += 11 * 60_000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(802).merged, false);
+  const removed802 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.pr_number === 802);
+  assert.equal(removed802?.failure_code, 'unverified_status_origin');
+
+  // === Non-blocking #1 & #2: roles/merge.ts returns contiguous rank 1 (not raw position 6+) AND handles DELETE racing merging ===
+  // Insert 5 historical finished entries so next raw position is >= 6.
+  for (let i = 1; i <= 5; i++) {
+    await sql`
+      INSERT INTO merge_queue_entries (
+        id, repository_id, base_branch, pr_number, locked_head_sha, merge_method, validation_mode,
+        state, position, enqueued_by, enqueued_source, finished_at
+      ) VALUES (
+        ${`hist-pos-${i}`}, ${repo.id}, 'main', ${900 + i}, ${hex40(`hist-${i}`)}, 'squash', 'pr_checks_reverify',
+        'merged', ${10 + i}, 'user:admin', 'console', now()
+      )
+    `;
+  }
+  const pr803 = gh.addPr(803, { baseSha: gh.state.refs.get('main') });
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-r2',?,'task.request','running','r2 test','{}')", repo.id);
+  const records = new TaskRecords(h.store);
+  await records.contract('t-r2', { goal: 'ship', scope: ['src'], criteria: ['green'], endpoint: 'reviewable_pull_request' });
+  const cand = await records.submit('t-r2', [{ kind: 'code', reference: 'ws', version: pr803.head.sha, content: { tree_sha: pr803.head.sha } }], [], { summary: 'done' });
+  await records.decide('t-r2', cand.id, cand.revision, { outcome: 'pass', reason: 'ok', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true, policy_hash: sha256('') }, 'pr_opened');
+  await seed(h.store, 'UPDATE tasks SET result=? WHERE id=?', JSON.stringify({ pr_number: 803, sha: pr803.head.sha }), 't-r2');
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES(?,803,'1','900',?,'bot/pr-803',?,'t-r2',0)", repo.id, repo.id, pr803.head.sha);
+
+  const consoleUser = { id: 'admin', role: 'super_admin', repositories: [repo.id] };
+  const firstPoll = await mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-r2/merge'), { expected_sha: pr803.head.sha, merge_method: 'squash' }, gh.url);
+  assert.equal(firstPoll.status, 'queued');
+  assert.equal(firstPoll.position, 1);
+  // Let background wake finish moving entry into verifying so subsequent polls observe identical entry state.
+  await queue.tick();
+  const secondPoll = await mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-r2/merge'), { expected_sha: pr803.head.sha, merge_method: 'squash' }, gh.url);
+  assert.equal(secondPoll.status, 'queued');
+  assert.equal(secondPoll.position, 1, 'subsequent poll must return contiguous 1-based rank, never monotonic position column');
+  const countAfterSecond = (await sql`SELECT id FROM task_history WHERE task_id = 't-r2' AND type = 'merge_queue'`).length;
+  const thirdPoll = await mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-r2/merge'), { expected_sha: pr803.head.sha, merge_method: 'squash' }, gh.url);
+  assert.equal(thirdPoll.status, 'queued');
+  assert.equal(thirdPoll.position, 1);
+  const countAfterThird = (await sql`SELECT id FROM task_history WHERE task_id = 't-r2' AND type = 'merge_queue'`).length;
+  assert.equal(countAfterThird, countAfterSecond, 'unchanged poll rank/state must not append duplicate merge_queue history event');
+
+  // Non-blocking #2: simulate entry transitioning to merging -> DELETE /api/tasks/t-r2/merge returns 409 and keeps task_merge_requests queued!
+  const active803 = (await listQueueEntries(h.store, repo.id, 'main')).active[0];
+  await sql`UPDATE merge_queue_entries SET state = 'merging' WHERE id = ${active803.id}`;
+  await assert.rejects(
+    () => mergeApi(h.store, consoleUser, 'DELETE', new URL('http://local/api/tasks/t-r2/merge'), {}, gh.url),
+    err => err.code === 'merge_queue_entry_merging',
+  );
+  const [tmr803] = await sql`SELECT state FROM task_merge_requests WHERE task_id = 't-r2'`;
+  assert.equal(tmr803?.state, 'queued', 'refused cancel during merging must restore queued state, not mark cancelled');
 });

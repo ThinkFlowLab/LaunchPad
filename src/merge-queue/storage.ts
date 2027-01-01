@@ -614,6 +614,24 @@ export async function readActiveEntryForPr(
   return row ? mapEntry(row as Record<string, unknown>) : null;
 }
 
+/** Computes the contiguous 1-based rank of an active entry among all active entries of the same branch. */
+export async function readActiveEntryRank(
+  store: Pick<Store, 'pg'>,
+  entry: Pick<MergeQueueEntryRow, 'id' | 'repository_id' | 'base_branch'>,
+): Promise<number> {
+  const rows = await store.pg.sql`
+    SELECT id FROM merge_queue_entries
+    WHERE repository_id = ${entry.repository_id} AND base_branch = ${entry.base_branch}
+      AND state IN ('queued', 'preparing', 'verifying', 'merging')
+    ORDER BY
+      CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+      position ASC,
+      created_at ASC
+  `;
+  const idx = rows.findIndex(r => String(r.id) === entry.id);
+  return idx >= 0 ? idx + 1 : 1;
+}
+
 export async function readQueueEntryById(
   store: Pick<Store, 'pg'>,
   repositoryId: string,

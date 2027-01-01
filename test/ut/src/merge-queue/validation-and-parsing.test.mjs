@@ -13,7 +13,9 @@ import {
 import {
   classifyWorkflowLaunchpadQueueTrigger,
   evaluateRequiredChecks,
+  extractActionsRunId,
   isForkPullRequest,
+  statusContainsBaseSha,
   workflowHasWorkflowDispatch,
   workflowTriggersLaunchpadQueue,
 } from '../../../../dist/merge-queue/validation.js';
@@ -238,6 +240,49 @@ test('evaluateRequiredChecks handles both status: and check: keys, never passes 
     { minUpdatedAtMs: Date.parse('2027-01-01T12:10:00Z') },
   );
   assert.equal(freshEval.overall, 'passed');
+
+  // Mode B Commit Status provenance: bare status or stale run link fails closed; base SHA or verified Actions run passes!
+  const baseB1 = '1111111111111111111111111111111111111111';
+  const baseB2 = '2222222222222222222222222222222222222222';
+  const minMs = Date.parse('2027-01-01T12:10:00Z');
+  assert.equal(statusContainsBaseSha({ description: `Gate passed on ${baseB2.slice(0, 12)}` }, baseB2), true);
+  assert.equal(statusContainsBaseSha({ description: `Gate passed on ${baseB1.slice(0, 12)}` }, baseB2), false);
+  assert.equal(extractActionsRunId('https://github.com/acme/repo/actions/runs/9002', 'acme/repo'), 9002);
+  assert.equal(extractActionsRunId('https://github.com/other/repo/actions/runs/9002', 'acme/repo'), null);
+
+  const bareStatusEval = evaluateRequiredChecks(
+    [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+    [],
+    [{ context: 'Gate / Merge', state: 'success', updated_at: '2027-01-01T12:14:00Z' }],
+    { minUpdatedAtMs: minMs, expectedBaseSha: baseB2, verifiedActionRunIds: new Set(), repoFullName: 'acme/repo' },
+  );
+  assert.equal(bareStatusEval.overall, 'pending');
+  assert.equal(bareStatusEval.pending[0]?.raw_status, 'unverified_origin');
+
+  const staleRunStatusEval = evaluateRequiredChecks(
+    [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+    [],
+    [{ context: 'Gate / Merge', state: 'success', target_url: 'https://github.com/acme/repo/actions/runs/9001', updated_at: '2027-01-01T12:14:00Z' }],
+    { minUpdatedAtMs: minMs, expectedBaseSha: baseB2, verifiedActionRunIds: new Set([9002]), repoFullName: 'acme/repo' },
+  );
+  assert.equal(staleRunStatusEval.overall, 'pending');
+  assert.equal(staleRunStatusEval.pending[0]?.raw_status, 'stale');
+
+  const verifiedRunStatusEval = evaluateRequiredChecks(
+    [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+    [],
+    [{ context: 'Gate / Merge', state: 'success', target_url: 'https://github.com/acme/repo/actions/runs/9002', updated_at: '2027-01-01T12:14:00Z' }],
+    { minUpdatedAtMs: minMs, expectedBaseSha: baseB2, verifiedActionRunIds: new Set([9002]), repoFullName: 'acme/repo' },
+  );
+  assert.equal(verifiedRunStatusEval.overall, 'passed');
+
+  const baseShaStatusEval = evaluateRequiredChecks(
+    [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+    [],
+    [{ context: 'Gate / Merge', state: 'success', description: `Verified against ${baseB2.slice(0, 10)}`, updated_at: '2027-01-01T12:14:00Z' }],
+    { minUpdatedAtMs: minMs, expectedBaseSha: baseB2, verifiedActionRunIds: new Set(), repoFullName: 'acme/repo' },
+  );
+  assert.equal(baseShaStatusEval.overall, 'passed');
 
   // Failing commit status fails overall immediately.
   const failedEval = evaluateRequiredChecks(

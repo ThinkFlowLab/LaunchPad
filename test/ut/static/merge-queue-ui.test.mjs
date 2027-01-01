@@ -62,6 +62,7 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
   assert.match(page.run("mqErrorMessage({ code: 'fork_pr_maintainer_approval_required' })"), /Fork PR/);
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_unknown' })"), /安全策略拒绝/);
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_entry_merging' })"), /正在执行合入/);
+  assert.match(page.run("mqErrorMessage({ code: 'unverified_status_origin' })"), /Commit Status/);
   assert.match(
     page.run("mqErrorMessage({ code: 'merge_method_not_allowed', field: '当前 GitHub 仓库未启用 rebase 合入方式', detail: { allowed_methods: ['squash'] } })"),
     /未启用 rebase 合入方式/,
