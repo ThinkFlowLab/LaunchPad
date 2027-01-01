@@ -248,12 +248,18 @@
 }
 .mq-manual-enqueue {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
   gap: var(--space-2);
 }
 .mq-manual-enqueue input {
   width: 132px;
+  flex: 0 0 auto;
+}
+.mq-manual-enqueue button {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .mq-entry-list {
   display: grid;
@@ -332,6 +338,31 @@
   align-items: center;
   gap: var(--space-2);
 }
+.mq-reorder-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+.mq-reorder-btn {
+  min-height: 26px;
+  padding: 2px var(--space-2);
+  font-size: var(--font-size-caption);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-alt);
+  color: var(--color-text);
+  white-space: nowrap;
+}
+.mq-reorder-btn:hover:not(:disabled) {
+  border-color: var(--color-brand);
+  color: var(--color-brand);
+  background: var(--color-brand-weak);
+}
+.mq-reorder-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .mq-recent-fold {
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-control);
@@ -369,9 +400,13 @@
     width: 100%;
   }
   .mq-manual-enqueue input {
-    flex: 1 1 120px;
+    flex: 1 1 0;
     width: auto;
     min-width: 0;
+  }
+  .mq-reorder-btn {
+    min-height: 30px;
+    padding: 3px var(--space-2);
   }
 }
 

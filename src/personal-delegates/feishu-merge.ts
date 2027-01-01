@@ -15,6 +15,7 @@ import {
   resolvePersonalDelegationToken,
 } from './auth.js';
 import { PersonalDelegateGitHubClient } from './github-client.js';
+import { readMergeQueueConfig } from '../merge-queue/storage.js';
 
 export type PersonalMergeMethod = 'merge' | 'squash' | 'rebase' | 'enqueue';
 
@@ -26,9 +27,10 @@ export const preparePersonalPrMergeTool = {
     name: PREPARE_PERSONAL_PR_MERGE_TOOL_NAME,
     description:
       'Verify a pull request\'s live head_sha and the requesting user\'s personal GitHub merge permission/delegation, ' +
-      'then send an interactive Feishu Card 2.0 confirmation card so the maintainer can click Confirm to merge or enqueue the PR ' +
+      'then send an interactive Feishu Card 2.0 confirmation card so the maintainer can click Confirm to merge or enqueue ' +
+      'the PR (supporting both GitHub native Merge Queue and LaunchPad platform serial merge queue) ' +
       'using their own personal GitHub token and GitHub native permissions (independent of the project Bot capability_ceiling). ' +
-      'Never merges silently without human click confirmation. Set shared_card=true only on scheduled group/DM digest cards ' +
+      'Never merges or enqueues silently without human click confirmation. Set shared_card=true only on scheduled group/DM digest cards ' +
       'where any authorized maintainer clicking will be checked against their own personal identity and permissions.',
     parameters: {
       type: 'object',
@@ -175,31 +177,40 @@ export function buildPersonalMergeConfirmationCard(input: {
   mergeMethod: PersonalMergeMethod;
   requesterLogin?: string | null;
   sharedCard?: boolean;
+  platformQueue?: { mergeMethod: string; paused: boolean } | null;
 }): Json {
   const label = `${input.repositoryFullName}#${input.prNumber}`;
+  const isPlatformQueue = Boolean(input.platformQueue);
+  const effectiveMethodText = isPlatformQueue
+    ? `加入 LaunchPad 平台合并队列（串行门禁通过后自动 ${input.platformQueue!.mergeMethod} 合入）`
+    : methodLabel(input.mergeMethod);
   const lines = [
     `**PR**：[${label} · ${input.prTitle}](${input.prUrl})`,
     `**目标分支**：\`${input.baseRef || 'main'}\` · **提交**：\`${input.headSha.slice(0, 12)}\``,
-    `**合入方式**：${methodLabel(input.mergeMethod)}`,
+    `**合入方式**：${effectiveMethodText}`,
+    ...(isPlatformQueue && input.platformQueue!.paused
+      ? ['⚠️ 当前目标分支的平台合并队列处于**暂停**状态，需先在控制台恢复队列后才会推进验证与合入。']
+      : []),
     input.sharedCard
       ? '点击下方按钮将使用**点击人本人**的 GitHub 原生权限与个人源头权限表实时校验后执行（不受项目 Bot 上限限制）。'
       : `仅限发起人${input.requesterLogin ? `（**@${input.requesterLogin}**）` : ''}本人点击确认，将使用本人的 GitHub 原生权限与个人工作 App 授权执行。`,
   ];
 
+  const isQueueAction = isPlatformQueue || input.mergeMethod === 'enqueue';
   const buttons: Json[] = [
     {
       tag: 'button',
       type: 'primary',
-      text: { tag: 'plain_text', content: input.mergeMethod === 'enqueue' ? '确认加入合并队列' : '确认合入 PR' },
+      text: { tag: 'plain_text', content: isQueueAction ? '确认加入合并队列' : '确认合入 PR' },
       behaviors: [{
         type: 'callback',
         value: { card_id: `pmerge:${input.ticketId}`, act: 'confirm' },
       }],
       confirm: {
-        title: { tag: 'plain_text', content: '确认以个人身份执行合入' },
+        title: { tag: 'plain_text', content: isQueueAction ? '确认以个人身份加入合并队列' : '确认以个人身份执行合入' },
         text: {
           tag: 'plain_text',
-          content: `将以你的 GitHub 身份对 ${label}（${input.headSha.slice(0, 10)}）执行「${methodLabel(input.mergeMethod)}」。确认继续吗？`,
+          content: `将以你的 GitHub 身份对 ${label}（${input.headSha.slice(0, 10)}）执行「${effectiveMethodText}」。确认继续吗？`,
         },
       },
     },
@@ -383,11 +394,12 @@ export async function executePreparePersonalPrMerge(
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
     return { error: 'invalid_arguments', detail: 'pr_number must be a positive integer.' };
   }
-  const methodRaw = args?.merge_method === undefined ? 'merge' : String(args.merge_method).trim();
+  const methodExplicit = args?.merge_method !== undefined;
+  const methodRaw = !methodExplicit ? 'merge' : String(args.merge_method).trim();
   if (!['merge', 'squash', 'rebase', 'enqueue'].includes(methodRaw)) {
     return { error: 'invalid_arguments', detail: 'merge_method must be merge, squash, rebase, or enqueue.' };
   }
-  const mergeMethod = methodRaw as PersonalMergeMethod;
+  let mergeMethod = methodRaw as PersonalMergeMethod;
   const sharedCard = args?.shared_card === true;
   const expectedHeadSha = typeof args?.expected_head_sha === 'string' && args.expected_head_sha.trim()
     ? args.expected_head_sha.trim()
@@ -523,6 +535,12 @@ export async function executePreparePersonalPrMerge(
     }
   }
 
+  const mqConfig = await readMergeQueueConfig(options.store, repositoryId, livePr.baseRef || 'main').catch(() => null);
+  const platformQueue = mqConfig?.enabled ? { mergeMethod: mqConfig.merge_method, paused: mqConfig.paused } : null;
+  if (!methodExplicit && platformQueue) {
+    mergeMethod = 'enqueue';
+  }
+
   const ticketId = randomId();
   const ttlMinutes = sharedCard ? 24 * 60 : 30;
   await options.store.pg.sql`
@@ -549,6 +567,7 @@ export async function executePreparePersonalPrMerge(
     mergeMethod,
     requesterLogin,
     sharedCard,
+    platformQueue,
   });
 
   await options.deliverCard?.(card, `pmerge-confirm-${ticketId}`);
@@ -559,6 +578,7 @@ export async function executePreparePersonalPrMerge(
     pr_number: prNumber,
     head_sha: livePr.headSha,
     merge_method: mergeMethod,
+    platform_merge_queue: Boolean(platformQueue),
     shared_card: sharedCard,
     card_sent: Boolean(options.deliverCard),
   };
@@ -722,7 +742,11 @@ export async function handlePersonalMergeCardCallback(
       triggerMode: 'interactive',
     });
     const detailText = mergeResult.enqueued
-      ? (mergeResult.message || '已成功加入 GitHub Merge Queue。')
+      ? (mergeResult.message
+          ? (mergeResult.message.includes('平台合并队列')
+              ? `${mergeResult.message} 平台将按序自动运行门禁，验证通过且主干与 PR 未变动后自动合入。`
+              : mergeResult.message)
+          : '已成功加入合并队列，验证通过后将自动合入。')
       : `已成功合入默认分支${mergeResult.sha ? `（merge commit \`${mergeResult.sha.slice(0, 12)}\`）` : ''}。`;
 
     await store.pg.sql`

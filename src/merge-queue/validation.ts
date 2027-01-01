@@ -821,3 +821,61 @@ export async function verifyForkPrMaintainerApproval(
     reason: `Fork PR 必须先由具备仓库写权限的人类维护者对当前精确提交 ${sha.slice(0, 12)} 提交 APPROVED 检视或显式确认入队，才能进入平台合并队列。`,
   };
 }
+
+export interface MergeQueueCommentCommand {
+  action: 'enqueue' | 'dequeue';
+  raw: string;
+  /** Optional 7–40 char hex commit SHA prefix explicitly pinned by the commenter (e.g. `/enqueue 1a2b3c4d`). */
+  expectedSha: string | null;
+}
+
+const ENQUEUE_CMD_RE = /^\/(?:enqueue|mq|merge-queue(?:\s+(?:add|enqueue))?)(?:\s+([0-9a-f]{7,40}))?$/i;
+const DEQUEUE_CMD_RE = /^\/(?:dequeue|unqueue|merge-queue\s+(?:remove|cancel))$/i;
+
+/**
+ * Parses deterministic slash commands from a GitHub PR comment (`issue_comment.created`),
+ * ignoring HTML comments, fenced code blocks, and `>` blockquotes so quoting a command in
+ * discussion or documentation never triggers queue mutations.
+ *
+ * Supported standalone lines (case-insensitive):
+ * - Enqueue: `/enqueue [sha]`, `/merge-queue [sha]`, `/merge-queue add [sha]`, `/merge-queue enqueue [sha]`, `/mq [sha]`
+ * - Dequeue: `/dequeue`, `/unqueue`, `/merge-queue remove`, `/merge-queue cancel`
+ * Returns `null` if no command is found or if both enqueue and dequeue appear in the same comment.
+ */
+export function parseMergeQueueCommentCommand(body: unknown): MergeQueueCommentCommand | null {
+  if (typeof body !== 'string' || !body.trim()) return null;
+  const withoutComments = body.replace(/<!--[\s\S]*?-->/g, '');
+  const lines = withoutComments.split(/\r?\n/);
+  let inFence: string | null = null;
+  let found: MergeQueueCommentCommand | null = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!;
+      if (!inFence) inFence = marker;
+      else if (inFence === marker) inFence = null;
+      continue;
+    }
+    if (inFence) continue;
+    if (trimmed.startsWith('>')) continue;
+
+    let cmd: MergeQueueCommentCommand | null = null;
+    const enqMatch = ENQUEUE_CMD_RE.exec(trimmed);
+    if (enqMatch) {
+      cmd = { action: 'enqueue', raw: trimmed, expectedSha: enqMatch[1] ? enqMatch[1].toLowerCase() : null };
+    } else if (DEQUEUE_CMD_RE.test(trimmed)) {
+      cmd = { action: 'dequeue', raw: trimmed, expectedSha: null };
+    }
+    if (!cmd) continue;
+
+    if (found && found.action !== cmd.action) {
+      // Conflicting commands in the same comment -> refuse ambiguously (fail closed).
+      return null;
+    }
+    found = cmd;
+  }
+  return found;
+}

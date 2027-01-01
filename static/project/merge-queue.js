@@ -26,10 +26,17 @@ const mqModeLabels = {
 const mqSourceLabels = {
   github_write: 'Bot / 助手触发',
   console: '控制台任务合入',
-  personal_delegate: '个人权限交互',
-  approval_gate: '审批门禁自动',
+  personal_delegate: '飞书 / 个人权限交互',
+  approval_gate: '审批策略自动入队',
   api: '控制台手动入队',
 };
+
+function mqEntrySourceLabel(entry) {
+  const ref = String(entry?.merge_request_ref || '');
+  if (ref.startsWith('github_comment:')) return 'GitHub 评论入队';
+  if (ref.startsWith('bot_repair_reenqueue:')) return 'Bot 修复重入队';
+  return mqSourceLabels[entry?.enqueued_source] || entry?.enqueued_source || '';
+}
 
 function mqFormatTime(value) {
   if (!value) return '';
@@ -55,6 +62,7 @@ function mqErrorMessage(err) {
     merge_queue_unknown: detail || '无法读取目标分支的 GitHub 合并队列状态，已按安全策略拒绝操作。',
     merge_queue_paused: detail || '当前分支的平台合并队列处于暂停状态，请先核查并恢复队列。',
     merge_queue_entry_merging: detail || '该 PR 正在执行合入，暂不可取消或移出队列。',
+    merge_queue_entry_in_flight: detail || '进行中或已结束的条目不可调整排队顺序，仅支持调整等待中（queued）的 PR。',
     unverified_status_origin: detail || '复验后的 Commit Status 缺少可核验的主干提交或新派发的 Actions 运行链接（target_url），已按安全策略移出队列。',
     capability_ceiling_insufficient: detail || '当前项目权限上限低于「可合并」（或项目已停用），请先调高权限上限。',
     github_workflow_write_forbidden: detail || '修改 .github/workflows/ 的 PR 严禁进入自动合并队列，请由维护者在 GitHub 亲自合入。',
@@ -170,13 +178,13 @@ function projectMergeQueueCard(requiredChecksBridge) {
     header.append(titleGroup, headerActions);
     host.append(header);
 
-    // Explanatory notice covering Free private repo boundary + security invariants
+    // Explanatory notice covering Free private repo boundary + security invariants + entry points
     const notice = element('div', '', 'mq-notice');
     notice.dataset.testid = 'mq-boundary-notice';
     const p1 = element('p', '');
     p1.append(
-      element('strong', '适用场景：'),
-      '当私有仓没有 GitHub 原生 Merge Queue 时，由 LaunchPad 串行排队验证待合入 PR、核验必需检查并在合入后比对树哈希一致性；若目标分支已启用 GitHub 原生队列则自动优先走原生队列。',
+      element('strong', '适用场景与入队方式：'),
+      '当私有仓没有 GitHub 原生 Merge Queue 时，默认由维护者控制是否入队（支持 PR 评论 /enqueue 与 /dequeue、飞书确认卡、或本页手动加入），入队后平台按序自动跑门禁并在通过后自动合入；若目标分支已启用 GitHub 原生队列则自动优先走原生队列。',
     );
     const p2 = element('p', '');
     p2.append(
@@ -482,7 +490,7 @@ function projectMergeQueueCard(requiredChecksBridge) {
             if (!live()) return;
             state = res;
             syncDraftFromState(res);
-            flashMsg = `已暂停 ${selectedBranch} 合并队列。`;
+            flashMsg = `已暂停 ${selectedBranch} 合并队列（已进入合入中的 PR 会安全收尾，其余等待恢复）。`;
           } catch (err) {
             errorMsg = mqErrorMessage(err);
           } finally {
@@ -599,6 +607,7 @@ function projectMergeQueueCard(requiredChecksBridge) {
     if (!activeEntries.length) {
       queueSection.append(element('p', `目标分支 ${selectedBranch} 当前没有排队中的 PR。`, 'mq-empty'));
     } else {
+      const queuedEntries = activeEntries.filter(e => e.state === 'queued');
       const list = element('ul', '', 'mq-entry-list');
       list.dataset.testid = 'mq-active-list';
       activeEntries.forEach((entry, idx) => {
@@ -624,7 +633,7 @@ function projectMergeQueueCard(requiredChecksBridge) {
           element('code', String(entry.locked_head_sha || '').slice(0, 12)),
           element('span', `· ${mqModeLabels[entry.validation_mode] || entry.validation_mode}`),
           element('span', `· ${mqMethodLabels[entry.merge_method] || entry.merge_method}`),
-          element('span', `· ${mqSourceLabels[entry.enqueued_source] || entry.enqueued_source}`),
+          element('span', `· ${mqEntrySourceLabel(entry)}`),
         );
         if (entry.temp_branch) {
           meta.append(element('span', '· 临时分支 '), element('code', entry.temp_branch));
@@ -635,6 +644,36 @@ function projectMergeQueueCard(requiredChecksBridge) {
         const [stLabel, stTone] = mqStateBadges[cfg.paused && entry.state !== 'merging' ? 'paused' : entry.state] || [entry.state, 'neutral'];
         side.append(badge(stLabel, stTone));
         if (editable) {
+          if (entry.state === 'queued' && queuedEntries.length >= 2) {
+            const qIdx = queuedEntries.findIndex(q => q.id === entry.id);
+            const reorderGroup = element('div', '', 'mq-reorder-group');
+            const makeReorderBtn = (label, dir, disabled) => {
+              const btn = button(label, async () => {
+                busy = true; errorMsg = ''; flashMsg = ''; draw();
+                try {
+                  const res = await api(`/api/repositories/${id}/merge-queue/entries/${encodeURIComponent(entry.id)}/reorder`, 'POST', { direction: dir });
+                  if (!live()) return;
+                  state = res;
+                  syncDraftFromState(res);
+                  flashMsg = `已调整 PR #${entry.pr_number} 排队顺序（当前第 ${res.new_rank || idx + 1} 位）。`;
+                } catch (err) {
+                  errorMsg = mqErrorMessage(err);
+                } finally {
+                  busy = false;
+                  if (live()) draw();
+                }
+              }, 'quiet mq-reorder-btn');
+              btn.dataset.testid = `mq-reorder-${dir}-${entry.pr_number}`;
+              btn.disabled = busy || disabled;
+              return btn;
+            };
+            reorderGroup.append(
+              makeReorderBtn('置顶', 'top', qIdx <= 0),
+              makeReorderBtn('上移', 'up', qIdx <= 0),
+              makeReorderBtn('下移', 'down', qIdx < 0 || qIdx >= queuedEntries.length - 1),
+            );
+            side.append(reorderGroup);
+          }
           const removeBtn = button('移出队列', async () => {
             busy = true; errorMsg = ''; flashMsg = ''; draw();
             try {
@@ -649,7 +688,10 @@ function projectMergeQueueCard(requiredChecksBridge) {
             }
           }, 'btn-text');
           removeBtn.dataset.testid = `mq-remove-${entry.pr_number}`;
-          removeBtn.disabled = busy;
+          removeBtn.disabled = busy || entry.state === 'merging';
+          if (entry.state === 'merging') {
+            removeBtn.title = '正在执行合入，暂不可移出队列';
+          }
           side.append(removeBtn);
         }
         li.append(main, side);

@@ -4,9 +4,11 @@ import { autoMergePolicy, isBotPullRequest, mergeNeedsRequest } from '../../gith
 import { pullRequestInMergeQueue } from '../../github/merge-enqueue.js';
 import {
   enqueueNativeMergeQueue,
+  enqueuePlatformMergeQueue,
   resolveMergeRoute,
   verifyPullRequestNoWorkflowChanges,
 } from '../../github/merge-dispatch.js';
+import { readActiveEntryForPr } from '../../merge-queue/storage.js';
 import { readPolicy } from '../../projects/repo/configuration.js';
 import type { Store } from '../../storage/database.js';
 import type { readRepository } from '../../tasks/repo/reads.js';
@@ -209,7 +211,7 @@ export async function approvalGateHeadEvaluated(store: Pick<Store, 'pg'>, reposi
 }
 
 export type AutoEnqueueRefusal = GateMergeRefusalReason
-  | 'pull_request_changed' | 'draft' | 'already_queued' | 'workflow_files' | 'auto_merge_policy' | 'no_merge_queue' | 'merge_queue_unknown' | 'permission_missing' | 'github_api' | 'internal';
+  | 'pull_request_changed' | 'draft' | 'already_queued' | 'workflow_files' | 'auto_merge_policy' | 'no_merge_queue' | 'merge_queue_unknown' | 'permission_missing' | 'merge_queue_paused' | 'fork_pr_maintainer_approval_required' | 'github_api' | 'internal';
 
 export type AutoEnqueueResult = { enqueued: true; position: number | null } | { enqueued: false; reason: AutoEnqueueRefusal };
 
@@ -313,20 +315,52 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
     const policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
     if (mergeNeedsRequest(policy, own)) return await decline('auto_merge_policy');
     const baseBranch = String(pr.base?.ref ?? '');
-    // Step 1 scope (#609): automatic approval-gate enqueue uses the unified dispatcher (fail-closed on unknown) and
-    // enqueues into GitHub native merge queue; automatic enqueue into platform merge queue is deferred to Step 2.
-    const routeResult = await resolveMergeRoute(store, client, repositoryId, baseBranch, { allowPlatformQueue: false });
+    // Unified merge queue routing (#609 Step 2): fail-closed on unknown; prefer GitHub native merge queue when
+    // enabled, otherwise enqueue into LaunchPad's platform serial merge queue when enabled on `baseBranch`.
+    const routeResult = await resolveMergeRoute(store, client, repositoryId, baseBranch, { allowPlatformQueue: true });
     if (!routeResult.ok) return await decline('merge_queue_unknown');
-    if (routeResult.route !== 'github_native_queue') return await decline('no_merge_queue');
-    const entry = await enqueueNativeMergeQueue(store, client, {
-      repositoryId,
-      prNumber,
-      prNodeId: String(pr.node_id),
-      headSha,
-      baseBranch,
-    });
-    await record('enqueued', 'policy_allowed', { position: entry.position });
-    return { enqueued: true, position: entry.position };
+    if (routeResult.route === 'github_native_queue') {
+      const entry = await enqueueNativeMergeQueue(store, client, {
+        repositoryId,
+        prNumber,
+        prNodeId: String(pr.node_id),
+        headSha,
+        baseBranch,
+      });
+      await record('enqueued', 'policy_allowed', { position: entry.position, via: 'github_native_queue' });
+      return { enqueued: true, position: entry.position };
+    }
+    if (routeResult.route === 'platform_queue') {
+      if (await readActiveEntryForPr(store, repositoryId, prNumber)) return await decline('already_queued');
+      // Automatic approval-gate enqueue never bypasses Fork PR human maintainer approval (`explicitMaintainerApprover: null`).
+      const enqueued = await enqueuePlatformMergeQueue({
+        store,
+        reader: client,
+        repositoryId,
+        pr,
+        headSha,
+        baseBranch,
+        enqueuedBy: 'approval_gate',
+        enqueuedSource: 'approval_gate',
+        explicitMaintainerApprover: null,
+      });
+      if (!enqueued.ok) {
+        if (enqueued.code === 'capability_ceiling_insufficient') return await decline('permission_missing');
+        if (enqueued.code === 'merge_queue_paused') return await decline('merge_queue_paused');
+        if (enqueued.code === 'fork_pr_maintainer_approval_required') return await decline('fork_pr_maintainer_approval_required');
+        if (enqueued.code === 'merge_queue_disabled') return await decline('no_merge_queue');
+        if (enqueued.code === 'pr_is_draft') return await decline('draft');
+        if (enqueued.code === 'head_sha_mismatch' || enqueued.code === 'pr_not_open' || enqueued.code === 'pr_has_conflicts') {
+          return await decline('pull_request_changed');
+        }
+        await record('refused', 'no_merge_queue', { platform_code: enqueued.code });
+        return { enqueued: false, reason: 'no_merge_queue' };
+      }
+      if (enqueued.alreadyQueued) return await decline('already_queued');
+      await record('enqueued', 'policy_allowed', { position: enqueued.queueRank, via: 'platform_merge_queue' });
+      return { enqueued: true, position: enqueued.queueRank };
+    }
+    return await decline('no_merge_queue');
   } catch (error) {
     const reason = error instanceof TaskError && /^github_/.test(error.code) ? 'github_api' : 'internal';
     await record('failed', reason, { error_code: error instanceof TaskError ? error.code : null });

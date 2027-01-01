@@ -101,6 +101,8 @@ function fakeStore(options = {}) {
       return ids.some(id => listed.includes(id)) ? [{ '?column?': 1 }] : [];
     }
     if (text.includes('bot_pull_requests')) return [];
+    // Platform merge queue tables (#609): disabled by default in approval-gate unit tests unless explicitly configured.
+    if (text.includes('merge_queue_configs') || text.includes('merge_queue_entries') || text.includes('pr_merge_queue_states')) return [];
     // Break-glass windows: none of these tests opens one, so both tables read back empty.
     if (text.includes('approval_break_glass_')) return [];
     throw new Error(`unexpected query ${text.slice(0, 60)}`);

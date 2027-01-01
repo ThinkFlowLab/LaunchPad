@@ -36,9 +36,11 @@ import {
   readMergeQueueConfig,
   readQueueEntryById,
   removeActiveQueueEntry,
+  reorderQueueEntry,
   resumeMergeQueue,
   saveRequiredChecks,
   upsertMergeQueueConfig,
+  type ReorderDirection,
 } from './storage.js';
 import {
   allowedMergeMethods,
@@ -173,6 +175,7 @@ async function buildMergeQueueOverview(
  * - POST   /api/repositories/:id/merge-queue/pause
  * - POST   /api/repositories/:id/merge-queue/resume
  * - POST   /api/repositories/:id/merge-queue/entries
+ * - POST   /api/repositories/:id/merge-queue/entries/:entryId/reorder
  * - DELETE /api/repositories/:id/merge-queue/entries/:entryId
  */
 export async function mergeQueueApi(
@@ -183,7 +186,7 @@ export async function mergeQueueApi(
   input: Json,
   options: MergeQueueApiOptions = {},
 ): Promise<Json | undefined> {
-  const match = /^\/api\/repositories\/([^/]+)\/merge-queue(\/(?:config|pause|resume|entries(?:\/[^/]+)?))?$/.exec(url.pathname);
+  const match = /^\/api\/repositories\/([^/]+)\/merge-queue(\/(?:config|pause|resume|entries(?:\/[^/]+(?:\/reorder)?)?))?$/.exec(url.pathname);
   if (!match) return undefined;
   const repoId = match[1]!;
   const tail = match[2] || '';
@@ -469,6 +472,24 @@ export async function mergeQueueApi(
         entry: enqueued.entry,
       };
     });
+  }
+
+  const reorderMatch = /^\/entries\/([^/]+)\/reorder$/.exec(tail);
+  if (reorderMatch && method === 'POST') {
+    requireProjectConfigWrite(user, repoId);
+    fields(input, ['direction']);
+    const dir = String(input.direction ?? '').trim();
+    if (dir !== 'up' && dir !== 'down' && dir !== 'top') {
+      return fail(400, 'merge_queue_invalid_input', 'direction');
+    }
+    const entryId = decodeURIComponent(reorderMatch[1]!);
+    const res = await reorderQueueEntry(store, repoId, entryId, dir as ReorderDirection);
+    if (!res.ok) {
+      if (res.code === 'merge_queue_entry_not_found') return fail(404, res.code);
+      return fail(409, res.code, '进行中或已结束的条目不可调整排队顺序，仅支持调整等待中（queued）的 PR。');
+    }
+    store.audit(user.id, 'repository.merge_queue.reordered', `${repoId}:${res.baseBranch}:${entryId}:${dir}->#${res.newRank}`, repoId);
+    return buildMergeQueueOverview(store, repoId, res.baseBranch, { moved: res.moved, new_rank: res.newRank });
   }
 
   const deleteMatch = /^\/entries\/([^/]+)$/.exec(tail);

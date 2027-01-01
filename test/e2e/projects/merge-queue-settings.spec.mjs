@@ -142,6 +142,9 @@ test('platform merge queue settings card configures checks, validates compatibil
       enqueuedSource: 'console',
     });
     expect(enq1.ok).toBe(true);
+    if (enq1.ok) {
+      await updateQueueEntry(f.h.store, enq1.entry.id, '101', 'main', { state: 'verifying' });
+    }
     const enq2 = await enqueuePlatformQueueEntry(f.h.store, {
       repositoryId: '101',
       baseBranch: 'main',
@@ -151,10 +154,24 @@ test('platform merge queue settings card configures checks, validates compatibil
       isFork: true,
       forkApprovedBy: 'github_review:501:maintainer',
       lockedHeadSha: 'b'.repeat(40),
-      enqueuedBy: 'github_write',
+      enqueuedBy: 'github_comment:alice',
       enqueuedSource: 'github_write',
+      mergeRequestRef: 'github_comment:55',
     });
     expect(enq2.ok).toBe(true);
+    const enq2b = await enqueuePlatformQueueEntry(f.h.store, {
+      repositoryId: '101',
+      baseBranch: 'main',
+      prNumber: 73,
+      prTitle: 'Bot repaired PR re-enqueued',
+      prUrl: 'https://github.invalid/fixture/project-101/pull/73',
+      isFork: false,
+      lockedHeadSha: 'd'.repeat(40),
+      enqueuedBy: 'bot_repair',
+      enqueuedSource: 'github_write',
+      mergeRequestRef: 'bot_repair_reenqueue:e0',
+    });
+    expect(enq2b.ok).toBe(true);
     const enq3 = await enqueuePlatformQueueEntry(f.h.store, {
       repositoryId: '101',
       baseBranch: 'main',
@@ -193,10 +210,24 @@ test('platform merge queue settings card configures checks, validates compatibil
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
 
-    // Resume queue from paused alert banner.
+    // Resume queue from paused alert banner, reorder queued entries (#73 -> top ahead of #72), and test manual pause!
     await card.getByTestId('mq-resume-btn').click();
     await expect(card.getByTestId('mq-paused-banner')).toHaveCount(0);
     await expect(card.getByTestId('mq-flash')).toContainText('已恢复 main 合并队列');
+    await expect(card.getByTestId('mq-pause-btn')).toBeVisible();
+    await expect(card.getByTestId('mq-entry-72')).toContainText('GitHub 评论入队');
+    await expect(card.getByTestId('mq-entry-73')).toContainText('Bot 修复重入队');
+
+    // Reorder #73 to top of queued slice (right behind verifying #71) and verify DOM order updates.
+    await card.getByTestId('mq-reorder-top-73').click();
+    await expect(card.getByTestId('mq-flash')).toContainText('已调整 PR #73 排队顺序');
+    const orderedIds = await card.getByTestId('mq-active-list').locator(':scope > li').evaluateAll(els => els.map(el => el.dataset.testid));
+    expect(orderedIds).toEqual(['mq-entry-71', 'mq-entry-73', 'mq-entry-72']);
+
+    // Manual pause button pauses queue cleanly.
+    await card.getByTestId('mq-pause-btn').click();
+    await expect(card.getByTestId('mq-paused-banner')).toBeVisible();
+    await expect(card.getByTestId('mq-flash')).toContainText('已暂停 main 合并队列');
     expect(errors).toEqual([]);
   } finally {
     await f.close();

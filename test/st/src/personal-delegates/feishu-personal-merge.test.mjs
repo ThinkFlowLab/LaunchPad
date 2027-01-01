@@ -10,6 +10,13 @@ import {
   executePreparePersonalPrMerge,
   handlePersonalMergeCardCallback,
 } from '../../../../dist/personal-delegates/feishu-merge.js';
+import {
+  listQueueEntries,
+  pauseMergeQueue,
+  resumeMergeQueue,
+  saveRequiredChecks,
+  upsertMergeQueueConfig,
+} from '../../../../dist/merge-queue/index.js';
 
 async function mockGitHubForMerge(t) {
   const calls = [];
@@ -89,6 +96,10 @@ async function mockGitHubForMerge(t) {
       return send({ merged: true, sha: '9'.repeat(40), message: 'Pull Request successfully merged' });
     }
     if (req.method === 'POST' && url.pathname === '/graphql') {
+      const q = String(body?.query || '');
+      if (q.includes('mergeQueue(branch')) {
+        return send({ data: { repository: { mergeQueue: null } } });
+      }
       return send({ data: { enqueuePullRequest: { mergeQueueEntry: { state: 'QUEUED', position: 1 } } } });
     }
     return send({ message: 'Not Found' }, 404);
@@ -293,4 +304,67 @@ test('Feishu interactive personal PR merge obeys source personal_github_permissi
   assert.equal(gqlCalls[0].auth, 'Bearer ghu_alice_merge_token');
   assert.equal(gqlCalls[0].body.variables.id, 'PR_kwDO_node22');
   assert.equal(gqlCalls[0].body.variables.oid, 'a'.repeat(40));
+
+  // 6. LaunchPad platform merge queue enabled (#609 Step 2): omitted merge_method auto-defaults to 'enqueue',
+  // confirmation card surfaces platform queue wording & paused warning, and clicking Confirm enqueues into platform queue!
+  await upsertMergeQueueConfig(h.store, {
+    repositoryId: repo.id,
+    baseBranch: 'main',
+    enabled: true,
+    validationMode: 'temp_branch',
+    mergeMethod: 'squash',
+    timeoutMinutes: 60,
+    reverifyWorkflow: null,
+    reverifyWorkflowInputs: {},
+    updatedBy: 'admin',
+  });
+  await saveRequiredChecks(h.store, repo.id, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+  await pauseMergeQueue(h.store, repo.id, 'main', '发布窗口暂停', 'admin');
+
+  const pausedPrep = await executePreparePersonalPrMerge({
+    store: h.store,
+    connectorId: 'conn-1',
+    connectorAppId: 'cli_app1',
+    chatId: 'oc_group1',
+    actorOpenId: 'ou_alice',
+    actorTenant: 'tenant-1',
+    resolveRepository: () => repoRow,
+    deliverCard: async card => { deliveredCards.push(card); },
+    githubUrl: gh.url,
+    consoleOrigin: 'https://bot.example',
+  }, { repository: repo.full_name, pr_number: 22 });
+  assert.equal(pausedPrep.status, 'confirmation_sent');
+  assert.equal(pausedPrep.merge_method, 'enqueue');
+  assert.equal(pausedPrep.platform_merge_queue, true);
+  assert.match(JSON.stringify(deliveredCards.at(-1)), /LaunchPad 平台合并队列/);
+  assert.match(JSON.stringify(deliveredCards.at(-1)), /暂停/);
+
+  await resumeMergeQueue(h.store, repo.id, 'main', 'admin');
+  // Platform merge queue runs with the project's installation token, so capability_ceiling='read' must fail closed!
+  const ceilingBlocked = await handlePersonalMergeCardCallback(
+    h.store,
+    connectorRow,
+    { event_id: 'ev-plat-ceiling', chat_id: 'oc_group1', actor_id: 'ou_alice', actor_tenant: 'tenant-1' },
+    pausedPrep.ticket_id,
+    { githubUrl: gh.url, consoleOrigin: 'https://bot.example' },
+  );
+  assert.equal(ceilingBlocked.toast.type, 'error');
+  assert.match(ceilingBlocked.toast.content, /capability_ceiling_insufficient/);
+
+  // Raising project capability_ceiling to 'merge' allows enqueueing into LaunchPad platform merge queue!
+  await sql`UPDATE policies SET capability_ceiling = 'merge' WHERE repository_id = ${repo.id}`;
+  const platClick = await handlePersonalMergeCardCallback(
+    h.store,
+    connectorRow,
+    { event_id: 'ev-plat-enq', chat_id: 'oc_group1', actor_id: 'ou_alice', actor_tenant: 'tenant-1' },
+    pausedPrep.ticket_id,
+    { githubUrl: gh.url, consoleOrigin: 'https://bot.example' },
+  );
+  assert.equal(platClick.toast.type, 'success');
+  assert.match(platClick.toast.content, /加入合并队列/);
+  assert.match(JSON.stringify(platClick.card), /平台将按序自动运行门禁/);
+  const activeEntries = (await listQueueEntries(h.store, repo.id, 'main')).active;
+  assert.equal(activeEntries.length, 1);
+  assert.equal(activeEntries[0].pr_number, 22);
+  assert.equal(activeEntries[0].enqueued_source, 'personal_delegate');
 });
