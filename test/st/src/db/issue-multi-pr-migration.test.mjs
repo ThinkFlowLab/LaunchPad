@@ -28,6 +28,16 @@ test('0127 resets legacy non-complete handed-off progress rows and adds policy/e
   await insertRow('t-complete', { completed: { changes: ['Done'], tests: ['test'], delivery_status: 'complete' } }, 1);
   // A completed row without a misapplied legacy label must also stay final.
   await sql`UPDATE issue_development_progress SET developed_on=0 WHERE task_id='t-complete' AND false`;
+  // Pre-migration projections for ordinary merged PRs and Issue close reasons backfill the new observation tables.
+  await sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,
+      mergeable_state,created_at,updated_at,merged_at) VALUES('101',1767,'Old PR','merged',0,0,'alice','main','feature','clean',now(),now(),now())`;
+  await sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','issue',5,'Issue 5','closed',0,now()),('101','issue',6,'Issue 6','closed',0,now()),('101','issue',7,'Issue 7','closed',0,now())`;
+  const issuePayload = (number, reason) => Buffer.from(JSON.stringify({ action: 'closed', issue: { number, state: 'closed', state_reason: reason } }));
+  for (const [id, number, reason] of [['del-5', 5, 'completed'], ['del-6', 6, 'not_planned']]) {
+    await sql`INSERT INTO deliveries(id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
+      VALUES(${id},'101',${id},'issues','github','accepted',0,now(),200,'{}',${issuePayload(number, reason)},1,'{}')`;
+  }
 
   const result = await migrate(sql, all, () => {});
   assert.deepEqual(result.applied, ['0127_issue_multi_pr_continuation.sql', '0128_delivery_dependency_observations.sql']);
@@ -41,9 +51,16 @@ test('0127 resets legacy non-complete handed-off progress rows and adds policy/e
   // The migrated constraint accepts development.continuation.
   const eventTypeCheck = (await sql`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname='project_event_triggers_event_type_check'`)[0].def;
   assert.match(String(eventTypeCheck), /development\.continuation/);
-  // Dependency observation projections exist for ordinary same-repo PRs and Issue close reasons.
-  assert.ok((await sql`SELECT 1 FROM pull_request_observations LIMIT 1`) !== undefined);
-  assert.ok((await sql`SELECT 1 FROM issue_observations LIMIT 1`) !== undefined);
+  // Dependency observation projections exist and are backfilled from pre-migration projections/payloads.
+  assert.deepEqual(
+    (await sql`SELECT number,state FROM pull_request_observations WHERE repository_id='101' ORDER BY number`).map(r => [Number(r.number), r.state]),
+    [[1767, 'merged']],
+  );
+  assert.deepEqual(
+    (await sql`SELECT number,state,state_reason FROM issue_observations WHERE repository_id='101' ORDER BY number`)
+      .map(r => [Number(r.number), r.state, r.state_reason]),
+    [[5, 'closed', 'completed'], [6, 'closed', 'not_planned'], [7, 'closed', null]],
+  );
   // Budget check constraint refuses out-of-range values.
   await assert.rejects(sql`UPDATE policies SET max_partial_prs=0 WHERE repository_id='101'`);
   await assert.rejects(sql`UPDATE policies SET max_partial_prs=11 WHERE repository_id='101'`);

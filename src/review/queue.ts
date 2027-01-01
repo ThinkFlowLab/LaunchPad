@@ -25,6 +25,7 @@ import { resolveBotIdentity } from '../github/identity.js';
 import { HEX40 } from '../github/git-push.js';
 import { handleClosedIssueContinuation, handleMergedPullRequestContinuation } from './delivery-continuation.js';
 import { recordIssueObservation, recordPullRequestObservation } from './delivery-history.js';
+import type { GitHub } from '../github/client.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
 // A person's go-ahead for development: the development label is on the Issue. Whether the Issue should be developed
@@ -398,7 +399,7 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
       // The development label also offers a review that answers it, so that when the Manager does not start development
       // the bot replies on the Issue with what is missing instead of staying silent.
       if (dispatched || development) {
-        const trigger = { event, action, reason: 'labeled', actor, label };
+        const trigger = { event, action, reason: 'labeled', actor, actor_type: String(p.sender?.type || ''), label };
         const relabel = await update('issue.labeled', 'issue', number, issue, trigger, 'delivery:' + delivery, { updateId: delivery },
           { label, ...(development ? { development: development.facts } : {}) });
         // A development that waits because the label had been removed is continued with this labeling, which resumes it (#815).
@@ -570,7 +571,7 @@ export async function queueWebhook(
   payload: Json,
   delivery: string,
   currentPullRequest?: Json,
-  processing?: { botWakePreflight?: BotWakePreflight; githubUrl?: string; now?: number; policy?: Row | null },
+  processing?: { botWakePreflight?: BotWakePreflight; githubUrl?: string; github?: GitHub; now?: number; policy?: Row | null },
 ): Promise<number> {
   if (
     event !== 'issues'
@@ -598,7 +599,7 @@ export async function queueWebhook(
       console.warn(`[delivery-continuation] PR observation failed: ${(error as Error)?.message}`);
     });
   }
-  if (event === 'issues' && payload.action === 'closed' && payload.issue && !(payload.issue as any).pull_request) {
+  if (event === 'issues' && payload.issue && !(payload.issue as any).pull_request) {
     await recordIssueObservation(store, repositoryId, payload.issue).catch(error => {
       console.warn(`[delivery-continuation] Issue observation failed: ${(error as Error)?.message}`);
     });
@@ -676,13 +677,14 @@ export async function queueWebhook(
   if (event === 'issues' && !policy.actions_failures_enabled && await actionsReport(store, repositoryId, number))
     return filtered('actions_failures_disabled', '这是 Actions 失败提报的 Issue，项目关闭了 Actions 失败处理。');
   // Phase 2 of #288: merged PRs and completed dependency Issues wake open Issues' Managers (deduplicated by event key).
+  const continuationReadOptions = { githubUrl: processing?.githubUrl ?? (processing ? 'https://api.github.com' : undefined), github: processing?.github };
   if (event === 'pull_request' && action === 'closed') {
-    await handleMergedPullRequestContinuation(store, repositoryId, payload).catch(error => {
+    await handleMergedPullRequestContinuation(store, repositoryId, payload, continuationReadOptions).catch(error => {
       console.warn(`[delivery-continuation] merged PR wake failed: ${(error as Error)?.message}`);
     });
   }
   if (event === 'issues' && action === 'closed' && !(payload as any).issue?.pull_request) {
-    await handleClosedIssueContinuation(store, repositoryId, payload).catch(error => {
+    await handleClosedIssueContinuation(store, repositoryId, payload, continuationReadOptions).catch(error => {
       console.warn(`[delivery-continuation] closed Issue wake failed: ${(error as Error)?.message}`);
     });
   }

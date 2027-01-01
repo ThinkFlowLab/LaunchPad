@@ -1,5 +1,6 @@
 import type { Store } from '../storage/database.js';
 import type { Json } from '../core/security.js';
+import type { GitHub } from '../github/client.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { recordEvent, type CreateOption } from '../dispatch/store.js';
 import { deliveryDeclaration } from './delivery-state.js';
@@ -21,7 +22,12 @@ import {
 export type ContinuationTrigger = 'partial_pr_opened' | 'partial_pr_merged' | 'dependency_merged' | 'dependency_issue_closed';
 export type DependencyHint = 'merged' | 'closed_unmerged' | 'issue_closed';
 
-export interface ContinuationContext {
+export interface DeliveryContinuationOptions {
+  githubUrl?: string;
+  github?: GitHub;
+}
+
+export interface ContinuationContext extends DeliveryContinuationOptions {
   repositoryId: string;
   issueNumber: number;
   trigger: ContinuationTrigger;
@@ -82,7 +88,10 @@ export async function emitContinuation(store: Store, context: ContinuationContex
     ?? null;
   const declaration = await latestPartialDeclaration(store, repositoryId, issueNumber);
   const blockedBy = declaration?.blocked_by ?? previousPr?.blocked_by ?? [];
-  const dependencies = await unresolvedDeliveryDependencies(store, repositoryId, blockedBy, context.hints ?? new Map());
+  const dependencies = await unresolvedDeliveryDependencies(store, repositoryId, blockedBy, context.hints ?? new Map(), {
+    githubUrl: context.githubUrl,
+    github: context.github,
+  });
   const eventKey = continuationEventKey(repositoryId, issueNumber, trigger, previousPr, context.dependencyNumber ?? null);
   if (trigger === 'partial_pr_opened' && budget.exceeded) {
     const taskId = await escalatePartialDeliveryBudget(store, repositoryId, issueNumber);
@@ -179,7 +188,7 @@ export async function emitContinuation(store: Store, context: ContinuationContex
  * After an Issue progress settlement succeeds: if the settled task produced an open partial delivery PR, wake the
  * Issue Manager (or escalate at the partial budget). Deduplicated by deterministic event key across settlement retries.
  */
-export async function afterPartialDeliverySettled(store: Store, taskId: string): Promise<ContinuationResult> {
+export async function afterPartialDeliverySettled(store: Store, taskId: string, options: DeliveryContinuationOptions = {}): Promise<ContinuationResult> {
   const [row] = await store.pg.sql`SELECT repository_id,number,milestones,budget_escalated FROM issue_development_progress WHERE task_id=${taskId}`;
   if (!row) return { emitted: false, escalated: false, eventKey: null };
   if (Number(row.budget_escalated) === 1) return { emitted: false, escalated: false, eventKey: null };
@@ -195,6 +204,7 @@ export async function afterPartialDeliverySettled(store: Store, taskId: string):
     issueNumber,
     trigger: 'partial_pr_opened',
     previousPr: delivery,
+    ...options,
   });
 }
 
@@ -221,7 +231,7 @@ async function issueNumberForMergedPartialPr(store: Store, repositoryId: string,
  *  - a merged same-repo PR wakes open Issues whose recorded blocked_by names it when all dependencies are resolved.
  * A PR closed without merge never wakes; the caller passes only `merged === true` events.
  */
-export async function handleMergedPullRequestContinuation(store: Store, repositoryId: string, payload: any): Promise<number> {
+export async function handleMergedPullRequestContinuation(store: Store, repositoryId: string, payload: any, options: DeliveryContinuationOptions = {}): Promise<number> {
   const pr = payload?.pull_request;
   const prNumber = Number(pr?.number);
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) return 0;
@@ -239,7 +249,7 @@ export async function handleMergedPullRequestContinuation(store: Store, reposito
     const deliveries = await listIssueDeliveries(store, repositoryId, issueNumber);
     const previousPr = deliveries.find(entry => entry.number === prNumber) ?? deliveries.at(-1) ?? null;
     const result = await emitContinuation(store, {
-      repositoryId, issueNumber, trigger: 'partial_pr_merged', previousPr, hints,
+      repositoryId, issueNumber, trigger: 'partial_pr_merged', previousPr, hints, ...options,
     });
     if (result.emitted) created++;
     handledIssues.add(issueNumber);
@@ -248,7 +258,7 @@ export async function handleMergedPullRequestContinuation(store: Store, reposito
     if (handledIssues.has(issueNumber)) continue;
     const result = await emitContinuation(store, {
       repositoryId, issueNumber, trigger: 'dependency_merged', dependencyNumber: prNumber,
-      dependencyUrl, hints,
+      dependencyUrl, hints, ...options,
     });
     if (result.emitted) created++;
     if (result.escalated) handledIssues.add(issueNumber);
@@ -257,7 +267,7 @@ export async function handleMergedPullRequestContinuation(store: Store, reposito
 }
 
 /** Handles an Issue closed as completed: wakes open Issues whose recorded blocked_by names it when dependencies resolve. */
-export async function handleClosedIssueContinuation(store: Store, repositoryId: string, payload: any): Promise<number> {
+export async function handleClosedIssueContinuation(store: Store, repositoryId: string, payload: any, options: DeliveryContinuationOptions = {}): Promise<number> {
   const issue = payload?.issue;
   const issueNumber = Number(issue?.number);
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || issue?.pull_request) return 0;
@@ -274,7 +284,7 @@ export async function handleClosedIssueContinuation(store: Store, repositoryId: 
     const result = await emitContinuation(store, {
       repositoryId, issueNumber: blockedIssue, trigger: 'dependency_issue_closed', dependencyNumber: issueNumber,
       dependencyUrl: typeof issue?.html_url === 'string' && /^https?:\/\//.test(issue.html_url) ? issue.html_url : null,
-      hints,
+      hints, ...options,
     });
     if (result.emitted) created++;
   }
