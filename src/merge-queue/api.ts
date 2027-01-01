@@ -9,7 +9,10 @@ import {
   verifyPullRequestNoWorkflowChanges,
 } from '../github/merge-dispatch.js';
 import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
+import { githubMaintainer } from '../github/merge-policy.js';
+import { resolvePersonalIdentityByPrincipal } from '../identity/personal-identity.js';
 import { requireProjectConfigWrite } from '../projects/service.js';
+import { covers, projectCeiling } from '../projects/ceiling.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import type { Store, Row } from '../storage/database.js';
@@ -24,6 +27,7 @@ import {
   type RequiredCheckInput,
 } from './types.js';
 import {
+  cancelNonMergingBranchEntries,
   listMergeQueueConfigs,
   listQueueEntries,
   listRecentCommitCheckCandidates,
@@ -39,6 +43,7 @@ import {
 import {
   allowedMergeMethods,
   readRepositoryMergeCapabilities,
+  scanLaunchpadQueueWorkflows,
   validateMergeQueueEnablement,
 } from './validation.js';
 import { getPlatformMergeQueue } from './worker.js';
@@ -202,6 +207,15 @@ export async function mergeQueueApi(
         probe = await withRepoGithub(store, repoRow, githubUrl, { contents: 'read', metadata: 'read' }, async github => {
           const caps = await readRepositoryMergeCapabilities(github);
           const nativeQueue = await baseMergeQueueState(github, baseBranch);
+          let explicitWorkflows: string[] = [];
+          let unrestrictedPushWorkflows: string[] = [];
+          try {
+            const wfScan = await scanLaunchpadQueueWorkflows(github, baseBranch);
+            explicitWorkflows = wfScan.explicitWorkflows;
+            unrestrictedPushWorkflows = wfScan.unrestrictedPushWorkflows;
+          } catch {
+            // Best-effort workflow scan during probe; enablement still enforces strict scan.
+          }
           return {
             ok: true,
             default_branch: caps.default_branch,
@@ -211,6 +225,8 @@ export async function mergeQueueApi(
             allowed_methods: allowedMergeMethods(caps),
             native_queue_state: nativeQueue.state,
             native_queue_evidence: nativeQueue.evidence,
+            explicit_queue_workflows: explicitWorkflows,
+            unrestricted_push_workflows: unrestrictedPushWorkflows,
           };
         });
       } catch (error) {
@@ -275,6 +291,8 @@ export async function mergeQueueApi(
       }
       validationMeta = {
         matching_workflows: check.matchingWorkflows,
+        explicit_queue_workflows: check.explicitWorkflows,
+        unrestricted_push_workflows: check.unrestrictedPushWorkflows,
         allowed_methods: allowedMergeMethods(check.capabilities),
       };
     }
@@ -297,8 +315,37 @@ export async function mergeQueueApi(
     });
 
     store.audit(user.id, 'repository.merge_queue.updated', `${repoId}:${baseBranch}:enabled=${input.enabled}:mode=${validationMode}`, repoId);
+    const mqSvc = getPlatformMergeQueue(store);
     if (input.enabled) {
-      getPlatformMergeQueue(store)?.wake(repoId, baseBranch);
+      mqSvc?.wake(repoId, baseBranch);
+    } else {
+      // Disabling stops non-merging active entries cleanly and cleans up their temporary branches.
+      const cancelled = await cancelNonMergingBranchEntries(
+        store,
+        repoId,
+        baseBranch,
+        'queue_disabled',
+        `目标分支 ${baseBranch} 的平台合并队列已停用，已移出队列并清理临时分支。`,
+      );
+      for (const entry of cancelled) {
+        await store.pg.sql`
+          UPDATE task_merge_requests
+          SET state = 'cancelled', error = NULL, updated_at = now()
+          WHERE task_id IN (SELECT id FROM tasks WHERE repository_id = ${repoId})
+            AND expected_sha = ${entry.locked_head_sha}
+            AND state IN ('waiting', 'queued')
+        `.catch(() => {});
+        if (entry.temp_branch) {
+          if (mqSvc) {
+            await mqSvc.cleanupTempBranchSafe(repoId, entry.temp_branch);
+          } else {
+            const encoded = entry.temp_branch.split('/').map(encodeURIComponent).join('/');
+            await withRepoGithub(store, repoRow, githubUrl, { contents: 'write', metadata: 'read' }, gh =>
+              gh.request('DELETE', gh.path(`/git/refs/heads/${encoded}`), undefined, true),
+            ).catch(() => {});
+          }
+        }
+      }
     }
     return buildMergeQueueOverview(store, repoId, baseBranch, validationMeta ? { validation: validationMeta } : {});
   }
@@ -335,6 +382,13 @@ export async function mergeQueueApi(
     const prNumber = Number(input.pr_number);
     if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
       return fail(400, 'merge_queue_invalid_input', 'pr_number');
+    }
+    if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'merge')) {
+      return fail(
+        409,
+        'capability_ceiling_insufficient',
+        '当前项目权限上限低于「可合并」（或项目未启用），请先在「能力与交付权限」将权限上限调整为「可合并」后再入队。',
+      );
     }
     const expectedHead = typeof input.expected_head_sha === 'string' && input.expected_head_sha.trim()
       ? input.expected_head_sha.trim().toLowerCase()
@@ -377,6 +431,12 @@ export async function mergeQueueApi(
         return fail(409, 'approval_gate_blocked', gate.detail, { reason: gate.reason, ...(gate.detail_code ? { detail: gate.detail_code } : {}) });
       }
 
+      // Fork PR explicit maintainer override requires verified GitHub repository write/maintain/admin authority,
+      // never console config.write alone.
+      const ghIdent = resolvePersonalIdentityByPrincipal(store, actorId)?.github;
+      const isGhMaintainer = Boolean(
+        ghIdent && ghIdent.status === 'active' && await githubMaintainer(store, repoId, ghIdent.github_user_id),
+      );
       const enqueued = await enqueuePlatformMergeQueue({
         store,
         reader: github,
@@ -386,7 +446,7 @@ export async function mergeQueueApi(
         baseBranch,
         enqueuedBy: `user:${actorId}`,
         enqueuedSource: 'api',
-        explicitMaintainerApprover: `explicit:console:${actorId}`,
+        explicitMaintainerApprover: isGhMaintainer ? `explicit:console:${ghIdent!.github_user_id}:${ghIdent!.login}` : null,
       });
       if (!enqueued.ok) return fail(409, enqueued.code, enqueued.detail);
       return {
@@ -404,6 +464,9 @@ export async function mergeQueueApi(
     const entryId = decodeURIComponent(deleteMatch[1]!);
     const existing = await readQueueEntryById(store, repoId, entryId);
     if (!existing) return fail(404, 'merge_queue_entry_not_found');
+    if (existing.state === 'merging') {
+      return fail(409, 'merge_queue_entry_merging', `PR #${existing.pr_number} 正在执行合入，暂不可取消或移出队列。`);
+    }
     const svc = getPlatformMergeQueue(store);
     const removed = svc
       ? await svc.evictEntry(existing, 'cancelled_by_user', `已由管理员（${user.username || actorId}）从队列移出。`, 'cancelled')

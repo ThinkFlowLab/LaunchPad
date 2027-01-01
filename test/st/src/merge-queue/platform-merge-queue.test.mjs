@@ -68,7 +68,11 @@ async function startMockGithub(t, options = {}) {
     onTempMerge: null,
     /** Optional hook invoked before PUT /pulls/{n}/merge (e.g. simulate last-second base advance or tree mismatch). */
     onBeforeMerge: null,
-    /** Map of prNumber -> forced merged tree sha (to simulate squash tree mismatch). */
+    /** Optional hook invoked right when POST /git/refs creates a temp branch (for testing Should-Fix #1). */
+    onCreateRef: null,
+    /** When true, DELETE /git/refs/heads/launchpad-queue/* returns HTTP 502 (for testing R1 atomic pause). */
+    failDeleteTempBranch: false,
+    /** Map of prNumber -> forced merged tree sha (to simulate squash tree mismatch or missing tree). */
     forcedMergedTreeByPr: new Map(),
     calls: [],
     mergeCalls: [],
@@ -244,12 +248,16 @@ async function startMockGithub(t, options = {}) {
     }
     if (req.method === 'POST' && p === `/repos/${fullName}/git/refs`) {
       const refName = String(body.ref || '').replace(/^refs\/heads\//, '');
+      if (state.onCreateRef) await state.onCreateRef(refName, String(body.sha).toLowerCase());
       state.refs.set(refName, String(body.sha).toLowerCase());
       return send({ ref: `refs/heads/${refName}`, object: { sha: String(body.sha).toLowerCase() } }, 201);
     }
     const refDelMatch = new RegExp(`^/repos/${fullName}/git/refs/heads/(.+)$`).exec(p);
     if (req.method === 'DELETE' && refDelMatch) {
       const branch = decodeURIComponent(refDelMatch[1]);
+      if (state.failDeleteTempBranch && branch.startsWith('launchpad-queue/')) {
+        return send({ message: 'Bad Gateway' }, 502);
+      }
       state.deletedRefs.push(branch);
       if (!state.refs.has(branch)) return send({ message: 'Reference does not exist' }, 422);
       state.refs.delete(branch);
@@ -275,7 +283,13 @@ async function startMockGithub(t, options = {}) {
     if (req.method === 'GET' && commitMatch) {
       const c = state.commits.get(commitMatch[1]);
       if (!c) return send({ message: 'Not Found' }, 404);
-      return send({ sha: c.sha, tree: { sha: c.tree }, committer: { date: c.date }, author: { date: c.date } });
+      return send({
+        sha: c.sha,
+        tree: c.tree ? { sha: c.tree } : {},
+        parents: c.parents || [],
+        committer: { date: c.date },
+        author: { date: c.date },
+      });
     }
     const compareMatch = new RegExp(`^/repos/${fullName}/compare/([a-f0-9]{40})\\.\\.\\.([a-f0-9]{40})$`).exec(p);
     if (req.method === 'GET' && compareMatch) {
@@ -294,9 +308,12 @@ async function startMockGithub(t, options = {}) {
     }
     const statusMatch = new RegExp(`^/repos/${fullName}/commits/([a-f0-9]{40})/status$`).exec(p);
     if (req.method === 'GET' && statusMatch) {
-      const statuses = state.statusesBySha.get(statusMatch[1]) || [];
-      const anyFail = statuses.some(s => s.state === 'failure' || s.state === 'error');
-      const allOk = statuses.length > 0 && statuses.every(s => s.state === 'success');
+      const allStatuses = state.statusesBySha.get(statusMatch[1]) || [];
+      const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+      const perPage = Math.max(1, Number(url.searchParams.get('per_page') || 100));
+      const statuses = allStatuses.slice((page - 1) * perPage, page * perPage);
+      const anyFail = allStatuses.some(s => s.state === 'failure' || s.state === 'error');
+      const allOk = allStatuses.length > 0 && allStatuses.every(s => s.state === 'success');
       return send({ state: anyFail ? 'failure' : allOk ? 'success' : 'pending', statuses });
     }
 
@@ -331,7 +348,9 @@ async function startMockGithub(t, options = {}) {
       state.mergeCalls.push({ prNumber: n, sha: body.sha, merge_method: body.merge_method });
       const liveBaseSha = state.refs.get(pr.base.ref);
       const mergeCommitSha = hex40(`merged:${pr.base.ref}:${liveBaseSha}:${pr.head.sha}:${body.merge_method}`);
-      const treeSha = state.forcedMergedTreeByPr.get(n) || hex40(`tree:${liveBaseSha}+${pr.head.sha}`);
+      const treeSha = state.forcedMergedTreeByPr.has(n)
+        ? state.forcedMergedTreeByPr.get(n)
+        : hex40(`tree:${liveBaseSha}+${pr.head.sha}`);
       state.refs.set(pr.base.ref, mergeCommitSha);
       state.commits.set(mergeCommitSha, { sha: mergeCommitSha, tree: treeSha, date: new Date(Date.now() + 5000).toISOString() });
       pr.merged = true;
@@ -343,12 +362,17 @@ async function startMockGithub(t, options = {}) {
     if (req.method === 'GET' && prMatch) {
       const pr = state.prs.get(Number(prMatch[1]));
       if (!pr) return send({ message: 'Not Found' }, 404);
-      // Dynamically refresh virtual merge_commit_sha against live base when open.
-      if (!pr.merged) {
+      // Dynamically refresh virtual merge_commit_sha against live base when open & mergeable is computed (not null/false).
+      if (!pr.merged && pr.mergeable !== null && pr.mergeable !== false && !pr.preserveMergeCommitSha) {
         const liveBaseSha = state.refs.get(pr.base.ref);
         const virtSha = hex40(`pr-${pr.number}-virtual-merge:${liveBaseSha}:${pr.head.sha}`);
         const virtTree = hex40(`tree:${liveBaseSha}+${pr.head.sha}`);
-        state.commits.set(virtSha, { sha: virtSha, tree: virtTree, date: new Date().toISOString() });
+        state.commits.set(virtSha, {
+          sha: virtSha,
+          tree: virtTree,
+          parents: [{ sha: liveBaseSha }, { sha: pr.head.sha }],
+          date: new Date().toISOString(),
+        });
         pr.merge_commit_sha = virtSha;
       }
       return send(pr);
@@ -775,15 +799,28 @@ test('mode B (pr_checks_reverify / DigitalMate): verifies status: + check: on or
   assert.equal(gh.state.dispatchCalls[0].workflow, 'pr-operations.yml');
   assert.deepEqual(gh.state.dispatchCalls[0].body, { ref: 'main', inputs: { pr_number: '402' } });
 
-  // Stale 11:30 green checks must NOT pass PR #402!
+  // Stale 30-min-ago green checks must NOT pass PR #402!
   fakeNow += 5000;
   await queue.tick();
   assert.equal(gh.state.prs.get(402).merged, false);
 
-  // Fresh post-dispatch green checks arrive -> PR #402 squash-merges cleanly!
+  // R2: A Check Run that STARTED before dispatch (staleIso) and COMPLETED after dispatch MUST NOT pass PR #402!
   const freshIso = new Date(fakeNow + 1000).toISOString();
   gh.state.statusesBySha.set(pr402.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: freshIso }]);
-  gh.state.checkRunsBySha.set(pr402.head.sha, [{ id: 4020, name: 'L1 Lint', status: 'completed', conclusion: 'success', completed_at: freshIso }]);
+  gh.state.checkRunsBySha.set(pr402.head.sha, [{
+    id: 4019, name: 'L1 Lint', status: 'completed', conclusion: 'success', started_at: staleIso, completed_at: freshIso,
+  }]);
+  fakeNow += 5000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(402).merged, false, 'run started on old base and completed after dispatch must NOT pass');
+
+  // Fresh post-dispatch green checks (started_at AND completed_at after dispatch) arrive -> PR #402 squash-merges cleanly!
+  const freshStartIso = new Date(fakeNow + 500).toISOString();
+  const freshDoneIso = new Date(fakeNow + 1500).toISOString();
+  gh.state.statusesBySha.set(pr402.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: freshDoneIso }]);
+  gh.state.checkRunsBySha.set(pr402.head.sha, [{
+    id: 4020, name: 'L1 Lint', status: 'completed', conclusion: 'success', started_at: freshStartIso, completed_at: freshDoneIso,
+  }]);
   fakeNow += 10_000;
   await queue.tick();
   assert.equal(gh.state.prs.get(402).merged, true);
@@ -948,13 +985,15 @@ test('crash recovery prevents double-merge, squash tree mismatch pauses queue, a
   assert.equal(afterRec.active[0].pr_number, 602);
   assert.equal(afterRec.active[0].state, 'verifying');
 
-  // === 2) Squash tree-hash mismatch pauses queue and notifies maintainers ===
+  // === 2) Squash tree-hash mismatch pauses queue atomically EVEN WHEN temp branch deletion returns HTTP 502 (R1) ===
   const e602 = afterRec.active[0];
+  gh.state.failDeleteTempBranch = true;
   gh.state.checkRunsBySha.set(e602.temp_commit_sha, [{ id: 602, name: 'unit', status: 'completed', conclusion: 'success' }]);
   await recoveredService.tick();
+  gh.state.failDeleteTempBranch = false;
 
   const cfgPaused = await readMergeQueueConfig(store, gh.repoId, 'main');
-  assert.equal(cfgPaused?.paused, true, 'tree mismatch must immediately pause the branch queue');
+  assert.equal(cfgPaused?.paused, true, 'tree mismatch must atomically pause queue even if temp branch delete fails with 502');
   assert.match(String(cfgPaused?.paused_reason), /树哈希不一致/);
   assert.equal(gh.state.comments.some(c => c.prNumber === 602 && c.body.includes('一致性告警')), true);
   // PR #603 must NOT advance while paused!
@@ -991,4 +1030,276 @@ test('crash recovery prevents double-merge, squash tree mismatch pauses queue, a
   await restartedService.recoverOnStartup();
   assert.equal(gh.state.prs.get(603).merged, true, 'verifying entry recovered after restart and completed merge');
   assert.equal((await listQueueEntries(store, gh.repoId, 'main')).active.length, 0);
+});
+
+test('review hardening (F1-F7): backdated base commit forces reverify, missing tree fails closed, console removal settles merge request, merging resists cancel, disable drains & sweeps, Fork API requires GitHub maintainer, unrestricted push warns', async t => {
+  const gh = await startMockGithub(t, {
+    allowMergeCommit: false,
+    allowSquashMerge: true,
+    allowRebaseMerge: false,
+    workflows: {
+      'ci.yml': 'name: CI\non:\n  push:\n    branches:\n      - main\n      - "launchpad-queue/**"\njobs: {}\n',
+      'deploy.yml': 'name: Auto Deploy\non: push\njobs: {}\n',
+      'pr-operations.yml': 'name: Reverify\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\njobs: {}\n',
+    },
+  });
+  const h = await harness(t, undefined, { githubUrl: gh.url });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId);
+  const sql = h.store.pg.sql;
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge', auto_merge_policy='allow_all' WHERE repository_id=?", repo.id);
+
+  // Stop automatic service poller so we drive deterministic ticks via our own fake clock.
+  const { getPlatformMergeQueue } = await import('../../../../dist/merge-queue/index.js');
+  await getPlatformMergeQueue(h.store)?.close();
+  let fakeNow = Date.now();
+  const queue = new PlatformMergeQueueService(h.store, { githubUrl: gh.url, now: () => fakeNow, pollIntervalMs: 1000, log: () => {} });
+  t.after(() => queue.close());
+
+  // === F7: probe & PUT /config report unrestricted `on: push` workflows (deploy.yml) ===
+  const probed = await admin(`/api/repositories/${repo.id}/merge-queue?base_branch=main&probe=1`);
+  assert.equal(probed.status, 200);
+  assert.deepEqual(probed.value.probe.explicit_queue_workflows, ['ci.yml']);
+  assert.deepEqual(probed.value.probe.unrestricted_push_workflows, ['deploy.yml']);
+
+  const enabledTemp = await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'temp_branch',
+    merge_method: 'squash',
+    timeout_minutes: 30,
+    required_checks: [{ check_key: 'check:unit', display_name: 'unit' }],
+  });
+  assert.equal(enabledTemp.status, 200);
+  assert.deepEqual(enabledTemp.value.validation.unrestricted_push_workflows, ['deploy.yml']);
+
+  // === F6: Console admin WITHOUT GitHub maintainer identity cannot enqueue unapproved Fork PR ===
+  const forkPr = gh.addPr(701, { isFork: true, title: 'Unapproved fork via console API' });
+  const forkDenied = await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 701 });
+  assert.equal(forkDenied.status, 409);
+  assert.equal(forkDenied.value.error, 'fork_pr_maintainer_approval_required');
+
+  // Once a GitHub maintainer approves exact head_sha, console POST /entries succeeds!
+  await sql`INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role)
+    VALUES ('inst-f6', ${repo.id}, '7701', 'gh-maint', 'write')`;
+  gh.state.prReviews.set(701, [{ user: { id: 7701, login: 'gh-maint', type: 'User' }, state: 'APPROVED', commit_id: forkPr.head.sha }]);
+  const forkAllowed = await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 701 });
+  assert.equal(forkAllowed.status, 201);
+  assert.equal(forkAllowed.value.enqueued, true);
+  await queue.tick();
+  const verifying701 = (await listQueueEntries(h.store, repo.id, 'main')).active[0];
+  assert.equal(verifying701.state, 'verifying');
+  assert.equal(gh.state.refs.has(verifying701.temp_branch), true);
+
+  // === F5: Disabling queue stops/cancels verifying + queued entries, cleans temp branch, and orphan sweeper still covers disabled repo ===
+  const pr702 = gh.addPr(702);
+  await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 702 });
+  const disabledRes = await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: false,
+    validation_mode: 'temp_branch',
+    merge_method: 'squash',
+    timeout_minutes: 30,
+    required_checks: [{ check_key: 'check:unit', display_name: 'unit' }],
+  });
+  assert.equal(disabledRes.status, 200);
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0);
+  assert.equal(gh.state.refs.has(verifying701.temp_branch), false, 'disabling queue cleans verifying temp branch');
+
+  // Even while config is disabled, orphan sweeper still sweeps leftover launchpad-queue/* branches!
+  const disabledOrphan = 'launchpad-queue/main/pr-799-deadbeef0000';
+  gh.state.refs.set(disabledOrphan, hex40('disabled-orphan'));
+  const sweepDisabled = await queue.sweepOrphanTempBranches();
+  assert.equal(sweepDisabled.deletedBranches.includes(`${gh.fullName}:${disabledOrphan}`), true);
+  assert.equal(gh.state.refs.has(disabledOrphan), false);
+
+  // === F4: `merging` entry cannot be cancelled via DELETE /entries/:id or evicted by webhook ===
+  await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'temp_branch',
+    merge_method: 'squash',
+    timeout_minutes: 30,
+    required_checks: [{ check_key: 'check:unit', display_name: 'unit' }],
+  });
+  const pr703 = gh.addPr(703);
+  const enq703 = await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 703 });
+  assert.equal(enq703.status, 201);
+  await queue.tick();
+  await updateQueueEntry(h.store, enq703.value.entry.id, repo.id, 'main', {
+    state: 'merging',
+    candidateBaseSha: gh.state.refs.get('main'),
+    verifiedTreeSha: hex40(`tree:${gh.state.refs.get('main')}+${pr703.head.sha}`),
+    nextPollAt: new Date(fakeNow).toISOString(),
+  });
+  const delMerging = await admin(`/api/repositories/${repo.id}/merge-queue/entries/${encodeURIComponent(enq703.value.entry.id)}`, 'DELETE');
+  assert.equal(delMerging.status, 409);
+  assert.equal(delMerging.value.error, 'merge_queue_entry_merging');
+  await queue.handleWebhook(repo.id, 'pull_request', {
+    action: 'synchronize',
+    pull_request: { number: 703, head: { sha: hex40('race-push') }, base: { ref: 'main' } },
+  });
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active[0]?.state, 'merging');
+  // Clean up PR #703 cleanly via merge completion.
+  await queue.tick();
+  assert.equal(gh.state.prs.get(703).merged, true);
+
+  // === F3: Console mergeApi removal settles task_merge_requests to blocked and NEVER infinitely re-enqueues ===
+  const pr704 = gh.addPr(704);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-f3',?,'task.request','running','f3 test','{}')", repo.id);
+  const records = new TaskRecords(h.store);
+  await records.contract('t-f3', { goal: 'ship', scope: ['src'], criteria: ['green'], endpoint: 'reviewable_pull_request' });
+  const cand = await records.submit('t-f3', [{ kind: 'code', reference: 'ws', version: pr704.head.sha, content: { tree_sha: pr704.head.sha } }], [], { summary: 'done' });
+  await records.decide('t-f3', cand.id, cand.revision, { outcome: 'pass', reason: 'ok', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true, policy_hash: sha256('') }, 'pr_opened');
+  await seed(h.store, 'UPDATE tasks SET result=? WHERE id=?', JSON.stringify({ pr_number: 704, sha: pr704.head.sha }), 't-f3');
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES(?,704,'1','900',?,'bot/pr-704',?,'t-f3',0)", repo.id, repo.id, pr704.head.sha);
+
+  const consoleUser = { id: 'admin', role: 'super_admin', repositories: [repo.id] };
+  const cQueued = await mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-f3/merge'), { expected_sha: pr704.head.sha, merge_method: 'squash' }, gh.url);
+  assert.equal(cQueued.status, 'queued');
+  await queue.tick();
+  const e704 = (await listQueueEntries(h.store, repo.id, 'main')).active[0];
+  gh.state.checkRunsBySha.set(e704.temp_commit_sha, [{ id: 704, name: 'unit', status: 'completed', conclusion: 'failure' }]);
+  fakeNow += 2000;
+  await queue.tick();
+
+  // task_merge_requests is now settled as blocked (stopping engine.ts 15s polling immediately);
+  // even if an in-flight poller from the same merge_requested generation races while state is still queued,
+  // mergeApi MUST refuse silent re-enqueue with merge_queue_removed.
+  const [tmr] = await sql`SELECT state, error FROM task_merge_requests WHERE task_id = 't-f3'`;
+  assert.equal(tmr?.state, 'blocked');
+  assert.equal(tmr?.error, 'required_checks_failed');
+  await sql`UPDATE task_merge_requests SET state = 'queued' WHERE task_id = 't-f3'`;
+  await assert.rejects(
+    () => mergeApi(h.store, consoleUser, 'POST', new URL('http://local/api/tasks/t-f3/merge'), { expected_sha: pr704.head.sha, merge_method: 'squash' }, gh.url),
+    err => err.code === 'merge_queue_removed',
+  );
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0);
+
+  // === F1 & F2: Mode B backdated base commit MUST still reverify, and null merge_commit_sha / missing actual tree fails closed ===
+  await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main',
+    enabled: true,
+    validation_mode: 'pr_checks_reverify',
+    merge_method: 'squash',
+    timeout_minutes: 30,
+    reverify_workflow: 'pr-operations.yml',
+    reverify_workflow_inputs: { pr_number: '{{pr_number}}' },
+    required_checks: [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+  });
+  const baseBeforeF1 = gh.state.refs.get('main');
+  const pr705 = gh.addPr(705, { baseSha: baseBeforeF1 });
+  // Simulate a pusher-backdated main commit whose committer.date is 2 days OLDER than PR #705's green status!
+  const backdatedBaseSha = hex40('backdated-main-commit');
+  gh.advanceBase('main', backdatedBaseSha, new Date(fakeNow - 48 * 3600_000).toISOString());
+  gh.state.statusesBySha.set(pr705.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow - 60_000).toISOString() }]);
+  // Also simulate GitHub initially returning mergeable=null / merge_commit_sha=null (F2)!
+  pr705.mergeable = null;
+  pr705.merge_commit_sha = null;
+
+  await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 705 });
+  await queue.tick();
+  assert.equal(gh.state.prs.get(705).merged, false, 'backdated base commit MUST NOT bypass reverify');
+  assert.equal(gh.state.dispatchCalls.some(d => d.body?.inputs?.pr_number === '705'), true, 'reverify workflow dispatched despite backdated base commit date');
+
+  // Fresh green check arrives, but PR merge_commit_sha is STILL null -> MUST wait in verifying (never merge with null verified_tree_sha)!
+  const freshAfterDispatch = new Date(fakeNow + 2000).toISOString();
+  gh.state.statusesBySha.set(pr705.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: freshAfterDispatch }]);
+  fakeNow += 5000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(705).merged, false, 'must NOT merge while verified_tree_sha is unavailable');
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active[0]?.state, 'verifying');
+
+  // Once GitHub computes merge_commit_sha & tree, PR #705 merges; if post-merge commit tree is unreadable, fail-closed pauses queue!
+  const computedMergeSha = hex40('computed-merge-705');
+  const computedTreeSha = hex40('computed-tree-705');
+  gh.state.commits.set(computedMergeSha, { sha: computedMergeSha, tree: computedTreeSha, date: freshAfterDispatch });
+  pr705.mergeable = true;
+  pr705.merge_commit_sha = computedMergeSha;
+  // Delete the post-merge commit tree via forcedMergedTreeByPr='' -> actualTreeSha missing -> fail-closed!
+  gh.state.forcedMergedTreeByPr.set(705, ''); // empty tree -> actualTreeSha missing -> fail-closed!
+  fakeNow += 5000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(705).merged, true);
+  const cfgAfterMissingTree = await readMergeQueueConfig(h.store, repo.id, 'main');
+  assert.equal(cfgAfterMissingTree?.paused, true, 'unverifiable post-merge tree hash must fail-closed and pause queue');
+  assert.match(String(cfgAfterMissingTree?.paused_reason), /无法完成树哈希一致性核验/);
+
+  // === R5: Capability ceiling enforced on POST /entries AND re-checked before merge ===
+  await resumeMergeQueue(h.store, repo.id, 'main', 'admin');
+  await seed(h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id=?", repo.id);
+  const pr706 = gh.addPr(706);
+  const lowCeilPost = await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 706 });
+  assert.equal(lowCeilPost.status, 409);
+  assert.equal(lowCeilPost.value.error, 'capability_ceiling_insufficient');
+
+  // Enqueue under merge ceiling, then lower ceiling to comment before merge -> evicted without merging!
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge' WHERE repository_id=?", repo.id);
+  const enq706 = await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 706 });
+  assert.equal(enq706.status, 201);
+  await queue.tick();
+  await seed(h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id=?", repo.id);
+  fakeNow += 5000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(706).merged, false, 'lowering capability ceiling after enqueue must stop merge');
+  const evicted706 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.pr_number === 706);
+  assert.equal(evicted706?.failure_code, 'capability_ceiling_insufficient');
+
+  // === Should-Fix #1, #3, #5: temp_branch saved before POST /git/refs, stale virtual merge parents rejected, paginated /status ===
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge' WHERE repository_id=?", repo.id);
+  await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main', enabled: true, validation_mode: 'temp_branch', merge_method: 'squash',
+    timeout_minutes: 30, required_checks: [{ check_key: 'status:Gate / Page2', display_name: 'Gate / Page2' }],
+  });
+  const pr707 = gh.addPr(707);
+  let ownedBeforeRefCreated = false;
+  const { listActiveTempBranches } = await import('../../../../dist/merge-queue/index.js');
+  gh.state.onCreateRef = async refName => {
+    const owned = await listActiveTempBranches(h.store, repo.id);
+    ownedBeforeRefCreated = owned.has(refName);
+  };
+  await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 707 });
+  await queue.tick();
+  gh.state.onCreateRef = null;
+  assert.equal(ownedBeforeRefCreated, true, 'temp_branch must be recorded in DB before POST /git/refs so orphan sweep never deletes it');
+
+  // Should-Fix #5: required status on page 2 (>100 commit statuses) is still discovered & passes!
+  const e707 = (await listQueueEntries(h.store, repo.id, 'main')).active[0];
+  const paddedStatuses = Array.from({ length: 105 }, (_, i) => ({
+    context: `filler/status-${i}`, state: 'success', updated_at: new Date(fakeNow).toISOString(),
+  }));
+  paddedStatuses.push({ context: 'Gate / Page2', state: 'success', updated_at: new Date(fakeNow).toISOString() });
+  gh.state.statusesBySha.set(e707.temp_commit_sha, paddedStatuses);
+  fakeNow += 5000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(707).merged, true, 'required status on page 2 of /status must be read and pass');
+
+  // Should-Fix #3: Mode B rejects stale virtual merge_commit_sha whose parents do not match [liveBaseSha, lockedHeadSha]!
+  await admin(`/api/repositories/${repo.id}/merge-queue/config`, 'PUT', {
+    base_branch: 'main', enabled: true, validation_mode: 'pr_checks_reverify', merge_method: 'squash',
+    timeout_minutes: 30, reverify_workflow: 'pr-operations.yml',
+    required_checks: [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+  });
+  const liveMain708 = gh.state.refs.get('main');
+  const pr708 = gh.addPr(708, { baseSha: liveMain708 });
+  const staleVirtSha = hex40('stale-virt-merge-708');
+  gh.state.commits.set(staleVirtSha, {
+    sha: staleVirtSha,
+    tree: hex40('stale-virt-tree-708'),
+    parents: [{ sha: hex40('older-base-sha') }, { sha: pr708.head.sha }],
+    date: new Date(fakeNow).toISOString(),
+  });
+  pr708.merge_commit_sha = staleVirtSha;
+  pr708.preserveMergeCommitSha = true;
+  gh.state.statusesBySha.set(pr708.head.sha, [{ context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow).toISOString() }]);
+  await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 708 });
+  await queue.tick();
+  assert.equal(gh.state.prs.get(708).merged, false, 'stale virtual merge commit whose parents omit liveBaseSha must not be trusted');
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active[0]?.state, 'verifying');
+  pr708.preserveMergeCommitSha = false;
+  fakeNow += 5000;
+  await queue.tick();
+  assert.equal(gh.state.prs.get(708).merged, true);
 });

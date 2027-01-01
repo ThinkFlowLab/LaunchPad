@@ -141,18 +141,24 @@ export function evaluateRequiredChecks(
       }
       const statusRaw = String(run.status || 'in_progress').toLowerCase();
       const conclusionRaw = run.conclusion == null ? null : String(run.conclusion).toLowerCase();
+      const startedIso = typeof run.started_at === 'string' ? run.started_at : null;
+      const startedMs = startedIso ? Date.parse(startedIso) : NaN;
       const updatedIso = typeof run.completed_at === 'string'
         ? run.completed_at
-        : typeof run.started_at === 'string'
-          ? run.started_at
-          : null;
+        : startedIso;
       const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
       const detailsUrl = typeof run.html_url === 'string' && /^https?:\/\//i.test(run.html_url)
         ? run.html_url
         : typeof run.details_url === 'string' && /^https?:\/\//i.test(run.details_url)
           ? run.details_url
           : null;
-      if (minUpdatedAtMs !== null && (!Number.isFinite(updatedMs) || updatedMs < minUpdatedAtMs)) {
+      // When minUpdatedAtMs is enforced (Mode B after base advance / reverify dispatch), a Check Run must have
+      // STARTED at or after minUpdatedAtMs — otherwise a run that started on the old base and finished after
+      // dispatch would falsely pass as fresh re-verification.
+      const runFresh = minUpdatedAtMs === null
+        ? true
+        : Number.isFinite(startedMs) && startedMs >= minUpdatedAtMs && Number.isFinite(updatedMs) && updatedMs >= minUpdatedAtMs;
+      if (!runFresh) {
         items.push({
           check_key: key,
           display_name: req.display_name,
@@ -223,64 +229,93 @@ function matchWorkflowBranchGlob(pattern: string, branch: string): boolean {
   }
 }
 
+export type WorkflowLaunchpadQueueTriggerKind = 'explicit' | 'unrestricted' | 'none';
+
 /**
- * Checks whether a parsed GitHub Actions workflow YAML triggers on `push` to `launchpad-queue/<baseBranch>/pr-1-0123456789ab`.
- * Also handles YAML 1.1 quirk where unquoted `on:` parses as boolean key `true`.
+ * Classifies how a GitHub Actions workflow YAML triggers on `push` to `launchpad-queue/<baseBranch>/pr-1-0123456789ab`:
+ * - `'explicit'`: `on.push.branches` explicitly targets `launchpad-queue/...` (not a catch-all glob).
+ * - `'unrestricted'`: triggers `launchpad-queue/...` via an unrestricted `push` trigger (e.g. `on: push`, `on: [push]`,
+ *   `on.push` without `branches`, catch-all `branches: ['**']`, or `branches-ignore` that does not exclude `launchpad-queue/**`).
+ *   Administrators must be warned about these workflows (e.g. deploy workflows) before/when enabling `temp_branch` mode.
+ * - `'none'`: does not trigger on `launchpad-queue/<baseBranch>/...`.
  */
-export function workflowTriggersLaunchpadQueue(yamlContent: string, baseBranch: string): boolean {
+export function classifyWorkflowLaunchpadQueueTrigger(yamlContent: string, baseBranch: string): WorkflowLaunchpadQueueTriggerKind {
   const sampleBranch = `${PLATFORM_QUEUE_BRANCH_PREFIX}${baseBranch}/pr-1-0123456789ab`;
   let doc: unknown;
   try {
     doc = YAML.parse(yamlContent);
   } catch {
-    return false;
+    return 'none';
   }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return 'none';
   const record = doc as Record<string, unknown>;
   const onNode = record.on ?? record.true;
-  if (onNode == null) return false;
+  if (onNode == null) return 'none';
   if (typeof onNode === 'string') {
-    return onNode.trim() === 'push';
+    return onNode.trim() === 'push' ? 'unrestricted' : 'none';
   }
   if (Array.isArray(onNode)) {
-    return onNode.some(item => typeof item === 'string' && item.trim() === 'push');
+    return onNode.some(item => typeof item === 'string' && item.trim() === 'push') ? 'unrestricted' : 'none';
   }
-  if (typeof onNode !== 'object') return false;
+  if (typeof onNode !== 'object') return 'none';
   const onObj = onNode as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(onObj, 'push')) return false;
+  if (!Object.prototype.hasOwnProperty.call(onObj, 'push')) return 'none';
   const push = onObj.push;
   // `on: { push: null }` or `on: { push: {} }` triggers on all branch pushes.
-  if (push == null) return true;
-  if (typeof push !== 'object' || Array.isArray(push)) return false;
+  if (push == null) return 'unrestricted';
+  if (typeof push !== 'object' || Array.isArray(push)) return 'none';
   const pushObj = push as Record<string, unknown>;
   const branches = Array.isArray(pushObj.branches) ? pushObj.branches.map(String) : null;
   const branchesIgnore = Array.isArray(pushObj['branches-ignore']) ? pushObj['branches-ignore'].map(String) : null;
 
   if (branches && branches.length > 0) {
     let matched = false;
+    let matchedExplicit = false;
+    let matchedUnrestricted = false;
     for (const pat of branches) {
-      if (pat.startsWith('!')) {
-        if (matchWorkflowBranchGlob(pat.slice(1), sampleBranch)) matched = false;
-      } else if (matchWorkflowBranchGlob(pat, sampleBranch)) {
+      const clean = pat.trim();
+      if (clean.startsWith('!')) {
+        if (matchWorkflowBranchGlob(clean.slice(1), sampleBranch)) {
+          matched = false;
+          matchedExplicit = false;
+          matchedUnrestricted = false;
+        }
+      } else if (matchWorkflowBranchGlob(clean, sampleBranch)) {
         matched = true;
+        if (clean.startsWith(PLATFORM_QUEUE_BRANCH_PREFIX) || clean === 'launchpad-queue/**') {
+          matchedExplicit = true;
+        } else {
+          matchedUnrestricted = true;
+        }
       }
     }
-    return matched;
+    if (!matched) return 'none';
+    if (matchedExplicit && !matchedUnrestricted) return 'explicit';
+    return 'unrestricted';
   }
   if (branchesIgnore && branchesIgnore.length > 0) {
     let ignored = false;
     for (const pat of branchesIgnore) {
-      if (pat.startsWith('!')) {
-        if (matchWorkflowBranchGlob(pat.slice(1), sampleBranch)) ignored = false;
-      } else if (matchWorkflowBranchGlob(pat, sampleBranch)) {
+      const clean = pat.trim();
+      if (clean.startsWith('!')) {
+        if (matchWorkflowBranchGlob(clean.slice(1), sampleBranch)) ignored = false;
+      } else if (matchWorkflowBranchGlob(clean, sampleBranch)) {
         ignored = true;
       }
     }
-    return !ignored;
+    return ignored ? 'none' : 'unrestricted';
   }
   // If only `tags` / `tags-ignore` is configured without `branches`, branch pushes do not trigger.
-  if (pushObj.tags !== undefined || pushObj['tags-ignore'] !== undefined) return false;
-  return true;
+  if (pushObj.tags !== undefined || pushObj['tags-ignore'] !== undefined) return 'none';
+  return 'unrestricted';
+}
+
+/**
+ * Checks whether a parsed GitHub Actions workflow YAML triggers on `push` to `launchpad-queue/<baseBranch>/pr-1-0123456789ab`.
+ * Also handles YAML 1.1 quirk where unquoted `on:` parses as boolean key `true`.
+ */
+export function workflowTriggersLaunchpadQueue(yamlContent: string, baseBranch: string): boolean {
+  return classifyWorkflowLaunchpadQueueTrigger(yamlContent, baseBranch) !== 'none';
 }
 
 export function workflowHasWorkflowDispatch(yamlContent: string): boolean {
@@ -332,8 +367,61 @@ export function allowedMergeMethods(caps: RepositoryMergeCapabilities): MergeQue
   return list;
 }
 
+export interface QueueWorkflowScanResult {
+  explicitWorkflows: string[];
+  unrestrictedPushWorkflows: string[];
+  matchingWorkflows: string[];
+}
+
+/** Scans `.github/workflows/*.{yml,yaml}` on `baseBranch` to identify explicit `launchpad-queue/**` triggers and unrestricted `push` workflows. */
+export async function scanLaunchpadQueueWorkflows(
+  github: Pick<GitHub, 'request' | 'path'>,
+  baseBranch: string,
+): Promise<QueueWorkflowScanResult> {
+  const entries = await github.request(
+    'GET',
+    github.path(`/contents/.github/workflows?ref=${encodeURIComponent(baseBranch)}`),
+    undefined,
+    true,
+  );
+  const files = Array.isArray(entries)
+    ? entries.filter((item: any) => item?.type === 'file' && /\.(?:ya?ml)$/i.test(String(item?.name || '')))
+    : [];
+  const explicitWorkflows: string[] = [];
+  const unrestrictedPushWorkflows: string[] = [];
+  for (const file of files.slice(0, 60)) {
+    const filePath = String(file.path || `.github/workflows/${file.name}`);
+    try {
+      const contentRes = await github.request(
+        'GET',
+        github.path(`/contents/${filePath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(baseBranch)}`),
+        undefined,
+        true,
+      );
+      if (!contentRes || typeof contentRes.content !== 'string') continue;
+      const decoded = Buffer.from(contentRes.content, 'base64').toString('utf8');
+      const kind = classifyWorkflowLaunchpadQueueTrigger(decoded, baseBranch);
+      if (kind === 'explicit') explicitWorkflows.push(String(file.name));
+      else if (kind === 'unrestricted') unrestrictedPushWorkflows.push(String(file.name));
+    } catch {
+      // Ignore single unreadable workflow file; others may still match.
+    }
+  }
+  return {
+    explicitWorkflows,
+    unrestrictedPushWorkflows,
+    matchingWorkflows: [...explicitWorkflows, ...unrestrictedPushWorkflows],
+  };
+}
+
 export type EnablementValidationResult =
-  | { ok: true; capabilities: RepositoryMergeCapabilities; matchingWorkflows: string[] }
+  | {
+      ok: true;
+      capabilities: RepositoryMergeCapabilities;
+      matchingWorkflows: string[];
+      explicitWorkflows: string[];
+      unrestrictedPushWorkflows: string[];
+    }
   | { ok: false; code: string; detail: string; allowed_methods?: MergeQueueMethod[] };
 
 /**
@@ -385,15 +473,12 @@ export async function validateMergeQueueEnablement(
   }
 
   const matchingWorkflows: string[] = [];
+  let explicitWorkflows: string[] = [];
+  let unrestrictedPushWorkflows: string[] = [];
   if (params.validationMode === 'temp_branch') {
-    let entries: any;
+    let scan: QueueWorkflowScanResult;
     try {
-      entries = await github.request(
-        'GET',
-        github.path(`/contents/.github/workflows?ref=${encodeURIComponent(params.baseBranch)}`),
-        undefined,
-        true,
-      );
+      scan = await scanLaunchpadQueueWorkflows(github, params.baseBranch);
     } catch {
       return {
         ok: false,
@@ -401,27 +486,9 @@ export async function validateMergeQueueEnablement(
         detail: `无法读取目标分支 ${params.baseBranch} 的 .github/workflows/ 目录，无法确认是否包含 launchpad-queue/** 触发配置。`,
       };
     }
-    const files = Array.isArray(entries)
-      ? entries.filter((item: any) => item?.type === 'file' && /\.(?:ya?ml)$/i.test(String(item?.name || '')))
-      : [];
-    for (const file of files.slice(0, 60)) {
-      const filePath = String(file.path || `.github/workflows/${file.name}`);
-      try {
-        const contentRes = await github.request(
-          'GET',
-          github.path(`/contents/${filePath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(params.baseBranch)}`),
-          undefined,
-          true,
-        );
-        if (!contentRes || typeof contentRes.content !== 'string') continue;
-        const decoded = Buffer.from(contentRes.content, 'base64').toString('utf8');
-        if (workflowTriggersLaunchpadQueue(decoded, params.baseBranch)) {
-          matchingWorkflows.push(String(file.name));
-        }
-      } catch {
-        // Ignore single unreadable workflow file; others may still match.
-      }
-    }
+    explicitWorkflows = scan.explicitWorkflows;
+    unrestrictedPushWorkflows = scan.unrestrictedPushWorkflows;
+    matchingWorkflows.push(...scan.matchingWorkflows);
     if (!matchingWorkflows.length) {
       return {
         ok: false,
@@ -464,7 +531,7 @@ export async function validateMergeQueueEnablement(
     }
   }
 
-  return { ok: true, capabilities, matchingWorkflows };
+  return { ok: true, capabilities, matchingWorkflows, explicitWorkflows, unrestrictedPushWorkflows };
 }
 
 /** Determines whether a GitHub PR object originates from a fork (or a deleted head fork repository). */

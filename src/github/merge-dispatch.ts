@@ -19,6 +19,8 @@ import {
   verifyForkPrMaintainerApproval,
 } from '../merge-queue/validation.js';
 import { getPlatformMergeQueue } from '../merge-queue/worker.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import { covers, projectCeiling } from '../projects/ceiling.js';
 import type { MergeQueueConfigRow, MergeQueueEnqueueSource, MergeQueueEntryRow } from '../merge-queue/types.js';
 
 /**
@@ -206,6 +208,14 @@ export async function enqueuePlatformMergeQueue(
   const liveHead = typeof pr.head?.sha === 'string' ? pr.head.sha.toLowerCase() : '';
   if (liveHead && liveHead !== headSha) {
     return { ok: false, code: 'head_sha_mismatch', detail: `Pull request #${prNumber} head changed to ${liveHead.slice(0, 12)} (expected ${headSha.slice(0, 12)}).` };
+  }
+  const policy = await readPolicy(input.store, input.repositoryId);
+  if (!policy?.enabled || !covers(projectCeiling(input.store, input.repositoryId, policy), 'merge')) {
+    return {
+      ok: false,
+      code: 'capability_ceiling_insufficient',
+      detail: `Project capability ceiling must cover 'merge' (and project must be enabled) before enqueueing pull request #${prNumber} into the LaunchPad merge queue.`,
+    };
   }
 
   const isFork = isForkPullRequest(pr);

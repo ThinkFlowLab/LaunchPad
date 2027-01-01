@@ -167,6 +167,30 @@ export async function listEnabledMergeQueueConfigs(
   return rows.map(row => mapConfig(row as Record<string, unknown>));
 }
 
+/**
+ * Lists distinct repository IDs that may own `launchpad-queue/*` temporary branches — including disabled configs
+ * or repositories that have ever created a temp branch — so disabling a queue never strands orphan branches.
+ */
+export async function listTempBranchSweepRepoIds(
+  store: Pick<Store, 'pg'>,
+): Promise<string[]> {
+  const rows = await store.pg.sql`
+    SELECT DISTINCT repository_id FROM (
+      SELECT c.repository_id
+      FROM merge_queue_configs c
+      JOIN policies p ON p.repository_id = c.repository_id
+      WHERE c.validation_mode = 'temp_branch' AND p.enabled = 1
+      UNION
+      SELECT e.repository_id
+      FROM merge_queue_entries e
+      JOIN policies p ON p.repository_id = e.repository_id
+      WHERE e.temp_branch IS NOT NULL AND p.enabled = 1
+    ) t
+    ORDER BY repository_id ASC
+  `;
+  return rows.map(r => String(r.repository_id));
+}
+
 export async function upsertMergeQueueConfig(
   store: Pick<Store, 'pg'>,
   input: {
@@ -558,6 +582,24 @@ export async function enqueuePlatformQueueEntry(
   });
 }
 
+export async function readLatestFinishedEntryForPrHead(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  prNumber: number,
+  headSha: string,
+): Promise<MergeQueueEntryRow | null> {
+  const [row] = await store.pg.sql`
+    SELECT * FROM merge_queue_entries
+    WHERE repository_id = ${repositoryId}
+      AND pr_number = ${prNumber}
+      AND locked_head_sha = ${headSha.toLowerCase()}
+      AND state IN ('merged', 'removed', 'cancelled')
+    ORDER BY finished_at DESC NULLS LAST, updated_at DESC
+    LIMIT 1
+  `;
+  return row ? mapEntry(row as Record<string, unknown>) : null;
+}
+
 export async function readActiveEntryForPr(
   store: Pick<Store, 'pg'>,
   repositoryId: string,
@@ -649,7 +691,7 @@ export async function listPendingQueueBranches(
         JOIN policies p ON p.repository_id = e.repository_id
         WHERE e.state IN ('queued', 'preparing', 'verifying', 'merging')
           AND p.enabled = 1
-          AND (c.paused = FALSE OR e.state = 'merging')
+          AND ((c.enabled = TRUE AND c.paused = FALSE) OR e.state = 'merging')
         ORDER BY e.repository_id ASC, e.base_branch ASC
       `
     : await store.pg.sql`
@@ -660,7 +702,7 @@ export async function listPendingQueueBranches(
         WHERE e.state IN ('queued', 'preparing', 'verifying', 'merging')
           AND (e.state = 'queued' OR e.next_poll_at <= ${nowIso}::timestamptz)
           AND p.enabled = 1
-          AND (c.paused = FALSE OR e.state = 'merging')
+          AND ((c.enabled = TRUE AND c.paused = FALSE) OR e.state = 'merging')
         ORDER BY e.repository_id ASC, e.base_branch ASC
       `;
   return rows.map(r => ({ repository_id: String(r.repository_id), base_branch: String(r.base_branch) }));
@@ -689,8 +731,8 @@ export async function claimQueueHead(
     `;
     if (inflight) {
       const mapped = mapEntry(inflight as Record<string, unknown>);
-      // While paused, only an already-merging entry is allowed to settle/reconcile (never start new verification/merge).
-      if (config.paused && mapped.state !== 'merging') return null;
+      // While disabled or paused, only an already-merging entry is allowed to settle/reconcile (never start new verification/merge).
+      if ((!config.enabled || config.paused) && mapped.state !== 'merging') return null;
       return { entry: mapped, config, requiredChecks };
     }
 
@@ -714,6 +756,72 @@ export async function claimQueueHead(
     if (!claimed) return null;
     await syncQueueRankProjections(sql, repositoryId, baseBranch);
     return { entry: mapEntry(claimed as Record<string, unknown>), config, requiredChecks };
+  });
+}
+
+/**
+ * Atomically settles a merged queue entry and, when post-merge tree verification failed or was unverifiable,
+ * pauses the branch queue inside the SAME PostgreSQL transaction BEFORE any best-effort GitHub cleanup.
+ * This guarantees that a 502 during temp-branch deletion or a process crash can never skip pausing the queue.
+ */
+export async function settleMergedQueueEntry(
+  store: Pick<Store, 'pg'>,
+  entryId: string,
+  repositoryId: string,
+  baseBranch: string,
+  params: {
+    mergeCommitSha: string | null;
+    treeMismatch: boolean;
+    failureCode: string | null;
+    failureReason: string | null;
+  },
+): Promise<MergeQueueEntryRow | null> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const [current] = await sql`SELECT * FROM merge_queue_entries WHERE id = ${entryId} FOR UPDATE`;
+    if (!current) return null;
+    const mappedCur = mapEntry(current as Record<string, unknown>);
+    if (mappedCur.state === 'merged' || mappedCur.state === 'removed' || mappedCur.state === 'cancelled') {
+      return mappedCur;
+    }
+
+    const reasonText = params.failureReason ? params.failureReason.slice(0, 1500) : null;
+    const [updated] = await sql`
+      UPDATE merge_queue_entries
+      SET
+        state = 'merged',
+        merge_commit_sha = ${params.mergeCommitSha},
+        failure_code = ${params.treeMismatch ? params.failureCode : null},
+        failure_reason = ${params.treeMismatch ? reasonText : null},
+        last_checked_at = now(),
+        updated_at = now(),
+        finished_at = COALESCE(finished_at, now())
+      WHERE id = ${entryId}
+      RETURNING *
+    `;
+    const mappedNext = mapEntry(updated as Record<string, unknown>);
+
+    if (params.treeMismatch && reasonText) {
+      await sql`
+        UPDATE merge_queue_configs
+        SET paused = TRUE, paused_reason = ${reasonText.slice(0, 500)}, paused_at = now(), updated_by = 'system', updated_at = now()
+        WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+      `;
+    }
+
+    await upsertPrMergeQueueState(sql, {
+      repositoryId,
+      prNumber: mappedNext.pr_number,
+      source: 'launchpad',
+      state: 'merged',
+      baseBranch,
+      position: null,
+      lockedHeadSha: mappedNext.locked_head_sha,
+      tempBranch: mappedNext.temp_branch,
+      reason: mappedNext.failure_reason,
+    });
+    await syncQueueRankProjections(sql, repositoryId, baseBranch);
+    return mappedNext;
   });
 }
 
@@ -812,6 +920,8 @@ export async function updateQueueEntry(
 /**
  * Removes or cancels an active queue entry (either by entryId or by prNumber), returning the updated row
  * so the caller can clean up any associated `launchpad-queue/*` branch and wake the next entry.
+ * Entries currently in `merging` are protected against concurrent cancel/remove so `PUT /merge` cannot race
+ * with an already-cancelled DB row (`allowMerging` defaults to false).
  */
 export async function removeActiveQueueEntry(
   store: Pick<Store, 'pg'>,
@@ -820,6 +930,7 @@ export async function removeActiveQueueEntry(
   outcome: 'removed' | 'cancelled',
   failureCode: string,
   failureReason: string,
+  options: { allowMerging?: boolean } = {},
 ): Promise<MergeQueueEntryRow | null> {
   const existing = selector.entryId
     ? await readQueueEntryById(store, repositoryId, selector.entryId)
@@ -830,12 +941,40 @@ export async function removeActiveQueueEntry(
   if (existing.state === 'merged' || existing.state === 'removed' || existing.state === 'cancelled') {
     return null;
   }
+  if (existing.state === 'merging' && !options.allowMerging) {
+    return null;
+  }
   return updateQueueEntry(store, existing.id, repositoryId, existing.base_branch, {
     state: outcome,
     failureCode,
     failureReason,
     finished: true,
   });
+}
+
+/** Cancels all non-merging active entries (`queued` / `preparing` / `verifying`) when a branch queue is disabled. */
+export async function cancelNonMergingBranchEntries(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+  failureCode: string,
+  failureReason: string,
+): Promise<MergeQueueEntryRow[]> {
+  const { active } = await listQueueEntries(store, repositoryId, baseBranch);
+  const cancelled: MergeQueueEntryRow[] = [];
+  for (const entry of active) {
+    if (entry.state === 'merging') continue;
+    const updated = await removeActiveQueueEntry(
+      store,
+      repositoryId,
+      { entryId: entry.id },
+      'cancelled',
+      failureCode,
+      failureReason,
+    );
+    if (updated) cancelled.push(updated);
+  }
+  return cancelled;
 }
 
 /** Lists all active `temp_branch` names currently owned by in-flight entries of a repository. */
