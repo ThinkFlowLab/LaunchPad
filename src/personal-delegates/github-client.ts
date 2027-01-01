@@ -10,7 +10,7 @@ import {
   resolveMergeRoute,
   verifyPullRequestNoWorkflowChanges,
 } from '../github/merge-dispatch.js';
-import { githubMaintainer, principalMaintainer } from '../github/merge-policy.js';
+import { githubMaintainer } from '../github/merge-policy.js';
 import { upsertPrMergeQueueState } from '../merge-queue/storage.js';
 import {
   evaluatePersonalGitHubPermission,
@@ -403,8 +403,7 @@ export class PersonalDelegateGitHubClient {
     }
 
     if (routeResult.route === 'platform_queue') {
-      const isMaintainer = (await githubMaintainer(this.store, params.repositoryId, resolved.github_user_id))
-        || principalMaintainer(this.store, params.principalId, params.repositoryId);
+      const isMaintainer = await githubMaintainer(this.store, params.repositoryId, resolved.github_user_id);
       const enqueued = await enqueuePlatformMergeQueue({
         store: this.store,
         reader,

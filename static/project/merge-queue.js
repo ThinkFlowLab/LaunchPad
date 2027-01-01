@@ -54,6 +54,8 @@ function mqErrorMessage(err) {
     native_merge_queue_enabled: detail || '目标分支已启用 GitHub 原生合并队列，无需使用平台队列。',
     merge_queue_unknown: detail || '无法读取目标分支的 GitHub 合并队列状态，已按安全策略拒绝操作。',
     merge_queue_paused: detail || '当前分支的平台合并队列处于暂停状态，请先核查并恢复队列。',
+    merge_queue_entry_merging: detail || '该 PR 正在执行合入，暂不可取消或移出队列。',
+    capability_ceiling_insufficient: detail || '当前项目权限上限低于「可合并」（或项目已停用），请先调高权限上限。',
     github_workflow_write_forbidden: detail || '修改 .github/workflows/ 的 PR 严禁进入自动合并队列，请由维护者在 GitHub 亲自合入。',
     fork_pr_maintainer_approval_required: detail || 'Fork PR 需要具备写权限的人类维护者对精确提交批准或显式入队。',
     pr_is_draft: '草稿 PR 不能进入合并队列，请先标记为 Ready for review。',
@@ -212,6 +214,28 @@ function projectMergeQueueCard() {
       host.append(strip);
     }
 
+    // Warn administrators when `.github/workflows/` contains unrestricted `on: push` workflows (e.g. deploy workflows)
+    // that will automatically fire whenever `temp_branch` mode pushes `launchpad-queue/**` branches.
+    const unrestrictedPushWorkflows = Array.isArray(state?.validation?.unrestricted_push_workflows)
+      ? state.validation.unrestricted_push_workflows
+      : Array.isArray(state?.probe?.unrestricted_push_workflows)
+        ? state.probe.unrestricted_push_workflows
+        : [];
+    if (unrestrictedPushWorkflows.length) {
+      const warnBar = element('div', '', 'mq-paused-alert');
+      warnBar.dataset.testid = 'mq-unrestricted-push-warning';
+      const copy = element('div', '', 'mq-paused-copy');
+      copy.append(
+        element('strong', '注意：检测到不限分支的 push 工作流（临时分支验证时会一并触发）'),
+        element(
+          'span',
+          `以下工作流未限定 push 分支过滤：${unrestrictedPushWorkflows.join('、')}。若包含自动部署或发布步骤，建议在工作流中限定 branches 或添加 branches-ignore: ['launchpad-queue/**']，或改用「PR 门禁复验模式」。`,
+        ),
+      );
+      warnBar.append(copy);
+      host.append(warnBar);
+    }
+
     // Paused banner (e.g. triggered automatically by post-merge tree hash mismatch)
     if (cfg.paused) {
       const pausedBar = element('div', '', 'mq-paused-alert');
@@ -365,7 +389,7 @@ function projectMergeQueueCard() {
     );
     reverifyPanel.append(
       reverifyGrid,
-      note('主干未前进且原 PR 必需检查已绿灯时可直接按设定方式合入；主干前进后将自动派发上述工作流并等待新基线下的必需检查刷新通过。'),
+      note('主干未前进且原 PR 必需检查已绿灯时可直接按设定方式合入；主干前进后将自动派发上述工作流并等待新基线下的必需检查刷新通过（复验工作流须将新检查结果回写到原 PR 的 head_sha）。'),
     );
     reverifyPanel.hidden = currentMode !== 'pr_checks_reverify';
 

@@ -41,7 +41,11 @@ export function jsonBodyLimit(method: string, path: string): number {
 
 export async function readJsonInput(req: IncomingMessage, method: string, path: string): Promise<Json> {
   const profileRoute = path === profilePath;
-  const allowEmptyDelete = method === 'DELETE' && (profileRoute || path.startsWith('/api/cli-subscriptions/'));
+  const allowEmptyDelete = method === 'DELETE' && (
+    profileRoute
+    || path.startsWith('/api/cli-subscriptions/')
+    || /^\/api\/repositories\/[^/]+\/merge-queue\/entries\/[^/]+$/.test(path)
+  );
   if (!req.headers['content-type']?.startsWith('application/json') && !allowEmptyDelete) fail(415, 'json_required');
   const raw = await readBody(req, jsonBodyLimit(method, path));
   if (!raw.complete) fail(413, profileRoute ? 'profile_payload_too_large' : 'payload_too_large');

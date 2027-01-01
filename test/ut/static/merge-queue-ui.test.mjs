@@ -44,6 +44,12 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
             failure_reason: '必需检查未通过：unit', finished_at: '2027-01-01T12:00:00Z',
           },
         ],
+        probe: {
+          ok: true,
+          native_queue_state: 'disabled',
+          allowed_methods: ['squash'],
+          unrestricted_push_workflows: ['deploy.yml'],
+        },
       }];
     }
     return [200, {}];
@@ -55,6 +61,7 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
   assert.match(page.run("mqErrorMessage({ code: 'github_workflow_write_forbidden' })"), /\.github\/workflows\//);
   assert.match(page.run("mqErrorMessage({ code: 'fork_pr_maintainer_approval_required' })"), /Fork PR/);
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_unknown' })"), /安全策略拒绝/);
+  assert.match(page.run("mqErrorMessage({ code: 'merge_queue_entry_merging' })"), /正在执行合入/);
   assert.match(
     page.run("mqErrorMessage({ code: 'merge_method_not_allowed', field: '当前 GitHub 仓库未启用 rebase 合入方式', detail: { allowed_methods: ['squash'] } })"),
     /未启用 rebase 合入方式/,
@@ -80,6 +87,8 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
 
   assert.equal(requests.some(r => r.method === 'GET' && r.path.includes('/merge-queue')), true);
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-paused-banner]')"), true);
+  assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-unrestricted-push-warning]')"), true);
+  assert.match(page.run("mqCard.querySelector('[data-testid=mq-unrestricted-push-warning] span').textContent"), /deploy\.yml/);
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-entry-88]')"), true);
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-save-btn]')"), false, 'read-only user must not see save button');
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-resume-btn]')"), false, 'read-only user must not see resume button');

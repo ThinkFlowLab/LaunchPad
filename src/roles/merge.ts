@@ -18,7 +18,9 @@ import {
  resolveMergeRoute,
  verifyPullRequestNoWorkflowChanges,
 } from '../github/merge-dispatch.js';
-import { readActiveEntryForPr, removeActiveQueueEntry } from '../merge-queue/storage.js';
+import { githubMaintainer } from '../github/merge-policy.js';
+import { resolvePersonalIdentityByPrincipal } from '../identity/personal-identity.js';
+import { readActiveEntryForPr, readLatestFinishedEntryForPrHead, removeActiveQueueEntry } from '../merge-queue/storage.js';
 import { getPlatformMergeQueue } from '../merge-queue/worker.js';
 import {recordRetryFailure,resolveRetry} from '../tasks/retries.js';
 import {covers,projectCeiling} from '../projects/ceiling.js';
@@ -85,6 +87,10 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
   if(Number.isSafeInteger(Number(taskResult?.pr_number))&&Number(taskResult.pr_number)>=1){
    const activePlatform=await readActiveEntryForPr(s,String(task!.repository_id),Number(taskResult.pr_number));
    if(activePlatform){
+    if(activePlatform.state==='merging'){
+     await s.pg.sql`UPDATE task_merge_requests SET state='queued',updated_at=now() WHERE task_id=${String(task!.id)} AND state='cancelling'`;
+     return fail(409,'merge_queue_entry_merging');
+    }
     const mqSvc=getPlatformMergeQueue(s);
     if(mqSvc)await mqSvc.evictEntry(activePlatform,'cancelled_by_user','由控制台用户取消合入请求。','cancelled');
     else await removeActiveQueueEntry(s,String(task!.repository_id),{entryId:activePlatform.id},'cancelled','cancelled_by_user','由控制台用户取消合入请求。');
@@ -178,7 +184,33 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
   return {merged:false,status:'queued',pr_number:pr.number};
  }
  if(routeResult.route==='platform_queue'){
+  const activePlatform=await readActiveEntryForPr(s,String(task!.repository_id),pr.number);
+  if(activePlatform&&activePlatform.locked_head_sha===head){
+   const event={pr_number:pr.number,head_sha:head,entry_id:activePlatform.id,position:activePlatform.position,state:activePlatform.state,base_sha:activePlatform.candidate_base_sha,combined_sha:activePlatform.temp_commit_sha,source:'launchpad'};
+   const [last]=await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='merge_queue' ORDER BY id DESC LIMIT 1`;
+   if(last?.data!==JSON.stringify(event))await traceEvent(s,taskId,'merge_queue',event,null,'framework');
+   await sql`UPDATE task_merge_requests SET state='queued',error=NULL,updated_at=now() WHERE task_id=${taskId}`;
+   return {merged:false,status:'queued',via:'platform_merge_queue',...event};
+  }
+  const generation=(await sql`SELECT id FROM task_history WHERE task_id=${taskId} AND type='merge_requested' ORDER BY id DESC LIMIT 1`)[0]?.id??0;
+  const [previous]=(await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='merge_queue' AND id>${generation} ORDER BY id DESC LIMIT 1`).map(oldRow);
+  if(previous){
+   const prevData=JSON.parse(String(previous.data));
+   if(prevData?.source==='launchpad'&&prevData?.head_sha===head){
+    const finished=await readLatestFinishedEntryForPrHead(s,String(task!.repository_id),pr.number,head);
+    if(finished?.state==='merged')return evolved(s,task!,head,{merged:true,sha:finished.merge_commit_sha||head,pr_number:pr.number},user);
+    if(finished?.state==='removed'&&(finished.failure_code==='required_checks_failed'||finished.failure_code==='merge_conflict')&&candidate?.local_sha&&task!.workspace_id){
+     await requestIntegration(s,task!,base,'merge_queue_combination_failed:'+(finished.temp_commit_sha||head),pr);
+     return {merged:false,status:'integrating',task_id:task!.id};
+    }
+    // Never silently re-enqueue an entry removed from the platform merge queue during the same merge_requested generation.
+    return fail(409,'merge_queue_removed');
+   }
+  }
   await validate();await gate('enqueue');
+  const actorId=user.context?.principal_id??user.id;
+  const ghIdent=resolvePersonalIdentityByPrincipal(s,actorId)?.github;
+  const isGhMaintainer=Boolean(ghIdent&&ghIdent.status==='active'&&await githubMaintainer(s,String(task!.repository_id),ghIdent.github_user_id));
   const enqueued=await enqueuePlatformMergeQueue({
    store:s,
    reader:github,
@@ -188,7 +220,7 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
    baseBranch,
    enqueuedBy:'user:'+user.id,
    enqueuedSource:'console',
-   explicitMaintainerApprover:'explicit:console:'+user.id,
+   explicitMaintainerApprover:isGhMaintainer?`explicit:console:${ghIdent!.github_user_id}:${ghIdent!.login}`:null,
   });
   if(!enqueued.ok)return fail(409,enqueued.code,enqueued.detail);
   const event={pr_number:pr.number,head_sha:head,entry_id:enqueued.entry.id,position:enqueued.queueRank,state:enqueued.entry.state,base_sha:enqueued.entry.candidate_base_sha,combined_sha:enqueued.entry.temp_commit_sha,source:'launchpad'};

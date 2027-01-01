@@ -11,6 +11,7 @@ import {
   normalizeRequiredCheckInput,
 } from '../../../../dist/merge-queue/types.js';
 import {
+  classifyWorkflowLaunchpadQueueTrigger,
   evaluateRequiredChecks,
   isForkPullRequest,
   workflowHasWorkflowDispatch,
@@ -89,6 +90,56 @@ jobs: {}
     true,
   );
   assert.equal(
+    classifyWorkflowLaunchpadQueueTrigger(`
+name: Explicit Queue
+on:
+  push:
+    branches:
+      - main
+      - 'launchpad-queue/**'
+jobs: {}
+`, 'main'),
+    'explicit',
+  );
+  assert.equal(
+    classifyWorkflowLaunchpadQueueTrigger(`
+name: Unrestricted Deploy
+on: push
+jobs: {}
+`, 'main'),
+    'unrestricted',
+  );
+  assert.equal(
+    classifyWorkflowLaunchpadQueueTrigger(`
+name: Unrestricted Glob
+on:
+  push:
+    branches: ['**']
+jobs: {}
+`, 'main'),
+    'unrestricted',
+  );
+  assert.equal(
+    classifyWorkflowLaunchpadQueueTrigger(`
+name: Branches Ignore Without Queue
+on:
+  push:
+    branches-ignore: ['docs/**']
+jobs: {}
+`, 'main'),
+    'unrestricted',
+  );
+  assert.equal(
+    classifyWorkflowLaunchpadQueueTrigger(`
+name: Main Only
+on:
+  push:
+    branches: [main]
+jobs: {}
+`, 'main'),
+    'none',
+  );
+  assert.equal(
     workflowTriggersLaunchpadQueue(`
 name: Only Main
 on:
@@ -160,17 +211,38 @@ test('evaluateRequiredChecks handles both status: and check: keys, never passes 
   // Old green checks predating minUpdatedAtMs (after base branch advance) stay pending/stale.
   const staleEval = evaluateRequiredChecks(
     required,
-    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:05:00Z' }],
+    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success', started_at: '2027-01-01T12:01:00Z', completed_at: '2027-01-01T12:05:00Z' }],
     [{ context: 'Gate / Merge', state: 'success', updated_at: '2027-01-01T12:05:00Z' }],
     { minUpdatedAtMs: Date.parse('2027-01-01T12:10:00Z') },
   );
   assert.equal(staleEval.overall, 'pending');
   assert.equal(staleEval.pending.length, 2);
 
+  // R2: A Check Run that STARTED before minUpdatedAtMs (on the old base) and COMPLETED after minUpdatedAtMs MUST stay stale/pending!
+  const startedBeforeDispatchEval = evaluateRequiredChecks(
+    required,
+    [{ id: 2, name: 'unit', status: 'completed', conclusion: 'success', started_at: '2027-01-01T12:08:00Z', completed_at: '2027-01-01T12:12:00Z' }],
+    [{ context: 'Gate / Merge', state: 'success', updated_at: '2027-01-01T12:12:00Z' }],
+    { minUpdatedAtMs: Date.parse('2027-01-01T12:10:00Z') },
+  );
+  assert.equal(startedBeforeDispatchEval.overall, 'pending');
+  assert.equal(startedBeforeDispatchEval.pending.length, 1);
+  assert.equal(startedBeforeDispatchEval.pending[0]?.check_key, 'check:unit');
+  assert.equal(startedBeforeDispatchEval.pending[0]?.raw_status, 'stale');
+
+  // Fresh Check Run started AND completed at/after minUpdatedAtMs passes cleanly.
+  const freshEval = evaluateRequiredChecks(
+    required,
+    [{ id: 3, name: 'unit', status: 'completed', conclusion: 'success', started_at: '2027-01-01T12:11:00Z', completed_at: '2027-01-01T12:14:00Z' }],
+    [{ context: 'Gate / Merge', state: 'success', updated_at: '2027-01-01T12:14:00Z' }],
+    { minUpdatedAtMs: Date.parse('2027-01-01T12:10:00Z') },
+  );
+  assert.equal(freshEval.overall, 'passed');
+
   // Failing commit status fails overall immediately.
   const failedEval = evaluateRequiredChecks(
     required,
-    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:15:00Z' }],
+    [{ id: 3, name: 'unit', status: 'completed', conclusion: 'success', started_at: '2027-01-01T12:11:00Z', completed_at: '2027-01-01T12:15:00Z' }],
     [{ context: 'Gate / Merge', state: 'failure', updated_at: '2027-01-01T12:15:00Z' }],
     { minUpdatedAtMs: Date.parse('2027-01-01T12:10:00Z') },
   );
