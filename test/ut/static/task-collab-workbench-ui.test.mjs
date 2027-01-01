@@ -74,6 +74,10 @@ test('collaboration view shows timeline, evidence and a working guidance compose
   for (const expected of ['开始', '方案', '人工指导', '先搭结构再补测试', '先补静态单测']) assert.ok(text(timeline).includes(expected), expected);
   assert.ok(text(page.$('task-delivery-summary')).includes('交付信任摘要'), 'evidence summary stays visible');
   assert.ok(text(page.$('task-collab')).includes('控制台视图'), 'walkthrough change scope is shown');
+  const progressHost = page.$('task-progress');
+  assert.doesNotMatch(text(progressHost), /task-progress-file-row/, 'CSS class name must not leak as text in task progress file rows');
+  const fileRowClasses = page.run("Array.from(document.querySelectorAll('#task-progress .task-progress-files > .task-progress-file-row')).length");
+  assert.equal(fileRowClasses, 2, 'proposed and changed file rows keep the task-progress-file-row class');
   assert.equal(page.run("document.querySelectorAll('#task-plan-first').length"), 0, 'retired plan-first panel is not mounted');
 
   const diagnostics = page.$('task-diagnostics');

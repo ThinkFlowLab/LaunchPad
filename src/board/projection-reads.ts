@@ -115,7 +115,7 @@ export async function boardDetailHistory(store: Store, type: BoardType, repoId: 
     ? sql`(t.kind IN ('review.issue','development.issue','workflow.issue') OR (t.kind='task.request' AND (t.target_type IS NULL OR t.target_type='issue')))`
     : sql`(t.kind IN ('review.pr','development.pr','workflow.pr') OR (t.kind='task.request' AND t.target_type='pr'))`;
   const tasksTotal = (await sql`SELECT count(*)::integer AS n FROM tasks t WHERE t.repository_id=${repoId} AND t.object_number=${number} AND ${ofObject}`)[0]!.n;
-  const tasks = oldRows(await sql`SELECT t.id, t.kind, t.status, t.summary, t.error_code, t.created_at, t.updated_at, b.role_kind
+  const tasks = oldRows(await sql`SELECT t.id, t.kind, t.status, t.summary, t.error_code, t.head_sha, t.object_number, t.created_at, t.updated_at, b.role_kind
       FROM tasks t LEFT JOIN ${sql(table)} b ON b.task_id=t.id
       WHERE t.repository_id=${repoId} AND t.object_number=${number} AND ${ofObject}
       ORDER BY t.created_at DESC, t.id DESC LIMIT 20`).map(t => ({
@@ -124,6 +124,8 @@ export async function boardDetailHistory(store: Store, type: BoardType, repoId: 
     role_kind: t.role_kind ? String(t.role_kind) : String(t.kind).startsWith('development.') ? 'development' : String(t.kind).startsWith('review.') ? 'review' : null,
     status: String(t.status),
     summary: t.summary ? String(t.summary) : null,
+    head_sha: t.head_sha ? String(t.head_sha) : null,
+    object_number: t.object_number == null ? null : Number(t.object_number),
     error_code: t.error_code ? String(t.error_code) : null,
     error_cause: explainFailure(t.error_code as string | null, String(t.status)),
     created_at: String(t.created_at),

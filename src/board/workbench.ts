@@ -510,7 +510,9 @@ async function collectDecisionsAndReviews(
       checks,
       prMaps.latestReviewDispatch.get(key),
       prMaps.latestIntakeDispatch.get(key),
+      prMaps.lifecycleByPr.get(key) ?? null,
     ) as Record<string, any>;
+    if (derived.status === 'merged' || derived.status === 'closed_unmerged') continue;
 
     const objKey = `${obj.repository_id}:pr:${obj.object_number}`;
     const linkedHelpTask = (dev && decisionTaskById.get(String(dev.task_id)))

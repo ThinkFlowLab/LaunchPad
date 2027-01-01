@@ -84,7 +84,7 @@ function renderRoleRunningChip(run) {
   const pulse = element('span', '', 'flow-pulse-dot');
   pulse.setAttribute('aria-hidden', 'true');
   const ref = element('strong', roleTaskRefLabel(run), 'role-chip-ref');
-  const sum = element('span', clipText(run.summary || (kindLabels[run.kind] || run.kind), 44), 'role-chip-summary');
+  const sum = element('span', clipText(typeof humanTaskTitle === 'function' ? humanTaskTitle(run) : (run.summary || (kindLabels[run.kind] || run.kind)), 44), 'role-chip-summary');
   const dur = formatElapsedText(run.started_at);
   chip.append(pulse, ref, sum);
   if (run.started_at) {
@@ -105,7 +105,7 @@ function renderRoleQueuedChip(item, idx) {
   chip.append(
     element('span', `#${idx + 1}`, 'role-queue-pos'),
     element('strong', roleTaskRefLabel(item), 'role-chip-ref'),
-    element('span', clipText(item.summary || (kindLabels[item.kind] || item.kind), 40), 'role-chip-summary'),
+    element('span', clipText(typeof humanTaskTitle === 'function' ? humanTaskTitle(item) : (item.summary || (kindLabels[item.kind] || item.kind)), 40), 'role-chip-summary'),
   );
   if (item.priority && item.priority !== 'P2') {
     chip.append(badge(item.priority, item.priority === 'P0' ? 'danger' : item.priority === 'P1' ? 'warning' : ''));
@@ -128,7 +128,7 @@ function renderWorkbenchTaskRow(row) {
 
   // Col 1: Summary & associated objects
   const infoCol = element('div', '', 'task-col task-col-info');
-  const openBtn = button(row.summary || objectLabel(row) || row.id, () => openTask(row.id).catch(error), 'btn-text linkish task-row-open');
+  const openBtn = button(typeof humanTaskTitle === 'function' ? humanTaskTitle(row) : (row.summary || objectLabel(row) || row.id), () => openTask(row.id).catch(error), 'btn-text linkish task-row-open');
   openBtn.dataset.attentionTask = row.id;
   infoCol.append(openBtn);
 

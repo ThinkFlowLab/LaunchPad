@@ -59,7 +59,14 @@ const prStatusMeta = {
   reviewed: ['已检视', 'success'],
   draft: ['草稿', ''],
   pending: ['待检视', ''],
+  merged: ['已合入', 'success'],
+  closed_unmerged: ['已关闭，未合入', ''],
 };
+
+const workspacePrTerminalGroups = [
+  ['merged', '已合入'],
+  ['closed_unmerged', '已关闭，未合入'],
+];
 
 const dispatchDecisionMeta = {
   create: ['创建任务', 'info'],
@@ -83,7 +90,7 @@ function parseWorkbenchRoute(item) {
   if (item === 'prs') return { view: 'objects', subview: 'prs', group: 'all', offset: 0 };
   const issueRoute = /^issues\.(all|pr_opened|developing|needs_human|needs_information|human_decision_required|blocked|skipped|pending)(?:\.(\d+))?$/.exec(item);
   if (issueRoute) return { view: 'objects', subview: 'issues', group: issueRoute[1], offset: Number(issueRoute[2] || 0) };
-  const prRoute = /^prs\.(all|ready_for_human_review|needs_attention|revising|reviewing|reviewed|draft|pending)(?:\.(\d+))?$/.exec(item);
+  const prRoute = /^prs\.(all|ready_for_human_review|needs_attention|revising|reviewing|reviewed|draft|pending|merged|closed_unmerged)(?:\.(\d+))?$/.exec(item);
   if (prRoute) return { view: 'objects', subview: 'prs', group: prRoute[1], offset: Number(prRoute[2] || 0) };
   const prefixed = /^tasks\.(all|active|queued|attention|completed)(?:\.(\d+))?$/.exec(item);
   if (prefixed) return { view: 'tasks', subview: null, group: prefixed[1], offset: Number(prefixed[2] || 0) };

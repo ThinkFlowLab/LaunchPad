@@ -72,7 +72,8 @@ test('progress card shows partial delivery remaining items, blocked dependencies
   assert.match(undeclared, /\*\*Delivery\*\*: Delivery declaration missing \(treated as incomplete\)/);
   assert.match(undeclared, /\*\*Pull request\*\*: #12\n/);
   assert.doesNotMatch(undeclared, /Refs #5/);
-  assert.match(undeclared, /\*\*Next step\*\*: Add delivery_status to the completed milestone/);
+  assert.match(undeclared, /\*\*Next step\*\*: Confirm whether this pull request completes Issue #5/);
+  assert.doesNotMatch(undeclared, /delivery_status|remaining_items/);
   // A PR-backed card with no completed milestone at all still explains the missing declaration and next step.
   const noCompleted = renderProgressCard({ ...base, milestones: { plan: base.milestones.plan },
     prNumber: 12, issueNumber: 5, closingKeywordOk: null, pr: { number: 12, updated: false } });
@@ -80,7 +81,8 @@ test('progress card shows partial delivery remaining items, blocked dependencies
   assert.match(noCompleted, /\*\*Delivery\*\*: Delivery declaration missing \(treated as incomplete\)/);
   assert.match(noCompleted, /\*\*Pull request\*\*: #12\n/);
   assert.doesNotMatch(noCompleted, /Refs #5/);
-  assert.match(noCompleted, /\*\*Next step\*\*: Add delivery_status to the completed milestone/);
+  assert.match(noCompleted, /\*\*Next step\*\*: Confirm whether this pull request completes Issue #5/);
+  assert.doesNotMatch(noCompleted, /delivery_status|remaining_items/);
 });
 
 test('marked card sections replace in place without disturbing other blocks and never duplicate', () => {

@@ -1,60 +1,151 @@
 
+const dispatchEventTypeLabels = {
+  'pull_request.opened': 'PR 已创建',
+  'pull_request.reopened': 'PR 已重新打开',
+  'pull_request.ready_for_review': 'PR 转为可检视',
+  'pull_request.synchronize': 'PR 推送新提交',
+  'pull_request.closed': 'PR 已关闭',
+  'pull_request.edited': 'PR 内容已编辑',
+  'review.published': '检视结果已发布',
+  'issue.opened': 'Issue 已创建',
+  'issue.reopened': 'Issue 已重新打开',
+  'issue.labeled': 'Issue 添加标签',
+  'issue.commented': 'Issue 新评论',
+  'check_suite.completed': 'CI 检查完成',
+};
+
+function formatReviewFreshnessContext(review) {
+  if (!review) return '';
+  const sha7 = review.head_sha ? String(review.head_sha).slice(0, 7) : '';
+  const curSha7 = review.current_head_sha ? String(review.current_head_sha).slice(0, 7) : '';
+  const timeText = review.updated_at ? (timestamp(review.updated_at) || review.updated_at) : '';
+  if (review.stale) {
+    let reasonText = '已被最新进展替代';
+    if (review.stale_reason === 'newer_commit') {
+      reasonText = `对应旧提交 ${sha7 || '—'}${curSha7 ? `（当前提交 ${curSha7}）` : ''}，已有新提交推送`;
+    } else if (review.stale_reason === 'newer_revision') {
+      reasonText = `${sha7 ? `对应旧提交 ${sha7}，` : ''}后续已完成跟进修改`;
+    } else if (review.stale_reason === 'revising') {
+      reasonText = `${sha7 ? `对应旧提交 ${sha7}，` : ''}bot 正在跟进修改`;
+    } else if (review.stale_reason === 'pr_closed') {
+      reasonText = `${sha7 ? `对应提交 ${sha7}，` : ''}该 PR 已结束`;
+    } else if (review.stale_reason === 'developing') {
+      reasonText = 'Issue 已进入开发阶段';
+    } else if (review.stale_reason === 'pr_opened') {
+      reasonText = '已开出关联 PR，以当前交付进展为准';
+    } else if (review.stale_reason === 'newer_development') {
+      reasonText = '已有更新的开发进展';
+    } else if (review.stale_reason === 'issue_closed') {
+      reasonText = '该 Issue 已关闭';
+    }
+    return [reasonText, timeText].filter(Boolean).join(' · ');
+  }
+  return [sha7 ? `对应提交 ${sha7}` : '', timeText ? `检视于 ${timeText}` : ''].filter(Boolean).join(' · ');
+}
+
 function renderIssueChainPanel(detail, repoId, objectNumber) {
   const panel = element('div', '', 'issue-chain-panel');
-  if (detail.pr) panel.dataset.prChain = String(objectNumber);
+  const isPrDetail = Boolean(detail.pr && !detail.issue);
+  if (isPrDetail) panel.dataset.prChain = String(objectNumber);
   else panel.dataset.issueChain = String(objectNumber);
   const issue = detail.issue || detail.pr || {};
   if (issue.review?.recommendation || issue.review?.human_action) {
-    const summaryBox = element('div', '', 'issue-chain-block');
-    summaryBox.append(element('h3', '检视结论与建议', 'issue-chain-heading'));
-    if (issue.review.human_action) summaryBox.append(element('p', `需人工处理：${issue.review.human_action}`, 'issue-chain-highlight'));
+    const summaryBox = element('div', '', 'issue-chain-block' + (issue.review.stale ? ' issue-chain-review-stale' : ''));
+    const headRow = element('div', '', 'issue-chain-meta issue-chain-review-meta');
+    headRow.append(element('h3', '检视结论与建议', 'issue-chain-heading'));
+    if (issue.review.stale) headRow.append(badge('旧版本结论', 'neutral'));
+    const ctxText = formatReviewFreshnessContext(issue.review);
+    if (ctxText) headRow.append(element('span', ctxText, 'muted issue-chain-review-ctx'));
+    summaryBox.append(headRow);
+    if (issue.review.human_action) {
+      if (issue.review.stale) {
+        summaryBox.append(element('p', `当时指出：${issue.review.human_action}`, 'muted issue-chain-stale-note'));
+      } else {
+        summaryBox.append(element('p', `需人工处理：${issue.review.human_action}`, 'issue-chain-highlight'));
+      }
+    }
     if (issue.review.recommendation) summaryBox.append(element('p', issue.review.recommendation, 'muted issue-chain-text'));
     panel.append(summaryBox);
   }
 
-  const prs = detail.linked_pull_requests || [];
-  const prsTotal = Number(detail.linked_pull_requests_total ?? prs.length);
-  const prBlock = element('div', '', 'issue-chain-block linked-pr-block');
-  prBlock.append(element('h3', detail.linked_pull_requests_truncated
-    ? `关联 PR（显示 ${prs.length} / 共 ${prsTotal} 个）`
-    : `关联 PR（${prsTotal}）`, 'issue-chain-heading'));
-  if (!prs.length) {
-    prBlock.append(element('p', '暂无关联 PR。只有 PR 正文使用 GitHub closing keyword（如 Closes #123）时，PR 才会列在这里；不会根据分支名或标题猜测。', 'muted issue-chain-text'));
-  } else {
-    const prList = element('div', '', 'issue-chain-list');
-    for (const pr of prs) {
-      const prRow = element('div', '', 'issue-chain-item linked-pr-item');
-      prRow.dataset.prNumber = String(pr.number);
-      prRow.dataset.prState = pr.state;
-      const prMeta = element('div', '', 'issue-chain-meta');
-      const [prStateLabel, prTone] = pr.state === 'merged' ? ['已合并', 'success']
-        : pr.state === 'closed' ? ['已关闭', '']
-          : pr.draft ? ['草稿', 'neutral'] : ['开放中', 'info'];
-      prMeta.append(badge(prStateLabel, prTone));
-      const prText = `#${pr.number}${pr.title ? ' ' + pr.title : ''}`;
-      prMeta.append(pr.url ? link(pr.url, prText, 'issue-pr-link') : element('span', prText, 'issue-pr-link'));
-      if (pr.author) prMeta.append(element('span', `@${pr.author}`, 'muted issue-chain-text'));
-      prRow.append(prMeta);
-      const prFacts = element('div', '', 'issue-chain-meta linked-pr-facts');
-      prFacts.append(element('span', `+${pr.additions} −${pr.deletions}`, 'linked-pr-diff'), element('span', `${pr.changed_files} 个文件`, 'muted'));
-      if (pr.checks && pr.checks.total > 0) {
-        const c = pr.checks;
-        const cls = c.failed > 0 ? 'check-pill-fail' : c.running > 0 ? 'check-pill-running' : 'check-pill-pass';
-        const txt = c.failed > 0 ? `CI ${c.failed} 失败` : c.running > 0 ? 'CI 运行中' : `CI ${c.passed}/${c.total} ✓`;
-        prFacts.append(element('span', txt, `task-check-pill ${cls}`));
-      } else {
-        prFacts.append(element('span', 'CI 未知', 'muted'));
+  if (isPrDetail) {
+    const linkedIssues = Array.isArray(detail.linked_issues) && detail.linked_issues.length
+      ? detail.linked_issues
+      : (detail.pr?.bot_pr?.source_issue_number
+        ? [{
+            number: detail.pr.bot_pr.source_issue_number,
+            title: null,
+            url: detail.pr.bot_pr.source_issue_url || null,
+            linked_by: 'bot_source_issue',
+          }]
+        : []);
+    if (linkedIssues.length) {
+      const issueBlock = element('div', '', 'issue-chain-block linked-issue-block');
+      issueBlock.append(element('h3', `关联 Issue（${linkedIssues.length}）`, 'issue-chain-heading'));
+      const issueList = element('div', '', 'issue-chain-list');
+      for (const linked of linkedIssues) {
+        const itemRow = element('div', '', 'issue-chain-item linked-issue-item');
+        const meta = element('div', '', 'issue-chain-meta');
+        meta.append(badge(linked.linked_by === 'bot_source_issue' ? '来源 Issue' : '关单关联', 'info'));
+        const label = `#${linked.number}${linked.title ? ' ' + linked.title : ''}`;
+        meta.append(linked.url ? link(linked.url, label, 'issue-pr-link') : element('span', label, 'issue-pr-link'));
+        itemRow.append(meta);
+        issueList.append(itemRow);
       }
-      prFacts.append(element('span', pr.state === 'merged' ? '已合并'
-        : pr.state === 'closed' ? '已关闭'
-          : pr.mergeable === true ? '可合并' : pr.mergeable === false ? '存在冲突' : '合并状态未知', 'muted'));
-      if (pr.updated_at) prFacts.append(element('span', `更新于 ${timestamp(pr.updated_at) || pr.updated_at}`, 'muted issue-chain-time'));
-      prRow.append(prFacts);
-      prList.append(prRow);
+      issueBlock.append(issueList);
+      panel.append(issueBlock);
     }
-    prBlock.append(prList);
+  } else {
+    const prs = detail.linked_pull_requests || [];
+    const prsTotal = Number(detail.linked_pull_requests_total ?? prs.length);
+    const prBlock = element('div', '', 'issue-chain-block linked-pr-block');
+    prBlock.append(element('h3', detail.linked_pull_requests_truncated
+      ? `关联 PR（显示 ${prs.length} / 共 ${prsTotal} 个）`
+      : `关联 PR（${prsTotal}）`, 'issue-chain-heading'));
+    if (!prs.length) {
+      prBlock.append(element('p', '暂无关联 PR。只有 PR 正文使用 GitHub closing keyword（如 Closes #123）或由 bot 为本 Issue 开出时，PR 才会列在这里；不会根据分支名或标题猜测。', 'muted issue-chain-text'));
+    } else {
+      const prList = element('div', '', 'issue-chain-list');
+      for (const pr of prs) {
+        const prRow = element('div', '', 'issue-chain-item linked-pr-item');
+        prRow.dataset.prNumber = String(pr.number);
+        prRow.dataset.prState = pr.state;
+        const prMeta = element('div', '', 'issue-chain-meta');
+        const [prStateLabel, prTone] = pr.state === 'merged' ? ['已合并', 'success']
+          : pr.state === 'closed' ? ['已关闭', '']
+            : pr.draft ? ['草稿', 'neutral'] : ['开放中', 'info'];
+        prMeta.append(badge(prStateLabel, prTone));
+        if (pr.linked_by === 'bot_source_issue') prMeta.append(badge('Bot PR · 来源 Issue', 'info'));
+        const prText = `#${pr.number}${pr.title ? ' ' + pr.title : ''}`;
+        prMeta.append(pr.url ? link(pr.url, prText, 'issue-pr-link') : element('span', prText, 'issue-pr-link'));
+        if (pr.author) prMeta.append(element('span', `@${pr.author}`, 'muted issue-chain-text'));
+        prRow.append(prMeta);
+        const prFacts = element('div', '', 'issue-chain-meta linked-pr-facts');
+        if (Number.isFinite(pr.additions) && Number.isFinite(pr.deletions)) {
+          prFacts.append(element('span', `+${pr.additions} −${pr.deletions}`, 'linked-pr-diff'));
+        }
+        if (Number.isFinite(pr.changed_files)) {
+          prFacts.append(element('span', `${pr.changed_files} 个文件`, 'muted'));
+        }
+        if (pr.checks && pr.checks.total > 0) {
+          const c = pr.checks;
+          const cls = c.failed > 0 ? 'check-pill-fail' : c.running > 0 ? 'check-pill-running' : 'check-pill-pass';
+          const txt = c.failed > 0 ? `CI ${c.failed} 失败` : c.running > 0 ? 'CI 运行中' : `CI ${c.passed}/${c.total} ✓`;
+          prFacts.append(element('span', txt, `task-check-pill ${cls}`));
+        } else {
+          prFacts.append(element('span', 'CI 未知', 'muted'));
+        }
+        prFacts.append(element('span', pr.state === 'merged' ? '已合并'
+          : pr.state === 'closed' ? '已关闭'
+            : pr.mergeable === true ? '可合并' : pr.mergeable === false ? '存在冲突' : '合并状态未知', 'muted'));
+        if (pr.updated_at) prFacts.append(element('span', `更新于 ${timestamp(pr.updated_at) || pr.updated_at}`, 'muted issue-chain-time'));
+        prRow.append(prFacts);
+        prList.append(prRow);
+      }
+      prBlock.append(prList);
+    }
+    panel.append(prBlock);
   }
-  panel.append(prBlock);
 
   const tasksBlock = element('div', '', 'issue-chain-block');
   const tasksTotal = Number(detail.tasks_total ?? (detail.tasks || []).length);
@@ -69,10 +160,12 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
     for (const item of detail.tasks) {
       const row = element('div', '', 'issue-chain-item');
       const roleCaption = item.role_kind === 'development' ? '开发' : item.role_kind === 'review' ? '检视' : '通用';
-      const open = button(item.summary || `任务 ${shortId(item.id)}`, () => openTask(item.id).catch(error), 'btn-text linkish issue-chain-link');
+      const titleText = typeof humanTaskTitle === 'function' ? humanTaskTitle(item) : (item.summary || `任务 ${shortId(item.id)}`);
+      const open = button(titleText, () => openTask(item.id).catch(error), 'btn-text linkish issue-chain-link');
       open.dataset.attentionTask = item.id;
       const meta = element('div', '', 'issue-chain-meta');
       meta.append(badge(roleCaption, item.role_kind === 'development' ? 'info' : ''), state(item.status));
+      if (item.head_sha) meta.append(element('span', `提交 ${String(item.head_sha).slice(0, 7)}`, 'muted issue-chain-sha'));
       if (item.updated_at) meta.append(element('span', timestamp(item.updated_at) || item.updated_at, 'muted issue-chain-time'));
       row.append(meta, open);
       if (item.error_cause?.label || item.error_cause?.action) {
@@ -104,7 +197,8 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
       const [decLabel, decTone] = ev.state === 'filtered'
         ? ['已过滤', '']
         : (dispatchDecisionMeta[ev.decision] || [ev.state === 'pending' || ev.state === 'dispatching' ? '等待分派' : (ev.decision || ev.state), '']);
-      meta.append(badge(decLabel, decTone), element('span', ev.summary || ev.type, 'issue-chain-ev-title'));
+      const evTitle = ev.summary || own(dispatchEventTypeLabels, ev.type) || ev.type;
+      meta.append(badge(decLabel, decTone), element('span', evTitle, 'issue-chain-ev-title'));
       if (ev.decided_at || ev.created_at) meta.append(element('span', timestamp(ev.decided_at || ev.created_at) || '', 'muted issue-chain-time'));
       row.append(meta);
       if (ev.reason) row.append(element('p', ev.reason, 'muted issue-chain-text'));
@@ -258,7 +352,7 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
     sub.append(srcNode);
   }
   if (item.draft) sub.append(badge('草稿', ''));
-  if (item.github_state === 'closed') sub.append(badge('已关闭', ''));
+  if (item.github_state === 'closed' && item.status !== 'merged' && item.status !== 'closed_unmerged') sub.append(badge('已关闭', ''));
   if (item.checks && item.checks.total > 0) {
     const c = item.checks;
     const cls = c.failed > 0 ? 'check-pill-fail' : c.running > 0 ? 'check-pill-running' : 'check-pill-pass';
@@ -276,7 +370,13 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
 
   // Col 3: Reason + next step
   const reasonCol = element('div', '', 'issue-col issue-col-reason');
-  reasonCol.append(element('p', item.reason || '—', 'issue-reason-text'));
+  let reasonText = item.reason || '—';
+  if (item.status === 'merged' && item.merged_at) {
+    reasonText = `${item.reason || 'PR 已合入'} · 合入于 ${timestamp(item.merged_at) || item.merged_at}`;
+  } else if (item.status === 'closed_unmerged' && item.closed_at) {
+    reasonText = `${item.reason || 'PR 已关闭，未合入'} · 关闭于 ${timestamp(item.closed_at) || item.closed_at}`;
+  }
+  reasonCol.append(element('p', reasonText, 'issue-reason-text'));
   if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
 
   // Col 4: Activity time & toggle detail chain
