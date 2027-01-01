@@ -8,6 +8,8 @@ function workspaceOverview() {
   const { view: viewMode, subview, group } = parsed;
   const isIssuesView = viewMode === 'objects' && subview === 'issues';
   const isPrsView = viewMode === 'objects' && subview === 'prs';
+  // The steward panel of one pull request, opened by its direct address (#47). It reads that pull request alone.
+  const isStewardView = viewMode === 'steward' && Number.isInteger(parsed.pr);
   const taskParams = new URLSearchParams(routeKey.split('?')[1]);
   const scheduledOnly = viewMode === 'tasks' && taskParams.get('trigger') === 'scheduled';
   let searchQuery = viewMode === 'tasks' ? (taskParams.get('q') ?? '').trim().slice(0, 200) : '';
@@ -53,7 +55,7 @@ function workspaceOverview() {
   objectsTab.href = `#/projects/${id}/overview/objects`;
   objectsTab.dataset.workbenchView = 'objects';
   objectsTab.append(element('span', 'Issue 与 PR'));
-  if (viewMode === 'objects') objectsTab.setAttribute('aria-current', 'page');
+  if (viewMode === 'objects' || isStewardView) objectsTab.setAttribute('aria-current', 'page');
 
   const healthTab = element('a', '', 'workbench-tab');
   healthTab.href = `#/projects/${id}/overview/health`;
@@ -82,7 +84,7 @@ function workspaceOverview() {
   // Sub-toggle bar for "Issue 与 PR" tab (keeps overview/issues and overview/prs deep links first-class).
   const objectsSwitch = element('nav', '', 'wb-objects-switch');
   objectsSwitch.setAttribute('aria-label', 'Issue 与 PR 切换');
-  objectsSwitch.hidden = viewMode !== 'objects';
+  objectsSwitch.hidden = viewMode !== 'objects' && !isStewardView;
   const subIssueLink = element('a', '', 'wb-objects-btn');
   subIssueLink.href = `#/projects/${id}/overview/issues`;
   subIssueLink.dataset.workbenchSubview = 'issues';
@@ -92,7 +94,7 @@ function workspaceOverview() {
   subPrLink.href = `#/projects/${id}/overview/prs`;
   subPrLink.dataset.workbenchSubview = 'prs';
   subPrLink.append(element('span', 'PR 进展'), prTotalBadge);
-  if (isPrsView) subPrLink.setAttribute('aria-current', 'page');
+  if (isPrsView || isStewardView) subPrLink.setAttribute('aria-current', 'page');
   objectsSwitch.append(subIssueLink, subPrLink);
 
   // Internal Issue/PR daily flow (#54), shown above the detail lists in the Issue & PR tab.
@@ -163,7 +165,7 @@ function workspaceOverview() {
   drillNav.append(drillTasksLink, drillPoolLink);
   drillBar.append(backToOverview, drillNav);
 
-  if (viewMode === 'objects') root.append(objectsSwitch);
+  if (viewMode === 'objects' || isStewardView) root.append(objectsSwitch);
   if (viewMode === 'tasks') root.append(drillBar);
 
   // Filter pills (rendered in Task View, and kept in DOM with counts updated so deep links & tests work seamlessly)
@@ -325,6 +327,13 @@ function workspaceOverview() {
   issuePaging.setAttribute('aria-label', 'Issue 进展分页');
   issueSection.append(issueToolbar, issueSubPills, issueStatus, issueHead, issueRows, issuePaging);
 
+  const stewardSection = element('section', '', 'workbench-steward');
+  stewardSection.hidden = !isStewardView;
+  if (isStewardView) {
+    stewardSection.append(element('h2', `PR #${parsed.pr} 的 steward 面板`, 'sr-only'));
+    if (typeof renderStewardPullRequestPanel === 'function') stewardSection.append(renderStewardPullRequestPanel(id, parsed.pr));
+  }
+
   // Pull Request Progress Section (#1222)
   const prSection = element('section', '', 'workbench-pr-section');
   prSection.hidden = !isPrsView;
@@ -462,6 +471,7 @@ function workspaceOverview() {
     ...(viewMode === 'tasks' ? [taskSection] : []),
     ...(isIssuesView ? [issueSection] : []),
     ...(isPrsView ? [prSection] : []),
+    ...(isStewardView ? [stewardSection] : []),
     footer,
   );
 

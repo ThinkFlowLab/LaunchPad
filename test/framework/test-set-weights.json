@@ -458,6 +458,7 @@
   "statistics": 7.481,
   "steward-authorization-api": 5.7,
   "steward-suggestion": 7.1,
+  "steward-console-api": 9.5,
   "steward-task": 17,
   "steward-task-guard": 9,
   "storage-everything": 2.934,

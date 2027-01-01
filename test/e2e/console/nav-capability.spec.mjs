@@ -184,10 +184,10 @@ test.describe('admin-area', () => {
       await page.getByTestId('settings-rerun-onboarding').click();
       await expect(page).toHaveURL(/#\/settings\/onboarding/);
       await expect(page.locator('#onboarding-panel')).toBeVisible();
-      // 个人设置 holds only the 7 pure personal pages for every role; legacy #/storage redirects cleanly to 系统设置 → 监控与存储.
+      // 个人设置 holds only the 8 pure personal pages for every role; legacy #/storage redirects cleanly to 系统设置 → 监控与存储.
       await page.locator('.console-settings-nav').getByRole('link', { name: '个人设置', exact: true }).click();
       const superPersonalNav = page.getByRole('navigation', { name: '个人设置类别' });
-      await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌']);
+      await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', '我的 Skill', '个人代理与授权', '我的授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌']);
       await page.goto(h.admin + '/#/storage');
       await expect(page).toHaveURL(/#\/settings\/storage$/);
       await expect(page.locator('#settings-panel')).toBeVisible();
@@ -276,7 +276,7 @@ test.describe('primary-nav', () => {
       const password = testPassword();
       const created = await admin('/api/users', 'POST', { username: 'nav-member', password, repository_ids: ['101'] });
       expect(created.status).toBe(201);
-      const personal = ['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌'];
+      const personal = ['身份与权限', '我的 Skill', '个人代理与授权', '我的授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌'];
 
       await page.setViewportSize({ width: 1440, height: 900 });
       await login(page, h, 'nav-member', password);

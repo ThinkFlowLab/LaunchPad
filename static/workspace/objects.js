@@ -309,6 +309,8 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
     } else if (detail) {
       row.append(renderIssueChainPanel(detail, item.repository_id, item.number));
     }
+      // The steward panel of this pull request (#47): its pause, budget and recent actions. The service decides who reads it.
+      if (typeof renderStewardPullRequestPanel === 'function') row.append(renderStewardPullRequestPanel(item.repository_id, item.number, { heading: 'h4' }));
   }
   return row;
 }

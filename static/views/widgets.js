@@ -197,6 +197,10 @@ function ensureTaskDetailView() {
     const extBar = slot('div', 'task-external-bar', 'task-external-bar');
     extBar.setAttribute('aria-label', '外部关联信息');
     const flowBar = slot('div', 'task-flow-bar', 'task-flow-bar');
+    // The steward panel of a steward task about one pull request; empty and hidden for every other task.
+    const stewardBar = slot('section', 'task-steward-bar', 'task-steward-bar');
+    stewardBar.hidden = true;
+    stewardBar.setAttribute('aria-label', 'PR Steward 面板');
     const progressBox = slot('section', 'task-progress', 'task-progress');
     progressBox.hidden = true;
     progressBox.setAttribute('aria-label', '任务过程进度');
@@ -204,7 +208,7 @@ function ensureTaskDetailView() {
     deliveryBox.hidden = true;
     deliveryBox.setAttribute('aria-label', '交付信任摘要');
     const evidenceHost = slot('div', 'task-browser-evidence', 'task-browser-evidence');
-    summaryCard.append(topRow, err, title, goalBox, nextSec, faultBox, extBar, flowBar, evidenceHost);
+    summaryCard.append(topRow, err, title, goalBox, nextSec, faultBox, extBar, flowBar, stewardBar, evidenceHost);
 
     // #50 S3: the daily collaboration view puts the readable process timeline and delivery evidence first, with a
     // steering panel beside them on desktop and below them on narrow screens. Raw tool traces, run IDs and retry

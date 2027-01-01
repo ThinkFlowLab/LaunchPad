@@ -79,6 +79,9 @@ function parseWorkbenchRoute(item) {
   if (item === 'objects') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
   if (item === 'health' || item === 'summary') return { view: 'health', subview: null, group: 'all', offset: 0 };
   if (item === 'tasks') return { view: 'tasks', subview: null, group: 'all', offset: 0 };
+  // The steward panel of one pull request has a direct address (#47): overview/steward.<pr number>.
+  const stewardRoute = /^steward\.([1-9]\d{0,9})$/.exec(item);
+  if (stewardRoute) return { view: 'steward', subview: null, group: 'all', offset: 0, pr: Number(stewardRoute[1]) };
   if (item === 'issues') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
   if (item === 'prs') return { view: 'objects', subview: 'prs', group: 'all', offset: 0 };
   const issueRoute = /^issues\.(all|pr_opened|developing|needs_human|needs_information|human_decision_required|blocked|skipped|pending)(?:\.(\d+))?$/.exec(item);

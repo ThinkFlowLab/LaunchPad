@@ -950,6 +950,10 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
   border-top: 1px solid #edf2f7;
   min-width: 0;
 }
+.task-steward-bar {
+  margin-top: var(--space-3);
+  min-width: 0;
+}
 .task-flow-head {
   display: flex;
   align-items: center;
@@ -1505,6 +1509,7 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .project-subtab:hover{background:var(--color-hover);color:var(--color-text)}
 .project-subtab[aria-current="page"]{background:transparent;color:var(--color-brand);border-bottom-color:var(--color-brand)}
 .project-settings-layout>.project-overview-strip,.project-settings-layout>.project-permissions-card,.project-settings-layout>.project-branch-labels-card,.project-settings-layout>.project-events-host,.project-settings-layout>.project-danger{grid-column:1/-1;min-width:0}
+.project-settings-layout>.project-steward-usage{grid-column:1/-1;min-width:0}
 .project-events-host>.side-card{margin:0}
 .members-layout.members-layout-single{grid-template-columns:minmax(0,1fr)}
 .project-admin-layout{display:grid;gap:var(--space-5);min-width:0}
@@ -2057,3 +2062,38 @@ fieldset.segmented-field.automation-ladder[hidden]{display:none}
   .concurrency-field-grid{grid-template-columns:minmax(0,1fr)}
   .concurrency-summary-grid{grid-template-columns:minmax(0,1fr)}
 }
+/* Steward panel of one pull request (#47): its pause, budget, recent actions and the way to resume it. */
+.steward-panel{display:grid;gap:var(--space-2);min-width:0;padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface)}
+.steward-panel-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
+.steward-panel-head h3,.steward-panel-head h4{margin:0;font-size:var(--font-size-2)}
+.steward-panel h4{margin:var(--space-2) 0 0;font-size:var(--font-size-1);color:var(--color-text-muted)}
+.steward-panel-usage .facts{margin:0}
+.steward-panel-note{margin:0;color:var(--color-text);line-height:var(--line-height-relaxed)}
+.steward-panel-marker{display:block;font-size:var(--font-size-label)}
+.steward-panel-actions{display:flex;flex-wrap:wrap;gap:var(--space-2)}
+.steward-panel-status{margin:0;min-height:1.5em;font-size:var(--font-size-1);color:var(--color-text-muted)}
+.steward-panel-status-ok{color:var(--color-success)}
+.steward-panel-refused{margin:0}
+.steward-panel-actions-list{list-style:none;margin:0;padding:0;display:grid;gap:var(--space-1)}
+.steward-panel-action{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);gap:var(--space-2);align-items:baseline;font-size:var(--font-size-1);padding:var(--space-1) 0;border-top:1px solid var(--color-border-subtle)}
+.steward-panel-action-kind{color:var(--color-text-muted)}
+.steward-panel-action-pr{display:inline-flex;align-items:center;min-height:24px;white-space:nowrap}
+.steward-panel-action-linked{grid-template-columns:max-content max-content max-content minmax(0,1fr)}
+.steward-project{border:0;padding:0;background:none}
+@media (max-width: 560px){.steward-panel-action{grid-template-columns:minmax(0,1fr)}}
+
+/* My steward authorizations (#/me/steward-authorizations, #47). */
+.sa-stack{display:grid;gap:var(--space-4);min-width:0}
+.sa-note{margin:0}
+.sa-editor,.sa-list{display:grid;gap:var(--space-2);padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface)}
+.sa-editor h2,.sa-list h2{margin:0;font-size:var(--font-size-2)}
+.sa-project{max-width:100%;min-width:0}
+.sa-check{display:flex;align-items:center;gap:var(--space-2);font-size:var(--font-size-1)}
+.sa-check input[type="checkbox"]{width:auto;flex:0 0 auto;margin:0}
+.sa-save{justify-self:start}
+.sa-status{margin:0;min-height:1.5em;font-size:var(--font-size-1);color:var(--color-text-muted)}
+.sa-item{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);padding:var(--space-2) 0;border-top:1px solid var(--color-border-subtle)}
+.sa-item-name{font-weight:600;overflow-wrap:anywhere}
+.sa-item-capabilities{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);color:var(--color-text-muted)}
+.sa-withdraw{margin-left:auto}
+@media (max-width:560px){.sa-withdraw{margin-left:0}}

@@ -38,6 +38,7 @@ function projectPermissionsPolicyForm(save, editable) {
   const savedAutoMerge = policy.auto_merge_policy || 'disallow';
   const savedDirectWrites = Number(policy.direct_branch_writes ?? 0) === 1;
   const savedLearningMode = policy.review_learning_mode === 'direct' ? 'direct' : 'confirm';
+  const savedSteward = Number(policy.steward_enabled ?? 0) === 1;
 
   const ceilingGroup = automationLadder({
     name: 'capability_ceiling',
@@ -68,6 +69,7 @@ function projectPermissionsPolicyForm(save, editable) {
     ['confirm', '确认后生效', '默认。经验先存为待确认，在项目知识页由维护者确认后生效。'],
     ['direct', '指令直接生效', '维护者「记住 / 以后不要」等显式指令直接生效，其他纠正仍需确认。'],
   ], { name: 'review_learning_mode', ariaLabel: 'PR 检视经验生效方式', value: savedLearningMode });
+  const stewardEnabled = checkbox('steward_enabled', savedSteward, '开启 PR Steward');
   const mergeCapHint = note('');
   mergeCapHint.dataset.testid = 'policy-merge-cap-hint';
   const syncMergeHint = level => {
@@ -92,6 +94,8 @@ function projectPermissionsPolicyForm(save, editable) {
     note('允许直接写分支仅对「可合并」档项目角色生效（飞书群和助手始终只通过任务改代码）；写默认分支仍受自动合并策略约束。'),
     learningModeField,
     note('PR 检视中，维护者的纠正回复可沉淀为项目检视经验并注入后续检视。凭据、.github/workflows/ 与权限策略边界永不沉淀。'),
+    stewardEnabled,
+    note('PR Steward 只在项目开启、并且 PR 作者本人在「我的授权」里授权了对应能力时才改动这个 PR，默认关闭。连续失败会自动暂停该 PR 的 steward，可在「Issue 与 PR → PR 进展」里该 PR 的 steward 面板恢复。'),
     mergeCapHint,
   ], async form => {
     const nextCeiling = form.elements.capability_ceiling.value;
@@ -113,6 +117,8 @@ function projectPermissionsPolicyForm(save, editable) {
     if (nextAutoMerge !== savedAutoMerge) patch.auto_merge_policy = nextAutoMerge;
     if (nextDirect !== savedDirectWrites) patch.direct_branch_writes = nextDirect;
     if (nextLearningMode !== savedLearningMode) patch.review_learning_mode = nextLearningMode;
+    const nextSteward = form.elements.steward_enabled.checked;
+    if (nextSteward !== savedSteward) patch.steward_enabled = nextSteward;
     if (Object.keys(patch).length) await save(patch);
   }, { editable, draftKey: 'policy-permissions', hideActions: true });
   formCard.classList.add('project-permissions-card');

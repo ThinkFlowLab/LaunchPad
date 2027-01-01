@@ -39,6 +39,7 @@ function personalSettingsNav() {
   const activeKey = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(hash) ? 'agent-tokens'
     : /^#\/(?:me|identity)\/skills(?:$|\?|\/)/.test(hash) ? 'skills'
     : /^#\/(?:me|identity)\/delegates(?:$|\?|\/)/.test(hash) ? 'delegates'
+    : /^#\/(?:me|identity)\/steward-authorizations(?:$|\?|\/)/.test(hash) ? 'steward-authorizations'
     : /^#\/identity\/profile(?:$|\?|\/)/.test(hash) ? 'profile'
     : /^#\/identity\/memory(?:$|\?|\/)/.test(hash) ? 'memory'
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(hash) ? 'feishu' : 'identity';
@@ -46,6 +47,7 @@ function personalSettingsNav() {
     ['identity', '#/identity', t('nav.identity')],
     ['skills', '#/me/skills', t('nav.personal_skills')],
     ['delegates', '#/me/delegates', t('nav.personal_delegates')],
+    ['steward-authorizations', '#/me/steward-authorizations', t('nav.steward_authorizations')],
     ['profile', '#/identity/profile', t('nav.profile')],
     ['feishu', '#/identity/feishu', t('nav.feishu')],
     ['memory', '#/identity/memory', t('nav.personal_memory')],

@@ -1,7 +1,7 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
 import { describeAutomationScriptSdk, describeEventSchemas, EVENT_SURFACES, type EventSurface } from './events/index.js';
 import { personalMeApi } from './personal-delegates/api.js';
-import { stewardAuthorizationApi } from './steward/api.js';
+import { stewardAuthorizationApi, stewardConsoleApi } from './steward/api.js';
 import { PersonalDelegateEngine, type PersonalDelegateEngineOptions } from './personal-delegates/runner.js';
 import { beginWorkingAppDelegateOAuth, completeWorkingAppDelegateOAuth, isDelegateOAuthState } from './personal-delegates/auth.js';
 import { onboardingObject } from './onboarding/settings.js';
@@ -1043,6 +1043,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     const taskId = /^\/api\/tasks\/([^/]+)/.exec(path)?.[1];
     if (taskId) resourceProject = (await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
     const capability = /\/board\/(?:extensions\/[^/]+\/editor-preview-session|editor\/builtin-preview-session)$/.test(path) ? 'tasks.read'
+      // Resuming a pull request's pause is the author's own act on that pull request (#47); the steward API says who the author is.
+      : /\/steward\/pull-requests\/[^/]+\/resume$/.test(path) ? 'tasks.read'
       : /\/releases(?:\/|$)/.test(path) ? 'release.manage' : /\/(?:roles|skills)(?:\/|$)/.test(path) ? 'roles.edit'
       : /\/(?:memory|memories|memory-consolidation|knowledge|knowledge-files|knowledge-directories|notes|review-learnings)(?:\/|$)/.test(path) ? 'knowledge.write'
       : (path.startsWith('/api/tasks') || /\/overview\/(?:evaluate|goals|findings)(?:\/|$)/.test(path)) ? 'tasks.write' : 'config.write';
@@ -1134,6 +1136,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await skillLibraryApi(store, current, method, url, input, { githubUrl: options.githubUrl })
       ?? await sshTargetsApi(store, user, method, url, input)
       ?? await projectSecretsApi(store, user, method, url, input, ()=>secretAccess.reconcile())
+      // #47: the steward panels of the console (one pull request's pause and budget, and the project's steward section).
+      ?? await stewardConsoleApi(store, user, method, url, input)
       ?? await knowledgeFilesApi(store, options.projects?.manager, user, method, url, input)
       ?? await reviewLearningsApi(store, current, method, url, input)
       ?? await projectTools.api(user, method, url, input)
@@ -1154,7 +1158,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     context.principal_id, sessionHash);
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
-    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|approval-policy|approval-tightening|review-pruning|rsi-console|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|review-learnings|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
+    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|approval-policy|approval-tightening|review-pruning|rsi-console|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|review-learnings|releases|skills|node|steward|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);

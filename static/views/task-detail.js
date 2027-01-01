@@ -386,6 +386,21 @@ function renderTaskSummaryBody(task, detail) {
       flowBar.append(head, scrollerWrap);
     }
   }
+
+  // 5. Steward panel: only a steward task about one pull request has one, which the detail says with `steward`. The
+  // panel reads the pull request by itself; it is drawn again when the task's status changes, since that is when the
+  // steward has acted on it.
+  const stewardBar = $('task-steward-bar');
+  if (stewardBar) {
+    const key = detail?.steward?.capability && task.repository_id && task.object_number ? `${task.id}:${task.status}:${task.repository_id}#${task.object_number}` : '';
+    // The page clears its parts when it switches tasks, so an emptied panel is drawn again as well.
+    if (stewardBar.dataset.signature !== key || (key && !stewardBar.children.length)) {
+      stewardBar.dataset.signature = key;
+      stewardBar.replaceChildren();
+      stewardBar.hidden = !key;
+      if (key) stewardBar.append(renderStewardPullRequestPanel(task.repository_id, task.object_number, { heading: 'h4' }));
+    }
+  }
 }
 
 function taskConfigurationDestination(task) {

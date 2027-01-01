@@ -303,3 +303,65 @@ test('#493: project concurrencyForm renders computer specs, review_reserved_slot
   assert.match(rendered, /高于当前电脑规格建议上限（5/);
   assert.match(rendered, /高于平台全局总并发护栏（6）/);
 });
+
+test('basic settings carry the PR Steward switch with the other permissions and send it alone when it changes; the steward usage is asked for by project administrators alone', async () => {
+  const calls = [];
+  const page = loadConsole(scripts, (method, path, body) => {
+    calls.push({ method, path, body });
+    return path === '/api/repositories/101/steward' ? [200, { repository_id: '101', steward_enabled: true, budgets: { repository_pushes: { used: 1, limit: 10, exhausted: false } }, paused: [], actions: [] }] : [200, {}];
+  });
+  // The sandbox DOM has no form.elements; the permissions form reads its controls by name. Answer as a browser would.
+  page.run(`
+    globalThis.CustomEvent = class { constructor(type, options = {}) { this.type = type; this.detail = options.detail; } };
+    const nativeCreateElement = document.createElement;
+    document.createElement = tag => {
+      const el = nativeCreateElement(tag);
+      if (el.tagName === 'INPUT') el.checkValidity = () => true;
+      el.dispatchEvent = event => { for (const listener of el.listeners[event.type] || []) listener(event); };
+      if (el.tagName === 'FORM') Object.defineProperty(el, 'elements', { get() {
+        const controls = el.querySelectorAll('input, select, textarea').filter(control => control.name);
+        const named = Object.assign([...controls], {});
+        for (const name of new Set(controls.map(control => control.name))) {
+          const radios = controls.filter(control => control.name === name && control.type === 'radio');
+          named[name] = radios.length ? { value: (radios.find(radio => radio.checked) || {}).value || '' } : controls.find(control => control.name === name);
+        }
+        return named;
+      } });
+      return el;
+    };
+  `);
+  const settle = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setTimeout(resolve, 5)); };
+  const open = async canConfigure => {
+    page.run(`repositories = []; me = { id: 'u-admin', role: 'project_admin', csrf_token: 'csrf' }; location.hash = '#/projects/101/basic';
+      current = { id: '101', section: 'basic', canConfigure: ${canConfigure}, policy: { enabled: true, steward_enabled: 1 }, repository: { full_name: 'acme/app', id: '101' } };`);
+    const nodes = page.run('basicSection()');
+    await settle();
+    return nodes[0];
+  };
+  const layout = await open(true);
+  const usage = layout.querySelectorAll('[data-testid=project-steward-usage]');
+  assert.equal(usage.length, 1, 'the administrator sees the steward usage of the project');
+  assert.ok(page.requests.includes('GET /api/repositories/101/steward'), 'it reads the steward status of the project');
+  const toggle = layout.querySelectorAll('.project-permissions-card input').find(input => input.name === 'steward_enabled');
+  assert.equal(toggle.checked, true, 'it shows the saved switch');
+  const submit = async checked => {
+    const before = calls.length;
+    toggle.checked = checked;
+    const form = toggle.closest('form');
+    for (const listener of form.listeners.submit || []) listener({ type: 'submit', target: form, preventDefault() {} });
+    await settle();
+    return calls.slice(before).filter(request => request.method === 'PATCH');
+  };
+  assert.deepEqual(await submit(true), [], 'nothing is sent while the switch keeps its saved state');
+  const sent = await submit(false);
+  assert.deepEqual(sent.map(request => `${request.method} ${request.path}`), ['PATCH /api/repositories/101/policy']);
+  const patch = sent.filter(request => request.method === 'PATCH').at(-1).body;
+  assert.deepEqual(patch, { steward_enabled: false }, 'only the switch that changed is sent');
+
+  const before = page.requests.length;
+  const readOnly = await open(false);
+  assert.equal(readOnly.querySelectorAll('[data-testid=project-steward-usage]').length, 0, 'a member who cannot configure the project does not get the usage');
+  assert.ok(!page.requests.slice(before).includes('GET /api/repositories/101/steward'), 'and nothing is asked for');
+  const frozen = readOnly.querySelectorAll('.project-permissions-card input').find(input => input.name === 'steward_enabled');
+  assert.equal(frozen.closest('fieldset').disabled, true, 'the switch is read-only with the rest of the form');
+});

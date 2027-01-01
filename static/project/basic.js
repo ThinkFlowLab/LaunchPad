@@ -98,7 +98,14 @@ function basicSection() {
   if (!editable) {
     layout.append(projectReadOnlyBanner('项目基本设置与自动化策略'));
   }
-  layout.append(info, permissionsForm, branchLabelsForm, automationCallout, techInfoFold, dangerCard);
+  // The steward usage of the whole project is for project administrators alone; nobody else asks for it.
+  const stewardUsage = editable ? card('PR Steward 用量') : null;
+  stewardUsage?.classList.add('project-steward-usage');
+  if (stewardUsage) {
+    stewardUsage.dataset.testid = 'project-steward-usage';
+    stewardUsage.append(renderStewardProjectUsage(id));
+  }
+  layout.append(info, permissionsForm, branchLabelsForm, ...(stewardUsage ? [stewardUsage] : []), automationCallout, techInfoFold, dangerCard);
   if (editable) attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
   return [layout];
 }

@@ -247,6 +247,15 @@ async function renderIdentity() {
     }
     return;
   }
+  if (/^#\/(?:me|identity)\/steward-authorizations(?:$|\?|\/)/.test(location.hash)) {
+    $('count').textContent = '';
+    if (typeof renderStewardAuthorizationsPage === 'function') {
+      await renderStewardAuthorizationsPage(panel, current);
+    } else {
+      panel.replaceChildren(consoleState('我的授权暂不可用', '当前环境未加载我的授权组件。'));
+    }
+    return;
+  }
   if (/^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) {
     $('count').textContent = '';
     if (typeof renderAgentTokensPage === 'function') {

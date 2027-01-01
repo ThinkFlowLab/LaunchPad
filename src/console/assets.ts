@@ -8,6 +8,7 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'],
   '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'],
   '/identity.js': ['identity.js', 'text/javascript'],
+  '/steward-authorizations.js': ['steward-authorizations.js', 'text/javascript'],
   '/agent-tokens.js': ['agent-tokens.js', 'text/javascript'],
   '/profile.js': ['profile.js', 'text/javascript'],
   '/agent-tokens.css': ['agent-tokens.css', 'text/css'],

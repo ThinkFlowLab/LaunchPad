@@ -59,7 +59,7 @@ function addressTab(hash) {
   // #224-A: the component/state sample page. It has an address of its own so a deep link works, and no #tabs entry:
   // it is the reviewed evidence surface for the design tokens, not a feature users navigate to.
   if (hash === '#/design') return 'design';
-  if (/^#\/me\/(?:skills|delegates)(?:$|\?|\/)/.test(hash)) return 'identity';
+  if (/^#\/me\/(?:skills|delegates|steward-authorizations)(?:$|\?|\/)/.test(hash)) return 'identity';
   const name = /^#\/([a-z]+)(?:\/|\?|$)/.exec(hash)?.[1];
   return ['accounts', 'users'].includes(name) ? 'settings' : tabAddresses[name] ? name : null;
 }
@@ -75,6 +75,7 @@ async function route() {
   if (/^#\/channels(?:\/|$)/.test(location.hash)) history.replaceState(null, '', '#/identity/feishu');
   if (/^#\/identity\/skills(?:$|\?|\/)/.test(location.hash)) history.replaceState(null, '', location.hash.replace(/^#\/identity\/skills/, '#/me/skills'));
   if (/^#\/identity\/delegates(?:$|\?|\/)/.test(location.hash)) history.replaceState(null, '', location.hash.replace(/^#\/identity\/delegates/, '#/me/delegates'));
+  if (/^#\/identity\/steward-authorizations(?:$|\?|\/)/.test(location.hash)) history.replaceState(null, '', location.hash.replace(/^#\/identity\/steward-authorizations/, '#/me/steward-authorizations'));
   if (location.hash === '#/identity/feishu/conversations') history.replaceState(null, '', '#/conversations');
   if (location.hash === '#/identity/feishu/groups') history.replaceState(null, '', '#/identity/feishu?section=groups');
   // #736: decode #/settings/computers/<id> here, so a malformed one keeps its address (and reads as unknown below)

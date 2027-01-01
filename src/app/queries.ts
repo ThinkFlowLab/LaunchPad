@@ -14,6 +14,7 @@ import { type Row, type Store } from '../storage/database.js';
 import { type Actor, pgScope, repository } from './auth.js';
 import { authorize } from '../identity/authorization.js';
 import { deliveryViews } from '../review/delivery.js';
+import { readStewardTask } from '../steward/task-marker.js';
 import { readDeliveryBody, DeliveryBodyError } from '../storage/webhook-bodies.js';
 import { fail, type Json } from '../core/security.js';
 import { redactEgress } from '../core/redaction.js';
@@ -259,7 +260,12 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
     const roleTrace = await taskRoleTrace(store, taskWithLinks, user.context ? { actor: user.context } : undefined);
     const canManage = (() => { try { if (user.context) authorize(user.context, 'tasks.write', { project_id: row.repository_id }); return true; } catch { return false; } })();
     const publications=(await store.pg.sql`SELECT kind,state,response FROM github_effects WHERE task_id=${String(row.id)}`).map(p=>({...p,response:p.response?JSON.parse(p.response):null}));
+    // The steward marker of the task, read from the input the task already has; the console's steward panel hangs on it.
+    const steward = readStewardTask(store, row);
     return { task: taskWithLinks, can_manage: canManage, ...roleTrace, ...await detailHistory(store,row.id),publications,
+      // Which steward capability this task is about, or null for every task that is not a steward task about one pull request.
+      // The input the marker was read from is not part of the answer.
+      steward: steward.state === 'ready' ? { capability: steward.marker.capability } : null,
       // Why the Manager created or continued this task, with the events behind it.
       dispatch:await taskDispatch(store,row.id),
       // Active and recent webhook event subscriptions registered by this task (#1168).
