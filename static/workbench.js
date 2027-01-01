@@ -127,6 +127,11 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
     card.append(element('p', taskOriginCaption(item.origin), 'muted wb-card-context'));
   }
 
+  if (item.mainline && typeof renderDeliveryMainlineStrip === 'function') {
+    const strip = renderDeliveryMainlineStrip(item.mainline, { variant: 'card' });
+    if (strip) card.append(strip);
+  }
+
   const options = Array.isArray(decision.options) ? decision.options : [];
   if (options.length) {
     const optList = element('div', '', 'wb-options-list');
@@ -260,6 +265,14 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
     actions.append(chatBtn);
   }
 
+  const mainlineHref = item.detail_url || item.mainline?.detail_url || '';
+  if (mainlineHref) {
+    const mlLink = element('a', '查看交付主线', 'button-link btn-secondary');
+    mlLink.href = mainlineHref;
+    mlLink.dataset.testid = 'wb-delivery-mainline-link';
+    actions.append(mlLink);
+  }
+
   if (item.task_id && typeof openTask === 'function') {
     const taskBtn = button('查看任务', () => openTask(item.task_id).catch(error), 'quiet');
     taskBtn.dataset.attentionTask = item.task_id;
@@ -310,7 +323,26 @@ function renderWorkbenchReviewCard(item, { showProject = false, headingTag = 'h3
     meta.append(badge('含 CI 改动 · 须人工合入', 'warning'));
   }
 
-  if (item.checks && item.checks.total > 0) {
+  if (item.mainline && typeof deliveryMainlineGateBadge === 'function') {
+    const gateBadgeInfo = deliveryMainlineGateBadge(item.mainline);
+    if (gateBadgeInfo) {
+      const gb = badge(gateBadgeInfo.label, gateBadgeInfo.tone);
+      if (gateBadgeInfo.title) gb.title = gateBadgeInfo.title;
+      meta.append(gb);
+    }
+    if (typeof deliveryMainlineQueueBadge === 'function') {
+      const qBadgeInfo = deliveryMainlineQueueBadge(item.mainline);
+      if (qBadgeInfo) {
+        const qb = badge(qBadgeInfo.label, qBadgeInfo.tone);
+        if (qBadgeInfo.title) qb.title = qBadgeInfo.title;
+        meta.append(qb);
+      }
+    }
+    const humanRev = item.mainline?.pull_requests?.[0]?.review?.human;
+    if (humanRev?.approval_policy_mode === 'shadow' && humanRev.state !== 'done') {
+      meta.append(badge('影子模式 · 仅供参考', ''));
+    }
+  } else if (item.checks && item.checks.total > 0) {
     const c = item.checks;
     const ciLabel = c.failed > 0
       ? `CI ${c.failed} 项失败`
@@ -364,9 +396,21 @@ function renderWorkbenchReviewCard(item, { showProject = false, headingTag = 'h3
     card.append(element('p', summaryText, 'wb-card-context'));
   }
 
+  if (item.mainline && typeof renderDeliveryMainlineStrip === 'function') {
+    const strip = renderDeliveryMainlineStrip(item.mainline, { variant: 'card' });
+    if (strip) card.append(strip);
+  }
+
   const actions = element('div', '', 'wb-card-actions');
   if (item.url) {
     actions.append(link(item.url, '去 GitHub 检视', 'button-link btn-primary'));
+  }
+  const prMainlineHref = item.detail_url || item.mainline?.detail_url || '';
+  if (prMainlineHref) {
+    const mlLink = element('a', '查看交付主线', 'button-link btn-secondary');
+    mlLink.href = prMainlineHref;
+    mlLink.dataset.testid = 'wb-delivery-mainline-link';
+    actions.append(mlLink);
   }
   if (item.source_issue_url && item.source_issue_number) {
     actions.append(link(item.source_issue_url, `查看 Issue #${item.source_issue_number}`, 'button-link btn-secondary'));
@@ -717,9 +761,18 @@ function createCollaborationWorkbenchController({
         const elapsedEl = element('span', elapsed ? `已跑 ${elapsed}` : '', 'wb-card-time');
         if (item.started_at) elapsedEl.dataset.startedAt = item.started_at;
 
+        const refEl = item.detail_url
+          ? (() => {
+            const a = element('a', refText, 'wb-card-ref wb-card-ref-link');
+            a.href = item.detail_url;
+            a.title = '打开交付主线';
+            a.dataset.testid = 'wb-delivery-mainline-link';
+            return a;
+          })()
+          : element('span', refText, 'wb-card-ref');
         headLine.append(
           pulse,
-          element('span', refText, 'wb-card-ref'),
+          refEl,
           badge(roleLabel, 'info'),
           element('span', item.summary, 'wb-running-summary'),
           elapsedEl,
@@ -750,10 +803,18 @@ function createCollaborationWorkbenchController({
         const qRef = q.object_number
           ? `${q.object_type === 'pr' ? 'PR' : 'Issue'} #${q.object_number}`
           : `#${shortId(q.task_id)}`;
+        const qRefEl = q.detail_url
+          ? (() => {
+            const a = element('a', qRef, 'wb-card-ref wb-card-ref-link');
+            a.href = q.detail_url;
+            a.title = '打开交付主线';
+            return a;
+          })()
+          : element('span', qRef, 'wb-card-ref');
         qRow.append(
           element('span', `#${q.position}`, 'wb-queued-pos'),
           badge(q.priority || 'P2', q.priority === 'P0' ? 'danger' : q.priority === 'P1' ? 'warning' : ''),
-          element('span', qRef, 'wb-card-ref'),
+          qRefEl,
           element('span', q.summary, 'wb-queued-title'),
           badge(q.wait_reason || '排队中', q.wait_reason_code === 'role_capacity' || q.wait_reason_code === 'rate_limit' ? 'warning' : ''),
         );
@@ -828,6 +889,12 @@ function createCollaborationWorkbenchController({
         if (detailParts.length) body.append(element('p', detailParts.join(' · '), 'wb-activity-detail'));
 
         const actActions = element('div', '', 'wb-activity-actions');
+        if (item.detail_url) {
+          const mlA = element('a', '主线', 'dm-inline-detail-link');
+          mlA.href = item.detail_url;
+          mlA.dataset.testid = 'wb-delivery-mainline-link';
+          actActions.append(mlA);
+        }
         if (item.pr_url && item.pr_number) {
           actActions.append(link(item.pr_url, `PR #${item.pr_number}`, 'issue-pr-link'));
         } else if (item.object_url && item.object_number) {
@@ -1043,6 +1110,13 @@ async function renderConsoleWorkbench(request) {
         if (task.origin && typeof taskOriginCaption === 'function') context.push(taskOriginCaption(task.origin));
         if (context.length) row.append(element('p', context.join(' · '), 'wb-card-context'));
         const actions = element('div', '', 'wb-card-actions');
+        if (task.repository_id && task.object_number != null) {
+          const isPr = typeof isPrTask === 'function' ? isPrTask(task) : String(task.kind || '').endsWith('.pr');
+          const mlLink = element('a', '查看交付主线', 'button-link btn-secondary');
+          mlLink.href = `#/projects/${encodeURIComponent(String(task.repository_id))}/delivery/${isPr ? 'pr' : 'issue'}/${encodeURIComponent(String(task.object_number))}`;
+          mlLink.dataset.testid = 'wb-delivery-mainline-link';
+          actions.append(mlLink);
+        }
         const view = element('a', '查看任务', 'button-link btn-secondary');
         view.href = '#/tasks/' + encodeURIComponent(String(task.id));
         view.dataset.taskLink = String(task.id);

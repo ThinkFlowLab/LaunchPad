@@ -939,9 +939,85 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
   text-decoration: none;
   white-space: nowrap;
 }
-.check-pill-pass { background: #dcfce7; color: #14532d; border: 1px solid #86efac; }
-.check-pill-running { background: #dbeafe; color: #1e3a8a; border: 1px solid #93c5fd; }
-.check-pill-fail { background: #fee2e2; color: #7f1d1d; border: 1px solid #fca5a5; }
+.check-pill-pass { background: var(--color-success-bg); color: var(--color-success); border: 1px solid var(--color-border-subtle); }
+.check-pill-running { background: var(--color-info-bg); color: var(--color-info); border: 1px solid var(--color-info-border); }
+.check-pill-fail { background: var(--color-danger-bg); color: var(--color-danger); border: 1px solid var(--color-danger-weak); }
+.check-pill-skipped { background: var(--color-status-neutral-bg); color: var(--color-status-neutral); border: 1px dashed var(--color-border); }
+
+/* Delivery Mainline Header & Inline Compact Strip (#608 Step 3) */
+.task-mainline-bar {
+  margin-top: var(--space-3);
+  min-width: 0;
+}
+.task-mainline-bar[hidden] { display: none; }
+.dm-inline-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-alt);
+  min-width: 0;
+}
+.dm-inline-strip.is-bucket-needs_human { border-left: 3px solid var(--color-warning); }
+.dm-inline-strip.is-bucket-bot_working { border-left: 3px solid var(--color-brand); }
+.dm-inline-strip.is-bucket-waiting_ci_or_queue { border-left: 3px solid var(--color-info); }
+.dm-inline-strip.is-bucket-done { border-left: 3px solid var(--color-success); }
+.dm-inline-strip.is-card {
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-alt);
+}
+.dm-inline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+.dm-inline-header-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.dm-inline-eyebrow {
+  font-size: var(--font-size-1);
+  font-weight: 650;
+  color: var(--color-text);
+  white-space: nowrap;
+}
+.dm-inline-scope-note {
+  margin: 0;
+  font-size: var(--font-size-1);
+  line-height: var(--line-height-body);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+.dm-inline-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--font-size-1);
+  line-height: var(--line-height-body);
+  min-width: 0;
+}
+.dm-inline-now {
+  font-weight: 600;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+.dm-inline-blocked {
+  color: var(--color-danger);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .dm-inline-strip { padding: var(--space-2) var(--space-3); }
+}
 
 /* Role Flow Diagram (shared between Project Task List View and Task Detail Page) */
 .task-flow-bar {

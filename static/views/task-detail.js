@@ -168,6 +168,29 @@ function renderTaskSummaryBody(task, detail) {
     }
   }
 
+  // 1.5 Delivery Mainline Header (frames this task as an internal step within the canonical 5-stage mainline)
+  const mainlineBar = $('task-mainline-bar');
+  if (mainlineBar) {
+    const ml = detail?.delivery_mainline || null;
+    if (!ml || typeof renderDeliveryMainlineStrip !== 'function') {
+      mainlineBar.hidden = true;
+      mainlineBar.replaceChildren();
+      if (mainlineBar.dataset) delete mainlineBar.dataset.signature;
+    } else {
+      const stageScope = task.kind === 'review.pr' || task.structured?.contract?.mode === 'review'
+        ? '本任务是该交付主线「检视」阶段的一轮内部执行步骤；完整 PR、门禁、人工批准与合入状态请以上方主线为准。'
+        : '本任务是该交付主线「PR / 开发」阶段的一轮内部执行步骤；完整门禁、检视与合入状态请以上方主线为准。';
+      const mlSig = JSON.stringify([ml.object_type, ml.number, ml.bucket, ml.stages, ml.headline, ml.detail_url, stageScope]);
+      if (mainlineBar.dataset.signature !== mlSig) {
+        mainlineBar.dataset.signature = mlSig;
+        const strip = renderDeliveryMainlineStrip(ml, { variant: 'task-header', scopeNote: stageScope });
+        if (strip) mainlineBar.replaceChildren(strip);
+        else mainlineBar.replaceChildren();
+      }
+      mainlineBar.hidden = mainlineBar.childElementCount === 0;
+    }
+  }
+
   // 2. Active Fault Callout (visible without opening details)
   const faultBox = $('task-fault-box');
   if (faultBox) {
@@ -269,10 +292,11 @@ function renderTaskSummaryBody(task, detail) {
       if (act && act.total > 0) {
         const pills = element('div', '', 'task-check-pills');
         for (const chk of act.checks || []) {
-          const ok = chk.status === 'completed' && ['success', 'neutral', 'skipped'].includes(chk.conclusion);
           const running = chk.status !== 'completed';
-          const mark = running ? '● 运行中' : ok ? '✓' : '✕';
-          const cls = running ? 'check-pill-running' : ok ? 'check-pill-pass' : 'check-pill-fail';
+          const skipped = chk.status === 'completed' && ['neutral', 'skipped'].includes(chk.conclusion);
+          const ok = chk.status === 'completed' && chk.conclusion === 'success';
+          const mark = running ? '● 运行中' : skipped ? '– 跳过' : ok ? '✓' : '✕';
+          const cls = running ? 'check-pill-running' : skipped ? 'check-pill-skipped' : ok ? 'check-pill-pass' : 'check-pill-fail';
           const pillText = `${chk.name} ${mark}`;
           pills.append(chk.details_url ? link(chk.details_url, pillText, `task-check-pill ${cls}`) : element('span', pillText, `task-check-pill ${cls}`));
         }

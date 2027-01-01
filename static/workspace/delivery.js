@@ -1,5 +1,6 @@
-// Unified Delivery Progress list rows, 5-stage mainline track, PR gate/review/queue cards,
-// and dedicated fixed mainline detail page (#/projects/:id/delivery/:type/:number) (#608 Step 2).
+// Unified Delivery Progress list rows, PR gate/review/queue cards,
+// and dedicated fixed mainline detail page (#/projects/:id/delivery/:type/:number) (#608).
+// Shared stage track, actor badges, and queue reason helpers live in static/views/delivery-mainline-strip.js.
 
 const DELIVERY_BUCKET_GROUPS = [
   ['all', '全部'],
@@ -8,34 +9,6 @@ const DELIVERY_BUCKET_GROUPS = [
   ['waiting_ci_or_queue', '等 CI 或排队'],
   ['done', '已完成'],
 ];
-
-const DELIVERY_STAGE_ICONS = {
-  done: '✓',
-  active: '●',
-  blocked: '!',
-  failed: '✕',
-  waiting: '◷',
-  skipped: '–',
-  unknown: '?',
-};
-
-const DELIVERY_STAGE_STATE_LABELS = {
-  done: '已完成',
-  active: '进行中',
-  blocked: '受阻',
-  failed: '失败',
-  waiting: '等待中',
-  skipped: '已跳过',
-  unknown: '未知',
-};
-
-const DELIVERY_ACTOR_META = {
-  human: ['轮到你', 'warning'],
-  bot: ['bot 处理中', 'info'],
-  ci: ['等 CI', 'info'],
-  github: ['等合并队列', 'info'],
-  none: ['已结束', ''],
-};
 
 const GATE_OUTCOME_META = {
   passed: ['通过', 'success'],
@@ -51,68 +24,6 @@ const CHECK_KIND_LABELS = {
   workflow: 'Workflow',
   other: 'Check',
 };
-
-function deliveryQueueReasonText(reason) {
-  const raw = String(reason ?? '').trim();
-  if (!raw) return '';
-  const up = raw.toUpperCase();
-  if (up.includes('CONFLICT') || up === 'DIRTY') return '存在合并冲突';
-  if (up.includes('CHECK') || up.includes('CI_FAILURE') || up.includes('STATUS')) return '队列必需检查未通过';
-  if (up.includes('TIMEOUT') || up.includes('TIMED_OUT')) return '队列验证超时';
-  if (up === 'INVALID_MERGE_COMMIT') return '变基结果与三方合并存在差异';
-  if (up === 'HEAD_UPDATED') return 'PR 推送了新提交，需重新入队';
-  if (up === 'MANUAL') return '人工移出队列';
-  if (up === 'MERGE_GROUP_DESTROYED') return '合并队列验证组已结束';
-  return raw;
-}
-
-function deliveryWaitText(iso) {
-  if (!iso) return '';
-  if (typeof waitedFor === 'function') {
-    const rel = waitedFor(iso);
-    if (rel) return `已等 ${rel}`;
-  }
-  return '';
-}
-
-function renderDeliveryStageTrack(stages, { compact = false } = {}) {
-  const list = element('ol', '', compact ? 'dm-stage-track is-compact' : 'dm-stage-track is-full');
-  list.setAttribute('aria-label', '五阶段交付主线');
-  const arr = Array.isArray(stages) ? stages : [];
-  for (const st of arr) {
-    const state = DELIVERY_STAGE_ICONS[st.state] ? st.state : 'waiting';
-    const li = element('li', '', `dm-stage-pill is-${state}`);
-    li.dataset.stageKey = st.key;
-    li.dataset.stageState = state;
-    const tipParts = [`${st.title}：${st.label}`];
-    if (st.detail) tipParts.push(st.detail);
-    li.title = tipParts.join(' · ');
-
-    if (compact) {
-      const head = element('span', '', 'dm-stage-compact-head');
-      head.append(
-        element('span', DELIVERY_STAGE_ICONS[state], 'dm-stage-icon'),
-        element('span', st.title, 'dm-stage-title'),
-      );
-      const sub = element('span', st.label, 'dm-stage-compact-label');
-      li.append(head, sub);
-    } else {
-      const top = element('div', '', 'dm-stage-full-top');
-      top.append(
-        element('span', DELIVERY_STAGE_ICONS[state], 'dm-stage-icon'),
-        element('strong', st.title, 'dm-stage-title'),
-        badge(DELIVERY_STAGE_STATE_LABELS[state] || state, state === 'done' ? 'success' : state === 'active' ? 'info' : (state === 'failed' || state === 'blocked') ? 'danger' : state === 'waiting' ? 'warning' : ''),
-      );
-      if (st.stale) top.append(badge('旧版本结论', 'neutral'));
-      li.append(top);
-      li.append(element('p', st.label || '—', 'dm-stage-label'));
-      if (st.detail) li.append(element('p', st.detail, 'muted dm-stage-detail'));
-      if (st.updated_at) li.append(element('span', timestamp(st.updated_at) || st.updated_at, 'muted dm-stage-time'));
-    }
-    list.append(li);
-  }
-  return list;
-}
 
 function renderGateCheckRow(item) {
   const row = element('li', '', `dm-check-item is-${item.outcome}`);

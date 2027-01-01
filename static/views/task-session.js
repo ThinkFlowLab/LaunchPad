@@ -225,7 +225,12 @@ async function startTaskDetailSession(id, routeRequest = null) {
   $('task-next-text').textContent = '';
   $('task-fault-box').hidden = true;
   $('task-fault-box').replaceChildren();
-  for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-goal-box', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-browser-evidence', 'task-collab-timeline', 'task-guidance-list']) {
+  if ($('task-mainline-bar')) {
+    $('task-mainline-bar').hidden = true;
+    $('task-mainline-bar').replaceChildren();
+    delete $('task-mainline-bar').dataset.signature;
+  }
+  for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-goal-box', 'task-mainline-bar', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-browser-evidence', 'task-collab-timeline', 'task-guidance-list']) {
     $(part)?.replaceChildren();
   }
   if ($('task-guidance-input')) $('task-guidance-input').value = '';
@@ -405,8 +410,12 @@ async function refreshTask() {
     if (poll.terminal) {
       resetTaskRendering();
       taskLogState = { id, logs: [], page: null, error: '', olderPending: false, roleRuns: [] };
-      for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-log-controls', 'task-goal-box', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-fault-box', 'task-browser-evidence']) {
+      for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-log-controls', 'task-goal-box', 'task-mainline-bar', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-fault-box', 'task-browser-evidence']) {
         $(part)?.replaceChildren();
+      }
+      if ($('task-mainline-bar')) {
+        $('task-mainline-bar').hidden = true;
+        delete $('task-mainline-bar').dataset.signature;
       }
       $('task-next').hidden = $('timeline-command').hidden = $('timeline-live').hidden = $('task-fault-box').hidden = true;
       $('role-runs-list').hidden = true;

@@ -785,20 +785,13 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
   };
 }
 
-/**
- * Fixed mainline detail endpoint: `GET /api/board/delivery-progress/:repo/:type/:number`.
- * Returns the full `DeliveryMainline` plus process rounds grouped by the 5 stages.
- */
-export async function deliveryProgressDetail(
+async function loadSingleDeliveryObject(
   store: Store,
-  user: Actor,
   repoId: string,
   type: 'issue' | 'pr',
   objectNumber: number,
-): Promise<Json> {
-  if (!Number.isSafeInteger(objectNumber) || objectNumber < 1) fail(400, 'invalid_object_number');
-  repository(store, user, repoId);
-
+): Promise<{ item: DeliveryMainline; linkedPrs: DeliveryPrMainline[]; botPr: any } | null> {
+  if (!repoId || !Number.isSafeInteger(objectNumber) || objectNumber < 1) return null;
   const sql = store.pg.sql;
   const nowMs = Date.now();
   let obj = await boardObject(store, type, repoId, objectNumber);
@@ -837,7 +830,7 @@ export async function deliveryProgressDetail(
       }
     }
   }
-  if (!obj) return fail(404, type === 'issue' ? 'board_issue_not_found' : 'board_pr_not_found');
+  if (!obj) return null;
 
   const fullName = String(obj.full_name || '');
   const edges = await loadIssuePrEdges(sql, [repoId]);
@@ -873,39 +866,7 @@ export async function deliveryProgressDetail(
 
     const prMainline = buildPrMainlineFromContext(repoId, fullName, enriched, ctx, { linkedIssues });
     const item = standalonePrAsMainline(repoId, fullName, prMainline, linkedIssues);
-    const history = await boardDetailHistory(store, 'pr', repoId, objectNumber) as Record<string, any>;
-
-    // Include bot PR's source task and fallback root Issue thread summary (matching boardPrDetail).
-    const botPr = prMaps.botPrMap.get(key) ?? null;
-    if (botPr?.source_task_id) {
-      const [srcTask] = oldRows(await sql`SELECT id, repository_id, kind, status, summary, head_sha, error_code, object_number, created_at, updated_at
-        FROM tasks WHERE id=${botPr.source_task_id}`);
-      if (srcTask && String(srcTask.repository_id) === repoId && !history.tasks.some((t: any) => t.id === String(srcTask.id))) {
-        history.tasks.push({
-          id: String(srcTask.id),
-          kind: String(srcTask.kind),
-          role_kind: 'development',
-          status: String(srcTask.status),
-          summary: srcTask.summary ? String(srcTask.summary) : null,
-          head_sha: srcTask.head_sha ? String(srcTask.head_sha) : null,
-          object_number: srcTask.object_number == null ? null : Number(srcTask.object_number),
-          error_code: srcTask.error_code ? String(srcTask.error_code) : null,
-          created_at: String(srcTask.created_at),
-          updated_at: String(srcTask.updated_at || srcTask.created_at),
-        });
-        history.tasks.sort((a: any, b: any) => String(b.updated_at).localeCompare(String(a.updated_at)));
-        history.tasks_total = Number(history.tasks_total || 0) + 1;
-      }
-    }
-    if (!history.thread_summary && botPr?.source_issue_number) {
-      history.thread_summary = (await readDispatchThread(store, `${repoId}:issue:${botPr.source_issue_number}`, repoId)).summary;
-    }
-
-    return {
-      item: item as unknown as Json,
-      stage_history: groupHistoryByStage(history.tasks || [], history.dispatch_events || []) as unknown as Json[],
-      ...history,
-    };
+    return { item, linkedPrs: [prMainline], botPr: prMaps.botPrMap.get(key) ?? null };
   }
 
   // Issue detail: load Issue context + all linked PR objects & their full mainlines
@@ -1023,6 +984,79 @@ export async function deliveryProgressDetail(
     deliveryDeclaration: progress?.delivery ?? null,
     closingKeywordOk,
   });
+
+  return { item, linkedPrs, botPr: null };
+}
+
+/**
+ * Loads the canonical `DeliveryMainline` for a single Issue or PR without loading task/dispatch history.
+ * Shared by Task Detail (`GET /api/tasks/:id`) and Personal AI Decisions (`work=decisions`) so every surface
+ * renders the exact same 5-stage state as Delivery Progress without duplicating derivation logic.
+ */
+export async function loadDeliveryMainlineForObject(
+  store: Store,
+  repoId: string,
+  type: 'issue' | 'pr',
+  objectNumber: number,
+): Promise<DeliveryMainline | null> {
+  const loaded = await loadSingleDeliveryObject(store, repoId, type, objectNumber);
+  return loaded?.item ?? null;
+}
+
+/**
+ * Fixed mainline detail endpoint: `GET /api/board/delivery-progress/:repo/:type/:number`.
+ * Returns the full `DeliveryMainline` plus process rounds grouped by the 5 stages.
+ */
+export async function deliveryProgressDetail(
+  store: Store,
+  user: Actor,
+  repoId: string,
+  type: 'issue' | 'pr',
+  objectNumber: number,
+): Promise<Json> {
+  if (!Number.isSafeInteger(objectNumber) || objectNumber < 1) fail(400, 'invalid_object_number');
+  repository(store, user, repoId);
+
+  const sql = store.pg.sql;
+  const loaded = await loadSingleDeliveryObject(store, repoId, type, objectNumber);
+  if (!loaded) return fail(404, type === 'issue' ? 'board_issue_not_found' : 'board_pr_not_found');
+
+  const { item, linkedPrs, botPr } = loaded;
+
+  if (type === 'pr') {
+    const history = await boardDetailHistory(store, 'pr', repoId, objectNumber) as Record<string, any>;
+
+    // Include bot PR's source task and fallback root Issue thread summary (matching boardPrDetail).
+    if (botPr?.source_task_id) {
+      const [srcTask] = oldRows(await sql`SELECT id, repository_id, kind, status, summary, head_sha, error_code, object_number, created_at, updated_at
+        FROM tasks WHERE id=${botPr.source_task_id}`);
+      if (srcTask && String(srcTask.repository_id) === repoId && !history.tasks.some((t: any) => t.id === String(srcTask.id))) {
+        history.tasks.push({
+          id: String(srcTask.id),
+          kind: String(srcTask.kind),
+          role_kind: 'development',
+          status: String(srcTask.status),
+          summary: srcTask.summary ? String(srcTask.summary) : null,
+          head_sha: srcTask.head_sha ? String(srcTask.head_sha) : null,
+          object_number: srcTask.object_number == null ? null : Number(srcTask.object_number),
+          error_code: srcTask.error_code ? String(srcTask.error_code) : null,
+          created_at: String(srcTask.created_at),
+          updated_at: String(srcTask.updated_at || srcTask.created_at),
+        });
+        history.tasks.sort((a: any, b: any) => String(b.updated_at).localeCompare(String(a.updated_at)));
+        history.tasks_total = Number(history.tasks_total || 0) + 1;
+      }
+    }
+    if (!history.thread_summary && botPr?.source_issue_number) {
+      history.thread_summary = (await readDispatchThread(store, `${repoId}:issue:${botPr.source_issue_number}`, repoId)).summary;
+    }
+
+    return {
+      item: item as unknown as Json,
+      stage_history: groupHistoryByStage(history.tasks || [], history.dispatch_events || []) as unknown as Json[],
+      ...history,
+    };
+  }
 
   // Merge Issue history + linked PR tasks/events so process rounds by stage cover the full Issue -> PR -> Review chain.
   const [issueHistory, ...prHistories] = await Promise.all([

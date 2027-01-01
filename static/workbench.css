@@ -234,6 +234,16 @@
   color: var(--color-text);
   white-space: nowrap;
 }
+.wb-card-ref-link {
+  color: var(--color-brand);
+  text-decoration: none;
+}
+.wb-card-ref-link:hover {
+  text-decoration: underline;
+}
+.wb-item-card .dm-inline-strip {
+  margin-top: var(--space-1);
+}
 .wb-card-time {
   margin-left: auto;
   color: var(--color-text-muted);

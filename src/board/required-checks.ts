@@ -286,25 +286,28 @@ export async function saveManualRequiredChecks(
   });
 }
 
-/**
- * Replaces the GitHub-synced (`github_ruleset` or `github_protection`) required check snapshot for one branch.
- * Never deletes `manual` rows so Free private repo overrides stay intact.
- */
-export async function replaceGitHubRequiredChecksSnapshot(
+async function replaceGitHubRequiredChecksSnapshotWithReport(
   store: Store,
   repositoryId: string,
   baseBranch: string,
   source: 'github_ruleset' | 'github_protection',
   checkNames: string[],
   updatedBy: string | null = 'github_sync',
-): Promise<number> {
+): Promise<{ count: number; skipped: string[] }> {
   const branch = normalizeBranchName(baseBranch);
   const now = new Date().toISOString();
   const seen = new Set<string>();
+  const skipped: string[] = [];
   const unique: Array<{ check_key: string; display_name: string }> = [];
   for (const raw of checkNames) {
-    const normalized = normalizeRequiredCheckInput({ check_key: raw, source });
-    if (!normalized || seen.has(normalized.check_key)) continue;
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) continue;
+    const normalized = normalizeRequiredCheckInput({ check_key: trimmed, source });
+    if (!normalized) {
+      if (!skipped.includes(trimmed)) skipped.push(trimmed);
+      continue;
+    }
+    if (seen.has(normalized.check_key)) continue;
     seen.add(normalized.check_key);
     unique.push({ check_key: normalized.check_key, display_name: normalized.display_name });
     if (unique.length >= MAX_REQUIRED_CHECKS) break;
@@ -323,7 +326,23 @@ export async function replaceGitHubRequiredChecksSnapshot(
         WHERE repository_required_checks.source <> 'manual'`;
     }
   });
-  return unique.length;
+  return { count: unique.length, skipped };
+}
+
+/**
+ * Replaces the GitHub-synced (`github_ruleset` or `github_protection`) required check snapshot for one branch.
+ * Never deletes `manual` rows so Free private repo overrides stay intact.
+ */
+export async function replaceGitHubRequiredChecksSnapshot(
+  store: Store,
+  repositoryId: string,
+  baseBranch: string,
+  source: 'github_ruleset' | 'github_protection',
+  checkNames: string[],
+  updatedBy: string | null = 'github_sync',
+): Promise<number> {
+  const { count } = await replaceGitHubRequiredChecksSnapshotWithReport(store, repositoryId, baseBranch, source, checkNames, updatedBy);
+  return count;
 }
 
 /** Recent distinct `status:*` / `check:*` checks seen in this repository so admins can check them directly in the console. */
@@ -391,7 +410,7 @@ async function syncFromGitHub(
   baseBranch: string,
   updatedBy: string,
   githubUrl = 'https://api.github.com',
-): Promise<{ synced: boolean; source: RequiredCheckConfigSource; count: number; message: string }> {
+): Promise<{ synced: boolean; source: RequiredCheckConfigSource; count: number; skipped_checks: string[]; message: string }> {
   const repo = await readRepository(store, repoId);
   if (!repo) return fail(404, 'repository_not_found');
   const client = new GitHub(store, repo, new Redactor(), async () => {}, githubUrl);
@@ -399,6 +418,12 @@ async function syncFromGitHub(
   const existingSnapshot = async () => {
     const byRepo = await loadRequiredChecksByRepo(store.pg.sql, [repoId]);
     return resolveRequiredChecksForBranch(byRepo.get(repoId), baseBranch);
+  };
+  const skippedSuffix = (skipped: string[]) => {
+    if (!skipped.length) return '';
+    const preview = skipped.slice(0, 5).map(s => (s.length > 48 ? `${s.slice(0, 47)}…` : s)).join('、');
+    const tail = skipped.length > 5 ? ` 等 ${skipped.length} 项` : '';
+    return `（已跳过 ${skipped.length} 项超长或不支持的检查名：${preview}${tail}）`;
   };
   try {
     await client.connect(false, { metadata: 'read' }, { administration: 'read', contents: 'read' }, true);
@@ -416,8 +441,15 @@ async function syncFromGitHub(
       if (client.status === 403) permissionDenied = true;
     }
     if (rulesetChecks.length > 0) {
-      const count = await replaceGitHubRequiredChecksSnapshot(store, repoId, baseBranch, 'github_ruleset', rulesetChecks, updatedBy);
-      return { synced: true, source: 'github_ruleset', count, message: `已从 GitHub 分支规则集同步 ${count} 项必需检查` };
+      const { count, skipped } = await replaceGitHubRequiredChecksSnapshotWithReport(store, repoId, baseBranch, 'github_ruleset', rulesetChecks, updatedBy);
+      const after = count > 0 ? null : await existingSnapshot();
+      return {
+        synced: true,
+        source: count > 0 ? 'github_ruleset' : after!.source,
+        count: count > 0 ? count : after!.items.length,
+        skipped_checks: skipped,
+        message: `已从 GitHub 分支规则集同步 ${count} 项必需检查${skippedSuffix(skipped)}`,
+      };
     }
 
     let protectionReadable = false;
@@ -449,8 +481,15 @@ async function syncFromGitHub(
       if (client.status === 403) permissionDenied = true;
     }
     if (protChecks.length > 0) {
-      const count = await replaceGitHubRequiredChecksSnapshot(store, repoId, baseBranch, 'github_protection', protChecks, updatedBy);
-      return { synced: true, source: 'github_protection', count, message: `已从 GitHub 经典分支保护同步 ${count} 项必需检查` };
+      const { count, skipped } = await replaceGitHubRequiredChecksSnapshotWithReport(store, repoId, baseBranch, 'github_protection', protChecks, updatedBy);
+      const after = count > 0 ? null : await existingSnapshot();
+      return {
+        synced: true,
+        source: count > 0 ? 'github_protection' : after!.source,
+        count: count > 0 ? count : after!.items.length,
+        skipped_checks: skipped,
+        message: `已从 GitHub 经典分支保护同步 ${count} 项必需检查${skippedSuffix(skipped)}`,
+      };
     }
 
     // Only clear stored GitHub snapshots when BOTH rulesets and classic branch protection were read cleanly (200/404).
@@ -461,6 +500,7 @@ async function syncFromGitHub(
         synced: true,
         source: after.source,
         count: after.items.length,
+        skipped_checks: [],
         message: `GitHub 分支 ${baseBranch} 未配置必需检查；如需展示门禁状态，可在下方手动勾选必需检查`,
       };
     }
@@ -470,6 +510,7 @@ async function syncFromGitHub(
       synced: false,
       source: current.source,
       count: current.items.length,
+      skipped_checks: [],
       message: permissionDenied
         ? `无法从 GitHub 读取分支 ${baseBranch} 的分支保护或规则集（缺少 administration: read 权限或属于私有免费仓限制）；已保留现有配置，请在下方手动勾选必需检查`
         : `暂时无法完整读取分支 ${baseBranch} 的 GitHub 规则集与分支保护；已保留现有配置，可稍后重试或在下方手动勾选必需检查`,
@@ -480,6 +521,7 @@ async function syncFromGitHub(
       synced: false,
       source: current.source,
       count: current.items.length,
+      skipped_checks: [],
       message: `暂时无法连接 GitHub 读取分支 ${baseBranch} 的必需检查配置；已保留现有配置，可稍后重试或直接在下方手动勾选`,
     };
   } finally {

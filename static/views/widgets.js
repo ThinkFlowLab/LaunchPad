@@ -186,6 +186,10 @@ function ensureTaskDetailView() {
     err.setAttribute('role', 'alert');
     const title = slot('h1', 'task-title', 'task-detail-title');
     const goalBox = slot('div', 'task-goal-box', 'task-goal-box');
+    const mainlineBar = slot('section', 'task-mainline-bar', 'task-mainline-bar');
+    mainlineBar.hidden = true;
+    mainlineBar.dataset.testid = 'task-delivery-mainline';
+    mainlineBar.setAttribute('aria-label', '所属交付主线');
     const nextSec = slot('section', 'task-next', 'task-next');
     nextSec.hidden = true;
     nextSec.setAttribute('aria-labelledby', 'task-next-heading');
@@ -204,7 +208,7 @@ function ensureTaskDetailView() {
     deliveryBox.hidden = true;
     deliveryBox.setAttribute('aria-label', '交付信任摘要');
     const evidenceHost = slot('div', 'task-browser-evidence', 'task-browser-evidence');
-    summaryCard.append(topRow, err, title, goalBox, nextSec, faultBox, extBar, flowBar, evidenceHost);
+    summaryCard.append(topRow, err, title, goalBox, mainlineBar, nextSec, faultBox, extBar, flowBar, evidenceHost);
 
     // #50 S3: the daily collaboration view puts the readable process timeline and delivery evidence first, with a
     // steering panel beside them on desktop and below them on narrow screens. Raw tool traces, run IDs and retry

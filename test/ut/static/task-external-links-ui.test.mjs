@@ -221,3 +221,80 @@ test('workspace task list row and role board chip label classify task.request PR
   assert.equal(page.run(`roleTaskRefLabel({ task_id: 't1', kind: 'task.request', object_number: 1325, target: { type: 'pr', number: 1325 }, summary: 'Fix' })`), 'PR#1325');
   assert.equal(page.run(`roleTaskRefLabel({ task_id: 't2', kind: 'task.request', object_number: 1237, target: { type: 'issue', number: 1237 }, summary: 'PR #99 follow-up' })`), '#1237');
 });
+
+test('task detail renders #task-mainline-bar from delivery_mainline, hides when null, and separates skipped checks from passed (#608)', () => {
+  const page = loadConsole(scripts, async () => [200, {}]);
+  const sha = 'b'.repeat(40);
+  const mainline = {
+    object_type: 'issue',
+    number: 1237,
+    bucket: 'needs_human',
+    detail_url: '#/projects/101/delivery/issue/1237',
+    stages: [
+      { key: 'issue', title: 'Issue', state: 'done', label: '已打开' },
+      { key: 'pr', title: 'PR', state: 'done', label: 'PR #1325 已开' },
+      { key: 'gate', title: '门禁', state: 'failed', label: '必需检查 1 失败' },
+      { key: 'review', title: '检视', state: 'waiting', label: '待人工检视' },
+      { key: 'merge', title: '合入', state: 'waiting', label: '未合入' },
+    ],
+    headline: {
+      now: 'PR #1325 必需检查失败',
+      blocked_on: 'Gate / Merge 未通过',
+      waiting_on: { actor: 'human', label: '等待你处理', since: '2026-12-10T09:00:00Z' },
+    },
+  };
+  const task = {
+    id: 't-ml-1',
+    repository_id: '101',
+    full_name: 'acme/app',
+    kind: 'development.issue',
+    status: 'running',
+    object_number: 1237,
+    summary: 'Implement incremental sync',
+    external: {
+      issue: { number: 1237, title: 'Incremental sync', state: 'open', url: 'https://github.com/acme/app/issues/1237' },
+      pull_request: { number: 1325, title: 'feat: sync', state: 'open', draft: false, branch: 'bot/issue-1237', head_sha: sha, url: 'https://github.com/acme/app/pull/1325' },
+      actions: {
+        status: 'passed',
+        head_sha: sha,
+        total: 3,
+        passed: 1,
+        running: 0,
+        failed: 1,
+        checks: [
+          { name: 'lint', status: 'completed', conclusion: 'success', details_url: 'https://ci.example/1' },
+          { name: 'docs-only', status: 'completed', conclusion: 'skipped', details_url: 'https://ci.example/2' },
+          { name: 'Gate / Merge', status: 'completed', conclusion: 'failure', details_url: 'https://ci.example/3' },
+        ],
+        url: 'https://github.com/acme/app/pull/1325/checks',
+      },
+    },
+  };
+
+  page.run(`ensureTaskDetailView(); renderTaskSummaryBody(${JSON.stringify(task)}, ${JSON.stringify({ delivery_mainline: mainline })})`);
+  const mlBar = page.$('task-mainline-bar');
+  assert.equal(mlBar.hidden, false);
+  const mlText = collectText(mlBar);
+  assert.match(mlText, /所属交付主线/);
+  assert.match(mlText, /Issue #1237/);
+  assert.match(mlText, /PR \/ 开发/);
+  assert.match(mlText, /PR #1325 必需检查失败/);
+  assert.match(mlText, /卡点：Gate \/ Merge 未通过/);
+  const mlLink = mlBar.querySelectorAll('a').find(a => a.dataset?.testid === 'task-mainline-link');
+  assert.equal(mlLink.href, '#/projects/101/delivery/issue/1237');
+  assert.equal(mlBar.querySelectorAll('.dm-stage-pill').length, 5);
+
+  // Skipped check must show "– 跳过" with check-pill-skipped (never "✓")
+  const extBar = page.$('task-external-bar');
+  const pills = extBar.querySelectorAll('.task-check-pill');
+  assert.equal(pills[0].textContent, 'lint ✓');
+  assert.ok(pills[0].className.includes('check-pill-pass'));
+  assert.equal(pills[1].textContent, 'docs-only – 跳过');
+  assert.ok(pills[1].className.includes('check-pill-skipped'));
+  assert.equal(pills[2].textContent, 'Gate / Merge ✕');
+  assert.ok(pills[2].className.includes('check-pill-fail'));
+
+  // Standalone task with delivery_mainline = null hides #task-mainline-bar
+  page.run(`renderTaskSummaryBody(${JSON.stringify(task)}, { delivery_mainline: null })`);
+  assert.equal(mlBar.hidden, true);
+});
