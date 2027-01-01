@@ -308,9 +308,6 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
   reasonCol.append(element('p', item.reason || '—', 'issue-reason-text'));
   if (delivery?.remaining_items?.length) reasonCol.append(element('p', `剩余项：${delivery.remaining_items.join('；')}`, 'muted issue-next-step'));
   if (delivery?.blocked_by?.length) reasonCol.append(element('p', `阻塞依赖：${delivery.blocked_by.join('、')}`, 'muted issue-next-step'));
-  if (budgetEscalated) {
-    reasonCol.append(element('p', `部分交付预算：已连续 ${delivery.partial_count ?? deliveryPrs.filter(pr => pr.status === 'partial').length}/${delivery.max_partial_prs ?? 3} 个，转 bot-needs-human`, 'muted issue-next-step'));
-  }
   if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
 
   // Col 4: Activity time & toggle detail chain

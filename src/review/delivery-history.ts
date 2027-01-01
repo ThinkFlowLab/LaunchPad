@@ -40,7 +40,7 @@ export function maxPartialPrsValue(value: unknown): number | null {
   return Number.isSafeInteger(n) && n >= maxPartialPrsBounds[0] && n <= maxPartialPrsBounds[1] ? n : null;
 }
 
-export function configuredMaxPartialPrs(policy: Row | undefined): number {
+export function configuredMaxPartialPrs(policy: Row | null | undefined): number {
   const value = maxPartialPrsValue(policy?.max_partial_prs);
   return value ?? DEFAULT_MAX_PARTIAL_PRS;
 }
@@ -58,7 +58,9 @@ function normalizePrState(row: Row): 'open' | 'merged' | 'closed' {
   return 'open';
 }
 
-async function issueDeliveryRows(store: Store, repositoryId: string, issueNumber: number): Promise<DeliveryRow[]> {
+type EnrichedDeliveryRow = DeliveryRow & { delivery_declaration: ReturnType<typeof deliveryDeclaration>; delivery_changes: string[] };
+
+async function issueDeliveryRows(store: Store, repositoryId: string, issueNumber: number): Promise<EnrichedDeliveryRow[]> {
   const sql = store.pg.sql;
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) return [];
   const rows = await sql<Row[]>`SELECT p.task_id,p.repository_id,p.number,p.seq,p.milestones,p.created_at,p.updated_at,
@@ -88,36 +90,34 @@ async function issueDeliveryRows(store: Store, repositoryId: string, issueNumber
     ) l ON true
     WHERE p.repository_id=${repositoryId} AND p.number=${issueNumber}
     ORDER BY p.created_at,p.seq`;
-  return rows.filter(row => row.delivery_pr_number != null && Number(row.delivery_pr_number) > 0).map(row => {
-    const number = Number(row.delivery_pr_number);
-    const html = String(row.pr_html_url || row.link_url || '').trim();
-    const fullName = String(row.full_name || '').trim();
-    const url = /^https?:\/\//.test(html)
-      ? html
-      : (/^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/pull/${number}` : null);
-    const milestones = parseJson(row.milestones);
-    const declaration = deliveryDeclaration(milestones);
-    const completed = milestones && typeof milestones === 'object' ? milestones.completed : null;
-    const state = normalizePrState(row);
-    return {
-      ...row,
-      delivery_pr_number: number,
-      delivery_state: state,
-      delivery_merged: state === 'merged',
-      delivery_draft: Number(row.pr_draft ?? 0) === 1,
-      delivery_url: url,
-      delivery_basis_kind: row.delivery_basis_kind == null ? null : String(row.delivery_basis_kind),
-      delivery_declaration: declaration,
-      delivery_changes: Array.isArray(completed?.changes) ? completed.changes.filter((x: unknown) => typeof x === 'string') : [],
-    } as DeliveryRow & { delivery_declaration: ReturnType<typeof deliveryDeclaration>; delivery_changes: string[] };
-  });
+  return rows.filter(row => row.delivery_pr_number != null && Number(row.delivery_pr_number) > 0).map(enrichDeliveryRow);
 }
 
-/** All pull requests a development of this Issue opened, oldest first, with their current delivery and merge state. */
-export async function listIssueDeliveries(store: Store, repositoryId: string, issueNumber: number): Promise<IssueDeliveryPr[]> {
-  const rows = await issueDeliveryRows(store, repositoryId, issueNumber) as (DeliveryRow & {
-    delivery_declaration: ReturnType<typeof deliveryDeclaration>; delivery_changes: string[];
-  })[];
+function enrichDeliveryRow(row: Row): EnrichedDeliveryRow {
+  const number = Number(row.delivery_pr_number);
+  const html = String(row.pr_html_url || row.link_url || '').trim();
+  const fullName = String(row.full_name || '').trim();
+  const url = /^https?:\/\//.test(html)
+    ? html
+    : (/^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/pull/${number}` : null);
+  const milestones = parseJson(row.milestones);
+  const declaration = deliveryDeclaration(milestones);
+  const completed = milestones && typeof milestones === 'object' ? milestones.completed : null;
+  const state = normalizePrState(row);
+  return {
+    ...row,
+    delivery_pr_number: number,
+    delivery_state: state,
+    delivery_merged: state === 'merged',
+    delivery_draft: Number(row.pr_draft ?? 0) === 1,
+    delivery_url: url,
+    delivery_basis_kind: row.delivery_basis_kind == null ? null : String(row.delivery_basis_kind),
+    delivery_declaration: declaration,
+    delivery_changes: Array.isArray(completed?.changes) ? completed.changes.filter((x: unknown) => typeof x === 'string') : [],
+  } as EnrichedDeliveryRow;
+}
+
+function deliveriesFromRows(rows: EnrichedDeliveryRow[]): IssueDeliveryPr[] {
   return rows.map((row, index) => {
     const number = Number(row.delivery_pr_number), declaration = row.delivery_declaration;
     const closingKeyword = declaration.status === 'complete'
@@ -145,15 +145,44 @@ export async function listIssueDeliveries(store: Store, repositoryId: string, is
   });
 }
 
+/** All pull requests a development of this Issue opened, oldest first, with their current delivery and merge state. */
+export async function listIssueDeliveries(store: Store, repositoryId: string, issueNumber: number): Promise<IssueDeliveryPr[]> {
+  return deliveriesFromRows(await issueDeliveryRows(store, repositoryId, issueNumber));
+}
+
+/** A complete delivery that names the closing Issue and is still open or merged (a valid end of a partial chain). */
+export function deliveryHasClosingComplete(pr: IssueDeliveryPr): boolean {
+  return pr.declared && pr.delivery_status === 'complete' && pr.closing_keyword === 'closes'
+    && (pr.state === 'open' || pr.state === 'merged');
+}
+
+export function hasClosingCompleteDelivery(deliveries: IssueDeliveryPr[]): boolean {
+  return deliveries.some(deliveryHasClosingComplete);
+}
+
 export interface PartialBudgetState {
   count: number;
   budget: number;
   exceeded: boolean;
   deliveries: IssueDeliveryPr[];
-  rows: (DeliveryRow & { delivery_declaration?: ReturnType<typeof deliveryDeclaration> })[];
+  rows: EnrichedDeliveryRow[];
 }
 
 const humanBasisKinds = new Set(['label', 'maintainer_request', 'requester', 'group_grant']);
+
+function budgetStateFromRows(rows: EnrichedDeliveryRow[], policy: Row | null | undefined): PartialBudgetState {
+  let start = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i]!.delivery_basis_kind && humanBasisKinds.has(String(rows[i]!.delivery_basis_kind))) start = i;
+  }
+  let count = 0;
+  for (let i = start; i < rows.length; i++) {
+    const declaration = rows[i]!.delivery_declaration;
+    if (declaration.declared && declaration.status === 'partial' && rows[i]!.delivery_pr_number != null) count++;
+  }
+  const budget = configuredMaxPartialPrs(policy);
+  return { count, budget, exceeded: count >= budget, deliveries: deliveriesFromRows(rows), rows };
+}
 
 /**
  * Consecutive partial pull requests since the latest human-started development task for the Issue (#288 Phase 2).
@@ -167,20 +196,77 @@ export async function partialDeliveryBudgetState(
   policy?: Row,
 ): Promise<PartialBudgetState> {
   const effectivePolicy = policy ?? await readPolicy(store, repositoryId);
-  const rows = await issueDeliveryRows(store, repositoryId, issueNumber) as (DeliveryRow & { delivery_declaration?: ReturnType<typeof deliveryDeclaration> })[];
-  const resolvedRows = rows.map(row => ({ ...row, delivery_declaration: deliveryDeclaration(parseJson(row.milestones)) }));
-  let start = 0;
-  for (let i = 0; i < resolvedRows.length; i++) {
-    if (resolvedRows[i]!.delivery_basis_kind && humanBasisKinds.has(String(resolvedRows[i]!.delivery_basis_kind))) start = i;
+  const rows = await issueDeliveryRows(store, repositoryId, issueNumber);
+  return budgetStateFromRows(rows, effectivePolicy);
+}
+
+/**
+ * Batch form of listIssueDeliveries + partialDeliveryBudgetState for board/projection reads: one query for all
+ * requested Issues plus at most one policy read per repository, avoiding per-object N+1 queries.
+ */
+export async function partialDeliveryBudgetStates(
+  store: Store,
+  keys: { repositoryId: string; issueNumber: number }[],
+  policies?: Map<string, Row>,
+): Promise<Map<string, PartialBudgetState>> {
+  const out = new Map<string, PartialBudgetState>();
+  const seen = new Set<string>();
+  const unique: { repositoryId: string; issueNumber: number }[] = [];
+  for (const key of keys) {
+    if (!Number.isSafeInteger(key.issueNumber) || key.issueNumber < 1) continue;
+    const id = `${key.repositoryId}:${key.issueNumber}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    unique.push(key);
   }
-  let count = 0;
-  for (let i = start; i < resolvedRows.length; i++) {
-    const declaration = resolvedRows[i]!.delivery_declaration!;
-    if (declaration.declared && declaration.status === 'partial' && resolvedRows[i]!.delivery_pr_number != null) count++;
+  if (!unique.length) return out;
+  const sql = store.pg.sql;
+  const rows = (await sql<Row[]>`SELECT p.task_id,p.repository_id,p.number,p.seq,p.milestones,p.created_at,p.updated_at,
+      p.handoff_pr,p.closing_keyword_pr,p.closing_keyword_ok,
+      t.status AS task_status,t.result AS task_result,t.input AS task_input,
+      b.kind AS delivery_basis_kind,
+      pr.number AS delivery_pr_number,s.state AS pr_state,s.merged AS pr_merged,s.draft AS pr_draft,
+      s.html_url AS pr_html_url,l.state AS link_state,l.url AS link_url,r.full_name
+    FROM unnest(${unique.map(k => k.repositoryId)}::text[], ${unique.map(k => k.issueNumber)}::bigint[]) AS k(r,n)
+    JOIN issue_development_progress p ON p.repository_id=k.r AND p.number=k.n
+    JOIN tasks t ON t.id=p.task_id AND t.repository_id=p.repository_id
+    LEFT JOIN task_development_basis b ON b.task_id=t.id
+    JOIN repositories r ON r.id=p.repository_id
+    LEFT JOIN LATERAL (
+      SELECT bpr.number FROM bot_pull_requests bpr
+      WHERE bpr.repository_id=p.repository_id AND bpr.source_task_id=p.task_id
+      ORDER BY bpr.number DESC LIMIT 1
+    ) bpr ON true
+    LEFT JOIN LATERAL (
+      SELECT COALESCE(bpr.number, p.handoff_pr,
+        CASE WHEN t.result->>'pr_number' ~ '^[1-9][0-9]*$' THEN (t.result->>'pr_number')::bigint END) AS number
+    ) pr ON true
+    LEFT JOIN bot_pr_states s ON s.repository_id=p.repository_id AND s.number=pr.number
+    LEFT JOIN LATERAL (
+      SELECT state,url FROM pull_request_links lk
+      WHERE lk.repository_id=p.repository_id AND lk.pr_number=pr.number
+      ORDER BY lk.last_seen_at DESC LIMIT 1
+    ) l ON true
+    WHERE t.id IS NOT NULL
+    ORDER BY p.repository_id,p.number,p.created_at,p.seq`) as Row[];
+  const grouped = new Map<string, EnrichedDeliveryRow[]>();
+  for (const raw of rows) {
+    if (raw.delivery_pr_number == null || Number(raw.delivery_pr_number) < 1) continue;
+    const row = enrichDeliveryRow(raw);
+    const key = `${row.repository_id}:${Number(row.number)}`;
+    const list = grouped.get(key) ?? [];
+    list.push(row);
+    grouped.set(key, list);
   }
-  const budget = configuredMaxPartialPrs(effectivePolicy);
-  const deliveries = await listIssueDeliveries(store, repositoryId, issueNumber);
-  return { count, budget, exceeded: count >= budget, deliveries, rows: resolvedRows };
+  const policyMap = new Map(policies ?? []);
+  for (const repositoryId of new Set(unique.map(k => k.repositoryId))) {
+    if (!policyMap.has(repositoryId)) policyMap.set(repositoryId, (await readPolicy(store, repositoryId))!);
+  }
+  for (const key of unique) {
+    const id = `${key.repositoryId}:${key.issueNumber}`;
+    out.set(id, budgetStateFromRows(grouped.get(id) ?? [], policyMap.get(key.repositoryId)));
+  }
+  return out;
 }
 
 export interface DeliveryDependencyResolution {

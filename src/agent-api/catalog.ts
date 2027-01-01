@@ -1123,7 +1123,7 @@ export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
     read_only: false,
     destructive: false,
     idempotent: false,
-    description: 'Create or update any unified project automation rule across all 23 event types with explicit priority, single-match deduplication, unified GithubPermissionGrant double-cap enforcement, and automatic policy switch projection for preset built-in rules.',
+    description: 'Create or update any unified project automation rule across all 24 event types with explicit priority, single-match deduplication, unified GithubPermissionGrant double-cap enforcement, and automatic policy switch projection for preset built-in rules.',
     input_schema: schema({
       project: projectParam,
       ...cmdProps('automation_rule.save'),

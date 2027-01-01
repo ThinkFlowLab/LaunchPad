@@ -1475,6 +1475,10 @@ test('multi-PR partial deliveries show the PR chain, and reaching max_partial_pr
   assert.match(issueComment.body, /- Stage 11\n/);
   assert.match(issueComment.body, /- npm test: 5 passed/);
   assert.match(issueComment.body, /- Finish stage 3/);
+  assert.match(issueComment.body, /#### Needs a person to continue/);
+  assert.match(issueComment.body, /2 consecutive partial delivery pull requests reached the limit of 2/);
+  assert.match(issueComment.body, /\*\*Next step\*\*: Consecutive partial delivery limit reached \(2\/2\)/);
+  assert.equal(f.state.comments.filter(c => c.issue === 5 && String(c.body).includes(`dept-bot:development-status:${t2.id}`)).length, 1, 'frozen Issue card is edited in place, not duplicated');
   const prCard = f.state.comments.find(c => c.issue === 11 && String(c.body).includes(`dept-bot:progress-card:${t2.id}:start`));
   assert.ok(prCard, 'latest stage PR progress card exists');
   assert.match(prCard.body, /#### Opened \/ merged pull requests/);
@@ -1484,6 +1488,12 @@ test('multi-PR partial deliveries show the PR chain, and reaching max_partial_pr
   assert.match(prCard.body, /2 consecutive partial delivery pull requests reached the limit of 2/);
   assert.match(prCard.body, /- Finish stage 3/);
   assert.match(prCard.body, /\*\*Next step\*\*: Consecutive partial delivery limit reached \(2\/2\)/);
+  // Re-settling the escalated task is idempotent: same single Issue card and PR card, no duplicate comment.
+  const issueBodyAfterEscalation = issueComment.body, prCardBodyAfterEscalation = prCard.body;
+  assert.equal(await settleProgress(store, t2.id, f.github, { now: Date.now() + 122_000 }), true);
+  assert.equal(f.state.comments.filter(c => c.issue === 5 && String(c.body).includes(`dept-bot:development-status:${t2.id}`)).length, 1);
+  assert.equal(f.state.comments.find(c => c.issue === 5 && String(c.body).includes(`dept-bot:development-status:${t2.id}`)).body, issueBodyAfterEscalation);
+  assert.equal(f.state.comments.find(c => c.issue === 11 && String(c.body).includes(`dept-bot:progress-card:${t2.id}:start`)).body, prCardBodyAfterEscalation);
   // A human-started development clears the needs-human label and starts a fresh streak.
   const human = await f.task();
   await seed(store, 'UPDATE task_development_basis SET kind=?,detail=? WHERE task_id=?', 'label', JSON.stringify({ kind: 'label', label: 'bot-develop', labeled_by: 'alice' }), human.id);

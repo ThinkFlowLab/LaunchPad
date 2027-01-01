@@ -118,7 +118,8 @@ test('multi-PR delivery rows render the PR chain with merged/open states and bud
   assert.match(chain.text, /部分交付预算已满/);
   assert.match(chain.text, /PR 链：\s*#140（已合入）\s*→\s*#141（开放中）/);
   assert.equal((chain.text.match(/PR 链：/g) ?? []).length, 1, 'the PR chain is rendered once per row');
-  assert.match(chain.text, /已连续 2\/2 个，转 bot-needs-human/);
+  assert.match(chain.text, /连续部分交付 PR 已达到上限（2\/2）：#140、#141，已转 bot-needs-human/);
+  assert.doesNotMatch(chain.text, /部分交付预算：已连续/, 'budget summary is not duplicated in the reason column');
   assert.match(chain.text, /剩余项：Stage 3/);
   assert.match(chain.text, /等待人工决定如何拆分或继续剩余验收项/);
 });

@@ -782,7 +782,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     const redactor = registeredRedactor(store);
     for (const value of github.redactor?.values ?? []) redactor.add(value);
     const lastWrite = Number(row.card_written_at || 0);
-    const throttled = !now.ended && !now.stopped && !!lastWrite && nowMs - lastWrite < PROGRESS_CARD_MIN_INTERVAL_MS;
+    const throttled = !budgetEscalated && !now.ended && !now.stopped && !!lastWrite && nowMs - lastWrite < PROGRESS_CARD_MIN_INTERVAL_MS;
     const deferCard = async () => {
       await update({ pending: 1, next_at: lastWrite + PROGRESS_CARD_MIN_INTERVAL_MS });
       markProgressed?.();
@@ -863,6 +863,14 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       return true;
     }
     if (handedOff && handoffPr) {
+      // Budget escalation after handoff refreshes the frozen Issue card too (idempotent via body_sha).
+      if (budgetEscalated) {
+        const fullName = String(github.fullName || '').trim();
+        const frozenUrl = now.pr?.url ?? (/^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/pull/${handoffPr}` : '');
+        const frozenBody = makeIssueBody(redactor, { prNumber: handoffPr, url: frozenUrl }, closingKeywordOk);
+        const frozenDigest = sha(frozenBody);
+        if (frozenDigest !== row.body_sha || !row.comment_id) await saveIssueComment(frozenBody, frozenDigest);
+      }
       const section = makePrSection(redactor, handoffPr, closingKeywordOk), digest = sha(section);
       if (digest !== row.pr_card_sha) {
         if (throttled) { await deferCard(); return true; }
