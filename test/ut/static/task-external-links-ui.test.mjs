@@ -271,18 +271,40 @@ test('task detail renders #task-mainline-bar from delivery_mainline, hides when 
     },
   };
 
-  page.run(`ensureTaskDetailView(); renderTaskSummaryBody(${JSON.stringify(task)}, ${JSON.stringify({ delivery_mainline: mainline })})`);
+  page.run(`ensureTaskDetailView(); renderTaskSummaryBody(${JSON.stringify(task)}, ${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: 'pr' })})`);
   const mlBar = page.$('task-mainline-bar');
   assert.equal(mlBar.hidden, false);
   const mlText = collectText(mlBar);
   assert.match(mlText, /所属交付主线/);
   assert.match(mlText, /Issue #1237/);
   assert.match(mlText, /PR \/ 开发/);
+  assert.match(mlText, /以下方五阶段主线为准/);
+  assert.doesNotMatch(mlText, /以上方主线为准/);
   assert.match(mlText, /PR #1325 必需检查失败/);
   assert.match(mlText, /卡点：Gate \/ Merge 未通过/);
   const mlLink = mlBar.querySelectorAll('a').find(a => a.dataset?.testid === 'task-mainline-link');
   assert.equal(mlLink.href, '#/projects/101/delivery/issue/1237');
   assert.equal(mlBar.querySelectorAll('.dm-stage-pill').length, 5);
+
+  // Verify all 4 review/task stage shapes without explicit delivery_task_stage fallback (contract.endpoint + target.type)
+  const taskReqPrReview = { ...task, id: 't-ml-rev-pr', kind: 'task.request', target: { type: 'pr', number: 1325 }, structured: { contract: { endpoint: 'review' } } };
+  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqPrReview)}, ${JSON.stringify({ delivery_mainline: { ...mainline, object_type: 'pr', number: 1325 } })})`);
+  assert.match(collectText(mlBar), /「检视」阶段的一轮内部执行步骤/);
+
+  const taskReqIssueReview = { ...task, id: 't-ml-rev-iss', kind: 'task.request', target: { type: 'issue', number: 1237 }, structured: { contract: { endpoint: 'review' } } };
+  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqIssueReview)}, ${JSON.stringify({ delivery_mainline: mainline })})`);
+  assert.match(collectText(mlBar), /「Issue」阶段的一轮内部执行步骤/);
+
+  const legacyIssueReview = { ...task, id: 't-ml-leg-iss', kind: 'review.issue', target: { type: 'issue', number: 1237 }, structured: {} };
+  page.run(`renderTaskSummaryBody(${JSON.stringify(legacyIssueReview)}, ${JSON.stringify({ delivery_mainline: mainline })})`);
+  assert.match(collectText(mlBar), /「Issue」阶段的一轮内部执行步骤/);
+
+  // needs_help status maps to user-facing Chinese caption (zero raw `needs_help` leak in badge or next-step line)
+  const needsHelpBadgeText = page.run(`state('needs_help').textContent`);
+  assert.equal(needsHelpBadgeText, '需要人工介入');
+  const needsHelpNext = page.run(`taskNextStep({ status: 'needs_help', error_code: null }, {}, null)`);
+  assert.doesNotMatch(needsHelpNext, /needs_help/);
+  assert.match(needsHelpNext, /需要人工介入/);
 
   // Skipped check must show "– 跳过" with check-pill-skipped (never "✓")
   const extBar = page.$('task-external-bar');

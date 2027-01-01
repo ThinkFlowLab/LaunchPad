@@ -28,6 +28,8 @@ import { readTaskProgress } from '../tasks/progress.js';
 import { readTaskDeliverySummary } from '../tasks/delivery-summary.js';
 import { taskEventSubscriptionsDetail } from '../tasks/event-subscriptions.js';
 import { loadDeliveryMainlineForObject } from '../board/delivery-progress.js';
+import { classifyTaskDeliveryStage } from '../board/delivery-timeline.js';
+import { isReviewTaskRow } from '../tasks/classification.js';
 import {
   faultDetails,
   publicTask,
@@ -265,14 +267,47 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
       mainlineTargets.push({ type, number: n });
     };
     const ext = (taskWithLinks as any).external;
-    if (ext?.issue?.number) pushTarget('issue', ext.issue.number);
-    if (ext?.pull_request?.number) pushTarget('pr', ext.pull_request.number);
     const targetObj = (taskWithLinks as any).target;
-    const fallbackNum = targetObj?.number ?? row.object_number;
-    if (fallbackNum != null) {
-      const isPr = targetObj?.type === 'pr' || String(row.kind || '').endsWith('.pr');
-      pushTarget(isPr ? 'pr' : 'issue', fallbackNum);
+    const kindStr = String(row.kind || '');
+    const taskTargetsPr = targetObj?.type === 'pr'
+      || kindStr.endsWith('.pr')
+      || (!targetObj?.type && !ext?.issue?.number && Boolean(ext?.pull_request?.number));
+    if (taskTargetsPr) {
+      if (targetObj?.type === 'pr' && targetObj.number != null) pushTarget('pr', targetObj.number);
+      if (ext?.pull_request?.number) pushTarget('pr', ext.pull_request.number);
+      if (row.object_number != null) pushTarget('pr', row.object_number);
+      if (ext?.issue?.number) pushTarget('issue', ext.issue.number);
+    } else {
+      if (targetObj?.type === 'issue' && targetObj.number != null) pushTarget('issue', targetObj.number);
+      if (ext?.issue?.number) pushTarget('issue', ext.issue.number);
+      if (row.object_number != null) pushTarget('issue', row.object_number);
+      if (ext?.pull_request?.number) pushTarget('pr', ext.pull_request.number);
     }
+    const parsedInput = (() => {
+      if (row.input && typeof row.input === 'object') return row.input as Record<string, any>;
+      if (typeof row.input !== 'string' || !row.input.trim()) return null;
+      try { const p = JSON.parse(row.input); return p && typeof p === 'object' ? p as Record<string, any> : null; } catch { return null; }
+    })();
+    const resolvedEndpoint = typeof state?.contract?.endpoint === 'string' && state.contract.endpoint
+      ? state.contract.endpoint
+      : typeof parsedInput?.contract?.endpoint === 'string' && parsedInput.contract.endpoint
+        ? parsedInput.contract.endpoint
+        : typeof parsedInput?.endpoint === 'string' && parsedInput.endpoint
+          ? parsedInput.endpoint
+          : null;
+    const isReview = isReviewTaskRow({
+      kind: kindStr,
+      input: parsedInput,
+      contractEndpoint: resolvedEndpoint,
+      originExecutorRole: baseTask.origin?.executor_role ?? null,
+    });
+    const deliveryTaskStage = classifyTaskDeliveryStage({
+      kind: kindStr,
+      role_kind: isReview ? 'review' : null,
+      endpoint: resolvedEndpoint,
+      target_type: taskTargetsPr ? 'pr' : (targetObj?.type === 'issue' || ext?.issue?.number || row.object_number != null ? 'issue' : null),
+      object_number: row.object_number == null ? null : Number(row.object_number),
+    });
     const [roleTrace, deliveryMainline] = await Promise.all([
       taskRoleTrace(store, taskWithLinks, user.context ? { actor: user.context } : undefined),
       (async () => {
@@ -285,7 +320,7 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
     ]);
     const canManage = (() => { try { if (user.context) authorize(user.context, 'tasks.write', { project_id: row.repository_id }); return true; } catch { return false; } })();
     const publications=(await store.pg.sql`SELECT kind,state,response FROM github_effects WHERE task_id=${String(row.id)}`).map(p=>({...p,response:p.response?JSON.parse(p.response):null}));
-    return { task: taskWithLinks, delivery_mainline: deliveryMainline as unknown as Json, can_manage: canManage, ...roleTrace, ...await detailHistory(store,row.id),publications,
+    return { task: taskWithLinks, delivery_mainline: deliveryMainline as unknown as Json, delivery_task_stage: deliveryMainline ? deliveryTaskStage : null, can_manage: canManage, ...roleTrace, ...await detailHistory(store,row.id),publications,
       // Why the Manager created or continued this task, with the events behind it.
       dispatch:await taskDispatch(store,row.id),
       // Active and recent webhook event subscriptions registered by this task (#1168).

@@ -111,14 +111,41 @@ test('review summary comments render handed-off progress cards alongside existin
   assert.match(body, /Reviewed commit: abc/);
 });
 
-test('progress card and snapshot append direct fixed delivery mainline URL alongside task progress link (#608)', () => {
-  const enIssueCard = renderProgressCard({ ...base, repositoryId: '101', issueNumber: 42, prNumber: 88 });
+test('progress card and snapshot render canonical 5-stage delivery mainline, headline, redaction, and fixed mainline URL (#608)', () => {
+  const sampleMainline = {
+    object_type: 'issue',
+    repository_id: '101',
+    full_name: 'acme/app',
+    number: 42,
+    detail_url: '#/projects/101/delivery/issue/42',
+    bucket: 'needs_human',
+    stages: [
+      { key: 'issue', title: 'Issue', state: 'done', label: '已启动开发', detail: null, stale: false, updated_at: null },
+      { key: 'pr', title: 'PR', state: 'done', label: 'PR #88 已提交', detail: null, stale: false, updated_at: null },
+      { key: 'gate', title: '门禁', state: 'failed', label: '必需检查 1 项失败', detail: null, stale: false, updated_at: null },
+      { key: 'review', title: '检视', state: 'waiting', label: '待人工检视', detail: null, stale: false, updated_at: null },
+      { key: 'merge', title: '合入', state: 'waiting', label: '等待前置卡点解除', detail: null, stale: false, updated_at: null },
+    ],
+    headline: {
+      now: 'PR #88 必需检查失败',
+      blocked_on: 'Gate / Merge 未通过（SECRET-LEAK99）',
+      waiting_on: { actor: 'human', label: '等你处理失败检查', since: null },
+      primary_action: { label: '查看 PR', href: 'https://github.com/acme/app/pull/88', kind: 'github' },
+    },
+  };
+
+  const enIssueCard = renderProgressCard({ ...base, repositoryId: '101', issueNumber: 42, prNumber: 88, mainline: sampleMainline });
+  assert.match(enIssueCard, /\*\*Delivery mainline\*\*: ✓ Issue \(已启动开发\) → ✓ PR \(PR #88 已提交\) → ✕ Gate \(必需检查 1 项失败\) → ◷ Review \(待人工检视\) → ◷ Merge \(等待前置卡点解除\)/);
+  assert.match(enIssueCard, /\*\*Mainline status\*\*: PR #88 必需检查失败 · \*\*Blocker\*\*: Gate \/ Merge 未通过（\[REDACTED\]） · \*\*Waiting on\*\*: 等你处理失败检查/);
+  assert.ok(!enIssueCard.includes('SECRET-LEAK99'), 'mainline strings on progress card must pass redactor');
   assert.match(
     enIssueCard,
     /\*\*Console\*\*: \[Open task progress\]\(https:\/\/console\.example\/#\/tasks\/task-1\) · \[Delivery mainline\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/issue\/42\)/,
   );
 
-  const zhPrCard = renderProgressCard({ ...base, language: 'zh', repositoryId: '101', issueNumber: null, prNumber: 88 });
+  const zhPrCard = renderProgressCard({ ...base, language: 'zh', repositoryId: '101', issueNumber: null, prNumber: 88, mainline: { ...sampleMainline, object_type: 'pr', number: 88, detail_url: '#/projects/101/delivery/pr/88' } });
+  assert.match(zhPrCard, /\*\*交付主线\*\*：✓ Issue（已启动开发） → ✓ PR（PR #88 已提交） → ✕ 门禁（必需检查 1 项失败） → ◷ 检视（待人工检视） → ◷ 合入（等待前置卡点解除）/);
+  assert.match(zhPrCard, /\*\*主线状态\*\*：PR #88 必需检查失败 · \*\*卡点\*\*：Gate \/ Merge 未通过（\[REDACTED\]） · \*\*轮候\*\*：等你处理失败检查/);
   assert.match(
     zhPrCard,
     /\*\*控制台过程\*\*：\[查看任务过程\]\(https:\/\/console\.example\/#\/tasks\/task-1\) · \[查看交付主线\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/pr\/88\)/,
@@ -132,10 +159,14 @@ test('progress card and snapshot append direct fixed delivery mainline URL along
     repositoryId: '101',
     issueNumber: 42,
     prNumber: 88,
+    mainline: sampleMainline,
+    redactor: base.redactor,
   });
-  assert.equal(snapLines.length, 1);
+  assert.equal(snapLines.length, 2);
+  assert.match(snapLines[0], /\*\*交付主线\*\*：✓ Issue（已启动开发）/);
+  assert.match(snapLines[0], /\*\*主线状态\*\*：PR #88 必需检查失败/);
   assert.equal(
-    snapLines[0],
+    snapLines[1],
     '**控制台过程**：[查看任务过程](https://console.example/#/tasks/task-1) · [查看交付主线](https://console.example/#/projects/101/delivery/issue/42)',
   );
 });
