@@ -11,6 +11,8 @@ import {
   issuesBlockedBy,
   latestPartialDeclaration,
   listIssueDeliveries,
+  recordIssueObservation,
+  recordPullRequestObservation,
   partialDeliveryBudgetState,
   unresolvedDeliveryDependencies,
   type IssueDeliveryPr,
@@ -222,8 +224,13 @@ async function issueNumberForMergedPartialPr(store: Store, repositoryId: string,
 export async function handleMergedPullRequestContinuation(store: Store, repositoryId: string, payload: any): Promise<number> {
   const pr = payload?.pull_request;
   const prNumber = Number(pr?.number);
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1) return 0;
   const merged = pr?.merged === true || (typeof pr?.merged_at === 'string' && Number.isFinite(Date.parse(pr.merged_at)));
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !merged) return 0;
+  const observedPr = pr && typeof pr === 'object' && !pr.state ? { ...pr, state: 'closed' } : pr;
+  await recordPullRequestObservation(store, repositoryId, observedPr).catch(error => {
+    console.warn(`[delivery-continuation] PR observation failed: ${(error as Error)?.message}`);
+  });
+  if (!merged) return 0;
   const hints = new Map<number, DependencyHint>([[prNumber, 'merged']]);
   const dependencyUrl = typeof pr?.html_url === 'string' && /^https?:\/\//.test(pr.html_url) ? pr.html_url : null;
   let created = 0;
@@ -253,8 +260,11 @@ export async function handleMergedPullRequestContinuation(store: Store, reposito
 export async function handleClosedIssueContinuation(store: Store, repositoryId: string, payload: any): Promise<number> {
   const issue = payload?.issue;
   const issueNumber = Number(issue?.number);
-  const reason = String(issue?.state_reason ?? '').toLowerCase();
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || issue?.pull_request) return 0;
+  await recordIssueObservation(store, repositoryId, issue).catch(error => {
+    console.warn(`[delivery-continuation] Issue observation failed: ${(error as Error)?.message}`);
+  });
+  const reason = String(issue?.state_reason ?? '').toLowerCase();
   if (String(issue?.state ?? '').toLowerCase() !== 'closed') return 0;
   if (reason && reason !== 'completed') return 0;
   if (!reason) return 0;

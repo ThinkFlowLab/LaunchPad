@@ -24,6 +24,7 @@ import { publishBotPrCodeReviewCheckRunIfVerified, type BotPrCheckRunCandidate }
 import { resolveBotIdentity } from '../github/identity.js';
 import { HEX40 } from '../github/git-push.js';
 import { handleClosedIssueContinuation, handleMergedPullRequestContinuation } from './delivery-continuation.js';
+import { recordIssueObservation, recordPullRequestObservation } from './delivery-history.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
 // A person's go-ahead for development: the development label is on the Issue. Whether the Issue should be developed
@@ -592,6 +593,16 @@ export async function queueWebhook(
     if (rawAction ? rawAction !== 'completed' : checkStatus !== 'completed') return 0;
   }
   const policy = processing?.policy !== undefined ? processing.policy : await readPolicy(store, repositoryId);
+  if (event === 'pull_request' && payload.pull_request) {
+    await recordPullRequestObservation(store, repositoryId, payload.pull_request).catch(error => {
+      console.warn(`[delivery-continuation] PR observation failed: ${(error as Error)?.message}`);
+    });
+  }
+  if (event === 'issues' && payload.action === 'closed' && payload.issue && !(payload.issue as any).pull_request) {
+    await recordIssueObservation(store, repositoryId, payload.issue).catch(error => {
+      console.warn(`[delivery-continuation] Issue observation failed: ${(error as Error)?.message}`);
+    });
+  }
   if (policy?.enabled) {
     if (event === 'pull_request_review' && payload.action === 'dismissed') {
       await handleHumanReviewDismissal(store, repositoryId, event, payload, delivery, {

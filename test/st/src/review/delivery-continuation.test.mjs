@@ -30,19 +30,19 @@ async function seedIssue(store, issue, state = 'open') {
     ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state=excluded.github_state,title=excluded.title,last_seen=excluded.last_seen`;
 }
 
-async function seedPartial(store, { issue, taskId, prNumber, remaining = ['Stage 2'], blockedBy = [], basis = 'project_rule', prState = 'open', merged = 0, status = 'pr_opened', delivery = 'partial', closingKeywordPr = null, closingKeywordOk = 0 }) {
+async function seedPartial(store, { issue, taskId, prNumber, remaining = ['Stage 2'], blockedBy = [], basis = 'project_rule', basisDetail = null, continuationInput = null, prState = 'open', merged = 0, status = 'pr_opened', delivery = 'partial', closingKeywordPr = null, closingKeywordOk = 0 }) {
   await seedIssue(store, issue);
   const at = stamp();
   const url = `https://github.invalid/pull/${prNumber}`;
   await store.pg.sql`INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,result,object_number,created_at,updated_at)
     VALUES(${taskId},'101','task.request',${status},'done',${`Develop Issue #${issue}`},
-      ${JSON.stringify({ generic: true, target: { type: 'issue', number: issue }, delivery: 'pull_request' })},
+      ${JSON.stringify({ generic: true, target: { type: 'issue', number: issue }, delivery: 'pull_request', ...(continuationInput ? { delivery_continuation: continuationInput } : {}) })},
       ${JSON.stringify({ pr_number: prNumber, pr_url: url, summary: `Stage ${prNumber}` })},${issue},${at},${at})
     ON CONFLICT(id) DO UPDATE SET status=excluded.status,result=excluded.result,updated_at=excluded.updated_at`;
   await store.pg.sql`INSERT INTO task_write_grants(task_id,writes,revision,updated_at) VALUES(${taskId},'["pull_request"]'::jsonb,1,now())
     ON CONFLICT(task_id) DO UPDATE SET writes=excluded.writes,revision=task_write_grants.revision+1`;
   await store.pg.sql`INSERT INTO task_development_basis(task_id,kind,detail,recorded_at)
-    VALUES(${taskId},${basis},${JSON.stringify({ kind: basis })},${at})
+    VALUES(${taskId},${basis},${JSON.stringify(basisDetail ?? { kind: basis })},${at})
     ON CONFLICT(task_id) DO UPDATE SET kind=excluded.kind,detail=excluded.detail`;
   await store.pg.sql`INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
     VALUES('101',${prNumber},${`pr-${prNumber}`},'999','101',${`bot/issue-${issue}-stage`},${'a'.repeat(40)},${taskId},0)
@@ -271,4 +271,124 @@ test('a newer complete closing PR suppresses stale partial and dependency merge 
   assert.deepEqual([state8.count, state8.budget, state8.exceeded], [1, 3, false]);
   const state999 = states.get('101:999');
   assert.deepEqual([state999.deliveries.length, state999.count, state999.budget], [0, 0, 3]);
+});
+
+
+// Shared webhook payloads for ordinary same-repo dependencies and Issue closure reasons.
+const prClosedPayload = (number, merged = true) => ({
+  action: 'closed',
+  sender: { id: 5, login: 'alice', type: 'User' },
+  pull_request: {
+    number, state: 'closed', merged, ...(merged ? { merged_at: '2027-01-02T00:00:00Z' } : {}), draft: false,
+    title: `PR ${number}`, user: { id: 5, login: 'alice', type: 'User' },
+    head: { sha: 'a'.repeat(40), ref: `feat-${number}` }, base: { ref: 'main' },
+    html_url: `https://github.invalid/pull/${number}`, updated_at: stamp(),
+  },
+});
+const issueClosedPayload = (number, stateReason = 'completed') => ({
+  action: 'closed',
+  sender: { id: 5, login: 'alice', type: 'User' },
+  issue: {
+    number, state: 'closed', state_reason: stateReason, title: `Issue ${number}`,
+    user: { id: 5, login: 'alice', type: 'User' }, updated_at: stamp(),
+    html_url: `https://github.invalid/issues/${number}`,
+  },
+});
+
+test('ordinary same-repo blocked_by PRs resolve in both merge orders and when merged before partial settlement', async t => {
+  const { store } = await fixture(t);
+  // Order A: partial PR settles while #701/#702 are unknown; both later merge through webhooks.
+  await seedPartial(store, { issue: 61, taskId: 't61', prNumber: 610, remaining: ['After #701 and #702'], blockedBy: ['#701', '#702'] });
+  assert.equal((await afterPartialDeliverySettled(store, 't61')).emitted, false);
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(701), 'dep-701');
+  assert.equal((await continuationEvents(store, 61)).length, 0, 'still waiting for the second ordinary dependency');
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(702), 'dep-702');
+  let events = await continuationEvents(store, 61);
+  assert.equal(events.length, 1);
+  let facts = JSON.parse(events[0].facts);
+  assert.deepEqual([facts.continuation.trigger, facts.continuation.dependency_number], ['dependency_merged', 702]);
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(702), 'dep-702-retry');
+  assert.equal((await continuationEvents(store, 61)).length, 1, 'duplicate merged dependency is deduplicated');
+
+  // Order B: both ordinary dependencies merge before the partial PR settles.
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(703), 'dep-703-pre');
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(704), 'dep-704-pre');
+  await seedPartial(store, { issue: 62, taskId: 't62', prNumber: 620, remaining: ['After pre-merged deps'], blockedBy: ['#703', '#704'] });
+  assert.equal((await afterPartialDeliverySettled(store, 't62')).emitted, true);
+  events = await continuationEvents(store, 62);
+  assert.equal(events.length, 1);
+  assert.equal(JSON.parse(events[0].facts).continuation.trigger, 'partial_pr_opened');
+
+  // Order C: reverse merge order (#706 then #705) also wakes exactly once.
+  await seedPartial(store, { issue: 63, taskId: 't63', prNumber: 630, remaining: ['After reverse order'], blockedBy: ['#705', '#706'] });
+  assert.equal((await afterPartialDeliverySettled(store, 't63')).emitted, false);
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(706), 'dep-706');
+  assert.equal((await continuationEvents(store, 63)).length, 0);
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(705), 'dep-705');
+  assert.equal((await continuationEvents(store, 63)).length, 1);
+});
+
+test('reused label and old maintainer comment bases never reset the consecutive partial-PR budget', async t => {
+  const { store } = await fixture(t);
+  const labelDetail = { kind: 'label', label: 'bot-develop', labeled_by: 'alice' };
+  for (let i = 1; i <= 6; i++) {
+    await seedPartial(store, { issue: 64, taskId: `t64-${i}`, prNumber: 640 + i, remaining: [`Stage ${i + 1}`], basis: 'label', basisDetail: labelDetail });
+  }
+  const state = await partialDeliveryBudgetState(store, '101', 64);
+  assert.deepEqual([state.count, state.budget, state.exceeded], [6, 3, true]);
+  const batch = (await partialDeliveryBudgetStates(store, [{ repositoryId: '101', issueNumber: 64 }])).get('101:64');
+  assert.deepEqual([batch.count, batch.exceeded], [6, true]);
+
+  // Reusing the same maintainer comment across stages does not reset; a genuinely new comment resets once.
+  for (let i = 1; i <= 4; i++) {
+    await seedPartial(store, { issue: 65, taskId: `t65-${i}`, prNumber: 650 + i, remaining: [`Stage ${i + 1}`], basis: 'maintainer_request', basisDetail: { kind: 'maintainer_request', comment_id: '77' } });
+  }
+  let commentState = await partialDeliveryBudgetState(store, '101', 65);
+  assert.deepEqual([commentState.count, commentState.exceeded], [4, true]);
+  await seedPartial(store, { issue: 65, taskId: 't65-5', prNumber: 655, remaining: ['Stage 6'], basis: 'maintainer_request', basisDetail: { kind: 'maintainer_request', comment_id: '78' } });
+  commentState = await partialDeliveryBudgetState(store, '101', 65);
+  assert.deepEqual([commentState.count, commentState.exceeded], [1, false], 'a new maintainer comment starts a fresh streak');
+
+  // A development.continuation-derived task with a fresh-looking label basis never resets the streak.
+  for (let i = 1; i <= 3; i++) {
+    await seedPartial(store, { issue: 66, taskId: `t66-${i}`, prNumber: 660 + i, remaining: [`Stage ${i + 1}`], basis: 'project_rule' });
+  }
+  await seedPartial(store, {
+    issue: 66, taskId: 't66-4', prNumber: 664, remaining: ['Stage 5'], basis: 'label',
+    basisDetail: { kind: 'label', label: 'fresh', labeled_by: 'bob' },
+    continuationInput: { issue_number: 66, stage: 4 },
+  });
+  const continuationState = await partialDeliveryBudgetState(store, '101', 66);
+  assert.deepEqual([continuationState.count, continuationState.exceeded], [4, true]);
+  const fourth = await afterPartialDeliverySettled(store, 't66-4');
+  assert.deepEqual([fourth.emitted, fourth.escalated], [false, true], 'the fourth partial PR escalates instead of continuing');
+});
+
+test('a historical merged complete closing PR does not suppress continuation or escalation after the Issue reopens', async t => {
+  const { store, admin } = await fixture(t);
+  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { max_partial_prs: 2 })).status, 200);
+  await seedPartial(store, {
+    issue: 67, taskId: 't67-old', prNumber: 670, delivery: 'complete', closingKeywordPr: 670, closingKeywordOk: 1,
+    prState: 'closed', merged: 1,
+  });
+  await seedPartial(store, { issue: 67, taskId: 't67-1', prNumber: 671, remaining: ['Stage 2'] });
+  const first = await afterPartialDeliverySettled(store, 't67-1');
+  assert.equal(first.emitted, true, 'old merged complete PR must not suppress the new partial continuation');
+  assert.equal((await continuationEvents(store, 67)).length, 1);
+  await seedPartial(store, { issue: 67, taskId: 't67-2', prNumber: 672, remaining: ['Stage 3'] });
+  const second = await afterPartialDeliverySettled(store, 't67-2');
+  assert.deepEqual([second.emitted, second.escalated], [false, true], 'old merged complete PR must not suppress budget escalation');
+});
+
+test('a not_planned closed dependency Issue never satisfies blocked_by on the persisted path', async t => {
+  const { store } = await fixture(t);
+  await seedPartial(store, { issue: 68, taskId: 't68', prNumber: 680, remaining: ['After #52 and #53'], blockedBy: ['#52', '#53'] });
+  await queueWebhook(store, '101', 'issues', issueClosedPayload(52, 'not_planned'), 'issue-52-not-planned');
+  await queueWebhook(store, '101', 'pull_request', prClosedPayload(53), 'dep-53');
+  assert.equal((await continuationEvents(store, 68)).length, 0);
+  assert.equal((await afterPartialDeliverySettled(store, 't68')).emitted, false, 'not_planned Issue must not resolve the dependency');
+  await queueWebhook(store, '101', 'issues', issueClosedPayload(52, 'completed'), 'issue-52-completed');
+  const events = await continuationEvents(store, 68);
+  assert.equal(events.length, 1);
+  assert.equal(JSON.parse(events[0].facts).continuation.trigger, 'dependency_issue_closed');
 });

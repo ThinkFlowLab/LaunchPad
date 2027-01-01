@@ -30,7 +30,7 @@ test('0127 resets legacy non-complete handed-off progress rows and adds policy/e
   await sql`UPDATE issue_development_progress SET developed_on=0 WHERE task_id='t-complete' AND false`;
 
   const result = await migrate(sql, all, () => {});
-  assert.deepEqual(result.applied, ['0127_issue_multi_pr_continuation.sql']);
+  assert.deepEqual(result.applied, ['0127_issue_multi_pr_continuation.sql', '0128_delivery_dependency_observations.sql']);
   const rows = Object.fromEntries((await sql`SELECT task_id,pending,final,settled_status FROM issue_development_progress ORDER BY task_id`)
     .map(row => [row.task_id, [Number(row.pending), Number(row.final), row.settled_status]]));
   assert.deepEqual(rows['t-partial'], [1, 0, null], 'legacy partial row must reopen for label cleanup');
@@ -41,6 +41,9 @@ test('0127 resets legacy non-complete handed-off progress rows and adds policy/e
   // The migrated constraint accepts development.continuation.
   const eventTypeCheck = (await sql`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname='project_event_triggers_event_type_check'`)[0].def;
   assert.match(String(eventTypeCheck), /development\.continuation/);
+  // Dependency observation projections exist for ordinary same-repo PRs and Issue close reasons.
+  assert.ok((await sql`SELECT 1 FROM pull_request_observations LIMIT 1`) !== undefined);
+  assert.ok((await sql`SELECT 1 FROM issue_observations LIMIT 1`) !== undefined);
   // Budget check constraint refuses out-of-range values.
   await assert.rejects(sql`UPDATE policies SET max_partial_prs=0 WHERE repository_id='101'`);
   await assert.rejects(sql`UPDATE policies SET max_partial_prs=11 WHERE repository_id='101'`);

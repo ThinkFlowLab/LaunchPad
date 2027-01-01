@@ -1107,7 +1107,10 @@ export async function runRequest(
         // #288 Phase 2: a continuation stage is a fresh PR on a new stage branch from the latest base; never adopt
         // the previous partial PR of the same Issue into it.
         const freshContinuationStage = Boolean(input.delivery_continuation && typeof input.delivery_continuation === 'object');
-        const issuePrNumbers = !freshContinuationStage && ((await grantedWrites(store, task.id)) ?? []).includes('pull_request')
+        // A fresh stage never adopts an older partial PR of the same Issue, but later rounds of this stage task must
+        // load and revise the PR this task itself opened (pinnedBotPrNumber).
+        const skipOldPrAdoption = freshContinuationStage && !pinnedBotPrNumber;
+        const issuePrNumbers = !skipOldPrAdoption && ((await grantedWrites(store, task.id)) ?? []).includes('pull_request')
           ? pinnedBotPrNumber
             ? [pinnedBotPrNumber]
             : (await store.pg.sql`SELECT b.number FROM bot_pull_requests b JOIN tasks t ON t.id=b.source_task_id
