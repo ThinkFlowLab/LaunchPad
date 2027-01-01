@@ -83,6 +83,8 @@ async function startMockGithub(t, options = {}) {
     dispatchCalls: [],
     deletedRefs: [],
     comments: [],
+    tokenPermissions: new Map(),
+    tokenSeq: 0,
     nativeEnqueues: [],
   };
 
@@ -155,12 +157,15 @@ async function startMockGithub(t, options = {}) {
       });
     }
     if (req.method === 'POST' && p === '/app/installations/1/access_tokens') {
+      const granted = body?.permissions && typeof body.permissions === 'object'
+        ? body.permissions
+        : { metadata: 'read' };
+      const token = `ghs_mock_installation_token_${++state.tokenSeq}`;
+      state.tokenPermissions.set(token, granted);
       return send({
-        token: 'ghs_mock_installation_token',
+        token,
         expires_at: new Date(Date.now() + 3600_000).toISOString(),
-        permissions: body?.permissions && typeof body.permissions === 'object'
-          ? body.permissions
-          : { metadata: 'read' },
+        permissions: granted,
       });
     }
     if (req.method === 'DELETE' && p === '/installation/token') {
@@ -401,8 +406,16 @@ async function startMockGithub(t, options = {}) {
       );
     }
     if (req.method === 'POST' && commentMatch) {
-      state.comments.push({ prNumber: Number(commentMatch[1]), body: body.body });
-      return send({ id: state.comments.length, body: body.body, html_url: `https://github.invalid/${fullName}/pull/${commentMatch[1]}#issuecomment-${state.comments.length}` }, 201);
+      const prNum = Number(commentMatch[1]);
+      const auth = String(req.headers.authorization || '').replace(/^(?:Bearer|token)\s+/i, '').trim();
+      const tokenPerms = state.tokenPermissions.get(auth);
+      // Reproduce real GitHub App runtime behavior: posting a comment on a Pull Request via
+      // `POST /issues/{pr}/comments` requires BOTH `issues: write` and `pull_requests: write`.
+      if (tokenPerms && state.prs.has(prNum) && (tokenPerms.issues !== 'write' || tokenPerms.pull_requests !== 'write')) {
+        return send({ message: 'Resource not accessible by integration' }, 403);
+      }
+      state.comments.push({ prNumber: prNum, body: body.body });
+      return send({ id: state.comments.length, body: body.body, html_url: `https://github.invalid/${fullName}/pull/${prNum}#issuecomment-${state.comments.length}` }, 201);
     }
 
     return send({ message: 'Not Found' }, 404);
@@ -1666,6 +1679,22 @@ test('Step 2: GitHub PR comment /enqueue & /dequeue enforces maintainer auth, Fo
   await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1010, 7001, 'alice-maint', '/merge-queue remove'));
   assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 903 && e.state === 'merging'), true);
   assert.match(gh.state.comments.at(-1).body, /正在执行合入/);
+
+  // 8. When a comment-enqueued PR fails verification and is evicted, LaunchPad posts a single eviction notice comment on the PR.
+  await sql`UPDATE merge_queue_entries SET state = 'cancelled', finished_at = now() WHERE id = ${forkEntry.id}`;
+  const prFailing = gh.addPr(905, { title: 'Comment enqueue failing check' });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(905, 1011, 7001, 'alice-maint', '/enqueue'));
+  await queue.tick();
+  const verifying905 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 905);
+  assert.equal(verifying905?.state, 'verifying');
+  assert.ok(verifying905?.temp_commit_sha);
+  gh.state.checkRunsBySha.set(verifying905.temp_commit_sha, [{ name: 'unit', status: 'completed', conclusion: 'failure' }]);
+  fakeNow += 20_000;
+  await queue.tick();
+  const evictedComments = gh.state.comments.filter(c => c.prNumber === 905 && c.body.includes(`<!-- dept-bot:merge-queue-evicted:${verifying905.id} -->`));
+  assert.equal(evictedComments.length, 1, 'comment-enqueued PR evicted on check failure must receive an eviction comment');
+  assert.match(evictedComments[0].body, /移出通知/);
+  assert.match(evictedComments[0].body, /unit/);
 });
 
 test('Step 2: approval-gate auto-enqueue routes to platform queue while enforcing auto_merge_policy, pause, and Fork approval', async t => {
