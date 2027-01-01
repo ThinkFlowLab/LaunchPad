@@ -76,27 +76,33 @@ test('platform merge queue settings card configures checks, validates compatibil
     `;
 
     await login(page, f, '/#/projects/101/basic');
+    const reqCard = page.getByTestId('project-required-checks-card');
     const card = page.getByTestId('project-merge-queue-card');
+    await expect(reqCard).toBeVisible();
     await expect(card).toBeVisible();
     await expect(card.getByTestId('mq-boundary-notice')).toContainText('GitHub Free 私有仓无法阻止有权限者在 GitHub 上直接合入或推送');
-    await expect(card.getByTestId('mq-check-candidates')).toContainText('Gate / Merge');
-    await expect(card.getByTestId('mq-check-candidates')).toContainText('unit');
+    await expect(reqCard).toContainText('Gate / Merge');
+    await expect(reqCard).toContainText('unit');
 
     // Probe repository compatibility (DigitalMate-like Free private repo: squash only, native queue disabled).
     await card.getByTestId('mq-probe-btn').click();
     await expect(card.getByTestId('mq-probe-result')).toContainText('未启用 GitHub 原生队列');
     await expect(card.getByTestId('mq-probe-result')).toContainText('压缩合并（Squash）');
 
-    // Switch to pr_checks_reverify mode, pick required checks, configure reverify workflow, enable & save.
+    // Switch to pr_checks_reverify mode and draft reverify workflow in the queue card.
     await card.getByTestId('mq-mode-pr_checks_reverify').check();
     await expect(card.getByTestId('mq-reverify-panel')).toBeVisible();
     await card.getByTestId('mq-reverify-workflow').fill('pr-operations.yml');
     await card.getByTestId('mq-reverify-input-key').fill('pr_number');
     await card.getByTestId('mq-enabled-checkbox').check();
 
-    // Selecting candidate checks preserves unsaved mode/workflow draft.
-    await card.getByTestId('mq-check-candidates').getByRole('button', { name: /Gate \/ Merge/ }).click();
-    await card.getByTestId('mq-check-candidates').getByRole('button', { name: /unit/ }).click();
+    // Configure required checks in the single unified Required Checks card above -> queue card mirrors them live and preserves its unsaved draft!
+    await reqCard.locator('input[data-check-key="status:Gate / Merge"]').check();
+    await reqCard.locator('input[data-check-key="check:unit"]').check();
+    await reqCard.getByTestId('required-checks-save-btn').click();
+    await expect(reqCard).toContainText('已保存 2 项手动必需检查');
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('Gate / Merge');
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('unit');
     await expect(card.getByTestId('mq-reverify-workflow')).toHaveValue('pr-operations.yml');
 
     // Attempt forbidden merge method (rebase) -> backend rejects clearly.
@@ -104,10 +110,24 @@ test('platform merge queue settings card configures checks, validates compatibil
     await card.getByTestId('mq-save-btn').click();
     await expect(card.getByTestId('mq-error')).toContainText('未启用 rebase 合入方式');
 
-    // Select allowed squash method -> save succeeds.
+    // Select allowed squash method -> save succeeds and preserves required checks.
     await card.getByTestId('mq-merge-method').selectOption('squash');
     await card.getByTestId('mq-save-btn').click();
     await expect(card.getByTestId('mq-flash')).toContainText('已保存并启用 main 平台合并队列');
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('Gate / Merge');
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('unit');
+
+    // Adding a third required check and then saving an unrelated timeout change in the queue card must preserve all 3 checks!
+    await reqCard.getByTestId('required-checks-custom-input').fill('check:security');
+    await reqCard.getByTestId('required-checks-add-btn').click();
+    await reqCard.getByTestId('required-checks-save-btn').click();
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('security');
+    await card.getByTestId('mq-timeout-minutes').fill('45');
+    await card.getByTestId('mq-save-btn').click();
+    await expect(card.getByTestId('mq-flash')).toContainText('已保存并启用 main 平台合并队列');
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('Gate / Merge');
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('unit');
+    await expect(card.getByTestId('mq-selected-checks')).toContainText('security');
 
     // Seed active queue entries (including Fork maintainer-approved PR) + paused state + recent removed entry.
     const enq1 = await enqueuePlatformQueueEntry(f.h.store, {

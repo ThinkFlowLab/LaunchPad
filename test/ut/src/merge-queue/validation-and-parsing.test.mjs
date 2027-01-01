@@ -305,7 +305,83 @@ test('evaluateRequiredChecks handles both status: and check: keys, never passes 
   assert.equal(failedEval.failed[0]?.check_key, 'status:Gate / Merge');
 });
 
-test('isForkPullRequest, normalizeBaseBranch, and normalizeRequiredCheckInput enforce strict boundaries', () => {
+test('evaluateRequiredChecks evaluates unprefixed GitHub contexts (Commit Status or Check Run) and fails closed on unsupported keys', () => {
+  // Mixed prefixed + unprefixed: passing `check:build` next to failing unprefixed `security` MUST fail overall!
+  const mixedFailed = evaluateRequiredChecks(
+    [
+      { check_key: 'check:build', display_name: 'build' },
+      { check_key: 'security', display_name: 'security' },
+    ],
+    [
+      { id: 1, name: 'build', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:00:00Z' },
+      { id: 2, name: 'security', status: 'completed', conclusion: 'failure', completed_at: '2027-01-01T12:01:00Z' },
+    ],
+    [],
+  );
+  assert.equal(mixedFailed.overall, 'failed');
+  assert.equal(mixedFailed.items.length, 2);
+  assert.equal(mixedFailed.failed.length, 1);
+  assert.equal(mixedFailed.failed[0]?.check_key, 'security');
+
+  // Unprefixed-only checks: failing `unit` + missing `e2e` -> failed (both evaluated, never 0 of 2!).
+  const unprefixedFailAndMissing = evaluateRequiredChecks(
+    [
+      { check_key: 'unit', display_name: 'unit' },
+      { check_key: 'e2e', display_name: 'e2e' },
+    ],
+    [{ id: 1, name: 'unit', status: 'completed', conclusion: 'failure', completed_at: '2027-01-01T12:00:00Z' }],
+    [],
+  );
+  assert.equal(unprefixedFailAndMissing.overall, 'failed');
+  assert.equal(unprefixedFailAndMissing.items.length, 2);
+  assert.equal(unprefixedFailAndMissing.failed[0]?.check_key, 'unit');
+  assert.equal(unprefixedFailAndMissing.missing[0]?.check_key, 'e2e');
+
+  // Unprefixed context matching BOTH a Commit Status and a Check Run uses worst-state-wins (never masks failure).
+  const bothPresent = evaluateRequiredChecks(
+    [{ check_key: 'Gate / Merge', display_name: 'Gate / Merge' }],
+    [{ id: 5, name: 'Gate / Merge', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:05:00Z' }],
+    [{ context: 'Gate / Merge', state: 'failure', updated_at: '2027-01-01T12:05:00Z' }],
+  );
+  assert.equal(bothPresent.overall, 'failed');
+
+  // Unprefixed Commit Status enforces full Mode B provenance verification.
+  const baseB2 = '2222222222222222222222222222222222222222';
+  const minMs = Date.parse('2027-01-01T12:10:00Z');
+  const unprefixedUnverified = evaluateRequiredChecks(
+    [{ check_key: 'Gate / Merge', display_name: 'Gate / Merge' }],
+    [],
+    [{ context: 'Gate / Merge', state: 'success', updated_at: '2027-01-01T12:14:00Z' }],
+    { minUpdatedAtMs: minMs, expectedBaseSha: baseB2, verifiedActionRunIds: new Set(), repoFullName: 'acme/repo' },
+  );
+  assert.equal(unprefixedUnverified.overall, 'pending');
+  assert.equal(unprefixedUnverified.pending[0]?.raw_status, 'unverified_origin');
+
+  const unprefixedVerified = evaluateRequiredChecks(
+    [{ check_key: 'Gate / Merge', display_name: 'Gate / Merge' }],
+    [],
+    [{ context: 'Gate / Merge', state: 'success', target_url: 'https://github.com/acme/repo/actions/runs/9002', updated_at: '2027-01-01T12:14:00Z' }],
+    { minUpdatedAtMs: minMs, expectedBaseSha: baseB2, verifiedActionRunIds: new Set([9002]), repoFullName: 'acme/repo' },
+  );
+  assert.equal(unprefixedVerified.overall, 'passed');
+
+  // Legacy/unsupported `workflow:` key next to passing `check:build` MUST fail closed (`missing`), NEVER skipped as passed!
+  const unsupportedKey = evaluateRequiredChecks(
+    [
+      { check_key: 'check:build', display_name: 'build' },
+      { check_key: 'workflow:CI', display_name: 'CI' },
+    ],
+    [{ id: 1, name: 'build', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:00:00Z' }],
+    [],
+  );
+  assert.equal(unsupportedKey.overall, 'pending');
+  assert.equal(unsupportedKey.items.length, 2);
+  assert.equal(unsupportedKey.missing.length, 1);
+  assert.equal(unsupportedKey.missing[0]?.check_key, 'workflow:CI');
+  assert.equal(unsupportedKey.missing[0]?.raw_status, 'unsupported_key');
+});
+
+test('isForkPullRequest, normalizeBaseBranch, and normalizeRequiredCheckInput enforce unified key boundaries', () => {
   assert.equal(isForkPullRequest({ head: { repo: { id: 100 } }, base: { repo: { id: 100 } } }), false);
   assert.equal(isForkPullRequest({ head: { repo: { id: 200 } }, base: { repo: { id: 100 } } }), true);
   assert.equal(isForkPullRequest({ head: { repo: null }, base: { repo: { id: 100 } } }), true);
@@ -321,6 +397,19 @@ test('isForkPullRequest, normalizeBaseBranch, and normalizeRequiredCheckInput en
     display_name: 'Gate / Merge',
     source: 'manual',
   });
+  assert.deepEqual(normalizeRequiredCheckInput({ check_key: 'check:unit' }), {
+    check_key: 'check:unit',
+    display_name: 'unit',
+    source: 'manual',
+  });
+  assert.deepEqual(normalizeRequiredCheckInput({ check_key: 'Gate / Merge' }), {
+    check_key: 'Gate / Merge',
+    display_name: 'Gate / Merge',
+    source: 'manual',
+  });
   assert.equal(normalizeRequiredCheckInput({ check_key: 'workflow:CI' }), null);
-  assert.equal(normalizeRequiredCheckInput({ check_key: 'Gate / Merge' }), null);
+  assert.equal(normalizeRequiredCheckInput({ check_key: 'WORKFLOW:ci' }), null);
+  assert.equal(normalizeRequiredCheckInput({ check_key: 'status:' }), null);
+  assert.equal(normalizeRequiredCheckInput({ check_key: 'check:   ' }), null);
+  assert.equal(normalizeRequiredCheckInput({ check_key: 'bad\u0007key' }), null);
 });

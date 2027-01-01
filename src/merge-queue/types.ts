@@ -173,36 +173,42 @@ export function normalizeBaseBranch(raw: unknown): string | null {
 }
 
 /**
- * Normalizes a required check identifier. Only `status:<context>` and `check:<name>` keys are accepted,
- * preserving the source prefix so Commit Statuses (e.g. `status:Gate / Merge`) and Check Runs (`check:unit`)
- * never collide.
+ * Normalizes a required check identifier shared by the delivery mainline (#608) and the platform merge queue (#609).
+ * Accepts:
+ * - `status:<context>` (explicit GitHub Commit Status context)
+ * - `check:<name>` (explicit GitHub Check Run name)
+ * - `<context>` (unprefixed GitHub ruleset / branch protection context, matched against Commit Status or Check Run)
+ * Rejects `workflow:*` keys, empty prefix payloads, control characters, and overlong names.
  */
 export function normalizeRequiredCheckInput(item: unknown): { check_key: string; display_name: string; source: RequiredCheckSource } | null {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
   const rec = item as Record<string, unknown>;
   const rawKey = typeof rec.check_key === 'string' ? rec.check_key.trim() : '';
-  if (!rawKey || rawKey.length > 200 || rawKey.includes('\0')) return null;
-  let prefix: 'status:' | 'check:';
+  if (!rawKey || rawKey.length > 200 || /[\u0000-\u001f]/.test(rawKey)) return null;
+  if (/^workflow:/i.test(rawKey)) return null;
+
+  let normalizedKey: string;
   let namePart: string;
   if (rawKey.startsWith('status:')) {
-    prefix = 'status:';
     namePart = rawKey.slice('status:'.length).trim();
+    normalizedKey = 'status:' + namePart;
   } else if (rawKey.startsWith('check:')) {
-    prefix = 'check:';
     namePart = rawKey.slice('check:'.length).trim();
+    normalizedKey = 'check:' + namePart;
   } else {
-    return null;
+    namePart = rawKey;
+    normalizedKey = rawKey;
   }
-  if (!namePart || namePart.length > 160) return null;
-  const rawDisplay = typeof rec.display_name === 'string' && rec.display_name.trim()
-    ? rec.display_name.trim().slice(0, 160)
+  if (!namePart || namePart.length > 160 || normalizedKey.length > 200) return null;
+  const rawDisplay = typeof rec.display_name === 'string' && rec.display_name.replace(/\s+/g, ' ').trim()
+    ? rec.display_name.replace(/\s+/g, ' ').trim().slice(0, 160)
     : namePart;
   const rawSource = rec.source;
   const source: RequiredCheckSource = rawSource === 'github_ruleset' || rawSource === 'github_protection'
     ? rawSource
     : 'manual';
   return {
-    check_key: prefix + namePart,
+    check_key: normalizedKey,
     display_name: rawDisplay,
     source,
   };

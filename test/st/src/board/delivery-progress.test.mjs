@@ -6,6 +6,7 @@ import { harness, setup, account, repository, testPassword } from '../../../fixt
 import { seed } from '../../../fixtures/store.mjs';
 import { replaceGitHubRequiredChecksSnapshot } from '../../../../dist/board/required-checks.js';
 import { recordMergeQueueWebhook } from '../../../../dist/board/merge-queue-state.js';
+import { evaluateRequiredChecks, listRequiredChecks, saveRequiredChecks } from '../../../../dist/merge-queue/index.js';
 
 test('required-checks API supports RBAC, candidate discovery (status: first), manual save without clobbering GitHub snapshot, and audit logs', async () => {
   const h = await harness();
@@ -35,24 +36,27 @@ test('required-checks API supports RBAC, candidate discovery (status: first), ma
     const projAdmin = h.client();
     await projAdmin('/api/auth/login', 'POST', { username: 'admin101', password: adminPw });
 
-    // Seed DigitalMate-style commit_checks (mix of status: and check:)
+    // Seed DigitalMate-style commit_checks (mix of status:, check:, and workflow: — workflow: must be excluded from candidates)
     await seed(
       h.store,
       `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES
         ('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','check:lint-py','lint-py','completed','success',NULL,'2026-12-10T10:00:00.000Z'),
+        ('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','workflow:CI','CI','completed','success',NULL,'2026-12-10T10:02:00.000Z'),
         ('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','status:Gate / L1','Gate / L1','completed','success','https://ci.example/l1','2026-12-10T09:59:00.000Z'),
         ('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','status:Gate / Merge','Gate / Merge','completed','failure','https://ci.example/merge','2026-12-10T10:01:00.000Z')`,
     );
 
-    // Initial GET: unconfigured, status: candidates sorted before check:
+    // Initial GET: unconfigured, status: candidates sorted before check:, workflow: excluded
     const initRes = await projAdmin('/api/repositories/101/required-checks');
     assert.equal(initRes.status, 200);
     assert.equal(initRes.value.configured, false);
     assert.equal(initRes.value.source, 'unconfigured');
     assert.equal(initRes.value.can_configure, true);
+    assert.equal(initRes.value.candidates.length, 3);
     assert.equal(initRes.value.candidates[0].kind, 'status');
     assert.equal(initRes.value.candidates[1].kind, 'status');
     assert.equal(initRes.value.candidates[2].kind, 'check');
+    assert.ok(!initRes.value.candidates.some(c => c.check_key.startsWith('workflow:')), 'workflow: rows must not be offered as required check candidates');
 
     // Viewer can read (can_configure: false) but gets 403 on PUT & POST /sync; repo 202 is forbidden
     const viewerGet = await viewer('/api/repositories/101/required-checks');
@@ -63,9 +67,12 @@ test('required-checks API supports RBAC, candidate discovery (status: first), ma
     const foreignGet = await projAdmin('/api/repositories/202/required-checks');
     assert.equal(foreignGet.status, 403);
 
-    // Invalid payloads rejected
+    // Invalid payloads and unsupported `workflow:` keys are rejected cleanly
     const badPut = await projAdmin('/api/repositories/101/required-checks', 'PUT', { checks: [''], extra: 1 });
     assert.equal(badPut.status, 400);
+    const workflowPut = await projAdmin('/api/repositories/101/required-checks', 'PUT', { checks: ['workflow:CI'] });
+    assert.equal(workflowPut.status, 400);
+    assert.equal(workflowPut.value.error, 'invalid_required_check_key');
 
     // Seed a GitHub-synced snapshot row, then save manual checks -> GitHub row stays untouched!
     await replaceGitHubRequiredChecksSnapshot(h.store, '101', 'main', 'github_ruleset', ['unit']);
@@ -201,6 +208,80 @@ test('POST /api/repositories/:id/required-checks/sync handles 403, missing prote
   assert.equal(enforcementOffSync.status, 201);
   assert.equal(enforcementOffSync.value.sync.synced, true);
   assert.equal(enforcementOffSync.value.items.length, 0);
+
+  // 6. Cross-feature #608+#609 contract: sync unprefixed checks via POST /sync + save prefixed check via PUT,
+  //    then evaluate with #609's evaluateRequiredChecks (passing check:build + failing unprefixed security -> failed!)
+  //    and confirm saving merge-queue config without `required_checks` or updating manual checks never wipes synced rows.
+  branchResponse = {
+    name: 'main',
+    protected: true,
+    protection: {
+      enabled: true,
+      required_status_checks: { enforcement_level: 'non_admins', contexts: ['security', 'unit'] },
+    },
+  };
+  const syncForQueue = await admin('/api/repositories/101/required-checks/sync', 'POST', { base_branch: 'main' });
+  assert.equal(syncForQueue.status, 201);
+  assert.equal(syncForQueue.value.sync.synced, true);
+
+  const manualForQueue = await admin('/api/repositories/101/required-checks', 'PUT', {
+    base_branch: 'main',
+    checks: [{ check_key: 'check:build' }],
+  });
+  assert.equal(manualForQueue.status, 200);
+  assert.deepEqual(
+    manualForQueue.value.items.map(i => i.check_key).sort(),
+    ['check:build', 'security', 'unit'],
+  );
+
+  const storedForQueue = await listRequiredChecks(h.store, '101', 'main');
+  assert.equal(storedForQueue.length, 3);
+
+  // Passing `check:build` + failing unprefixed `security` + passing `unit` MUST fail overall (never skip unprefixed keys)!
+  const evalFail = evaluateRequiredChecks(
+    storedForQueue,
+    [
+      { id: 1, name: 'build', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:00:00Z' },
+      { id: 2, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:00:00Z' },
+      { id: 3, name: 'security', status: 'completed', conclusion: 'failure', completed_at: '2027-01-01T12:01:00Z' },
+    ],
+    [],
+  );
+  assert.equal(evalFail.overall, 'failed');
+  assert.equal(evalFail.items.length, 3);
+  assert.deepEqual(evalFail.failed.map(i => i.check_key), ['security']);
+
+  // Once `security` passes (even via Commit Status!), all 3 pass.
+  const evalPass = evaluateRequiredChecks(
+    storedForQueue,
+    [
+      { id: 1, name: 'build', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:00:00Z' },
+      { id: 2, name: 'unit', status: 'completed', conclusion: 'success', completed_at: '2027-01-01T12:00:00Z' },
+    ],
+    [{ context: 'security', state: 'success', updated_at: '2027-01-01T12:02:00Z' }],
+  );
+  assert.equal(evalPass.overall, 'passed');
+  assert.equal(evalPass.items.length, 3);
+
+  // Saving unrelated queue settings (without `required_checks`) preserves all 3 rows, and saveRequiredChecks never wipes GitHub-synced rows.
+  const mqCfgSave = await admin('/api/repositories/101/merge-queue/config', 'PUT', {
+    base_branch: 'main',
+    enabled: false,
+    validation_mode: 'pr_checks_reverify',
+    merge_method: 'squash',
+    timeout_minutes: 45,
+  });
+  assert.equal(mqCfgSave.status, 200);
+  assert.deepEqual(
+    mqCfgSave.value.required_checks.map(i => i.check_key).sort(),
+    ['check:build', 'security', 'unit'],
+  );
+
+  const afterManualReplace = await saveRequiredChecks(h.store, '101', 'main', [{ check_key: 'status:Gate / Merge' }], 'admin');
+  assert.deepEqual(
+    afterManualReplace.map(i => `${i.source}:${i.check_key}`).sort(),
+    ['github_protection:security', 'github_protection:unit', 'manual:status:Gate / Merge'],
+  );
 });
 
 test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR counts, paginates deterministically, reflects merge queue webhooks, and keeps /api/board/issues & /prs backward compatible', async () => {

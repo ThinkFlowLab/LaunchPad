@@ -1,5 +1,11 @@
 /* Platform-managed serial merge queue settings & live status panel (#609).
    Uses shared console design tokens from shell.css (never declares its own :root). */
+.project-settings-layout > .mq-card,
+.project-settings-layout > [data-testid="basic-automation-rules-callout"] {
+  grid-column: 1 / -1;
+  min-width: 0;
+  scroll-margin-top: 120px;
+}
 .mq-card {
   display: grid;
   gap: var(--space-4);
@@ -162,9 +168,15 @@
 .mq-checks-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
+  gap: var(--space-3);
+}
+.mq-checks-head-copy {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 260px;
 }
 .mq-checks-head h3 {
   margin: 0;
@@ -209,52 +221,6 @@
   overflow-wrap: anywhere;
   font-weight: 500;
   color: var(--color-text);
-}
-.mq-chip-remove {
-  min-height: 24px;
-  padding: 0 var(--space-2);
-  border: 0;
-  background: transparent;
-  color: var(--color-text-muted);
-  cursor: pointer;
-  border-radius: var(--radius-1);
-}
-.mq-chip-remove:hover {
-  background: var(--color-danger-bg);
-  color: var(--color-danger);
-}
-.mq-candidates-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-.mq-candidate-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: var(--control-desktop);
-  padding: var(--space-1) var(--space-3);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-size: var(--font-size-1);
-  cursor: pointer;
-  max-width: 100%;
-  text-align: left;
-  overflow-wrap: anywhere;
-}
-.mq-candidate-btn[aria-pressed="true"] {
-  border-color: var(--color-brand);
-  background: var(--color-brand-weak);
-  color: var(--color-brand);
-  font-weight: 600;
-}
-.mq-add-check-row {
-  display: grid;
-  grid-template-columns: 160px minmax(0, 1fr) auto;
-  gap: var(--space-2);
-  align-items: center;
 }
 .mq-actions-row {
   display: flex;
@@ -393,8 +359,7 @@
 
 @media (max-width: 840px) {
   .mq-grid-2,
-  .mq-mode-grid,
-  .mq-add-check-row {
+  .mq-mode-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .mq-toggle-row {
@@ -407,5 +372,12 @@
     flex: 1 1 120px;
     width: auto;
     min-width: 0;
+  }
+}
+
+@media (max-width: 767px) {
+  .project-settings-layout > .mq-card,
+  .project-settings-layout > .project-required-checks-card {
+    scroll-margin-top: 200px;
   }
 }

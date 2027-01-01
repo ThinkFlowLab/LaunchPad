@@ -335,9 +335,10 @@ export async function saveRequiredChecks(
     normalized.push(parsed);
   }
   const run = async (db: Queryable) => {
+    // Only replace manual rows; never wipe GitHub ruleset / branch protection synced snapshots.
     await db`
       DELETE FROM repository_required_checks
-      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch} AND source = 'manual'
     `;
     for (const item of normalized) {
       await db`
@@ -347,6 +348,10 @@ export async function saveRequiredChecks(
           ${repositoryId}, ${baseBranch}, ${item.check_key}, ${item.display_name},
           ${item.source}, ${updatedBy}, now()
         )
+        ON CONFLICT (repository_id, base_branch, check_key) DO UPDATE SET
+          display_name = excluded.display_name,
+          updated_by = excluded.updated_by,
+          updated_at = now()
       `;
     }
     return listRequiredChecks(store, repositoryId, baseBranch, db);
