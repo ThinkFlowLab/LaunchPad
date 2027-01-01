@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import postgres from 'postgres';
 import { releaseTestStores, seed } from '../../../fixtures/store.mjs';
 import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
-import { testDatabase } from '../../../fixtures/postgres.mjs';
+import { discardTestDatabase, testDatabase } from '../../../fixtures/postgres.mjs';
 import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 function databases(t) {
@@ -104,6 +104,21 @@ test('pooled testDatabase reuses clean databases, resets rows/sequences/seed row
     assert.equal(Number((await sqlC`SELECT sequence FROM channel_result_cursor WHERE id = 1`)[0].sequence), 0);
     assert.equal((await sqlC`SELECT count(*)::int AS n FROM model_catalog_snapshot WHERE id = 1`)[0].n, 1);
   } finally { await sqlC.end(); }
+});
+
+test('a dirty database slot can only be claimed again after DROP succeeds', async () => {
+  const slot = { name: 'dirty_slot', isSlot: true, ready: true, claimed: true };
+  const dropping = Promise.withResolvers();
+  const release = discardTestDatabase({ unsafe: () => dropping.promise }, slot);
+  assert.equal(slot.claimed, true, 'another fixture cannot clone the same name while DROP is pending');
+  dropping.resolve();
+  await release;
+  assert.equal(slot.ready, false, 'the next owner needs a fresh clone');
+  assert.equal(slot.claimed, false);
+
+  const failed = { ...slot, ready: true, claimed: true };
+  await discardTestDatabase({ unsafe: async () => { throw new Error('DROP failed'); } }, failed);
+  assert.equal(failed.claimed, true, 'a failed DROP must not release the name');
 });
 
 test('pooled testDatabase fails closed and drops databases mutated by DDL or schema_migrations edits', async t => {
