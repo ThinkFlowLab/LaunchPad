@@ -14,6 +14,8 @@ import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { PersonalDelegateGitHubClient } from '../../../../dist/personal-delegates/github-client.js';
 import { savePersonalGitHubPermissions } from '../../../../dist/personal-delegates/permissions.js';
 import { autoEnqueueAfterEvaluation } from '../../../../dist/approval/gate/enqueue.js';
+import { botPrWakeEvents, notifyPlatformMergeQueueFailure } from '../../../../dist/review/bot-pr-wake.js';
+import { recordEvent } from '../../../../dist/dispatch/store.js';
 import { saveApprovalPolicy } from '../../../../dist/approval/index.js';
 import { upsertApprovalGateEvaluation } from '../../../../dist/approval/gate/storage.js';
 import { createUser, usersChanged } from '../../../../dist/identity/users.js';
@@ -390,6 +392,14 @@ async function startMockGithub(t, options = {}) {
       return send(pr);
     }
     const commentMatch = new RegExp(`^/repos/${fullName}/issues/(\\d+)/comments$`).exec(p);
+    if (req.method === 'GET' && commentMatch) {
+      const prNum = Number(commentMatch[1]);
+      return send(
+        state.comments
+          .filter(c => c.prNumber === prNum)
+          .map((c, idx) => ({ id: idx + 1, body: c.body })),
+      );
+    }
     if (req.method === 'POST' && commentMatch) {
       state.comments.push({ prNumber: Number(commentMatch[1]), body: body.body });
       return send({ id: state.comments.length, body: body.body, html_url: `https://github.invalid/${fullName}/pull/${commentMatch[1]}#issuecomment-${state.comments.length}` }, 201);
@@ -1600,29 +1610,44 @@ test('Step 2: GitHub PR comment /enqueue & /dequeue enforces maintainer auth, Fo
   await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1004, 7001, 'alice-maint', '/enqueue'));
   assert.equal(gh.state.comments.length, 1, 'redelivered webhook with same comment.id must be idempotent');
 
-  // 4. Workflow-modifying PR #902 is refused cleanly.
+  // 4. Workflow-modifying PR #902 is refused cleanly, and redelivered webhook for that refusal is idempotent (no duplicate comment).
   await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(902, 1005, 7001, 'alice-maint', '/enqueue'));
   assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 902), false);
   assert.match(gh.state.comments.at(-1).body, /\.github\/workflows\//);
+  const commentsAfterRefusal = gh.state.comments.length;
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(902, 1005, 7001, 'alice-maint', '/enqueue'));
+  assert.equal(gh.state.comments.length, commentsAfterRefusal, 'redelivered refusal webhook must not post duplicate comment');
 
-  // 5. Fork PR TOCTOU protection:
-  // 5a) Bare /enqueue without APPROVED review -> refused with SHA-pinning guidance!
+  // 5. Fork PR TOCTOU & prefix-collision defense:
+  // 5a) Bare /enqueue without APPROVED review -> refused with FULL 40-char SHA guidance!
   await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1006, 7001, 'alice-maint', '/enqueue'));
   assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 903), false);
-  assert.match(gh.state.comments.at(-1).body, new RegExp(`/enqueue ${prFork.head.sha.slice(0, 12)}`));
+  assert.match(gh.state.comments.at(-1).body, new RegExp(`/enqueue ${prFork.head.sha}`));
 
-  // 5b) /enqueue with wrong SHA prefix -> refused!
+  // 5b) Short prefix (even 12-char matching prefix!) MUST NOT unlock Fork PR approval (prevents prefix-collision attack)!
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 10061, 7001, 'alice-maint', `/enqueue ${prFork.head.sha.slice(0, 12)}`));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 903), false, 'short prefix must NEVER grant Fork PR explicit approval');
+
+  // 5c) Same-prefix different-commit regression (e.g. attacker swaps commit sharing first 7 chars) -> refused!
+  const prForkCollision = gh.addPr(904, { title: 'Fork prefix collision', isFork: true, headSha: 'abcdef162da459d0' + '0'.repeat(24) });
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(904, 10062, 7001, 'alice-maint', '/enqueue abcdef1'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 904), false, '7-char prefix matching collided Fork commit must be refused');
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(904, 10063, 7001, 'alice-maint', `/enqueue ${'abcdef1722608740' + '0'.repeat(24)}`));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 904), false, 'mismatched 40-char Fork SHA must be refused');
+
+  // 5d) /enqueue with wrong SHA prefix -> refused!
   await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1007, 7001, 'alice-maint', '/enqueue deadbeef1234'));
   assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 903), false);
   assert.match(gh.state.comments.at(-1).body, /不一致/);
 
-  // 5c) /enqueue with exact pinned SHA -> succeeds with explicit comment maintainer approval!
-  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1008, 7001, 'alice-maint', `/enqueue ${prFork.head.sha.slice(0, 12)}`));
+  // 5e) /enqueue with exact FULL 40-char SHA -> succeeds with explicit comment maintainer approval!
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1008, 7001, 'alice-maint', `/enqueue ${prFork.head.sha}`));
   const forkEntry = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 903);
   assert.ok(forkEntry);
   assert.equal(forkEntry.fork_approved_by, 'explicit:comment:7001:alice-maint');
 
-  // 6. Advance PR #901 to verifying (creating temp branch), then /dequeue cancels it and deletes temp branch!
+  // 6. Advance PR #901 to verifying (creating temp branch), then /dequeue cancels it and deletes temp branch;
+  // redelivering the same /dequeue webhook must not post a duplicate reply!
   await queue.tick();
   const verifying901 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 901);
   assert.equal(verifying901?.state, 'verifying');
@@ -1630,6 +1655,11 @@ test('Step 2: GitHub PR comment /enqueue & /dequeue enforces maintainer auth, Fo
   await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1009, 7001, 'alice-maint', '/dequeue'));
   assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 901), false);
   assert.equal(gh.state.deletedRefs.includes(verifying901.temp_branch), true, '/dequeue must delete temp branch');
+  const commentsAfterDequeue = gh.state.comments.length;
+  // Simulate restart with fresh service instance + redelivered webhook -> GitHub comment marker prevents duplicate reply!
+  const freshQueue = new PlatformMergeQueueService(h.store, { githubUrl: gh.url, automatic: false });
+  await freshQueue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1009, 7001, 'alice-maint', '/dequeue'));
+  assert.equal(gh.state.comments.length, commentsAfterDequeue, 'redelivered /dequeue after restart must not post duplicate reply');
 
   // 7. /dequeue while entry is in `merging` state is refused without cancelling!
   await sql`UPDATE merge_queue_entries SET state = 'merging' WHERE id = ${forkEntry.id}`;
@@ -1728,7 +1758,38 @@ test('Step 2: approval-gate auto-enqueue routes to platform queue while enforcin
   });
   assert.deepEqual(forkRefused, { enqueued: false, reason: 'fork_pr_maintainer_approval_required' });
 
-  // 4. Paused queue refuses with merge_queue_paused!
+  // 4. Blocking #1 regression: once a maintainer cancels PR #911 (state='cancelled') or a head fails verification
+  // (state='removed'), re-evaluating the SAME unchanged head MUST NOT automatically re-enqueue it!
+  await updateQueueEntry(h.store, active911.id, repo.id, 'main', {
+    state: 'cancelled', failureCode: 'cancelled_by_user', failureReason: '维护者手动移出', finished: true,
+  });
+  const afterCancel = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 911, headSha: prSame.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(afterCancel, { enqueued: false, reason: 'cancelled_by_user' });
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0);
+
+  const prFail = gh.addPr(914, { title: 'Failing head must not loop' });
+  await seedEval(prFail);
+  const enqFail = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 914, headSha: prFail.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(enqFail, { enqueued: true, position: 1 });
+  const active914 = (await listQueueEntries(h.store, repo.id, 'main')).active[0];
+  await updateQueueEntry(h.store, active914.id, repo.id, 'main', {
+    state: 'removed', failureCode: 'required_checks_failed', failureReason: '必需检查未通过：unit', finished: true,
+  });
+  const afterFailure = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 914, headSha: prFail.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(afterFailure, { enqueued: false, reason: 'prior_queue_failure' });
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0);
+
+  // Explicit human enqueue on PR #911 still works even after prior cancellation!
+  const humanReEnq = await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 911 });
+  assert.equal(humanReEnq.status, 201);
+
+  // 5. Paused queue refuses with merge_queue_paused!
   const prPaused = gh.addPr(913, { title: 'While paused' });
   await seedEval(prPaused);
   await admin(`/api/repositories/${repo.id}/merge-queue/pause`, 'POST', { base_branch: 'main', reason: '维护窗口暂停' });
@@ -1797,7 +1858,87 @@ test('Step 2: bot PR queue failure wakes bot manager, auto-reenqueues repaired g
 
   // Verify bot PR wake event recorded in dispatch_events AND console task handed off to requestIntegration!
   const wakeEvents = await sql`SELECT type, object_number FROM dispatch_events WHERE repository_id=${repo.id} AND object_number=921`;
-  assert.equal(wakeEvents.some(e => e.type === 'pull_request.checks_failed'), true, 'platform queue failure must wake owned bot PR');
+  assert.equal(wakeEvents.filter(e => e.type === 'pull_request.checks_failed').length, 1, 'platform queue failure must wake owned bot PR once');
+
+  // Blocking #3 regression: sibling workflow_run failure finishing AFTER eviction on the SAME temp commit SHA
+  // MUST NOT produce a second Manager wake event!
+  const siblingEvents = await botPrWakeEvents(
+    h.store,
+    repo.id,
+    'workflow_run',
+    {
+      action: 'completed',
+      repository: { full_name: gh.fullName },
+      workflow_run: {
+        id: 777,
+        name: 'CI',
+        conclusion: 'failure',
+        head_sha: recent921.temp_commit_sha,
+        head_branch: recent921.temp_branch,
+        event: 'push',
+        run_attempt: 1,
+        head_repository: { id: Number(gh.repoId) },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    },
+    'deliv-sibling-777',
+  );
+  assert.equal(siblingEvents.length, 0, 'sibling workflow_run failure on same temp commit SHA must deduplicate against eviction wake');
+
+  // Meanwhile, a LATER queue attempt on the SAME PR head against a newer main base (producing a NEW temp commit SHA)
+  // MUST still wake Manager cleanly!
+  gh.advanceBase('main', hex40('base-for-second-attempt'));
+  await enqueuePlatformQueueEntry(h.store, {
+    repositoryId: repo.id, baseBranch: 'main', prNumber: 921, prTitle: pr921.title, prUrl: pr921.html_url,
+    isFork: false, lockedHeadSha: head1, enqueuedBy: 'user:admin', enqueuedSource: 'console',
+  });
+  await queue.tick();
+  fakeNow += 1000;
+  await queue.tick();
+  const wakeEventsAfterRetry = await sql`SELECT type FROM dispatch_events WHERE repository_id=${repo.id} AND object_number=921 AND type='pull_request.checks_failed'`;
+  assert.equal(wakeEventsAfterRetry.length, 2, 'subsequent queue attempt with a new temp commit SHA must wake Manager');
+  const latestRemoved921 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.pr_number === 921);
+  assert.notEqual(latestRemoved921?.temp_commit_sha, recent921.temp_commit_sha);
+
+  // Reverse direction dedup: workflow_run failure recorded FIRST on a temp commit T3, then eviction SECOND on T3 -> no duplicate!
+  const tempCommitT3 = hex40('temp-commit-t3');
+  const t3Events = await botPrWakeEvents(
+    h.store,
+    repo.id,
+    'workflow_run',
+    {
+      action: 'completed',
+      repository: { full_name: gh.fullName },
+      workflow_run: {
+        id: 778,
+        name: 'CI',
+        conclusion: 'failure',
+        head_sha: tempCommitT3,
+        head_branch: `launchpad-queue/main/pr-921-${head1.slice(0, 12)}`,
+        event: 'push',
+        run_attempt: 1,
+        head_repository: { id: Number(gh.repoId) },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    },
+    'deliv-t3-first',
+  );
+  assert.equal(t3Events.length, 1, 'first workflow_run failure on new temp commit T3 must emit wake event');
+  await recordEvent(h.store, t3Events[0]);
+  const evictT3 = await notifyPlatformMergeQueueFailure(h.store, repo.id, {
+    prNumber: 921,
+    headSha: head1,
+    baseBranch: 'main',
+    failureCode: 'required_checks_failed',
+    failureReason: 'unit failed',
+    tempBranch: `launchpad-queue/main/pr-921-${head1.slice(0, 12)}`,
+    tempCommitSha: tempCommitT3,
+    entryId: 'entry-t3',
+  });
+  assert.equal(evictT3.recorded, false, 'eviction after workflow_run failure on same temp commit T3 must deduplicate');
+
   const [taskRow] = await sql`SELECT status FROM tasks WHERE id='t-int'`;
   const [tmrRow] = await sql`SELECT state FROM task_merge_requests WHERE task_id='t-int'`;
   const [histRow] = await sql`SELECT data FROM task_history WHERE task_id='t-int' AND type='integration_requested' ORDER BY id DESC LIMIT 1`;
@@ -1833,7 +1974,7 @@ test('Step 2: bot PR queue failure wakes bot manager, auto-reenqueues repaired g
   const reenqueued = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 921);
   assert.ok(reenqueued, 'allow_all must auto-reenqueue repaired bot PR on green check');
   assert.equal(reenqueued.locked_head_sha, head2);
-  assert.equal(reenqueued.merge_request_ref, `bot_repair_reenqueue:${recent921.id}`);
+  assert.equal(reenqueued.merge_request_ref, `bot_repair_reenqueue:${latestRemoved921.id}`);
 
   // 3. If maintainer manually cancels head2 -> pushing head3 must NOT auto-reenqueue because latest finished state is `cancelled`!
   await queue.evictEntry(reenqueued, 'cancelled_by_user', '管理员手动移出', 'cancelled');

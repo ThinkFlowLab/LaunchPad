@@ -24,6 +24,7 @@ async function mockGitHubForMerge(t) {
     headSha: 'a'.repeat(40),
     prState: 'open',
     draft: false,
+    nativeQueueEnabled: false,
   };
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -72,7 +73,7 @@ async function mockGitHubForMerge(t) {
       return send([{ filename: 'src/digest.ts', status: 'modified' }]);
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/rules/branches/main') {
-      return send([]);
+      return send(state.nativeQueueEnabled ? [{ type: 'merge_queue', ruleset_id: 42 }] : []);
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/branches/main') {
       return send({ name: 'main', protected: false });
@@ -98,7 +99,7 @@ async function mockGitHubForMerge(t) {
     if (req.method === 'POST' && url.pathname === '/graphql') {
       const q = String(body?.query || '');
       if (q.includes('mergeQueue(branch')) {
-        return send({ data: { repository: { mergeQueue: null } } });
+        return send({ data: { repository: { mergeQueue: state.nativeQueueEnabled ? { id: 'MQ_NATIVE' } : null } } });
       }
       return send({ data: { enqueuePullRequest: { mergeQueueEntry: { state: 'QUEUED', position: 1 } } } });
     }
@@ -299,7 +300,7 @@ test('Feishu interactive personal PR merge obeys source personal_github_permissi
     { githubUrl: gh.url, consoleOrigin: 'https://bot.example' },
   );
   assert.equal(enqueueClick.toast.type, 'success');
-  const gqlCalls = gh.calls.filter(c => c.method === 'POST' && c.path === '/graphql');
+  const gqlCalls = gh.calls.filter(c => c.method === 'POST' && c.path === '/graphql' && String(c.body?.query || '').includes('enqueuePullRequest'));
   assert.equal(gqlCalls.length, 1);
   assert.equal(gqlCalls[0].auth, 'Bearer ghu_alice_merge_token');
   assert.equal(gqlCalls[0].body.variables.id, 'PR_kwDO_node22');
@@ -337,7 +338,7 @@ test('Feishu interactive personal PR merge obeys source personal_github_permissi
   assert.equal(pausedPrep.merge_method, 'enqueue');
   assert.equal(pausedPrep.platform_merge_queue, true);
   assert.match(JSON.stringify(deliveredCards.at(-1)), /LaunchPad 平台合并队列/);
-  assert.match(JSON.stringify(deliveredCards.at(-1)), /暂停/);
+  assert.match(JSON.stringify(deliveredCards.at(-1)), /目前无法入队/);
 
   await resumeMergeQueue(h.store, repo.id, 'main', 'admin');
   // Platform merge queue runs with the project's installation token, so capability_ceiling='read' must fail closed!
@@ -367,4 +368,26 @@ test('Feishu interactive personal PR merge obeys source personal_github_permissi
   assert.equal(activeEntries.length, 1);
   assert.equal(activeEntries[0].pr_number, 22);
   assert.equal(activeEntries[0].enqueued_source, 'personal_delegate');
+
+  // 7. When GitHub native Merge Queue IS enabled alongside a paused platform queue config in DB,
+  // Feishu confirmation card must reflect native Merge Queue (no platform queue wording or paused warning)!
+  await pauseMergeQueue(h.store, repo.id, 'main', '平台队列暂停不应误导原生队列', 'admin');
+  gh.state.nativeQueueEnabled = true;
+  const nativePrep = await executePreparePersonalPrMerge({
+    store: h.store,
+    connectorId: 'conn-1',
+    connectorAppId: 'cli_app1',
+    chatId: 'oc_group1',
+    actorOpenId: 'ou_alice',
+    actorTenant: 'tenant-1',
+    resolveRepository: () => repoRow,
+    deliverCard: async card => { deliveredCards.push(card); },
+    githubUrl: gh.url,
+    consoleOrigin: 'https://bot.example',
+  }, { repository: repo.full_name, pr_number: 22 });
+  assert.equal(nativePrep.status, 'confirmation_sent');
+  assert.equal(nativePrep.merge_method, 'enqueue');
+  assert.equal(nativePrep.platform_merge_queue, false);
+  assert.doesNotMatch(JSON.stringify(deliveredCards.at(-1)), /LaunchPad 平台合并队列/);
+  assert.doesNotMatch(JSON.stringify(deliveredCards.at(-1)), /目前无法入队/);
 });

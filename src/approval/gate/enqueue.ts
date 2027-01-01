@@ -8,7 +8,7 @@ import {
   resolveMergeRoute,
   verifyPullRequestNoWorkflowChanges,
 } from '../../github/merge-dispatch.js';
-import { readActiveEntryForPr } from '../../merge-queue/storage.js';
+import { readActiveEntryForPr, readLatestFinishedEntryForPrHead } from '../../merge-queue/storage.js';
 import { readPolicy } from '../../projects/repo/configuration.js';
 import type { Store } from '../../storage/database.js';
 import type { readRepository } from '../../tasks/repo/reads.js';
@@ -211,7 +211,7 @@ export async function approvalGateHeadEvaluated(store: Pick<Store, 'pg'>, reposi
 }
 
 export type AutoEnqueueRefusal = GateMergeRefusalReason
-  | 'pull_request_changed' | 'draft' | 'already_queued' | 'workflow_files' | 'auto_merge_policy' | 'no_merge_queue' | 'merge_queue_unknown' | 'permission_missing' | 'merge_queue_paused' | 'fork_pr_maintainer_approval_required' | 'github_api' | 'internal';
+  | 'pull_request_changed' | 'draft' | 'already_queued' | 'cancelled_by_user' | 'prior_queue_failure' | 'workflow_files' | 'auto_merge_policy' | 'no_merge_queue' | 'merge_queue_unknown' | 'permission_missing' | 'merge_queue_paused' | 'fork_pr_maintainer_approval_required' | 'github_api' | 'internal';
 
 export type AutoEnqueueResult = { enqueued: true; position: number | null } | { enqueued: false; reason: AutoEnqueueRefusal };
 
@@ -332,6 +332,14 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
     }
     if (routeResult.route === 'platform_queue') {
       if (await readActiveEntryForPr(store, repositoryId, prNumber)) return await decline('already_queued');
+      // Never re-enqueue an unchanged head after a human removed/cancelled it or after it already failed verification;
+      // explicit human enqueue remains unaffected and pushing a new head clears this guard.
+      const priorFinished = await readLatestFinishedEntryForPrHead(store, repositoryId, prNumber, headSha);
+      if (priorFinished) {
+        if (priorFinished.state === 'cancelled') return await decline('cancelled_by_user');
+        if (priorFinished.state === 'removed') return await decline('prior_queue_failure');
+        if (priorFinished.state === 'merged') return await decline('pull_request_changed');
+      }
       // Automatic approval-gate enqueue never bypasses Fork PR human maintainer approval (`explicitMaintainerApprover: null`).
       const enqueued = await enqueuePlatformMergeQueue({
         store,

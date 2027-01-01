@@ -1160,12 +1160,22 @@ async function hasRecordedCheckFailure(store: Store, repositoryId: string, prNum
   if ((await sql`SELECT 1 FROM dispatch_events WHERE event_key=${checkFailureEventKey(repositoryId, prNumber, parsed)}`).length) {
     return true;
   }
-  if (!parsed.workflowRunId && !parsed.checkSuiteId) return false;
+  const targetMgSha = parsed.mergeGroup ? normSha(parsed.mergeGroupSha) : null;
+  if (!parsed.workflowRunId && !parsed.checkSuiteId && !targetMgSha) return false;
   const rows = await sql<Row[]>`SELECT facts FROM dispatch_events
      WHERE repository_id=${repositoryId} AND object_type='pr' AND object_number=${prNumber} AND type='pull_request.checks_failed' AND source='github'`;
   for (const row of rows) {
     try {
       const f = JSON.parse(String(row.facts || '{}'));
+      const recordedMgSha = normSha(f.check?.merge_group_sha ?? f.merge_group_sha);
+      if (targetMgSha && recordedMgSha && recordedMgSha === targetMgSha) {
+        // Deduplicate platform queue eviction <-> sibling workflow_run / check_suite / check_run on the EXACT same
+        // temporary commit SHA in both directions, while letting a later queue attempt (new temp commit SHA) wake!
+        if (parsed.source === 'pull_request_dequeued' || f.check?.source === 'pull_request_dequeued') {
+          return true;
+        }
+      }
+      if (!parsed.workflowRunId && !parsed.checkSuiteId) continue;
       const recordedSha = normSha(f.check?.merge_group_sha ?? f.merge_group_sha ?? f.head_sha);
       if (recordedSha && recordedSha !== parsed.headSha) continue;
       if (Number(f.check?.attempt || 1) !== parsed.attempt) continue;
@@ -4627,7 +4637,11 @@ export async function notifyPlatformMergeQueueFailure(
   }
 
   const target = botPrToTarget(repositoryId, verified);
-  if (await hasRecentMergeGroupCheckFailure(store, repositoryId, input.prNumber, target.headSha)) {
+  const tempCommitNorm = normSha(input.tempCommitSha);
+  // When a temporary commit SHA exists (Mode A `temp_branch`), deduplicate strictly against that temp commit SHA
+  // (via `hasRecordedCheckFailure` below) so a later queue attempt on a new temp commit still wakes normally;
+  // when no temp commit exists (Mode B `pr_checks_reverify`), fall back to recent-window dedup on the PR head.
+  if (!tempCommitNorm && await hasRecentMergeGroupCheckFailure(store, repositoryId, input.prNumber, target.headSha)) {
     return { recorded: false };
   }
   const canonicalId = `platform_mq:${input.entryId}`;
@@ -4638,7 +4652,7 @@ export async function notifyPlatformMergeQueueFailure(
     headRepositoryId: String(repositoryId),
     workflowEvent: 'merge_group',
     mergeGroup: true,
-    mergeGroupSha: normSha(input.tempCommitSha),
+    mergeGroupSha: tempCommitNorm,
     mergeGroupBranch: input.tempBranch ?? null,
     mergeGroupBaseRef: input.baseBranch,
     mergeGroupPrNumber: input.prNumber,

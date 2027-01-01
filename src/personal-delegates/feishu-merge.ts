@@ -15,7 +15,7 @@ import {
   resolvePersonalDelegationToken,
 } from './auth.js';
 import { PersonalDelegateGitHubClient } from './github-client.js';
-import { readMergeQueueConfig } from '../merge-queue/storage.js';
+import { resolveMergeRoute, type MergeDispatchRoute } from '../github/merge-dispatch.js';
 
 export type PersonalMergeMethod = 'merge' | 'squash' | 'rebase' | 'enqueue';
 
@@ -121,6 +121,7 @@ async function fetchLivePrBasic(
   repository: Row,
   prNumber: number,
   apiUrl?: string,
+  options: { resolveRoute?: boolean } = {},
 ): Promise<{
   number: number;
   nodeId: string | null;
@@ -133,6 +134,8 @@ async function fetchLivePrBasic(
   mergeable: boolean | null;
   mergeableState: string;
   authorLogin: string;
+  mergeRoute: MergeDispatchRoute | null;
+  platformQueue: { mergeMethod: string; paused: boolean } | null;
 }> {
   const github = new GitHub(store, repository, new Redactor(), async () => {}, apiUrl);
   github.purpose = 'personal_merge_preflight';
@@ -146,6 +149,21 @@ async function fetchLivePrBasic(
   );
   try {
     const pr = await github.request('GET', github.path(`/pulls/${prNumber}`));
+    const baseRef = String(pr?.base?.ref ?? '');
+    let mergeRoute: MergeDispatchRoute | null = null;
+    let platformQueue: { mergeMethod: string; paused: boolean } | null = null;
+    if (options.resolveRoute) {
+      const resolved = await resolveMergeRoute(store, github, String(repository.id), baseRef || 'main').catch(() => null);
+      if (resolved?.ok) {
+        mergeRoute = resolved.route;
+        if (resolved.route === 'platform_queue' && resolved.platformConfig?.enabled) {
+          platformQueue = {
+            mergeMethod: resolved.platformConfig.merge_method,
+            paused: resolved.platformConfig.paused,
+          };
+        }
+      }
+    }
     return {
       number: Number(pr?.number ?? prNumber),
       nodeId: typeof pr?.node_id === 'string' && pr.node_id ? pr.node_id : null,
@@ -154,10 +172,12 @@ async function fetchLivePrBasic(
       state: String(pr?.state ?? 'open').toLowerCase(),
       draft: Boolean(pr?.draft),
       headSha: String(pr?.head?.sha ?? ''),
-      baseRef: String(pr?.base?.ref ?? ''),
+      baseRef,
       mergeable: typeof pr?.mergeable === 'boolean' ? pr.mergeable : null,
       mergeableState: String(pr?.mergeable_state ?? 'unknown'),
       authorLogin: typeof pr?.user?.login === 'string' ? pr.user.login : '',
+      mergeRoute,
+      platformQueue,
     };
   } finally {
     if (github.token && isApp) {
@@ -189,7 +209,7 @@ export function buildPersonalMergeConfirmationCard(input: {
     `**目标分支**：\`${input.baseRef || 'main'}\` · **提交**：\`${input.headSha.slice(0, 12)}\``,
     `**合入方式**：${effectiveMethodText}`,
     ...(isPlatformQueue && input.platformQueue!.paused
-      ? ['⚠️ 当前目标分支的平台合并队列处于**暂停**状态，需先在控制台恢复队列后才会推进验证与合入。']
+      ? ['⚠️ 当前目标分支的平台合并队列处于**暂停**状态，目前无法入队；请先在控制台恢复队列后再点击确认。']
       : []),
     input.sharedCard
       ? '点击下方按钮将使用**点击人本人**的 GitHub 原生权限与个人源头权限表实时校验后执行（不受项目 Bot 上限限制）。'
@@ -413,7 +433,7 @@ export async function executePreparePersonalPrMerge(
   const delegatesUrl = baseOrigin ? `${baseOrigin}/#/me/delegates` : null;
   const identityUrl = baseOrigin ? `${baseOrigin}/#/identity` : null;
 
-  const livePr = await fetchLivePrBasic(options.store, repository, prNumber, options.githubUrl);
+  const livePr = await fetchLivePrBasic(options.store, repository, prNumber, options.githubUrl, { resolveRoute: true });
   if (livePr.state !== 'open') {
     return { error: 'pr_not_open', detail: `${fullName}#${prNumber} is ${livePr.state}, cannot merge.` };
   }
@@ -535,9 +555,8 @@ export async function executePreparePersonalPrMerge(
     }
   }
 
-  const mqConfig = await readMergeQueueConfig(options.store, repositoryId, livePr.baseRef || 'main').catch(() => null);
-  const platformQueue = mqConfig?.enabled ? { mergeMethod: mqConfig.merge_method, paused: mqConfig.paused } : null;
-  if (!methodExplicit && platformQueue) {
+  const platformQueue = livePr.platformQueue;
+  if (!methodExplicit && (platformQueue || livePr.mergeRoute === 'github_native_queue')) {
     mergeMethod = 'enqueue';
   }
 
