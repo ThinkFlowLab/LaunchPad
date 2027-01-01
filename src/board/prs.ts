@@ -45,6 +45,22 @@ const attentionStates = new Set([
   'failed', 'paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission',
   'waiting_publication', 'needs_replan', 'needs_help',
 ]);
+const BLOCKED_STATUS_LABELS: Record<string, string> = {
+  needs_help: '等待人工介入',
+  needs_replan: '需要人工重新规划',
+  paused: '任务已暂停',
+  failed: '任务执行失败',
+  waiting_configuration: '缺少项目配置',
+  waiting_environment: '等待项目电脑就绪',
+  waiting_permission: '等待权限确认',
+  waiting_publication: '等待发布确认',
+  retry_wait: '等待重试',
+};
+
+function blockedStatusCaption(status: string): string {
+  return BLOCKED_STATUS_LABELS[status] || '';
+}
+
 const doneStates = new Set(['succeeded', 'completed', 'pr_opened']);
 const autoStopCodes = new Set(['object_closed_or_draft', 'obsolete_closed', 'obsolete_superseded', 'obsolete_expired', 'user_cancel', 'manager_cancel', 'bot_pr_closed']);
 const devStateNames: Record<string, string> = {
@@ -222,12 +238,14 @@ export function derivePrRow(
   } else if (devBlocked && dev && !reviewNewerThanDev) {
     status = 'needs_attention';
     const cause = explainFailure(dev.error_code, devStatus);
-    reason = cause?.label || `PR 跟进修改受阻（${devStatus}）`;
+    const stLabel = blockedStatusCaption(devStatus);
+    reason = cause?.label || (stLabel ? `PR 跟进修改受阻（${stLabel}）` : 'PR 跟进修改受阻');
     nextStep = cause?.action || '打开跟进任务查看原因并决定是否重试';
   } else if (reviewBlocked && review && !(dev && doneStates.has(devStatus) && devNewerThanReview)) {
     status = 'needs_attention';
     const cause = explainFailure(review.error_code, reviewStatus);
-    reason = cause?.label || `PR 检视受阻（${reviewStatus}）`;
+    const stLabel = blockedStatusCaption(reviewStatus);
+    reason = cause?.label || (stLabel ? `PR 检视受阻（${stLabel}）` : 'PR 检视受阻');
     nextStep = cause?.action || '打开检视任务查看原因并处理';
   } else if (!isClosed && !isDraft && checks && checks.failed > 0) {
     status = 'needs_attention';

@@ -6,6 +6,8 @@ import { consoleOriginCandidates } from '../public-board/state.js';
 import { readTaskProgress } from '../tasks/progress.js';
 import { deliveryDeclaration } from './delivery-state.js';
 import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from './delivery-history.js';
+import { loadDeliveryMainlineForObject } from '../board/delivery-progress.js';
+import type { DeliveryMainline } from '../board/delivery-timeline.js';
 
 /**
  * The single throttled in-place development progress card (#49 S2). The card is rendered from structured, already-recorded
@@ -24,6 +26,22 @@ const stages: Record<string, { zh: string; en: string }> = {
   qa: { zh: '独立 QA', en: 'Independent QA' },
   publish: { zh: '发布', en: 'Publish' },
 };
+const mainlineStageIcons: Record<string, string> = {
+  done: '✓',
+  active: '●',
+  blocked: '!',
+  failed: '✕',
+  waiting: '◷',
+  skipped: '–',
+  unknown: '?',
+};
+const mainlineStageTitles: Record<string, { zh: string; en: string }> = {
+  issue: { zh: 'Issue', en: 'Issue' },
+  pr: { zh: 'PR', en: 'PR' },
+  gate: { zh: '门禁', en: 'Gate' },
+  review: { zh: '检视', en: 'Review' },
+  merge: { zh: '合入', en: 'Merge' },
+};
 const words = {
   zh: { title: '开发进度卡', status: '状态', working: '开发中', opened: (n: number) => `已开出 PR #${n}`, updated: (n: number) => `已更新 PR #${n}`,
     partialOpened: (n: number) => `已开出部分 PR #${n}`, partialUpdated: (n: number) => `已更新部分 PR #${n}`,
@@ -36,6 +54,7 @@ const words = {
     chain: '已开出 / 已合入 PR 链', chainState: { open: '开放中', merged: '已合入', closed: '已关闭' }, chainPartial: '部分交付', chainComplete: '完整交付', chainUndeclared: '未声明交付完整度',
     escalation: '需要人工继续', escalationReason: (c: number, b: number) => `已连续开出 ${c} 个部分交付 PR，达到上限 ${b}；自动续接已停止并转 bot-needs-human。`, escalationAction: '请人工决定如何拆分或继续剩余验收项；确认后可重新开始开发。', nextBudget: (c: number, b: number) => `已达到连续部分交付上限（${c}/${b}），转 bot-needs-human 等待人工决定`,
     nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`, nextBlocked: '等待前置依赖合入后再继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`, nextUndeclared: (i: number) => `请确认该 PR 是否完整解决 Issue #${i}（完整交付需在 PR 正文写 Closes #${i}，部分交付请说明剩余事项）`,
+    mainline: '交付主线', mainlineStatus: '主线状态', mainlineBlocker: '卡点', mainlineWaiting: '轮候',
     console: '控制台过程', openConsole: '查看任务过程', openMainline: '查看交付主线', footer: 'bot 只在这一条卡片里节流更新这次开发的进展。', frozen: (n: number) => `本卡已冻结并交接至 [PR #${n} 进度卡]` },
   en: { title: 'Development progress card', status: 'Status', working: 'In development', opened: (n: number) => `Pull request #${n} opened`, updated: (n: number) => `Pull request #${n} updated`,
     partialOpened: (n: number) => `Partial pull request #${n} opened`, partialUpdated: (n: number) => `Partial pull request #${n} updated`,
@@ -48,6 +67,7 @@ const words = {
     chain: 'Opened / merged pull requests', chainState: { open: 'open', merged: 'merged', closed: 'closed' }, chainPartial: 'partial', chainComplete: 'complete', chainUndeclared: 'undeclared',
     escalation: 'Needs a person to continue', escalationReason: (c: number, b: number) => `${c} consecutive partial delivery pull requests reached the limit of ${b}; automatic continuation stopped and handed off to bot-needs-human.`, escalationAction: 'A person must decide how to split or continue the remaining acceptance items; development can restart after that.', nextBudget: (c: number, b: number) => `Consecutive partial delivery limit reached (${c}/${b}); waiting for a person (bot-needs-human)`,
     nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`, nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`, nextUndeclared: (i: number) => `Confirm whether this pull request completes Issue #${i} (include Closes #${i} in the PR body for complete delivery, or list the remaining items for a partial delivery)`,
+    mainline: 'Delivery mainline', mainlineStatus: 'Mainline status', mainlineBlocker: 'Blocker', mainlineWaiting: 'Waiting on',
     console: 'Console', openConsole: 'Open task progress', openMainline: 'Delivery mainline', footer: 'The bot updates this development only in this single throttled card.', frozen: (n: number) => `This card is frozen and handed off to the [pull request #${n} progress card]` },
 } as const;
 
@@ -120,7 +140,48 @@ export interface ProgressCardInput {
   budgetEscalated?: boolean;
   budgetCount?: number;
   budgetMax?: number;
+  mainline?: DeliveryMainline | null;
   redactor?: PublicationValues;
+}
+
+/** Renders the canonical 5-stage Delivery Mainline track and headline for GitHub progress cards (#608). */
+export function renderMainlineSummaryLines(
+  mainline: DeliveryMainline | null | undefined,
+  language: CardLanguage,
+  redactor: PublicationValues = { publicationPattern: undefined },
+): string[] {
+  if (!mainline || !Array.isArray(mainline.stages) || !mainline.stages.length) return [];
+  const w = words[language];
+  const colon = language === 'zh' ? '：' : ': ';
+  const openParen = language === 'zh' ? '（' : ' (';
+  const closeParen = language === 'zh' ? '）' : ')';
+  const track = mainline.stages.map(st => {
+    const icon = mainlineStageIcons[st.state] ?? '◷';
+    const title = mainlineStageTitles[st.key]?.[language] ?? st.title;
+    const label = clip(st.label, 80, redactor);
+    return `${icon} ${title}${label ? `${openParen}${label}${closeParen}` : ''}`;
+  }).join(' → ');
+  const lines = [`**${w.mainline}**${colon}${track}`];
+  const headline = mainline.headline;
+  if (headline) {
+    const metaParts: string[] = [];
+    // During active bot work without a blocker, prefer the stable waiting label (`bot 开发中` / `bot 评估中`)
+    // over transient internal sub-states (`queued` / `retry_wait`) so GitHub comments stay throttled and idempotent.
+    if (mainline.bucket === 'bot_working' && !headline.blocked_on) {
+      const stableLabel = headline.waiting_on?.label || headline.now;
+      if (stableLabel) metaParts.push(`**${w.mainlineStatus}**${colon}${clip(stableLabel, 200, redactor)}`);
+    } else {
+      if (headline.now) metaParts.push(`**${w.mainlineStatus}**${colon}${clip(headline.now, 200, redactor)}`);
+      if (headline.blocked_on && headline.blocked_on !== headline.now) {
+        metaParts.push(`**${w.mainlineBlocker}**${colon}${clip(headline.blocked_on, 200, redactor)}`);
+      }
+      if (headline.waiting_on && headline.waiting_on.actor !== 'none' && headline.waiting_on.label) {
+        metaParts.push(`**${w.mainlineWaiting}**${colon}${clip(headline.waiting_on.label, 120, redactor)}`);
+      }
+    }
+    if (metaParts.length) lines.push(metaParts.join(' · '));
+  }
+  return lines;
 }
 
 /** Builds the fixed console delivery mainline URL (`#/projects/:repoId/delivery/:type/:number`) when object identity is known. */
@@ -156,6 +217,7 @@ export function renderProgressCard(input: ProgressCardInput): string {
   if (language === 'en') head[0] = `**${w.status}**: ${status}`;
   const colon = language === 'zh' ? '：' : ': ';
   if (stageLine.length) head.push(`**${w.stage}**${colon}${stageLine.join(' · ')}`);
+  for (const mlLine of renderMainlineSummaryLines(input.mainline, language, redactor)) head.push(mlLine);
   parts.push(head.join('\n'));
 
   if (input.frozen) parts.push(`> ${w.frozen(input.frozen.prNumber)}(${input.frozen.url})`);
@@ -262,7 +324,9 @@ export function renderProgressCard(input: ProgressCardInput): string {
   const origin = typeof input.origin === 'string' ? input.origin.replace(/\/+$/, '') : '';
   if (origin) {
     const repoId = input.repositoryId ?? (typeof input.task?.repository_id === 'string' ? input.task.repository_id : null);
-    const mainlineLink = consoleMainlineUrl(origin, repoId, input.issueNumber, input.prNumber ?? input.pr?.number);
+    const mainlineLink = input.mainline?.detail_url
+      ? `${origin}/${input.mainline.detail_url.replace(/^\/+/, '')}`
+      : consoleMainlineUrl(origin, repoId, input.issueNumber, input.prNumber ?? input.pr?.number);
     const taskLink = `[${w.openConsole}](${origin}/#/tasks/${encodeURIComponent(input.taskId)})`;
     parts.push(`**${w.console}**${colon}${mainlineLink ? `${taskLink} · [${w.openMainline}](${mainlineLink})` : taskLink}`);
   }
@@ -303,8 +367,18 @@ export async function readProgressCardSection(store: Store, taskId: string, opti
   const budgetState = deliveries.length || budgetEscalated
     ? await partialDeliveryBudgetState(store, String(task.repository_id), issueNumber!).catch(() => null)
     : null;
+  const mainline = await (async () => {
+    if (issueNumber && Number.isSafeInteger(issueNumber) && issueNumber > 0) {
+      const m = await loadDeliveryMainlineForObject(store, String(task.repository_id), 'issue', issueNumber).catch(() => null);
+      if (m) return m;
+    }
+    if (prNumber && Number.isSafeInteger(prNumber) && prNumber > 0) {
+      return await loadDeliveryMainlineForObject(store, String(task.repository_id), 'pr', prNumber).catch(() => null);
+    }
+    return null;
+  })();
   return renderProgressCard({ language, taskId, task, milestones, progress, origin: consoleTaskOrigin(store), repositoryId: String(task.repository_id), prNumber,
-    issueNumber, closingKeywordOk, pr, redactor, deliveries, budgetEscalated,
+    issueNumber, closingKeywordOk, pr, redactor, deliveries, budgetEscalated, mainline,
     budgetCount: budgetState?.count ?? deliveries.filter(item => item.delivery_status === 'partial').length,
     budgetMax: budgetState?.budget ?? 3 });
 }
@@ -327,9 +401,11 @@ export async function readPrProgressCards(store: Store, repositoryId: string, pr
 }
 
 /** Compact stage/scope/verification/console block appended to the Issue milestone card (same whitelisted facts). */
-export function renderProgressSnapshot(input: { language: CardLanguage; taskId: string; progress: TaskProgress | null; origin?: string | null; repositoryId?: string | null; issueNumber?: number | null; prNumber?: number | null; redactor?: PublicationValues }): string[] {
+export function renderProgressSnapshot(input: { language: CardLanguage; taskId: string; progress: TaskProgress | null; origin?: string | null; repositoryId?: string | null; issueNumber?: number | null; prNumber?: number | null; mainline?: DeliveryMainline | null; redactor?: PublicationValues }): string[] {
   const language: CardLanguage = input.language === 'zh' ? 'zh' : 'en', w = words[language], colon = language === 'zh' ? '：' : ': ';
   const redactor = input.redactor ?? { publicationPattern: undefined }, progress = input.progress, parts: string[] = [];
+  const mlLines = renderMainlineSummaryLines(input.mainline, language, redactor);
+  if (mlLines.length) parts.push(mlLines.join('\n'));
   if (progress) {
     const stage = progress.stage ? (stages[progress.stage.key]?.[language] ?? '') : '';
     parts.push(`**${w.stage}**${colon}${stage}`);
@@ -342,7 +418,9 @@ export function renderProgressSnapshot(input: { language: CardLanguage; taskId: 
   }
   const origin = typeof input.origin === 'string' ? input.origin.replace(/\/+$/, '') : '';
   if (origin) {
-    const mainlineLink = consoleMainlineUrl(origin, input.repositoryId, input.issueNumber, input.prNumber);
+    const mainlineLink = input.mainline?.detail_url
+      ? `${origin}/${input.mainline.detail_url.replace(/^\/+/, '')}`
+      : consoleMainlineUrl(origin, input.repositoryId, input.issueNumber, input.prNumber);
     const taskLink = `[${w.openConsole}](${origin}/#/tasks/${encodeURIComponent(input.taskId)})`;
     parts.push(`**${w.console}**${colon}${mainlineLink ? `${taskLink} · [${w.openMainline}](${mainlineLink})` : taskLink}`);
   }

@@ -13,6 +13,8 @@ import { developingLabel, needsHumanLabel } from '../rules/service.js';
 import { reviewLanguage, testEvidence } from '../github/text.js';
 import { readTaskDeliverySummary, renderDeliverySummaryMarkdown, type TaskDeliverySummary } from '../tasks/delivery-summary.js';
 import { PROGRESS_CARD_MIN_INTERVAL_MS, consoleTaskOrigin, markedProgressCard, progressCardBounds, renderProgressCard, renderProgressSnapshot, upsertProgressCardSection, type CardLanguage } from './pr-progress-card.js';
+import { loadDeliveryMainlineForObject } from '../board/delivery-progress.js';
+import type { DeliveryMainline } from '../board/delivery-timeline.js';
 import { indexedReviewSummary, saveReviewSummary } from './repo.js';
 import { readTaskProgress } from '../tasks/progress.js';
 import { deliveryDeclaration, hasClosingKeywordForIssue, type DeliveryDeclaration } from './delivery-state.js';
@@ -402,7 +404,7 @@ function controlStop(language: Language, status: string, code: string): { reason
 }
 
 /** The status comment of a development, as it reads for the task's current state. */
-export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), now = state(task), deliverySummary?: TaskDeliverySummary | null, options: { progress?: import('../tasks/progress.js').TaskProgress | null; origin?: string | null; frozen?: { prNumber: number; url: string } | null; delivery?: DeliveryDeclaration; closingKeywordOk?: boolean | null; deliveries?: IssueDeliveryPr[]; budgetEscalated?: boolean; budgetCount?: number; budgetMax?: number } = {}): string {
+export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), now = state(task), deliverySummary?: TaskDeliverySummary | null, options: { progress?: import('../tasks/progress.js').TaskProgress | null; origin?: string | null; frozen?: { prNumber: number; url: string } | null; delivery?: DeliveryDeclaration; closingKeywordOk?: boolean | null; deliveries?: IssueDeliveryPr[]; budgetEscalated?: boolean; budgetCount?: number; budgetMax?: number; mainline?: DeliveryMainline | null } = {}): string {
   const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}');
   const delivery = options.delivery ?? deliveryDeclaration(m);
   const issueNumber = Number(row.number), closingKeywordOk = options.closingKeywordOk ?? null;
@@ -438,26 +440,16 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
   if (m.plan) parts.push([`#### ${w.plan}`, field(w.conclusion, m.plan.conclusion), ...(m.plan.decisions?.length ? [`**${w.decisions}**\n${bullets(m.plan.decisions.map((d: any) => d.reason ? `${d.decision}${colon}${d.reason}` : d.decision))}`] : []),
     `**${w.changes}**\n${bullets(m.plan.changes)}`, ...(m.plan.acceptance?.length ? [`**${w.acceptance}**\n${bullets(m.plan.acceptance)}`] : [])].join('\n\n'));
   if (options.frozen) parts.push(`> ${language === 'zh' ? `本卡已冻结并交接至 [PR #${options.frozen.prNumber} 进度卡]` : `This card is frozen and handed off to the [pull request #${options.frozen.prNumber} progress card]`}(${options.frozen.url})`);
-  if (options.progress) {
-    parts.push(renderProgressSnapshot({
-      language: language as CardLanguage,
-      taskId: String(row.task_id),
-      progress: options.progress,
-      origin: options.origin,
-      repositoryId: String(row.repository_id),
-      issueNumber,
-      prNumber: now.pr?.number ?? null,
-      redactor,
-    }).join('\n\n'));
-  } else if (options.origin) {
+  if (options.progress || options.origin || options.mainline) {
     const snap = renderProgressSnapshot({
       language: language as CardLanguage,
       taskId: String(row.task_id),
-      progress: null,
+      progress: options.progress ?? null,
       origin: options.origin,
       repositoryId: String(row.repository_id),
       issueNumber,
       prNumber: now.pr?.number ?? null,
+      mainline: options.mainline ?? null,
       redactor,
     });
     if (snap.length) parts.push(snap.join('\n\n'));
@@ -676,11 +668,22 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     : null;
   const budgetCount = budgetState?.count ?? deliveries.filter(item => item.delivery_status === 'partial').length;
   const budgetMax = budgetState?.budget ?? 3;
+  const mainline = await (async () => {
+    if (Number.isSafeInteger(number) && number > 0) {
+      const m = await loadDeliveryMainlineForObject(store, String(row.repository_id), 'issue', number).catch(() => null);
+      if (m) return m;
+    }
+    const prCandidate = now.pr?.number ?? handoffPr;
+    if (prCandidate && Number.isSafeInteger(prCandidate) && prCandidate > 0) {
+      return await loadDeliveryMainlineForObject(store, String(row.repository_id), 'pr', prCandidate).catch(() => null);
+    }
+    return null;
+  })();
   const makeIssueBody = (redactor: PublicationValues, frozen?: { prNumber: number; url: string } | null, closingKeywordOk: boolean | null = null) =>
-    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk, deliveries, budgetEscalated, budgetCount, budgetMax });
+    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk, deliveries, budgetEscalated, budgetCount, budgetMax, mainline });
   const makePrSection = (redactor: PublicationValues, prNumber: number, closingKeywordOk: boolean | null = null) =>
     renderProgressCard({ language, taskId, task: task as any, milestones, progress, origin, repositoryId: String(row.repository_id), prNumber, issueNumber: number,
-      pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, closingKeywordOk, redactor,
+      pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, closingKeywordOk, redactor, mainline,
       deliveries, budgetEscalated, budgetCount, budgetMax });
   const supersededByNewer = await hasNewerIssueProgress(store, row);
   const wanted = !now.pr && !now.stopped ? developingIssueLabel(String(row.label ?? '')) : null;

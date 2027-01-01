@@ -7,6 +7,7 @@ import {
   resolveRequiredChecksForBranch,
 } from '../../../../dist/board/required-checks.js';
 import {
+  classifyTaskDeliveryStage,
   derivePrMainline,
   deriveIssueMainline,
   standalonePrAsMainline,
@@ -637,12 +638,22 @@ test('derivePrMainline and deriveIssueMainline handle ready_for_development, sta
   assert.equal(issuePolicyCancelled.stages[1].label, '开发受阻');
 });
 
-test('groupHistoryByStage partitions tasks and dispatch events into the 5 delivery stages cleanly', () => {
+test('classifyTaskDeliveryStage & groupHistoryByStage partition all task shapes (including task.request reviews) cleanly', () => {
+  assert.equal(classifyTaskDeliveryStage({ kind: 'review.pr', target_type: 'pr' }), 'review');
+  assert.equal(classifyTaskDeliveryStage({ kind: 'review.issue', target_type: 'issue' }), 'issue');
+  assert.equal(classifyTaskDeliveryStage({ kind: 'task.request', endpoint: 'review', target_type: 'pr' }), 'review');
+  assert.equal(classifyTaskDeliveryStage({ kind: 'task.request', endpoint: 'review', target_type: 'issue' }), 'issue');
+  assert.equal(classifyTaskDeliveryStage({ kind: 'task.request', endpoint: 'reviewable_pull_request', target_type: 'issue' }), 'pr');
+  assert.equal(classifyTaskDeliveryStage({ kind: 'development.issue', target_type: 'issue' }), 'pr');
+  assert.equal(classifyTaskDeliveryStage({ kind: 'actions.failures', target_type: 'pr' }), 'gate');
+
   const groups = groupHistoryByStage(
     [
-      { id: 't1', kind: 'review.issue', role_kind: 'review', status: 'succeeded' },
-      { id: 't2', kind: 'development.issue', role_kind: 'development', status: 'pr_opened' },
-      { id: 't3', kind: 'review.pr', role_kind: 'review', status: 'succeeded' },
+      { id: 't1', kind: 'review.issue', role_kind: 'review', target_type: 'issue', status: 'succeeded' },
+      { id: 't1b', kind: 'task.request', role_kind: 'review', target_type: 'issue', status: 'succeeded' },
+      { id: 't2', kind: 'development.issue', role_kind: 'development', target_type: 'issue', status: 'pr_opened' },
+      { id: 't3', kind: 'review.pr', role_kind: 'review', target_type: 'pr', status: 'succeeded' },
+      { id: 't3b', kind: 'task.request', role_kind: 'review', target_type: 'pr', status: 'succeeded' },
     ],
     [
       { id: 'e1', type: 'issues.opened', state: 'decided', decision: 'create' },
@@ -653,12 +664,12 @@ test('groupHistoryByStage partitions tasks and dispatch events into the 5 delive
     ],
   );
   const byKey = Object.fromEntries(groups.map(g => [g.key, g]));
-  assert.deepEqual(byKey.issue.tasks.map(t => t.id), ['t1']);
+  assert.deepEqual(byKey.issue.tasks.map(t => t.id), ['t1', 't1b']);
   assert.deepEqual(byKey.issue.dispatch_events.map(e => e.id), ['e1']);
   assert.deepEqual(byKey.pr.tasks.map(t => t.id), ['t2']);
   assert.deepEqual(byKey.pr.dispatch_events.map(e => e.id), ['e2']);
   assert.deepEqual(byKey.gate.dispatch_events.map(e => e.id), ['e3']);
-  assert.deepEqual(byKey.review.tasks.map(t => t.id), ['t3']);
+  assert.deepEqual(byKey.review.tasks.map(t => t.id), ['t3', 't3b']);
   assert.deepEqual(byKey.review.dispatch_events.map(e => e.id), ['e4']);
   assert.deepEqual(byKey.merge.dispatch_events.map(e => e.id), ['e5']);
 });

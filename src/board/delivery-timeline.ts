@@ -1508,6 +1508,43 @@ export interface StageHistoryGroup {
   total: number;
 }
 
+export interface TaskDeliveryStageInput {
+  kind?: string | null;
+  role_kind?: string | null;
+  endpoint?: string | null;
+  target_type?: string | null;
+  object_number?: number | null;
+}
+
+/**
+ * Single canonical classifier mapping a task into one of the 5 delivery mainline stages.
+ * Shared by `groupHistoryByStage` (fixed mainline detail folds) and `GET /api/tasks/:id` (Task Detail framing note).
+ */
+export function classifyTaskDeliveryStage(task: TaskDeliveryStageInput): DeliveryStageKey {
+  const kind = String(task.kind || '');
+  const roleKind = String(task.role_kind || '');
+  const endpoint = String(task.endpoint || '');
+  const targetType = String(task.target_type || '').toLowerCase();
+
+  if (kind === 'review.issue') return 'issue';
+  if (kind === 'review.pr') return 'review';
+  if (kind.startsWith('actions.') || kind.includes('ci')) return 'gate';
+  if (kind.startsWith('development.')) return 'pr';
+
+  if (endpoint === 'review' || roleKind === 'review') {
+    return targetType === 'issue' ? 'issue' : 'review';
+  }
+  if (endpoint === 'reviewable_pull_request' || roleKind === 'development') {
+    return 'pr';
+  }
+  if (kind === 'task.request') {
+    if (targetType === 'issue' && (endpoint === 'report' || !endpoint)) return 'issue';
+    if (targetType === 'pr') return 'pr';
+    if (task.object_number && !roleKind) return 'issue';
+  }
+  return 'pr';
+}
+
 /** Groups process rounds (tasks and dispatch events) by the 5 mainline stages for collapsed detail rendering. */
 export function groupHistoryByStage(
   tasks: readonly Record<string, any>[],
@@ -1522,14 +1559,13 @@ export function groupHistoryByStage(
   };
 
   for (const t of tasks) {
-    const kind = String(t.kind || '');
-    const roleKind = String(t.role_kind || '');
-    let stage: DeliveryStageKey = 'pr';
-    if (kind === 'review.issue') stage = 'issue';
-    else if (kind === 'review.pr' || roleKind === 'review') stage = 'review';
-    else if (kind.startsWith('actions.') || kind.includes('ci')) stage = 'gate';
-    else if (kind.startsWith('development.') || roleKind === 'development') stage = 'pr';
-    else if (kind === 'task.request' && t.object_number && !roleKind) stage = 'issue';
+    const stage = classifyTaskDeliveryStage({
+      kind: t.kind,
+      role_kind: t.role_kind,
+      endpoint: t.endpoint,
+      target_type: t.target_type,
+      object_number: t.object_number,
+    });
     groups[stage].tasks.push(t as unknown as Json);
     groups[stage].total++;
   }

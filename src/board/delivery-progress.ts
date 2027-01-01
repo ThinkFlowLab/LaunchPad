@@ -15,7 +15,7 @@ import {
   type GateChecksSummary,
   type RawCommitCheck,
 } from './projection-reads.js';
-import { deriveIssueRow, loadContextMaps } from './issues.js';
+import { deriveIssueWithMaps, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { loadMergeQueueStates, type PrMergeQueueStateRow } from './merge-queue-state.js';
 import { loadRequiredChecksByRepo, resolveRequiredChecksForBranch, type RequiredCheckEntry } from './required-checks.js';
@@ -397,9 +397,71 @@ interface IssuePrEdge {
  * `pull_request_links` (closing keywords) + `bot_pull_requests` (source Issue via `board_issue_tasks`).
  * Never infers from branch names or titles.
  */
-async function loadIssuePrEdges(sql: Queryable, repoIds: string[]): Promise<IssuePrEdge[]> {
+async function loadIssuePrEdges(
+  sql: Queryable,
+  repoIds: string[],
+  filter?: { issueNumber?: number; prNumber?: number },
+): Promise<IssuePrEdge[]> {
   const unique = [...new Set(repoIds.filter(Boolean))];
   if (!unique.length) return [];
+
+  const seen = new Map<string, IssuePrEdge>();
+  const addEdges = (rows: any[], linkedBy: 'closing_keyword' | 'bot_source_issue') => {
+    for (const r of rows) {
+      const repoId = String(r.repository_id);
+      const issueNumber = Number(r.issue_number);
+      const prNumber = Number(r.pr_number);
+      if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || !Number.isSafeInteger(prNumber) || prNumber < 1) continue;
+      const k = `${repoId}:${issueNumber}:${prNumber}`;
+      if (linkedBy === 'closing_keyword' || !seen.has(k)) {
+        seen.set(k, { repoId, issueNumber, prNumber, linkedBy });
+      }
+    }
+  };
+
+  if (filter?.prNumber != null && Number.isSafeInteger(filter.prNumber) && filter.prNumber >= 1) {
+    const prNum = filter.prNumber;
+    const [closingRows, botRows] = await Promise.all([
+      sql`SELECT repository_id, issue_number, pr_number FROM pull_request_links
+        WHERE repository_id = ANY(${unique}::text[]) AND pr_number = ${prNum}`,
+      sql`SELECT DISTINCT p.repository_id, t.object_number AS issue_number, p.number AS pr_number
+        FROM bot_pull_requests p
+        JOIN board_issue_tasks t ON t.task_id=p.source_task_id AND t.repository_id=p.repository_id AND t.role_kind='development'
+        WHERE p.repository_id = ANY(${unique}::text[]) AND p.number = ${prNum}`,
+    ]);
+    addEdges(closingRows, 'closing_keyword');
+    addEdges(botRows, 'bot_source_issue');
+    return [...seen.values()];
+  }
+
+  if (filter?.issueNumber != null && Number.isSafeInteger(filter.issueNumber) && filter.issueNumber >= 1) {
+    const issueNum = filter.issueNumber;
+    const [closingDirect, botDirect] = await Promise.all([
+      sql`SELECT repository_id, issue_number, pr_number FROM pull_request_links
+        WHERE repository_id = ANY(${unique}::text[]) AND issue_number = ${issueNum}`,
+      sql`SELECT DISTINCT p.repository_id, t.object_number AS issue_number, p.number AS pr_number
+        FROM bot_pull_requests p
+        JOIN board_issue_tasks t ON t.task_id=p.source_task_id AND t.repository_id=p.repository_id AND t.role_kind='development'
+        WHERE p.repository_id = ANY(${unique}::text[]) AND t.object_number = ${issueNum}`,
+    ]);
+    addEdges(closingDirect, 'closing_keyword');
+    addEdges(botDirect, 'bot_source_issue');
+    const linkedPrNums = [...new Set([...seen.values()].map(e => e.prNumber))];
+    if (linkedPrNums.length) {
+      const [siblingClosing, siblingBot] = await Promise.all([
+        sql`SELECT repository_id, issue_number, pr_number FROM pull_request_links
+          WHERE repository_id = ANY(${unique}::text[]) AND pr_number = ANY(${linkedPrNums}::bigint[])`,
+        sql`SELECT DISTINCT p.repository_id, t.object_number AS issue_number, p.number AS pr_number
+          FROM bot_pull_requests p
+          JOIN board_issue_tasks t ON t.task_id=p.source_task_id AND t.repository_id=p.repository_id AND t.role_kind='development'
+          WHERE p.repository_id = ANY(${unique}::text[]) AND p.number = ANY(${linkedPrNums}::bigint[])`,
+      ]);
+      addEdges(siblingClosing, 'closing_keyword');
+      addEdges(siblingBot, 'bot_source_issue');
+    }
+    return [...seen.values()];
+  }
+
   const [closingRows, botRows] = await Promise.all([
     sql`SELECT repository_id, issue_number, pr_number FROM pull_request_links WHERE repository_id = ANY(${unique}::text[])`,
     sql`SELECT DISTINCT p.repository_id, t.object_number AS issue_number, p.number AS pr_number
@@ -407,22 +469,8 @@ async function loadIssuePrEdges(sql: Queryable, repoIds: string[]): Promise<Issu
       JOIN board_issue_tasks t ON t.task_id=p.source_task_id AND t.repository_id=p.repository_id AND t.role_kind='development'
       WHERE p.repository_id = ANY(${unique}::text[])`,
   ]);
-  const seen = new Map<string, IssuePrEdge>();
-  for (const r of closingRows) {
-    const repoId = String(r.repository_id);
-    const issueNumber = Number(r.issue_number);
-    const prNumber = Number(r.pr_number);
-    if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || !Number.isSafeInteger(prNumber) || prNumber < 1) continue;
-    seen.set(`${repoId}:${issueNumber}:${prNumber}`, { repoId, issueNumber, prNumber, linkedBy: 'closing_keyword' });
-  }
-  for (const r of botRows) {
-    const repoId = String(r.repository_id);
-    const issueNumber = Number(r.issue_number);
-    const prNumber = Number(r.pr_number);
-    if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || !Number.isSafeInteger(prNumber) || prNumber < 1) continue;
-    const k = `${repoId}:${issueNumber}:${prNumber}`;
-    if (!seen.has(k)) seen.set(k, { repoId, issueNumber, prNumber, linkedBy: 'bot_source_issue' });
-  }
+  addEdges(closingRows, 'closing_keyword');
+  addEdges(botRows, 'bot_source_issue');
   return [...seen.values()];
 }
 
@@ -607,29 +655,7 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
     const fullName = String(obj.full_name || '');
     const num = Number(obj.object_number);
     const key = `${rId}:${num}`;
-    const dev = issueMaps.latestDev.get(key);
-    const prInfo = issueMaps.latestPr.get(key) ?? null;
-    const progress = dev ? (issueMaps.progressByTask.get(String(dev.task_id)) ?? null) : null;
-    const closingKeywordOk = progress && progress.closingKeywordPr != null && prInfo?.number === progress.closingKeywordPr
-      ? !!progress.closingKeywordOk
-      : null;
-    const withKeyword = {
-      ...(progress ?? {}),
-      ...(progress ? { closingKeyword: closingKeywordOk } : {}),
-      deliveries: issueMaps.deliveriesByIssue.get(key) ?? [],
-      budget: issueMaps.budgetByIssue.get(key) ?? null,
-      budgetEscalated: Boolean(progress?.budgetEscalated),
-    };
-    const issueRow = deriveIssueRow(
-      obj,
-      issueMaps.latestReview.get(key),
-      dev,
-      prInfo,
-      issueMaps.latestReviewDispatch.get(key),
-      issueMaps.latestIntakeDispatch.get(key),
-      withKeyword,
-      issueMaps.ceilings.get(rId) ?? 'issue',
-    ) as Record<string, any>;
+    const issueRow = deriveIssueWithMaps(obj, issueMaps) as Record<string, any>;
 
     const edgePrs = prsByIssueKey.get(key) ?? [];
     const linkedPrs: DeliveryPrMainline[] = [];
@@ -659,8 +685,6 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
       fullName,
       issueRow,
       linkedPrs,
-      deliveryDeclaration: progress?.delivery ?? null,
-      closingKeywordOk,
     }));
   }
 
@@ -833,7 +857,11 @@ async function loadSingleDeliveryObject(
   if (!obj) return null;
 
   const fullName = String(obj.full_name || '');
-  const edges = await loadIssuePrEdges(sql, [repoId]);
+  const edges = await loadIssuePrEdges(
+    sql,
+    [repoId],
+    type === 'pr' ? { prNumber: objectNumber } : { issueNumber: objectNumber },
+  );
 
   if (type === 'pr') {
     const prMaps = await loadPrContextMaps(store, [obj]);
@@ -871,30 +899,7 @@ async function loadSingleDeliveryObject(
 
   // Issue detail: load Issue context + all linked PR objects & their full mainlines
   const issueMaps = await loadContextMaps(store, [obj]);
-  const key = `${repoId}:${objectNumber}`;
-  const dev = issueMaps.latestDev.get(key);
-  const prInfo = issueMaps.latestPr.get(key) ?? null;
-  const progress = dev ? (issueMaps.progressByTask.get(String(dev.task_id)) ?? null) : null;
-  const closingKeywordOk = progress && progress.closingKeywordPr != null && prInfo?.number === progress.closingKeywordPr
-    ? !!progress.closingKeywordOk
-    : null;
-  const withKeyword = {
-    ...(progress ?? {}),
-    ...(progress ? { closingKeyword: closingKeywordOk } : {}),
-    deliveries: issueMaps.deliveriesByIssue.get(key) ?? [],
-    budget: issueMaps.budgetByIssue.get(key) ?? null,
-    budgetEscalated: Boolean(progress?.budgetEscalated),
-  };
-  const issueRow = deriveIssueRow(
-    obj,
-    issueMaps.latestReview.get(key),
-    dev,
-    prInfo,
-    issueMaps.latestReviewDispatch.get(key),
-    issueMaps.latestIntakeDispatch.get(key),
-    withKeyword,
-    issueMaps.ceilings.get(repoId) ?? 'issue',
-  ) as Record<string, any>;
+  const issueRow = deriveIssueWithMaps(obj, issueMaps) as Record<string, any>;
 
   const issueEdges = edges.filter(e => e.issueNumber === objectNumber);
   const prNums = [...new Set(issueEdges.map(e => e.prNumber))];
@@ -981,8 +986,6 @@ async function loadSingleDeliveryObject(
     fullName,
     issueRow,
     linkedPrs,
-    deliveryDeclaration: progress?.delivery ?? null,
-    closingKeywordOk,
   });
 
   return { item, linkedPrs, botPr: null };
@@ -1267,6 +1270,12 @@ export async function attachMainlineToIssueRows(
       const base = prMainlineByKey.get(`${repoId}:${e.prNumber}`);
       if (base) linkedPrs.push({ ...base, linked_by: e.linkedBy });
     }
+    linkedPrs.sort((a, b) => {
+      const aOpen = !a.merged && a.github_state !== 'closed' ? 0 : 1;
+      const bOpen = !b.merged && b.github_state !== 'closed' ? 0 : 1;
+      if (aOpen !== bOpen) return aOpen - bOpen;
+      return b.number - a.number;
+    });
     row.mainline = deriveIssueMainline({
       repositoryId: repoId,
       fullName,

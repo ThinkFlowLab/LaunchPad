@@ -11,7 +11,7 @@ import { repositoryConcurrency } from '../app/settings.js';
 import { liveRoleConfiguration, type RoleConfiguration } from '../roles/definition.js';
 import { attributeCapacityWaitingRole, attributeControllerQueuedRole } from '../roles/flow.js';
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
-import { deriveIssueRow, loadContextMaps } from './issues.js';
+import { deriveIssueWithMaps, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { attachMainlineToIssueRows, attachMainlineToPrRows, loadDeliveryMainlineForObject } from './delivery-progress.js';
 import type { DeliveryMainline } from './delivery-timeline.js';
@@ -449,16 +449,7 @@ async function collectDecisionsAndReviews(
     const dev = issueMaps.latestDev.get(key);
     const rev = issueMaps.latestReview.get(key);
     const progress = dev ? (issueMaps.progressByTask.get(String(dev.task_id)) ?? null) : null;
-    const derived = deriveIssueRow(
-      obj,
-      rev,
-      dev,
-      issueMaps.latestPr.get(key) ?? null,
-      issueMaps.latestReviewDispatch.get(key),
-      issueMaps.latestIntakeDispatch.get(key),
-      progress,
-      issueMaps.ceilings.get(String(obj.repository_id)) ?? 'issue',
-    ) as Record<string, any>;
+    const derived = deriveIssueWithMaps(obj, issueMaps) as Record<string, any>;
 
     const objKey = `${obj.repository_id}:issue:${obj.object_number}`;
     const linkedHelpTask = (dev && decisionTaskById.get(String(dev.task_id)))
@@ -1052,6 +1043,8 @@ async function computeRepoStatusData(store: Store, repoId: string) {
   const latestCheck = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM commit_checks WHERE repository_id=?', repoId))?.latest ?? '');
   const latestQueue = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM pr_merge_queue_states WHERE repository_id=?', repoId))?.latest ?? '');
   const latestReq = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM repository_required_checks WHERE repository_id=?', repoId))?.latest ?? '');
+  const latestMetrics = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM pr_lifecycle_metrics WHERE repository_id=?', repoId))?.latest ?? '');
+  const latestApproval = ((await oldSql(store.pg).get('SELECT max(evaluated_at) AS latest FROM approval_gate_evaluations WHERE repository_id=?', repoId))?.latest ?? '');
   const runningIds = running > 0
     ? (await oldSql(store.pg).all(`SELECT id FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL} ORDER BY id ASC LIMIT 50`, repoId)).map(r => String(r.id))
     : [];
@@ -1075,6 +1068,8 @@ async function computeRepoStatusData(store: Store, repoId: string) {
       `chk:${latestCheck}`,
       `mq:${latestQueue}`,
       `req:${latestReq}`,
+      `lm:${latestMetrics}`,
+      `ag:${latestApproval}`,
       `slots:${slots}`,
       guardSig,
     ],

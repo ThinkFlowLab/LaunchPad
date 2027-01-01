@@ -31,6 +31,22 @@ export const issueDevStatuses: { id: IssueDevStatus; name: string; tone: string 
 ];
 
 const validFilters = new Set(['all', 'needs_human', ...issueDevStatuses.map(s => s.id)]);
+const BLOCKED_STATUS_LABELS: Record<string, string> = {
+  needs_help: '等待人工介入',
+  needs_replan: '需要人工重新规划',
+  paused: '任务已暂停',
+  failed: '任务执行失败',
+  waiting_configuration: '缺少项目配置',
+  waiting_environment: '等待项目电脑就绪',
+  waiting_permission: '等待权限确认',
+  waiting_publication: '等待发布确认',
+  retry_wait: '等待重试',
+};
+
+function blockedStatusCaption(status: string): string {
+  return BLOCKED_STATUS_LABELS[status] || '';
+}
+
 const needsHumanSet = new Set<IssueDevStatus>(['needs_information', 'human_decision_required', 'blocked']);
 const activeDevStates = new Set([
   'queued', 'running', 'preparing', 'implementing', 'validating', 'publishing',
@@ -181,7 +197,8 @@ export function deriveIssueRow(
       nextStep = '查看开发任务结论，确认是否需要补充需求或手动处理';
     } else {
       const cause = explainFailure(dev.error_code, devStatus);
-      reason = cause?.label || `开发受阻（${devStatus}）`;
+      const stLabel = blockedStatusCaption(devStatus);
+      reason = cause?.label || (stLabel ? `开发受阻（${stLabel}）` : '开发受阻');
       nextStep = cause?.action || '打开开发任务查看原因并决定是否重试';
     }
   } else if (dev && !reviewNewerThanDev && devStatus === 'cancelled' && autoStopCodes.has(String(dev.error_code ?? ''))) {
@@ -225,7 +242,8 @@ export function deriveIssueRow(
   } else if (review && attentionStates.has(reviewStatus)) {
     status = 'blocked';
     const cause = explainFailure(review.error_code, reviewStatus);
-    reason = cause?.label || `Issue 检视受阻（${reviewStatus}）`;
+    const stLabel = blockedStatusCaption(reviewStatus);
+    reason = cause?.label || (stLabel ? `Issue 检视受阻（${stLabel}）` : 'Issue 检视受阻');
     nextStep = cause?.action || '打开检视任务查看原因并处理';
   } else if (review && activeReviewStates.has(reviewStatus)) {
     status = 'pending';
@@ -413,7 +431,7 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
   return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake, progressByTask, deliveriesByIssue, budgetByIssue };
 }
 
-function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadContextMaps>>): Json {
+export function deriveIssueWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadContextMaps>>): Json {
   const key = `${obj.repository_id}:${obj.object_number}`;
   const dev = maps.latestDev.get(key);
   const pr = maps.latestPr.get(key) ?? null;
@@ -477,7 +495,7 @@ export async function listBoardIssues(store: Store, user: Actor, url: URL): Prom
     pending: 0,
   };
   const derived = objects.map(obj => {
-    const item = deriveWithMaps(obj, maps);
+    const item = deriveIssueWithMaps(obj, maps);
     const st = String(item.status) as IssueDevStatus;
     counts.all = (counts.all ?? 0) + 1;
     counts[st] = (counts[st] ?? 0) + 1;
@@ -511,7 +529,7 @@ export async function boardIssueDetail(store: Store, user: Actor, repoId: string
   repository(store, user, repoId);
   const obj = await boardObject(store, 'issue', repoId, issueNumber);
   if (!obj) return fail(404, 'board_issue_not_found');
-  const issue = deriveWithMaps(obj, await loadContextMaps(store, [obj]));
+  const issue = deriveIssueWithMaps(obj, await loadContextMaps(store, [obj]));
   // Every pull request whose body closes this Issue, human or bot: the projection the pull_request webhook keeps (#61).
   const linked = await issuePullRequests(store, repoId, issueNumber);
   return {
