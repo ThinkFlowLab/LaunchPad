@@ -56,7 +56,8 @@ test('0127 resets legacy non-complete handed-off progress rows and adds policy/e
   await insDelivery('del-malformed', Buffer.from('{"issue":{"number":20,"state":"closed"'), '2027-01-01T00:00:00Z');
   await insDelivery('del-empty', Buffer.alloc(0), '2027-01-01T00:00:00Z');
 
-  const result = await migrate(sql, all, () => {});
+  const upTo128 = all.filter(m => m.version <= 128);
+  const result = await migrate(sql, upTo128, () => {});
   assert.deepEqual(result.applied, ['0127_issue_multi_pr_continuation.sql', '0128_delivery_dependency_observations.sql']);
   const rows = Object.fromEntries((await sql`SELECT task_id,pending,final,settled_status FROM issue_development_progress ORDER BY task_id`)
     .map(row => [row.task_id, [Number(row.pending), Number(row.final), row.settled_status]]));

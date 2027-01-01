@@ -58,6 +58,8 @@ export interface PlatformMergeQueueOptions {
   pollIntervalMs?: number;
   orphanSweepMs?: number;
   treeReadRetryDelaysMs?: number[];
+  /** When false (used by isolated tests), disables background timer and `wake()` auto-processing; callers drive ticks explicitly. */
+  automatic?: boolean;
   now?: () => number;
   log?: (entry: Record<string, unknown>) => void;
   /** Optional GitHub client factory for deterministic unit/system tests. */
@@ -106,6 +108,7 @@ export class PlatformMergeQueueService {
   private readonly pollIntervalMs: number;
   private readonly orphanSweepMs: number;
   private readonly treeReadRetryDelaysMs: number[];
+  private readonly automatic: boolean;
   private readonly now: () => number;
   private readonly log: (entry: Record<string, unknown>) => void;
   private readonly githubFactory?: PlatformMergeQueueOptions['githubFactory'];
@@ -122,6 +125,7 @@ export class PlatformMergeQueueService {
     this.pollIntervalMs = Math.max(250, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
     this.orphanSweepMs = Math.max(10_000, options.orphanSweepMs ?? DEFAULT_ORPHAN_SWEEP_MS);
     this.treeReadRetryDelaysMs = options.treeReadRetryDelaysMs ?? DEFAULT_TREE_READ_RETRY_DELAYS_MS;
+    this.automatic = options.automatic !== false;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (entry => console.log(JSON.stringify({ scope: 'merge_queue', ...entry })));
     this.githubFactory = options.githubFactory;
@@ -164,7 +168,7 @@ export class PlatformMergeQueueService {
 
   /** Immediately wakes processing for a specific `(repositoryId, baseBranch)` queue (coalesced single-flight). */
   wake(repositoryId: string, baseBranch: string): void {
-    if (this.closed || this.store.isClosed) return;
+    if (this.closed || this.store.isClosed || !this.automatic) return;
     void this.runBranchSingleFlight(repositoryId, baseBranch, false);
   }
 
@@ -828,10 +832,12 @@ export class PlatformMergeQueueService {
       }
     }
 
+    const floorSecMs = Math.floor(minUpdatedAtMs / 1000) * 1000;
     const candidateRunIds = new Set<number>();
     for (const st of latestByContext.values()) {
       const updatedMs = Date.parse(String(st.updated_at || st.created_at || ''));
-      if (!Number.isFinite(updatedMs) || updatedMs < minUpdatedAtMs) continue;
+      // GitHub status timestamps are whole seconds; allow same-second statuses into run verification.
+      if (!Number.isFinite(updatedMs) || updatedMs < floorSecMs) continue;
       if (statusContainsBaseSha(st, expectedBaseSha)) continue;
       const runId = extractActionsRunId(st.target_url, github.fullName);
       if (runId !== null) candidateRunIds.add(runId);
@@ -843,23 +849,31 @@ export class PlatformMergeQueueService {
         if (!run || typeof run !== 'object') continue;
         const createdMs = Date.parse(String(run.created_at || ''));
         const startedMs = run.run_started_at ? Date.parse(String(run.run_started_at)) : createdMs;
-        if (!Number.isFinite(createdMs) || createdMs < minUpdatedAtMs) continue;
-        if (Number.isFinite(startedMs) && startedMs < minUpdatedAtMs) continue;
         const conclusion = typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : null;
         if (conclusion && FAILED_ACTION_RUN_CONCLUSIONS.has(conclusion)) continue;
 
         const runEvent = String(run.event || '').toLowerCase();
         const runHeadSha = typeof run.head_sha === 'string' ? run.head_sha.toLowerCase() : '';
         const runHeadBranch = typeof run.head_branch === 'string' ? run.head_branch : '';
+        let baseShaProven = false;
         if (runEvent === 'workflow_dispatch' || runEvent === 'pull_request_target' || runHeadBranch === entry.base_branch) {
           if (runHeadSha !== expectedBaseSha) continue;
+          baseShaProven = true;
         } else if (runEvent === 'pull_request') {
           const prs = Array.isArray(run.pull_requests) ? run.pull_requests : [];
           const matchesPr = runHeadSha === entry.locked_head_sha || prs.some((p: any) => Number(p?.number) === entry.pr_number);
           if (!matchesPr) continue;
         } else if (runHeadSha && /^[0-9a-f]{40}$/.test(runHeadSha)) {
           if (runHeadSha !== expectedBaseSha && runHeadSha !== entry.locked_head_sha) continue;
+          baseShaProven = runHeadSha === expectedBaseSha;
         }
+
+        // GitHub REST API truncates `created_at` / `run_started_at` to whole seconds. When `run.head_sha` already
+        // equals `expectedBaseSha`, an older base (`b1`) is cryptographically ruled out, so floor the dispatch
+        // timestamp to whole seconds to accept genuine same-second runs; otherwise keep strict millisecond floor.
+        const runMinMs = baseShaProven ? floorSecMs : minUpdatedAtMs;
+        if (!Number.isFinite(createdMs) || createdMs < runMinMs) continue;
+        if (Number.isFinite(startedMs) && startedMs < runMinMs) continue;
 
         verified.add(runId);
       } catch {

@@ -284,6 +284,16 @@ test('evaluateRequiredChecks handles both status: and check: keys, never passes 
   );
   assert.equal(baseShaStatusEval.overall, 'passed');
 
+  // Whole-second GitHub status timestamp in the SAME clock second as fractional-ms dispatch passes when provenance is verified.
+  const fracDispatchMs = Date.parse('2027-01-01T12:10:00.300Z');
+  const sameSecVerifiedEval = evaluateRequiredChecks(
+    [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
+    [],
+    [{ context: 'Gate / Merge', state: 'success', target_url: 'https://github.com/acme/repo/actions/runs/9002', updated_at: '2027-01-01T12:10:00Z' }],
+    { minUpdatedAtMs: fracDispatchMs, expectedBaseSha: baseB2, verifiedActionRunIds: new Set([9002]), repoFullName: 'acme/repo' },
+  );
+  assert.equal(sameSecVerifiedEval.overall, 'passed');
+
   // Failing commit status fails overall immediately.
   const failedEval = evaluateRequiredChecks(
     required,
