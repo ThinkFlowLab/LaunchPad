@@ -78,6 +78,7 @@ function basicSection() {
   const permissionsForm = projectPermissionsPolicyForm(save, editable);
   const branchLabelsForm = projectBranchLabelsForm(save, editable);
   branchLabelsForm.classList.add('project-branch-labels-card');
+  const requiredChecksCard = projectRequiredChecksCard(editable);
   const techInfoFold = projectTechInfoFold();
   const dangerCard = projectDangerCard();
 
@@ -99,9 +100,255 @@ function basicSection() {
     layout.append(projectReadOnlyBanner('项目基本设置与自动化策略'));
   }
   const mergeQueueCard = typeof projectMergeQueueCard === 'function' ? projectMergeQueueCard() : null;
-  layout.append(info, permissionsForm, branchLabelsForm, ...(mergeQueueCard ? [mergeQueueCard] : []), automationCallout, techInfoFold, dangerCard);
+  layout.append(info, permissionsForm, branchLabelsForm, requiredChecksCard, ...(mergeQueueCard ? [mergeQueueCard] : []), automationCallout, techInfoFold, dangerCard);
   if (editable) attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
   return [layout];
+}
+
+function projectRequiredChecksCard(editable) {
+  const target = current, id = String(target.id);
+  const box = card('必需检查（门禁配置）');
+  box.classList.add('project-required-checks-card');
+  box.dataset.overviewAnchor = 'required-checks';
+  box.dataset.testid = 'project-required-checks-card';
+  box.append(note('用于「交付进展」的门禁阶段与合入条件判定。优先读取 GitHub 分支规则集 / 分支保护；若私有免费仓无法自动读取，可在此勾选近期上报的检查（支持 Status 与 Check Run）或手动添加。'));
+
+  const statusLine = element('p', '正在读取必需检查配置…', 'muted required-checks-status');
+  statusLine.dataset.testid = 'required-checks-status';
+  statusLine.setAttribute('role', 'status');
+  const bodyHost = element('div', '', 'required-checks-body');
+  const feedback = element('p', '', 'required-checks-feedback');
+  feedback.setAttribute('role', 'status');
+  box.append(statusLine, bodyHost, feedback);
+
+  const sourceLabels = {
+    github_ruleset: ['GitHub 分支规则集', 'info'],
+    github_protection: ['GitHub 分支保护', 'info'],
+    manual: ['项目手动配置', 'info'],
+    unconfigured: ['未配置必需检查', 'warning'],
+  };
+  const kindLabels = { status: 'Status', check: 'Check', workflow: 'Workflow', other: 'Check' };
+
+  let state = null;
+  let manualSelected = new Set();
+  let candidateFilter = '';
+  let busy = false;
+
+  const setFeedback = (text, tone = '') => {
+    feedback.textContent = text || '';
+    feedback.className = `required-checks-feedback${tone === 'error' ? ' view-error' : tone === 'success' ? ' is-success' : ' muted'}`;
+    feedback.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+  };
+
+  const renderState = () => {
+    if (!state) return;
+    const [srcLabel, srcTone] = sourceLabels[state.source] || [state.source, ''];
+    const syncedItems = (state.items || []).filter(i => i.source !== 'manual');
+    const canEdit = editable && state.can_configure !== false;
+    statusLine.replaceChildren(
+      element('span', `目标分支：${state.base_branch} `),
+      badge(srcLabel, srcTone),
+      element('span', ` · 当前共 ${(state.items || []).length} 项必需检查${syncedItems.length ? `（GitHub 同步 ${syncedItems.length} 项）` : ''}`),
+    );
+
+    const wrap = element('div', '', 'required-checks-editor');
+
+    if (syncedItems.length) {
+      const syncedBox = element('div', '', 'required-checks-synced');
+      syncedBox.append(element('strong', 'GitHub 已同步的必需检查（只读，点「从 GitHub 同步」刷新）：', 'required-checks-subhead'));
+      const chips = element('div', '', 'required-checks-chips');
+      for (const item of syncedItems) {
+        chips.append(badge(item.display_name || item.check_key, 'info'));
+      }
+      syncedBox.append(chips);
+      wrap.append(syncedBox);
+    }
+
+    const manualBox = element('div', '', 'required-checks-manual');
+    manualBox.append(element('strong', `手动配置的必需检查（已选 ${manualSelected.size} 项）：`, 'required-checks-subhead'));
+
+    const selectedChips = element('div', '', 'required-checks-chips');
+    selectedChips.dataset.testid = 'required-checks-selected';
+    if (!manualSelected.size) {
+      selectedChips.append(element('span', '尚未手动添加必需检查。', 'muted'));
+    } else {
+      for (const key of manualSelected) {
+        const chip = element('span', '', 'required-check-chip');
+        chip.append(element('span', key));
+        if (canEdit) {
+          const rm = button('×', () => {
+            manualSelected.delete(key);
+            renderState();
+          }, 'quiet required-check-remove');
+          rm.setAttribute('aria-label', `移除必需检查 ${key}`);
+          chip.append(rm);
+        }
+        selectedChips.append(chip);
+      }
+    }
+    manualBox.append(selectedChips);
+
+    if (canEdit) {
+      const addRow = element('div', '', 'required-checks-add-row');
+      const customInput = document.createElement('input');
+      customInput.type = 'text';
+      customInput.placeholder = '输入检查名或 check_key（如 status:Gate / L1 或 unit）';
+      customInput.setAttribute('aria-label', '手动添加必需检查');
+      customInput.dataset.testid = 'required-checks-custom-input';
+      const addCustom = () => {
+        const val = customInput.value.trim();
+        if (!val) return;
+        manualSelected.add(val);
+        customInput.value = '';
+        setFeedback('');
+        renderState();
+      };
+      customInput.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); addCustom(); } });
+      const addBtn = button('添加检查', addCustom, 'quiet');
+      addBtn.dataset.testid = 'required-checks-add-btn';
+      addRow.append(customInput, addBtn);
+      manualBox.append(addRow);
+    }
+
+    const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+    if (candidates.length) {
+      const candBox = element('div', '', 'required-checks-candidates');
+      const candHead = element('div', '', 'required-checks-cand-head');
+      candHead.append(element('strong', `仓库近期见过的检查（${candidates.length} 项，Status 优先）：`, 'required-checks-subhead'));
+      if (candidates.length > 8) {
+        const filterInput = document.createElement('input');
+        filterInput.type = 'search';
+        filterInput.value = candidateFilter;
+        filterInput.placeholder = '筛选检查名称…';
+        filterInput.setAttribute('aria-label', '筛选近期检查');
+        filterInput.className = 'required-checks-cand-filter';
+        filterInput.addEventListener('input', () => {
+          candidateFilter = filterInput.value.trim().toLowerCase();
+          renderCandidateGrid();
+        });
+        candHead.append(filterInput);
+      }
+      candBox.append(candHead);
+      const grid = element('div', '', 'required-checks-cand-grid');
+      const renderCandidateGrid = () => {
+        const filtered = candidateFilter
+          ? candidates.filter(c => c.name.toLowerCase().includes(candidateFilter) || c.check_key.toLowerCase().includes(candidateFilter))
+          : candidates;
+        if (!filtered.length) {
+          grid.replaceChildren(element('p', '没有匹配的近期检查。', 'muted'));
+          return;
+        }
+        grid.replaceChildren(...filtered.map(cand => {
+          const lbl = element('label', '', 'required-check-option');
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = manualSelected.has(cand.check_key) || manualSelected.has(cand.name);
+          cb.disabled = !canEdit;
+          cb.dataset.checkKey = cand.check_key;
+          cb.addEventListener('change', () => {
+            if (cb.checked) {
+              manualSelected.add(cand.check_key);
+            } else {
+              manualSelected.delete(cand.check_key);
+              manualSelected.delete(cand.name);
+            }
+            setFeedback('');
+            renderState();
+          });
+          const meta = element('span', '', 'required-check-option-meta');
+          meta.append(
+            element('span', kindLabels[cand.kind] || 'Check', 'dm-check-kind'),
+            element('span', cand.name, 'required-check-option-name'),
+            element('span', `${cand.seen_count} 次`, 'muted required-check-option-count'),
+          );
+          lbl.append(cb, meta);
+          return lbl;
+        }));
+      };
+      renderCandidateGrid();
+      candBox.append(grid);
+      manualBox.append(candBox);
+    } else {
+      manualBox.append(element('p', '该仓库暂无近期检查上报记录；当 PR 产生 Commit Status 或 Check Run 后，这里会自动列出供勾选。', 'muted'));
+    }
+
+    wrap.append(manualBox);
+
+    if (canEdit) {
+      const actions = element('div', '', 'actions required-checks-actions');
+      const saveBtn = button('保存手动配置', async () => {
+        if (busy) return;
+        busy = true;
+        saveBtn.disabled = true;
+        syncBtn.disabled = true;
+        setFeedback('正在保存必需检查配置…');
+        try {
+          const saved = await api(`/api/repositories/${encodeURIComponent(id)}/required-checks`, 'PUT', {
+            base_branch: state.base_branch,
+            checks: [...manualSelected].map(check_key => ({ check_key })),
+          });
+          if (current !== target) return;
+          applyPayload(saved);
+          setFeedback(`已保存 ${manualSelected.size} 项手动必需检查。`, 'success');
+        } catch (err) {
+          if (current !== target) return;
+          setFeedback(`保存失败：${readErrorText(err)}`, 'error');
+        } finally {
+          busy = false;
+          if (current === target) renderState();
+        }
+      }, 'btn-primary');
+      saveBtn.dataset.testid = 'required-checks-save-btn';
+
+      const syncBtn = button('从 GitHub 同步', async () => {
+        if (busy) return;
+        busy = true;
+        saveBtn.disabled = true;
+        syncBtn.disabled = true;
+        setFeedback('正在从 GitHub 分支规则集 / 分支保护同步…');
+        try {
+          const res = await api(`/api/repositories/${encodeURIComponent(id)}/required-checks/sync`, 'POST', {
+            base_branch: state.base_branch,
+          });
+          if (current !== target) return;
+          applyPayload(res);
+          setFeedback(res.sync?.message || '已完成 GitHub 同步。', res.sync?.synced ? 'success' : '');
+        } catch (err) {
+          if (current !== target) return;
+          setFeedback(`同步失败：${readErrorText(err)}`, 'error');
+        } finally {
+          busy = false;
+          if (current === target) renderState();
+        }
+      }, 'quiet');
+      syncBtn.dataset.testid = 'required-checks-sync-btn';
+
+      actions.append(saveBtn, syncBtn);
+      wrap.append(actions);
+    }
+
+    bodyHost.replaceChildren(wrap);
+  };
+
+  const applyPayload = data => {
+    state = data;
+    manualSelected = new Set((data.items || []).filter(i => i.source === 'manual').map(i => i.check_key));
+    renderState();
+  };
+
+  api(`/api/repositories/${encodeURIComponent(id)}/required-checks`)
+    .then(data => {
+      if (current !== target) return;
+      applyPayload(data);
+    })
+    .catch(err => {
+      if (current !== target) return;
+      statusLine.classList.add('view-error');
+      statusLine.setAttribute('role', 'alert');
+      statusLine.textContent = `无法读取必需检查配置：${readErrorText(err)}`;
+    });
+
+  return box;
 }
 
 function projectTechInfoFold() {

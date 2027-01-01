@@ -93,13 +93,13 @@ for (const [width, height] of viewports) {
       await expect(page.locator('#page-title')).toHaveText('项目');
       const problems = [], checked = [], detail = [];
 
-      // Project overview PR Progress keeps one visible h1 (the project name in the header) and an unbroken heading order.
+      // Project overview Delivery Progress (including legacy overview/prs redirect) keeps one visible h1 and an unbroken heading order.
       await page.goto(h.admin + '/#/projects/101/overview/prs');
       await expect(page.locator('.workspace-overview')).toBeVisible();
-      await expect(page.locator('.workbench-pr-section')).toBeVisible();
-      const prs = await outlineProblems(page, '#/projects/101/overview/prs');
+      await expect(page.locator('.workbench-delivery-section')).toBeVisible();
+      const prs = await outlineProblems(page, '#/projects/101/overview/delivery-progress');
       problems.push(...prs.problems);
-      checked.push('#/projects/101/overview/prs');
+      checked.push('#/projects/101/overview/delivery-progress');
 
       // The categories come from the registry the settings shell itself uses (10 unified pages across 3 groups),
       // plus every in-page subtab and every detail page their list cards link to.

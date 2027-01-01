@@ -21,10 +21,10 @@ export interface ParsedMergeQueueBranch {
   baseShaPrefix: string;
 }
 
-/** Parses GitHub native (`gh-readonly-queue/...`) and LaunchPad platform (`launchpad-queue/...`) merge queue branches. */
+/** Parses GitHub native (`[refs/heads/]gh-readonly-queue/...`) and LaunchPad platform (`[refs/heads/]launchpad-queue/...`) merge queue branches. */
 export function parseMergeQueueBranch(headBranch: unknown): ParsedMergeQueueBranch | null {
   if (typeof headBranch !== 'string') return null;
-  const trimmed = headBranch.trim();
+  const trimmed = headBranch.trim().replace(/^refs\/heads\//, '');
   const m = MERGE_QUEUE_BRANCH.exec(trimmed);
   if (!m) return null;
   const baseRef = m[1]!;

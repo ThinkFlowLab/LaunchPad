@@ -1,0 +1,440 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { replaceGitHubRequiredChecksSnapshot } from '../../../../dist/board/required-checks.js';
+import { recordMergeQueueWebhook } from '../../../../dist/board/merge-queue-state.js';
+
+test('required-checks API supports RBAC, candidate discovery (status: first), manual save without clobbering GitHub snapshot, and audit logs', async () => {
+  const h = await harness();
+  try {
+    const { admin } = await setup(h);
+    const acc = await account(admin);
+    await repository(admin, acc.id, '101');
+    await repository(admin, acc.id, '202');
+
+    // Create a read-only viewer (tasks.read only via grant) and a project_admin for repo 101
+    const viewerPw = testPassword();
+    const adminPw = testPassword();
+    const viewerCreated = await admin('/api/users', 'POST', { username: 'viewer101', password: viewerPw, repository_ids: [] });
+    assert.equal(viewerCreated.status, 201);
+    const projEntry = h.store.directory.projects().find(p => p.id === '101');
+    const grantRes = await admin('/api/identity/grants', 'POST', {
+      principal_id: viewerCreated.value.user.id,
+      tenant_id: projEntry?.tenant_id || 'github.com:10',
+      project_id: '101',
+      capabilities: ['tasks.read'],
+    });
+    assert.equal(grantRes.status, 201);
+    await admin('/api/users', 'POST', { username: 'admin101', password: adminPw, repository_ids: ['101'] });
+
+    const viewer = h.client();
+    await viewer('/api/auth/login', 'POST', { username: 'viewer101', password: viewerPw });
+    const projAdmin = h.client();
+    await projAdmin('/api/auth/login', 'POST', { username: 'admin101', password: adminPw });
+
+    // Seed DigitalMate-style commit_checks (mix of status: and check:)
+    await seed(
+      h.store,
+      `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES
+        ('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','check:lint-py','lint-py','completed','success',NULL,'2026-12-10T10:00:00.000Z'),
+        ('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','status:Gate / L1','Gate / L1','completed','success','https://ci.example/l1','2026-12-10T09:59:00.000Z'),
+        ('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','status:Gate / Merge','Gate / Merge','completed','failure','https://ci.example/merge','2026-12-10T10:01:00.000Z')`,
+    );
+
+    // Initial GET: unconfigured, status: candidates sorted before check:
+    const initRes = await projAdmin('/api/repositories/101/required-checks');
+    assert.equal(initRes.status, 200);
+    assert.equal(initRes.value.configured, false);
+    assert.equal(initRes.value.source, 'unconfigured');
+    assert.equal(initRes.value.can_configure, true);
+    assert.equal(initRes.value.candidates[0].kind, 'status');
+    assert.equal(initRes.value.candidates[1].kind, 'status');
+    assert.equal(initRes.value.candidates[2].kind, 'check');
+
+    // Viewer can read (can_configure: false) but gets 403 on PUT & POST /sync; repo 202 is forbidden
+    const viewerGet = await viewer('/api/repositories/101/required-checks');
+    assert.equal(viewerGet.status, 200);
+    assert.equal(viewerGet.value.can_configure, false);
+    const viewerPut = await viewer('/api/repositories/101/required-checks', 'PUT', { checks: ['status:Gate / L1'] });
+    assert.equal(viewerPut.status, 403);
+    const foreignGet = await projAdmin('/api/repositories/202/required-checks');
+    assert.equal(foreignGet.status, 403);
+
+    // Invalid payloads rejected
+    const badPut = await projAdmin('/api/repositories/101/required-checks', 'PUT', { checks: [''], extra: 1 });
+    assert.equal(badPut.status, 400);
+
+    // Seed a GitHub-synced snapshot row, then save manual checks -> GitHub row stays untouched!
+    await replaceGitHubRequiredChecksSnapshot(h.store, '101', 'main', 'github_ruleset', ['unit']);
+    const saved = await projAdmin('/api/repositories/101/required-checks', 'PUT', {
+      base_branch: 'main',
+      checks: [{ check_key: 'status:Gate / L1' }, { check_key: 'status:Gate / Merge' }],
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.value.configured, true);
+    assert.equal(saved.value.items.length, 3);
+    assert.ok(saved.value.items.some(i => i.source === 'github_ruleset' && i.check_key === 'unit'));
+    assert.ok(saved.value.items.some(i => i.source === 'manual' && i.check_key === 'status:Gate / Merge'));
+
+    // Audit recorded
+    await h.store.auditWritten();
+    const audits = await h.store.pg.sql`SELECT action, resource_id FROM audit WHERE repository_id='101' AND action='required_checks.updated'`;
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].resource_id, 'main:2');
+
+    // Non-default branch `release/1.0` must NOT inherit `main`'s required checks
+    const releaseGet = await projAdmin('/api/repositories/101/required-checks?branch=release/1.0');
+    assert.equal(releaseGet.status, 200);
+    assert.equal(releaseGet.value.base_branch, 'release/1.0');
+    assert.equal(releaseGet.value.configured, false);
+    assert.equal(releaseGet.value.source, 'unconfigured');
+
+    // Re-syncing a key that already exists as `manual` must NOT convert it into a GitHub row that a later empty sync deletes!
+    await replaceGitHubRequiredChecksSnapshot(h.store, '101', 'main', 'github_ruleset', ['status:Gate / L1', 'unit']);
+    await replaceGitHubRequiredChecksSnapshot(h.store, '101', 'main', 'github_ruleset', []);
+    const afterEmptySync = await projAdmin('/api/repositories/101/required-checks?branch=main');
+    assert.ok(afterEmptySync.value.items.some(i => i.source === 'manual' && i.check_key === 'status:Gate / L1'), 'manual row must survive overlapping GitHub sync + subsequent removal');
+    assert.ok(!afterEmptySync.value.items.some(i => i.check_key === 'unit'), 'pure GitHub snapshot row removed cleanly');
+  } finally {
+    await h.stop();
+  }
+});
+
+test('POST /api/repositories/:id/required-checks/sync handles 403, missing protection object, ruleset-only (protected:true/enabled:false), non-admin visible protection contexts, enforcement_level:off, and unprotected branches', async t => {
+  let protectionStatus = 403;
+  let branchResponse = { name: 'main', protected: true };
+  const ghServer = createServer((req, res) => {
+    const url = req.url || '';
+    res.setHeader('Content-Type', 'application/json');
+    if (url === '/user') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ id: 999, login: 'fixture-bot' }));
+      return;
+    }
+    if (url === '/repositories/101') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ id: 101, full_name: 'fixture/project-101', default_branch: 'main', owner: { id: 10, login: 'fixture' } }));
+      return;
+    }
+    if (url.includes('/rules/branches/')) {
+      res.statusCode = 200;
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (url.includes('/protection/required_status_checks')) {
+      res.statusCode = protectionStatus;
+      res.end(JSON.stringify({ message: protectionStatus === 403 ? 'Resource not accessible by integration' : 'Not Found' }));
+      return;
+    }
+    if (url.endsWith('/branches/main')) {
+      res.statusCode = 200;
+      res.end(JSON.stringify(branchResponse));
+      return;
+    }
+    res.statusCode = 200;
+    res.end(JSON.stringify({}));
+  });
+  ghServer.listen(0, '127.0.0.1');
+  await once(ghServer, 'listening');
+  const ghUrl = `http://127.0.0.1:${ghServer.address().port}`;
+  t.after(() => new Promise(r => ghServer.close(r)));
+
+  const h = await harness(t, undefined, { githubUrl: ghUrl });
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  await replaceGitHubRequiredChecksSnapshot(h.store, '101', 'main', 'github_protection', ['Gate / Merge']);
+
+  // 1. Classic protection returns 403 -> snapshot MUST be preserved and sync.synced === false!
+  const deniedSync = await admin('/api/repositories/101/required-checks/sync', 'POST', { base_branch: 'main' });
+  assert.equal(deniedSync.status, 201);
+  assert.equal(deniedSync.value.sync.synced, false);
+  assert.match(deniedSync.value.sync.message, /administration: read/);
+  assert.equal(deniedSync.value.items.length, 1, 'existing GitHub snapshot must not be deleted on 403');
+  assert.equal(deniedSync.value.items[0].check_key, 'Gate / Merge');
+
+  // 2. Plain 404 + `/branches/main` has `protected: true` without `protection` object -> preserve snapshot, synced: false!
+  protectionStatus = 404;
+  branchResponse = { name: 'main', protected: true };
+  const missingProtObjSync = await admin('/api/repositories/101/required-checks/sync', 'POST', { base_branch: 'main' });
+  assert.equal(missingProtObjSync.status, 201);
+  assert.equal(missingProtObjSync.value.sync.synced, false);
+  assert.equal(missingProtObjSync.value.items.length, 1, 'existing snapshot preserved when protection object is missing');
+
+  // 3. Non-admin token gets 404 on `/protection/required_status_checks`, but `/branches/main` exposes `protection.enabled: true` + contexts -> syncs!
+  branchResponse = {
+    name: 'main',
+    protected: true,
+    protection: {
+      enabled: true,
+      required_status_checks: { enforcement_level: 'non_admins', contexts: ['unit', 'e2e'] },
+    },
+  };
+  const nonAdminVisibleSync = await admin('/api/repositories/101/required-checks/sync', 'POST', { base_branch: 'main' });
+  assert.equal(nonAdminVisibleSync.status, 201);
+  assert.equal(nonAdminVisibleSync.value.sync.synced, true);
+  assert.equal(nonAdminVisibleSync.value.sync.source, 'github_protection');
+  assert.deepEqual(nonAdminVisibleSync.value.items.map(i => i.check_key).sort(), ['e2e', 'unit']);
+
+  // 4. Ruleset-only branch (`protected: true`, `protection.enabled: false`) with empty ruleset -> clears stale snapshot, synced: true!
+  branchResponse = {
+    name: 'main',
+    protected: true,
+    protection: { enabled: false, required_status_checks: { enforcement_level: 'off', contexts: [] } },
+  };
+  const rulesetOnlySync = await admin('/api/repositories/101/required-checks/sync', 'POST', { base_branch: 'main' });
+  assert.equal(rulesetOnlySync.status, 201);
+  assert.equal(rulesetOnlySync.value.sync.synced, true);
+  assert.equal(rulesetOnlySync.value.items.length, 0, 'ruleset-only branch with enabled: false clears stale GitHub snapshot');
+
+  // 5. Classic protection enabled with `enforcement_level: 'off'` -> treated as no required checks, clears stale snapshot!
+  await replaceGitHubRequiredChecksSnapshot(h.store, '101', 'main', 'github_protection', ['stale-check']);
+  branchResponse = {
+    name: 'main',
+    protected: true,
+    protection: { enabled: true, required_status_checks: { enforcement_level: 'off', contexts: ['ignored'] } },
+  };
+  const enforcementOffSync = await admin('/api/repositories/101/required-checks/sync', 'POST', { base_branch: 'main' });
+  assert.equal(enforcementOffSync.status, 201);
+  assert.equal(enforcementOffSync.value.sync.synced, true);
+  assert.equal(enforcementOffSync.value.items.length, 0);
+});
+
+test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR counts, paginates deterministically, reflects merge queue webhooks, and keeps /api/board/issues & /prs backward compatible', async () => {
+  const h = await harness();
+  try {
+    const { admin } = await setup(h);
+    const acc = await account(admin);
+    await repository(admin, acc.id, '101');
+    await repository(admin, acc.id, '202');
+
+    // Configure DigitalMate-style required checks on repo 101
+    await admin('/api/repositories/101/required-checks', 'PUT', {
+      base_branch: 'main',
+      checks: ['status:Gate / L1', 'status:Gate / Merge'],
+    });
+
+    const store = h.store;
+    // Issue #9124 & #9125 BOTH closed by shared Bot PR #9200 (with Gate / L1 pass + Gate / Merge fail + 2 skipped checks)
+    for (const [num, title] of [[9124, 'Shared feature part A'], [9125, 'Shared feature part B']]) {
+      await seed(store,
+        `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
+         VALUES('101','issue',?,?,'open',0,'2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T08:00:00Z')`,
+        num, title,
+      );
+      await store.pg.sql`INSERT INTO pull_request_links(repository_id,issue_number,pr_number,title,state,first_seen_at,last_seen_at) VALUES('101',${num},9200,'feat: shared implementation for #9124 and #9125','open','2026-12-10T08:30:00Z','2026-12-10T08:30:00Z')`;
+    }
+    await seed(store,
+      `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
+       VALUES('101','pr',9200,'feat: shared implementation for #9124 and #9125','open',0,'2026-12-10T08:30:00Z','2026-12-10T08:30:00Z','2026-12-10T08:30:00Z','2026-12-10T09:00:00Z')`,
+    );
+    await seed(store,
+      `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
+       VALUES('t-dev-9124','101','development.issue','pr_opened','开发 Issue #9124',9124,'2026-12-10T08:10:00Z','2026-12-10T08:30:00Z')`,
+    );
+    await seed(store,
+      `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+       VALUES('101',9200,'pr-9200','999','101','bot/issue-9124','1111111111111111111111111111111111111111','t-dev-9124',0)`,
+    );
+    await seed(store,
+      `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES
+        ('101','1111111111111111111111111111111111111111','status:Gate / L1','Gate / L1','completed','success','https://ci.example/l1','2026-12-10T08:50:00Z'),
+        ('101','1111111111111111111111111111111111111111','status:Gate / Merge','Gate / Merge','completed','failure','https://ci.example/merge','2026-12-10T08:55:00Z'),
+        ('101','1111111111111111111111111111111111111111','check:docs-only','docs-only','completed','skipped',NULL,'2026-12-10T08:55:00Z')`,
+    );
+
+    // Issue #9130 with a newly opened bot PR #9205 that has NO board_objects row yet -> must still fold!
+    await seed(store,
+      `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
+       VALUES('101','issue',9130,'Newly opened bot PR without board_objects row','open',0,'2026-12-10T09:10:00Z','2026-12-10T09:10:00Z','2026-12-10T09:10:00Z','2026-12-10T09:10:00Z')`,
+    );
+    await seed(store,
+      `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
+       VALUES('t-dev-9130','101','development.issue','pr_opened','开发 Issue #9130',9130,'2026-12-10T09:11:00Z','2026-12-10T09:15:00Z')`,
+    );
+    await seed(store,
+      `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+       VALUES('101',9205,'pr-9205','999','101','bot/issue-9130','2222222222222222222222222222222222222222','t-dev-9130',0)`,
+    );
+
+    // Standalone human PR #9300 enqueued in GitHub native merge queue via webhook
+    await seed(store,
+      `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
+       VALUES('101','pr',9300,'chore: enqueue into merge queue','open',0,'2026-12-10T09:20:00Z','2026-12-10T09:20:00Z','2026-12-10T09:20:00Z','2026-12-10T09:25:00Z')`,
+    );
+    await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,formal_non_author_approved,human_approvals_count,created_at,updated_at)
+      VALUES('101',9300,'chore: enqueue into merge queue','open',0,0,'alice','main','feat/mq','3333333333333333333333333333333333333333','clean',1,1,'2026-12-10T09:20:00Z','2026-12-10T09:25:00Z')`;
+    await seed(store,
+      `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,updated_at) VALUES
+        ('101','3333333333333333333333333333333333333333','status:Gate / L1','Gate / L1','completed','success','2026-12-10T09:22:00Z'),
+        ('101','3333333333333333333333333333333333333333','status:Gate / Merge','Gate / Merge','completed','success','2026-12-10T09:23:00Z')`,
+    );
+    await recordMergeQueueWebhook(store, '101', 'pull_request', {
+      action: 'enqueued',
+      pull_request: {
+        number: 9300,
+        base: { ref: 'main' },
+        head: { sha: '3333333333333333333333333333333333333333' },
+      },
+    });
+
+    // Closed Issue #9100 -> must show in counts.done even when include_done=0
+    await seed(store,
+      `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
+       VALUES('101','issue',9100,'Historical closed issue','closed',0,'2026-12-09T08:00:00Z','2026-12-09T09:00:00Z','2026-12-09T08:00:00Z','2026-12-09T09:00:00Z')`,
+    );
+
+    // 1. Default list (active only): 4 rows (#9124, #9125, #9130, PR #9300); PR #9200 & #9205 folded into Issues!
+    const listRes = await admin('/api/board/delivery-progress?repository_id=101');
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.value.required_checks_configured, true);
+    assert.equal(listRes.value.total, 4);
+    const keys = listRes.value.items.map(i => `${i.object_type}:${i.number}`);
+    assert.ok(!keys.includes('pr:9200'), 'linked PR #9200 folded under owning Issues');
+    assert.ok(!keys.includes('pr:9205'), 'linked bot PR #9205 folded under Issue #9130');
+    assert.ok(keys.includes('issue:9124'));
+    assert.ok(keys.includes('issue:9125'));
+    assert.ok(keys.includes('issue:9130'));
+    assert.ok(keys.includes('pr:9300'));
+    // Shared PR #9200 deduplicated across #9124 & #9125: total active rows = 4, deduplicated counts.all = 3!
+    assert.equal(listRes.value.counts.all, 3);
+    assert.equal(listRes.value.counts.done, 1);
+
+    const item9124 = listRes.value.items.find(i => i.object_type === 'issue' && i.number === 9124);
+    assert.equal(item9124.bucket, 'needs_human');
+    assert.equal(item9124.pull_requests.length, 1);
+    assert.deepEqual(item9124.pull_requests[0].shared_with_issues, [9125]);
+    assert.equal(item9124.pull_requests[0].gate.required.failed, 1);
+    assert.equal(item9124.pull_requests[0].gate.other.skipped, 1);
+
+    const item9130 = listRes.value.items.find(i => i.object_type === 'issue' && i.number === 9130);
+    assert.equal(item9130.pull_requests.length, 1);
+    assert.equal(item9130.pull_requests[0].number, 9205);
+
+    const item9300 = listRes.value.items.find(i => i.object_type === 'pr' && i.number === 9300);
+    assert.equal(item9300.bucket, 'waiting_ci_or_queue');
+    assert.equal(item9300.pull_requests[0].merge_queue.state, 'queued');
+    assert.equal(item9300.stages[4].state, 'waiting');
+
+    // 2. Cross-object search: searching #9200 finds owning Issues #9124 & #9125
+    const searchRes = await admin('/api/board/delivery-progress?repository_id=101&q=%239200');
+    assert.equal(searchRes.status, 200);
+    assert.deepEqual(searchRes.value.items.map(i => i.number).sort((a, b) => a - b), [9124, 9125]);
+
+    // 3. Deterministic non-overlapping pagination across page 1 and page 2
+    const p1 = await admin('/api/board/delivery-progress?repository_id=101&limit=2&offset=0');
+    const p2 = await admin('/api/board/delivery-progress?repository_id=101&limit=2&offset=2');
+    assert.equal(p1.value.items.length, 2);
+    assert.equal(p1.value.has_more, true);
+    assert.equal(p2.value.items.length, 2);
+    assert.equal(p2.value.has_more, false);
+    const combined = [...p1.value.items, ...p2.value.items].map(i => `${i.object_type}:${i.number}`);
+    assert.equal(new Set(combined).size, 4, 'pages must never overlap or drop rows');
+
+    // 4. Fixed detail endpoints (both issue and newly opened bot PR without board_objects)
+    const detailIssue = await admin('/api/board/delivery-progress/101/issue/9124');
+    assert.equal(detailIssue.status, 200);
+    assert.equal(detailIssue.value.item.number, 9124);
+    assert.equal(detailIssue.value.stage_history.length, 5);
+    const detailBotPr = await admin('/api/board/delivery-progress/101/pr/9205');
+    assert.equal(detailBotPr.status, 200);
+    assert.equal(detailBotPr.value.item.number, 9205);
+    const detailMissing = await admin('/api/board/delivery-progress/101/issue/999999');
+    assert.equal(detailMissing.status, 404);
+
+    // 5. Real GitHub `merge_group` webhooks with `refs/heads/` prefix -> `verifying`, `invalidated` -> `queued`,
+    //    late `destroyed` for old temp branch ignored, and `dequeued` updates state -> `needs_human`.
+    await recordMergeQueueWebhook(store, '101', 'merge_group', {
+      action: 'checks_requested',
+      merge_group: {
+        head_ref: 'refs/heads/gh-readonly-queue/main/pr-9300-1111111',
+        base_ref: 'refs/heads/main',
+      },
+    });
+    const verifying = await admin('/api/board/delivery-progress/101/pr/9300');
+    assert.equal(verifying.value.item.pull_requests[0].merge_queue.state, 'verifying');
+    assert.equal(verifying.value.item.pull_requests[0].merge_queue.base_branch, 'main');
+
+    // `destroyed` with reason `invalidated` returns PR to `queued` (rebuilding group, NOT removed!)
+    await recordMergeQueueWebhook(store, '101', 'merge_group', {
+      action: 'destroyed',
+      reason: 'invalidated',
+      merge_group: {
+        head_ref: 'refs/heads/gh-readonly-queue/main/pr-9300-1111111',
+        base_ref: 'refs/heads/main',
+      },
+    });
+    const invalidated = await admin('/api/board/delivery-progress/101/pr/9300');
+    assert.equal(invalidated.value.item.pull_requests[0].merge_queue.state, 'queued');
+    assert.equal(invalidated.value.item.bucket, 'waiting_ci_or_queue');
+
+    // New merge_group starts verifying; a late `destroyed` for the old temp branch MUST be ignored!
+    await recordMergeQueueWebhook(store, '101', 'merge_group', {
+      action: 'checks_requested',
+      merge_group: {
+        head_ref: 'refs/heads/gh-readonly-queue/main/pr-9300-2222222',
+        base_ref: 'refs/heads/main',
+      },
+    });
+    await recordMergeQueueWebhook(store, '101', 'merge_group', {
+      action: 'destroyed',
+      reason: 'checks_failed',
+      merge_group: {
+        head_ref: 'refs/heads/gh-readonly-queue/main/pr-9300-1111111',
+        base_ref: 'refs/heads/main',
+      },
+    });
+    const stillVerifying = await admin('/api/board/delivery-progress/101/pr/9300');
+    assert.equal(stillVerifying.value.item.pull_requests[0].merge_queue.state, 'verifying', 'late destroyed for old merge_group branch must not clobber newer verifying group');
+
+    // Webhook dequeued updates PR #9300 merge_queue state -> needs_human
+    await recordMergeQueueWebhook(store, '101', 'pull_request', {
+      action: 'dequeued',
+      reason: 'CHECKS_FAILED',
+      pull_request: { number: 9300, base: { ref: 'main' }, head: { sha: '3333333333333333333333333333333333333333' } },
+    });
+    const afterDequeue = await admin('/api/board/delivery-progress/101/pr/9300');
+    assert.equal(afterDequeue.value.item.bucket, 'needs_human');
+    assert.equal(afterDequeue.value.item.pull_requests[0].merge_queue.state, 'removed');
+
+    // 5b. Per-reviewer CHANGES_REQUESTED tracking: reviewer A requests changes, reviewer B approves -> STILL blocked!
+    await store.pg.sql`INSERT INTO pr_lifecycle_events(id,repository_id,pr_number,event_type,actor_github_id,actor_is_bot,external_ref,meta,occurred_at) VALUES
+      ('ev-cr-7001','101',9300,'human_changes_requested','1001',0,'review:7001',${JSON.stringify({ actor_login: 'alice-rev', review_id: 7001 })},'2026-12-10T09:26:00Z'),
+      ('ev-ap-7002','101',9300,'human_approved','1002',0,'review:7002',${JSON.stringify({ actor_login: 'bob-rev', review_id: 7002 })},'2026-12-10T09:27:00Z'),
+      ('ev-dis-7002','101',9300,'review_dismissed','1002',0,'review_dismissed:7002',${JSON.stringify({ actor_login: 'bob-rev', review_id: 7002 })},'2026-12-10T09:28:00Z')`;
+    const stillChangesReq = await admin('/api/board/delivery-progress/101/pr/9300');
+    assert.equal(stillChangesReq.value.item.pull_requests[0].review.human.changes_requested, true, 'approval/dismissal by reviewer B must not clear reviewer A changes_requested');
+    assert.equal(stillChangesReq.value.item.pull_requests[0].review.human.state, 'blocked');
+
+    // 6. Legacy /api/board/issues and /api/board/prs (both list AND detail) keep original status IDs & append consistent `mainline`
+    const legacyIssues = await admin('/api/board/issues?repository_id=101');
+    assert.equal(legacyIssues.status, 200);
+    const legacy9124 = legacyIssues.value.issues.find(i => i.number === 9124);
+    assert.ok(legacy9124.mainline, 'legacy /api/board/issues appends additive mainline');
+    assert.equal(legacy9124.mainline.stages.length, 5);
+    const legacyPrs = await admin('/api/board/prs?repository_id=101');
+    assert.equal(legacyPrs.status, 200);
+    const legacy9200 = legacyPrs.value.prs.find(p => p.number === 9200);
+    assert.ok(legacy9200.mainline, 'legacy /api/board/prs appends additive mainline');
+    assert.deepEqual(legacy9200.mainline.linked_issues.map(i => i.number).sort((a, b) => a - b), [9124, 9125], 'legacy /api/board/prs mainline includes linked issues');
+    const legacyPrDetail = await admin('/api/board/prs/101/9200');
+    assert.equal(legacyPrDetail.status, 200);
+    assert.deepEqual(legacyPrDetail.value.pr.mainline.linked_issues.map(i => i.number).sort((a, b) => a - b), [9124, 9125]);
+
+    // 7. Shared multi-Issue PR deduplication ALSO holds after the shared PR is merged & Issues close (`counts.done`)!
+    await store.pg.sql`UPDATE board_objects SET github_state='closed' WHERE repository_id='101' AND object_type='issue' AND object_number IN (9124, 9125)`;
+    await store.pg.sql`UPDATE board_objects SET github_state='closed' WHERE repository_id='101' AND object_type='pr' AND object_number=9200`;
+    await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,mergeable_state,created_at,merged_at,closed_at,updated_at)
+      VALUES('101',9200,'feat: shared implementation for #9124 and #9125','merged',0,1,'bot','main','bot/issue-9124','clean','2026-12-10T08:30:00Z','2026-12-10T10:00:00Z','2026-12-10T10:00:00Z','2026-12-10T10:00:00Z')
+      ON CONFLICT (repository_id, pr_number) DO UPDATE SET state='merged', merged_at='2026-12-10T10:00:00Z'`;
+    const mergedSharedList = await admin('/api/board/delivery-progress?repository_id=101&bucket=done');
+    assert.equal(mergedSharedList.status, 200);
+    // Previously done=1 (#9100), now #9124 + #9125 share merged PR #9200 -> counted ONCE (+1 = 2, NOT 3)!
+    assert.equal(mergedSharedList.value.counts.done, 2, 'merged shared multi-Issue PR must deduplicate counts.done');
+  } finally {
+    await h.stop();
+  }
+});
