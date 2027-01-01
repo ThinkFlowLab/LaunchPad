@@ -1,4 +1,5 @@
 import { applyEnvironmentPolicy, lockProjectConfiguration, policyColumns, policyCopyColumns, readPolicy } from '../projects/repo/configuration.js';
+import { configuredMaxPartialPrs } from '../review/delivery-history.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { authorizeComputerSpec, sanitizeComputerForActor, type Manager } from '../projects/service.js';
 import { superAdmin, type Actor } from '../app/auth.js';
@@ -440,7 +441,7 @@ export class ManagementService {
     const policy=await readPolicy(this.store,project);
     const effectiveTaskConcurrency=policy?.task_concurrency==null?defaultConcurrency(this.store):Number(policy.task_concurrency);
     return traceClean({project_id:project,revision:await this.revision({project_id:project}),bot_identity:await resolveBotIdentity(this.store,project),task_creation:taskCreation,auto_merge_policy:autoMergePolicy(this.store,project,policy),direct_branch_writes:directBranchWrites(this.store,project,policy),review_learning_mode:policy?.review_learning_mode==='direct'?'direct':'confirm',
-      task_concurrency:policy?.task_concurrency==null?null:Number(policy.task_concurrency),task_concurrency_default:defaultConcurrency(this.store),review_reserved_slots:policy?.review_reserved_slots==null?null:Number(policy.review_reserved_slots),effective_review_reserved_slots:effectiveReviewReservedSlots(policy?.review_reserved_slots,effectiveTaskConcurrency),platform_task_concurrency:platformConcurrency(this.store),
+      max_partial_prs:configuredMaxPartialPrs(policy),task_concurrency:policy?.task_concurrency==null?null:Number(policy.task_concurrency),task_concurrency_default:defaultConcurrency(this.store),review_reserved_slots:policy?.review_reserved_slots==null?null:Number(policy.review_reserved_slots),effective_review_reserved_slots:effectiveReviewReservedSlots(policy?.review_reserved_slots,effectiveTaskConcurrency),platform_task_concurrency:platformConcurrency(this.store),
       manager:{capability_ceiling:manager.capability_ceiling,prompt:manager.prompt,standing_rules:manager.standing_rules,events:manager.events,rules:manager.rules,migration:manager.migration},
       roles:{...roles,version:parameterHash(roles.configuration),roles:roles.configuration.roles.map((r:any)=>({...r,source:roles.configuration.follows_default?'builtin':'console'}))},
       skills:rules.files.filter((f:any)=>f.path.startsWith('.agents/skills/')).map((f:any)=>({path:f.path,source:f.source,version:sources.sha,content:f.effective})),

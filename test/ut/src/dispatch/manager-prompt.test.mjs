@@ -182,3 +182,11 @@ test('built-in Manager prompt defaults to ignore_event on peer new/edited COMMEN
     assert.ok(flat.includes(phrase), `missing #546 blocked same-head peer COMMENTED restraint phrase: ${phrase}`);
   }
 });
+
+
+test('built-in Manager prompt defines multi-PR continuation and partial PR budget hand-off (#288 phase 2)', () => {
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 16384, 'manager-dispatch.md must stay <= 16384 bytes');
+  const flat = text.replace(/\s+/g, ' ');
+  assert.ok(flat.includes('This is a project rule: After a partial delivery PR opens/merges or a recorded same-repo blocked_by PR merges, the bot may create a new development task to continue the open Issue\'s remaining items; never continue the older partial PR, and hand off to bot-needs-human at the consecutive partial-PR budget.'));
+  assert.ok(flat.includes('On `development.continuation`, create a new `create_task` (`writes: ["pull_request"]`, never `continue_task` on the older partial PR) for the remaining items using `facts.continuation`; hand off to `bot-needs-human` at budget or complex split.'));
+});

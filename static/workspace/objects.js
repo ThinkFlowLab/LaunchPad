@@ -269,7 +269,16 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
     .includes(item.development?.status);
   const partialPr = item.status === 'developing' && !activeDev && !!item.pr && delivery?.status === 'partial';
   const undeclaredDelivery = partialPr && delivery?.declared === false;
-  if (item.pr) {
+  const deliveryPrs = Array.isArray(delivery?.prs) ? delivery.prs : [];
+  if (deliveryPrs.length > 1) {
+    sub.append(element('span', 'PR 链：', 'muted'));
+    deliveryPrs.forEach((pr, index) => {
+      if (index) sub.append(element('span', ' → ', 'muted'));
+      const stateText = pr.state === 'merged' ? '已合入' : pr.state === 'closed' ? '已关闭' : '开放中';
+      const linkText = `#${pr.number}（${stateText}）`;
+      sub.append(pr.url ? link(pr.url, linkText, 'issue-pr-link') : element('span', linkText, 'issue-pr-link'));
+    });
+  } else if (item.pr) {
     const prText = partialPr && !undeclaredDelivery ? `→ 部分 PR #${item.pr.number}` : `→ PR #${item.pr.number}`;
     const prNode = item.pr.url ? link(item.pr.url, prText, 'issue-pr-link') : element('span', prText, 'issue-pr-link');
     sub.append(prNode);
@@ -284,11 +293,14 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
 
   // Col 2: Auto-development status badge
   const statusCol = element('div', '', 'issue-col issue-col-status');
-  const [stLabel, stTone] = partialPr
-    ? (undeclaredDelivery ? ['未声明交付完整度', 'warning'] : ['已开部分 PR', 'info'])
-    : item.status === 'pr_opened' && delivery?.status === 'complete' && delivery.closing_keyword === false
-      ? ['待补关单关键词', 'warning']
-      : (issueStatusMeta[item.status] || [item.status, '']);
+  const budgetEscalated = delivery?.budget_escalated === true;
+  const [stLabel, stTone] = budgetEscalated
+    ? ['部分交付预算已满', 'warning']
+    : partialPr
+      ? (undeclaredDelivery ? ['未声明交付完整度', 'warning'] : ['已开部分 PR', 'info'])
+      : item.status === 'pr_opened' && delivery?.status === 'complete' && delivery.closing_keyword === false
+        ? ['待补关单关键词', 'warning']
+        : (issueStatusMeta[item.status] || [item.status, '']);
   statusCol.append(badge(stLabel, stTone));
 
   // Col 3: Outcome or reason why not developed + next step
@@ -296,6 +308,9 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
   reasonCol.append(element('p', item.reason || '—', 'issue-reason-text'));
   if (delivery?.remaining_items?.length) reasonCol.append(element('p', `剩余项：${delivery.remaining_items.join('；')}`, 'muted issue-next-step'));
   if (delivery?.blocked_by?.length) reasonCol.append(element('p', `阻塞依赖：${delivery.blocked_by.join('、')}`, 'muted issue-next-step'));
+  if (budgetEscalated) {
+    reasonCol.append(element('p', `部分交付预算：已连续 ${delivery.partial_count ?? deliveryPrs.filter(pr => pr.status === 'partial').length}/${delivery.max_partial_prs ?? 3} 个，转 bot-needs-human`, 'muted issue-next-step'));
+  }
   if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
 
   // Col 4: Activity time & toggle detail chain

@@ -9,7 +9,7 @@ export const policyColumns = [
   'review_issues', 'review_pull_requests', 'review_pr_updates', 'review_issue_updates', 'review_pr_discussion',
   'review_language', 'review_learning_mode', 'review_instructions', 'rule_overrides', 'task_concurrency', 'review_reserved_slots', 'task_models',
   'role_concurrency', 'command_timeout_seconds', 'actions_failures_enabled', 'work_settings', 'event_filters',
-  'delivery_gates', 'capability_ceiling', 'steward_enabled',
+  'delivery_gates', 'capability_ceiling', 'steward_enabled', 'max_partial_prs',
 ] as const;
 
 /** The configuration tables keyed by project, with their primary keys (the copies of some follow them, see below). */

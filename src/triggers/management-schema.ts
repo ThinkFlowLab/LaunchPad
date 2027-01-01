@@ -246,7 +246,7 @@ export const automationRuleCommands = {
       script: unifiedScriptSchema,
       dispatch_ai: obj({ instruction: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_dispatch_instruction_length } }),
     }),
-    description: '统一创建或更新项目自动化规则（覆盖全部 23 类事件：CI Webhook、看板数据上传与 Issue/PR/Actions 分派事件），按显式 priority 单次匹配去重并强制执行双重权限封顶；修改预置规则启停自动投影至项目策略开关。',
+    description: '统一创建或更新项目自动化规则（覆盖全部 24 类事件：CI Webhook、看板数据上传与 Issue/PR/Actions 分派事件），按显式 priority 单次匹配去重并强制执行双重权限封顶；修改预置规则启停自动投影至项目策略开关。',
   },
   'automation_rule.reorder': {
     capability: 'config.write',

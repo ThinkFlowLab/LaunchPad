@@ -16,6 +16,8 @@ import { PROGRESS_CARD_MIN_INTERVAL_MS, consoleTaskOrigin, markedProgressCard, p
 import { indexedReviewSummary, saveReviewSummary } from './repo.js';
 import { readTaskProgress } from '../tasks/progress.js';
 import { deliveryDeclaration, hasClosingKeywordForIssue, type DeliveryDeclaration } from './delivery-state.js';
+import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from './delivery-history.js';
+import { afterPartialDeliverySettled } from './delivery-continuation.js';
 export { deliveryDeclaration, hasClosingKeywordForIssue } from './delivery-state.js';
 
 /**
@@ -353,6 +355,9 @@ const words = {
     done: '完成', delivered: '已交付', pr: 'PR', highlights: '修改重点', tests: '测试', stop: '停止', reason: '原因', options: '备选方案', recommended: '推荐', pros: '优点', cons: '缺点', action: '需要人做的',
     delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐关单关键词）', deliveryPartial: '部分交付（分步开发中）', deliveryUndeclared: '未声明交付完整度（按不完整处理）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `缺少 Closes #${i}`,
+    chain: '已开出 / 已合入 PR 链', chainState: { open: '开放中', merged: '已合入', closed: '已关闭' }, chainPartial: '部分交付', chainComplete: '完整交付', chainUndeclared: '未声明交付完整度',
+    escalation: '需要人工继续', escalationReason: (c: number, b: number) => `已连续开出 ${c} 个部分交付 PR，达到上限 ${b}；自动续接已停止并转 bot-needs-human。`,
+    escalationAction: '请人工决定如何拆分或继续剩余验收项；确认后可重新开始开发。', nextBudget: (c: number, b: number) => `已达到连续部分交付上限（${c}/${b}），转 bot-needs-human 等待人工决定`,
     nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`,
     nextBlocked: '等待前置依赖合入后再继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`, nextUndeclared: (i: number) => `请确认该 PR 是否完整解决 Issue #${i}（完整交付需在 PR 正文写 Closes #${i}，部分交付请说明剩余事项）`,
     footer: 'bot 只在这一条评论里更新这次开发的进展。',
@@ -367,6 +372,9 @@ const words = {
     stop: 'Stopped', reason: 'Reason', options: 'Candidate options', recommended: 'Recommended', pros: 'Pros', cons: 'Cons', action: 'What a person needs to do',
     delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', deliveryUndeclared: 'Delivery declaration missing (treated as incomplete)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `Missing Closes #${i}`,
+    chain: 'Opened / merged pull requests', chainState: { open: 'open', merged: 'merged', closed: 'closed' }, chainPartial: 'partial', chainComplete: 'complete', chainUndeclared: 'undeclared',
+    escalation: 'Needs a person to continue', escalationReason: (c: number, b: number) => `${c} consecutive partial delivery pull requests reached the limit of ${b}; automatic continuation stopped and handed off to bot-needs-human.`,
+    escalationAction: 'A person must decide how to split or continue the remaining acceptance items; development can restart after that.', nextBudget: (c: number, b: number) => `Consecutive partial delivery limit reached (${c}/${b}); waiting for a person (bot-needs-human)`,
     nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`,
     nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`, nextUndeclared: (i: number) => `Confirm whether this pull request completes Issue #${i} (include Closes #${i} in the PR body for complete delivery, or list the remaining items for a partial delivery)`,
     footer: 'The bot reports this development only in this comment.',
@@ -394,10 +402,14 @@ function controlStop(language: Language, status: string, code: string): { reason
 }
 
 /** The status comment of a development, as it reads for the task's current state. */
-export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), now = state(task), deliverySummary?: TaskDeliverySummary | null, options: { progress?: import('../tasks/progress.js').TaskProgress | null; origin?: string | null; frozen?: { prNumber: number; url: string } | null; delivery?: DeliveryDeclaration; closingKeywordOk?: boolean | null } = {}): string {
+export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), now = state(task), deliverySummary?: TaskDeliverySummary | null, options: { progress?: import('../tasks/progress.js').TaskProgress | null; origin?: string | null; frozen?: { prNumber: number; url: string } | null; delivery?: DeliveryDeclaration; closingKeywordOk?: boolean | null; deliveries?: IssueDeliveryPr[]; budgetEscalated?: boolean; budgetCount?: number; budgetMax?: number } = {}): string {
   const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}');
   const delivery = options.delivery ?? deliveryDeclaration(m);
   const issueNumber = Number(row.number), closingKeywordOk = options.closingKeywordOk ?? null;
+  const deliveries = Array.isArray(options.deliveries) ? options.deliveries : [];
+  const budgetEscalated = options.budgetEscalated === true || Number((row as any).budget_escalated ?? 0) === 1;
+  const budgetCount = Number.isFinite(Number(options.budgetCount)) ? Number(options.budgetCount) : deliveries.filter(item => item.delivery_status === 'partial').length;
+  const budgetMax = Number.isFinite(Number(options.budgetMax)) ? Number(options.budgetMax) : 3;
   // Only the branch names are read: small values stay in the row (#1403).
   const taskInput = (() => { try { return JSON.parse(task.input || '{}'); } catch { return {}; } })();
   const colon = language === 'zh' ? '：' : ': ', field = (name: string, value: string) => `**${name}**${colon}${value}`;
@@ -436,7 +448,7 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
       : (delivery.declared ? ` · ${w.refs(issueNumber)}` : '');
     const nextStep = delivery.status === 'complete'
       ? (closingKeywordOk === false ? w.nextFixKeyword(issueNumber) : w.nextComplete(issueNumber))
-      : (!delivery.declared ? w.nextUndeclared(issueNumber) : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issueNumber)));
+      : (!delivery.declared ? w.nextUndeclared(issueNumber) : (budgetEscalated ? w.nextBudget(budgetCount, budgetMax) : (delivery.blocked_by.length ? w.nextBlocked : w.nextPartial(issueNumber))));
     parts.push([`#### ${delivery.status === 'complete' ? w.done : w.delivered}`,
       field(w.pr, `[#${now.pr.number}](${now.pr.url})${linkState}`),
       field(w.delivery, !delivery.declared ? w.deliveryUndeclared : (delivery.status === 'complete' ? (closingKeywordOk === false ? w.deliveryCompleteMissing : w.deliveryComplete) : w.deliveryPartial)),
@@ -464,6 +476,30 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
       ? [`**${w.options}**\n${bullets((told as any).options.map(formatOption))}`]
       : [];
     parts.push([`#### ${w.stop}`, field(w.reason, told.reason), ...optionBlock, ...(told.human_action || (told as any).action ? [field(w.action, told.human_action || (told as any).action)] : [])].join('\n\n'));
+  }
+  if (deliveries.length > 1 || budgetEscalated) {
+    const chainItems = deliveries.map(pr => {
+      const state = w.chainState[pr.state] ?? pr.state;
+      const status = pr.delivery_status === 'complete' ? w.chainComplete : (pr.declared ? w.chainPartial : w.chainUndeclared);
+      const link = pr.closing_keyword === 'closes' ? w.closes(issueNumber)
+        : pr.closing_keyword === 'missing' ? w.missingClosing(issueNumber)
+          : pr.closing_keyword === 'refs' ? w.refs(issueNumber) : '';
+      const suffix = [status, state, link].filter(Boolean).join(' · ');
+      return `[#${pr.number}](${pr.url ?? '#'}) · ${suffix}${pr.changes.length ? `${colon}${safe(pr.changes.slice(-2).join('; '), maxItem)}` : ''}`;
+    });
+    parts.push([`#### ${w.chain}`, bullets(chainItems)].join('\n\n'));
+  }
+  if (budgetEscalated) {
+    const partialDeliveries = deliveries.filter(pr => pr.delivery_status === 'partial');
+    const remaining = [...new Set([...partialDeliveries.flatMap(pr => pr.remaining_items), ...delivery.remaining_items])].filter(Boolean).slice(0, 12);
+    const blockers = [...new Set([...partialDeliveries.flatMap(pr => pr.blocked_by), ...delivery.blocked_by])].filter(Boolean).slice(0, 12);
+    const chainList = (partialDeliveries.length ? partialDeliveries : deliveries).map(pr => `[#${pr.number}](${pr.url ?? '#'})`).join(', ');
+    parts.push([`#### ${w.escalation}`,
+      field(w.reason, w.escalationReason(budgetCount, budgetMax)),
+      ...(chainList ? [field(w.pr, chainList)] : []),
+      ...(remaining.length ? [`**${w.remaining}**\n${bullets(remaining)}`] : []),
+      ...(blockers.length ? [field(w.blockedBy, blockers.join(', '))] : []),
+      field(w.action, w.escalationAction)].join('\n\n'));
   }
   if (deliverySummary?.delivery_summary) {
     // The completed milestone (and the tests it reported) waits for the pull request here, as the section above does.
@@ -542,6 +578,7 @@ export async function settleProgress(store: Store, taskId: string, github: GitHu
   try {
     const result = await settle(store, taskId, github, { repository, number, token }, renew, options, () => { progressed = true; });
     recordProgressSettleAttempt(store, { at: attemptAt, taskId, repositoryId: repository, progressed: result && progressed });
+    if (result) await afterPartialDeliverySettled(store, taskId).catch(() => ({ emitted: false, escalated: false, eventKey: null }));
     return result;
   } catch (error) {
     recordProgressSettleAttempt(store, { at: attemptAt, taskId, repositoryId: repository, progressed: false });
@@ -602,18 +639,26 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const progress = detailed || now.pr ? await readTaskProgress(store, taskId, { now: nowMs }).catch(() => null) : null;
   const origin = consoleTaskOrigin(store);
   const language: CardLanguage = row.language === 'zh' ? 'zh' : 'en';
+  const budgetEscalated = Number((row as any).budget_escalated ?? 0) === 1;
+  const deliveries = now.pr || budgetEscalated ? await listIssueDeliveries(store, String(row.repository_id), number).catch(() => []) : [];
+  const budgetState = deliveries.length || budgetEscalated
+    ? await partialDeliveryBudgetState(store, String(row.repository_id), number).catch(() => null)
+    : null;
+  const budgetCount = budgetState?.count ?? deliveries.filter(item => item.delivery_status === 'partial').length;
+  const budgetMax = budgetState?.budget ?? 3;
   const makeIssueBody = (redactor: PublicationValues, frozen?: { prNumber: number; url: string } | null, closingKeywordOk: boolean | null = null) =>
-    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk });
+    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk, deliveries, budgetEscalated, budgetCount, budgetMax });
   const makePrSection = (redactor: PublicationValues, prNumber: number, closingKeywordOk: boolean | null = null) =>
     renderProgressCard({ language, taskId, task: task as any, milestones, progress, origin, prNumber, issueNumber: number,
-      pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, closingKeywordOk, redactor });
+      pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, closingKeywordOk, redactor,
+      deliveries, budgetEscalated, budgetCount, budgetMax });
   const supersededByNewer = await hasNewerIssueProgress(store, row);
   const wanted = !now.pr && !now.stopped ? developingIssueLabel(String(row.label ?? '')) : null;
   // An older development settling after a newer one started on the same Issue must not remove the newer task's
   // developing label or re-add needs_human_label; the newer row owns the Issue's label state.
   const changeDeveloping = !supersededByNewer && (!!wanted !== !!row.label_on);
   const nhDef = needsHumanIssueLabel(String(row.needs_human_label ?? ''));
-  const wantNeedsHuman = !!nhDef && needsHumanWhenStopped(task, now);
+  const wantNeedsHuman = !!nhDef && (needsHumanWhenStopped(task, now) || budgetEscalated);
   const changeNeedsHuman = !supersededByNewer && !!nhDef && wantNeedsHuman !== !!row.needs_human_on;
   const settledFromRow = async () => {
     await renew();

@@ -22,6 +22,8 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 调整能力上限、自动合并策略、直接写分支开关，以及角色或群的 GitHub 写入档位时，审计记下改前改后的值（例如 `github_write read -> issue`）；项目的「操作记录（审计）」用中文动作名列出这些改动。
 
+同一项目策略接口还提供单 Issue 连续部分交付 PR 上限 `max_partial_prs`（默认 3，合法 1–10），可由项目管理员通过 `PATCH /api/repositories/:id/policy` 或管理命令 `project.update` 调整并审计 `policy.max_partial_prs`；达到上限后自动续接停止并转 `bot-needs-human`，详见 [GitHub 自动化](github-automation.md) 第 2 节。
+
 ## 2. 项目自动合并策略
 
 在「项目设置 → 基本与自动化」的「能力与交付权限」卡片设置 `auto_merge_policy`，控制 Agent（包括 Manager、工作角色、管理助手与群聊助手）经 `github_write` 合并 PR 或直接写默认分支的权限：

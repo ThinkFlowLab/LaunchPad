@@ -168,7 +168,7 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `GET /api/agent/v1/projects/:project/event-triggers/:id/script-revisions` | `event_trigger_list`（`view=script_revisions`） | `read` |
 | `PUT /api/agent/v1/projects/:project/event-triggers` | `event_trigger_save`（兼容旧 5 类事件触发器；支持 `priority`、`stop_on_match`、`action_mode`、`permissions`、`script`） | `config` |
 | `POST /api/agent/v1/projects/:project/event-triggers/:id/:action` | `event_trigger_control`（支持 `pause`/`resume`/`delete`/`rollback_script`/`apply_script_proposal`） | `config` |
-| `GET /api/agent/v1/projects/:project/automation-rules` | `automation_rules_list`（统一自动化规则引擎全部 23 类事件含 6 条内置预置规则；支持 `view=rules|runs`） | `read` |
+| `GET /api/agent/v1/projects/:project/automation-rules` | `automation_rules_list`（统一自动化规则引擎全部 24 类事件含 6 条内置预置规则；支持 `view=rules|runs`） | `read` |
 | `PUT /api/agent/v1/projects/:project/automation-rules` | `automation_rule_save`（新建/更新任意统一自动化规则，强制双重封顶并返回中文权限清单） | `config` |
 | `POST /api/agent/v1/projects/:project/automation-rules/reorder` | `automation_rule_reorder`（批量调整规则优先级顺序） | `config` |
 | `POST /api/agent/v1/projects/:project/automation-rules/:id/:action` | `event_trigger_control`（启停/删除自定义规则/回滚脚本/应用脚本修复提案；内置预置规则不可删除） | `config` |

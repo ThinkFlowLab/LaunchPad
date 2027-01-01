@@ -93,6 +93,7 @@ export const DISPATCH_AUTOMATION_EVENT_TYPES = [
   'pull_request.patrol',
   'review.published',
   'development.stopped',
+  'development.continuation',
   'release.manual',
   'actions.run_failed',
   'schedule.due',

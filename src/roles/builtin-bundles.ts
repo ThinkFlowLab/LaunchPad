@@ -128,7 +128,7 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
   },
   'automation-rules': {
     name: '项目自动化规则与定时兜底',
-    description: '面向服务助手的项目统一自动化规则（23 类事件）、0-LLM 离线规则建议采纳、脚本自愈/回滚、必选中文权限清单展示、Actions Schedule Guard 及定时工作流并发规范。',
+    description: '面向服务助手的项目统一自动化规则（24 类事件）、0-LLM 离线规则建议采纳、脚本自愈/回滚、必选中文权限清单展示、Actions Schedule Guard 及定时工作流并发规范。',
   },
   'feishu-schedules-and-events': {
     name: '飞书定时与事件订阅',

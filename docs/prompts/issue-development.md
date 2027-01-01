@@ -69,6 +69,13 @@ comment yourself). Write milestones in the Issue's language:
   In a later round of the same pull request, report `completed` again to correct `delivery_status` (existing
   changes/tests are kept; start/plan/stopped stay as first reported). Progress comments/cards show `Refs`/`Closes`,
   remaining items, blockers and the next step.
+- **Multi-PR continuation stages**: when the task input carries `delivery_continuation` (a partial PR opened/merged or
+  a recorded same-repo `blocked_by` PR merged), implement only the remaining acceptance items from that metadata on a
+  fresh stage branch (`bot/issue-<N>-stage-<K>`) from the latest base branch; never adopt or rewrite the older partial
+  PR, and never put `Closes #<N>` on a partial stage. Report `completed` with `delivery_status: partial` and the updated
+  `remaining_items`/`blocked_by` until the final stage PR contains `Closes #<N>` with `delivery_status: complete`.
+  If the continuation event reports the consecutive partial-PR budget reached (`partial_count`/`max_partial_prs`) or
+  the split needs a product decision, stop and leave it to `bot-needs-human` instead of opening another partial PR.
 - `stopped`, when stopping without a PR: state background, blocker, `human_action`, and `options`
   (recommended option + pros and cons) only when multiple paths are viable, plus structured
   `human_decision` (`kind`, `question`, `context`, `options` or `missing_items`, `resume_hint`).

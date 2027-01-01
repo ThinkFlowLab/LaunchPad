@@ -65,6 +65,7 @@ const EXCLUDED_EVENT_TYPES = new Set([
   'schedule.due',
   'pull_request.patrol',
   'development.stopped',
+  'development.continuation',
 ]);
 const STATUS_SET = new Set<string>(RULE_SUGGESTION_STATUSES);
 

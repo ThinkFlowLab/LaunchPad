@@ -24,6 +24,7 @@ export const DISPATCH_TO_CANONICAL_EVENT: Readonly<Record<string, PlatformEventT
   'pull_request.patrol': 'pull_request.synchronize',
   'review.published': 'review.published',
   'development.stopped': 'task.completed',
+  'development.continuation': 'task.completed',
   'release.manual': 'release.published',
   'actions.run_failed': 'workflow_run.completed',
   'schedule.due': 'task.completed',
