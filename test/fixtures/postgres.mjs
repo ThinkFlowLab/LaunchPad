@@ -95,6 +95,18 @@ if (process.env.NODE_TEST_CONTEXT || /\.test\.m?js$/.test(process.argv[1] ?? '')
   });
 }
 
+// A synchronous store.close() can overlap the next fixture. Keep the slot claimed until its
+// name is safe to clone again. If DROP fails, use overflow databases for the rest of the set.
+export async function discardTestDatabase(admin, entry) {
+  try {
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${entry.name}" WITH (FORCE)`);
+  } catch { return; }
+  if (entry.isSlot) {
+    entry.ready = false;
+    entry.claimed = false;
+  }
+}
+
 export async function testDatabase(t, { target = 'control', empty = false } = {}) {
   if (!process.env.BOT_TEST_DATABASE_URL) await ownServer();
   const server = process.env.BOT_TEST_DATABASE_URL;
@@ -147,12 +159,8 @@ export async function testDatabase(t, { target = 'control', empty = false } = {}
           return;
         }
         await closeResetClient(name);
-        if (entry.isSlot) {
-          entry.ready = false;
-          entry.claimed = false;
-        }
       }
-      await getAdmin(server).unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => {});
+      await discardTestDatabase(getAdmin(server), entry);
     } finally {
       activeCount = Math.max(0, activeCount - 1);
       if (fileEnded && activeCount === 0) await closeTestDatabasePools();
