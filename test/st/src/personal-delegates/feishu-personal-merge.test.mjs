@@ -61,6 +61,15 @@ async function mockGitHubForMerge(t) {
         permissions: { pull_requests: 'read', metadata: 'read' },
       });
     }
+    if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/pulls/22/files') {
+      return send([{ filename: 'src/digest.ts', status: 'modified' }]);
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/rules/branches/main') {
+      return send([]);
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/branches/main') {
+      return send({ name: 'main', protected: false });
+    }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/pulls/22') {
       return send({
         number: 22,

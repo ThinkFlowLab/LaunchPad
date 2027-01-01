@@ -16,6 +16,7 @@ import { recordCheckWebhook } from '../tasks/external-links.js';
 import { recordPullRequestLinks } from '../board/pull-request-links.js';
 import { collectPrMetricsWebhook } from '../pr-metrics/collector.js';
 import { approvalGateWebhook } from '../approval/gate/trigger.js';
+import { platformMergeQueueWebhook } from '../merge-queue/worker.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
 import { matchWebhookSubscriptions } from '../tasks/event-subscriptions.js';
 import { readDeliveryBody } from '../storage/webhook-bodies.js';
@@ -308,6 +309,9 @@ export async function processWebhookDelivery(
     freshOwner ? recordCheckWebhook(store, String(freshOwner.id), item.event, payload) : Promise.resolve(),
     freshOwner ? recordPullRequestLinks(store, String(freshOwner.id), payload, nowMs) : Promise.resolve(),
   ] as const);
+  if (freshOwner) {
+    await platformMergeQueueWebhook(store, String(freshOwner.id), item.event, payload);
+  }
   return store.pg.transaction(async sql => {
     if (unclaimed(await inboxState(sql, true))) return notProcessed;
     const response: Json = {

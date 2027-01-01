@@ -1,0 +1,853 @@
+import type { Queryable } from '../db/database.js';
+import type { Store } from '../storage/database.js';
+import { randomId } from '../core/security.js';
+import {
+  type CommitCheckCandidate,
+  type MergeQueueConfigRow,
+  type MergeQueueEnqueueSource,
+  type MergeQueueEntryRow,
+  type MergeQueueEntryState,
+  type MergeQueueMethod,
+  type MergeQueueValidationMode,
+  type PrMergeQueueStateRow,
+  type PrMergeQueueStateValue,
+  type RequiredCheckInput,
+  type RequiredCheckRow,
+  normalizeRequiredCheckInput,
+} from './types.js';
+
+function toIso(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  return value == null ? '' : String(value);
+}
+
+function toNullableIso(value: unknown): string | null {
+  if (value == null) return null;
+  return toIso(value);
+}
+
+function parseJsonRecord(raw: unknown): Record<string, string> {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try { obj = JSON.parse(raw); } catch { return {}; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (typeof k === 'string' && k.trim() && v != null) {
+      out[k.trim()] = String(v);
+    }
+  }
+  return out;
+}
+
+function mapConfig(row: Record<string, unknown>): MergeQueueConfigRow {
+  return {
+    repository_id: String(row.repository_id),
+    base_branch: String(row.base_branch),
+    enabled: Boolean(row.enabled),
+    validation_mode: String(row.validation_mode) as MergeQueueValidationMode,
+    merge_method: String(row.merge_method) as MergeQueueMethod,
+    timeout_minutes: Number(row.timeout_minutes),
+    reverify_workflow: row.reverify_workflow == null ? null : String(row.reverify_workflow),
+    reverify_workflow_inputs: parseJsonRecord(row.reverify_workflow_inputs),
+    paused: Boolean(row.paused),
+    paused_reason: row.paused_reason == null ? null : String(row.paused_reason),
+    paused_at: toNullableIso(row.paused_at),
+    updated_by: row.updated_by == null ? null : String(row.updated_by),
+    created_at: toIso(row.created_at),
+    updated_at: toIso(row.updated_at),
+  };
+}
+
+function mapEntry(row: Record<string, unknown>): MergeQueueEntryRow {
+  return {
+    id: String(row.id),
+    repository_id: String(row.repository_id),
+    base_branch: String(row.base_branch),
+    pr_number: Number(row.pr_number),
+    pr_node_id: row.pr_node_id == null ? null : String(row.pr_node_id),
+    pr_title: row.pr_title == null ? null : String(row.pr_title),
+    pr_url: row.pr_url == null ? null : String(row.pr_url),
+    is_fork: Boolean(row.is_fork),
+    fork_approved_by: row.fork_approved_by == null ? null : String(row.fork_approved_by),
+    locked_head_sha: String(row.locked_head_sha),
+    candidate_base_sha: row.candidate_base_sha == null ? null : String(row.candidate_base_sha),
+    temp_branch: row.temp_branch == null ? null : String(row.temp_branch),
+    temp_commit_sha: row.temp_commit_sha == null ? null : String(row.temp_commit_sha),
+    verified_tree_sha: row.verified_tree_sha == null ? null : String(row.verified_tree_sha),
+    merge_method: String(row.merge_method) as MergeQueueMethod,
+    validation_mode: String(row.validation_mode) as MergeQueueValidationMode,
+    state: String(row.state) as MergeQueueEntryState,
+    position: Number(row.position),
+    attempt: Number(row.attempt),
+    enqueued_by: String(row.enqueued_by),
+    enqueued_source: String(row.enqueued_source) as MergeQueueEnqueueSource,
+    merge_request_ref: row.merge_request_ref == null ? null : String(row.merge_request_ref),
+    merge_commit_sha: row.merge_commit_sha == null ? null : String(row.merge_commit_sha),
+    reverify_dispatched_base_sha: row.reverify_dispatched_base_sha == null ? null : String(row.reverify_dispatched_base_sha),
+    reverify_dispatched_at: toNullableIso(row.reverify_dispatched_at),
+    verification_started_at: toNullableIso(row.verification_started_at),
+    last_checked_at: toNullableIso(row.last_checked_at),
+    next_poll_at: toIso(row.next_poll_at),
+    failure_code: row.failure_code == null ? null : String(row.failure_code),
+    failure_reason: row.failure_reason == null ? null : String(row.failure_reason),
+    created_at: toIso(row.created_at),
+    updated_at: toIso(row.updated_at),
+    finished_at: toNullableIso(row.finished_at),
+  };
+}
+
+function mapRequiredCheck(row: Record<string, unknown>): RequiredCheckRow {
+  return {
+    repository_id: String(row.repository_id),
+    base_branch: String(row.base_branch),
+    check_key: String(row.check_key),
+    display_name: String(row.display_name),
+    source: String(row.source) as RequiredCheckRow['source'],
+    updated_by: row.updated_by == null ? null : String(row.updated_by),
+    updated_at: toIso(row.updated_at),
+  };
+}
+
+function mapPrState(row: Record<string, unknown>): PrMergeQueueStateRow {
+  return {
+    repository_id: String(row.repository_id),
+    pr_number: Number(row.pr_number),
+    source: String(row.source) as 'github_native' | 'launchpad',
+    state: String(row.state) as PrMergeQueueStateValue,
+    base_branch: String(row.base_branch),
+    position: row.position == null ? null : Number(row.position),
+    locked_head_sha: row.locked_head_sha == null ? null : String(row.locked_head_sha),
+    temp_branch: row.temp_branch == null ? null : String(row.temp_branch),
+    reason: row.reason == null ? null : String(row.reason),
+    updated_at: toIso(row.updated_at),
+  };
+}
+
+export function queueLockKey(repositoryId: string, baseBranch: string): string {
+  return `merge_queue:${repositoryId}:${baseBranch}`;
+}
+
+export async function readMergeQueueConfig(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+  sql: Queryable = store.pg.sql,
+): Promise<MergeQueueConfigRow | null> {
+  const [row] = await sql`
+    SELECT * FROM merge_queue_configs
+    WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+    LIMIT 1
+  `;
+  return row ? mapConfig(row as Record<string, unknown>) : null;
+}
+
+export async function listMergeQueueConfigs(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+): Promise<MergeQueueConfigRow[]> {
+  const rows = await store.pg.sql`
+    SELECT * FROM merge_queue_configs
+    WHERE repository_id = ${repositoryId}
+    ORDER BY base_branch ASC
+  `;
+  return rows.map(row => mapConfig(row as Record<string, unknown>));
+}
+
+export async function listEnabledMergeQueueConfigs(
+  store: Pick<Store, 'pg'>,
+): Promise<MergeQueueConfigRow[]> {
+  const rows = await store.pg.sql`
+    SELECT c.* FROM merge_queue_configs c
+    JOIN policies p ON p.repository_id = c.repository_id
+    WHERE c.enabled = TRUE AND p.enabled = 1
+    ORDER BY c.repository_id ASC, c.base_branch ASC
+  `;
+  return rows.map(row => mapConfig(row as Record<string, unknown>));
+}
+
+export async function upsertMergeQueueConfig(
+  store: Pick<Store, 'pg'>,
+  input: {
+    repositoryId: string;
+    baseBranch: string;
+    enabled: boolean;
+    validationMode: MergeQueueValidationMode;
+    mergeMethod: MergeQueueMethod;
+    timeoutMinutes: number;
+    reverifyWorkflow: string | null;
+    reverifyWorkflowInputs: Record<string, string>;
+    updatedBy: string;
+  },
+  sql: Queryable = store.pg.sql,
+): Promise<MergeQueueConfigRow> {
+  const [row] = await sql`
+    INSERT INTO merge_queue_configs (
+      repository_id, base_branch, enabled, validation_mode, merge_method,
+      timeout_minutes, reverify_workflow, reverify_workflow_inputs,
+      updated_by, created_at, updated_at
+    ) VALUES (
+      ${input.repositoryId}, ${input.baseBranch}, ${input.enabled},
+      ${input.validationMode}, ${input.mergeMethod}, ${input.timeoutMinutes},
+      ${input.reverifyWorkflow}, ${JSON.stringify(input.reverifyWorkflowInputs)}::text::jsonb,
+      ${input.updatedBy}, now(), now()
+    )
+    ON CONFLICT (repository_id, base_branch) DO UPDATE SET
+      enabled = excluded.enabled,
+      validation_mode = excluded.validation_mode,
+      merge_method = excluded.merge_method,
+      timeout_minutes = excluded.timeout_minutes,
+      reverify_workflow = excluded.reverify_workflow,
+      reverify_workflow_inputs = excluded.reverify_workflow_inputs,
+      updated_by = excluded.updated_by,
+      updated_at = now()
+    RETURNING *
+  `;
+  return mapConfig(row as Record<string, unknown>);
+}
+
+export async function pauseMergeQueue(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+  reason: string,
+  actor: string,
+): Promise<MergeQueueConfigRow | null> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const [row] = await sql`
+      UPDATE merge_queue_configs
+      SET paused = TRUE, paused_reason = ${reason.slice(0, 1000)}, paused_at = now(), updated_by = ${actor}, updated_at = now()
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+      RETURNING *
+    `;
+    if (!row) return null;
+    // Reflect paused status onto currently queued PR projections so #608 displays why they wait.
+    await sql`
+      UPDATE pr_merge_queue_states
+      SET state = 'paused', reason = ${reason.slice(0, 1000)}, updated_at = now()
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch} AND source = 'launchpad'
+        AND state IN ('queued', 'preparing', 'verifying')
+    `;
+    return mapConfig(row as Record<string, unknown>);
+  });
+}
+
+export async function resumeMergeQueue(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+  actor: string,
+): Promise<MergeQueueConfigRow | null> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const [row] = await sql`
+      UPDATE merge_queue_configs
+      SET paused = FALSE, paused_reason = NULL, paused_at = NULL, updated_by = ${actor}, updated_at = now()
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+      RETURNING *
+    `;
+    if (!row) return null;
+    const active = await sql`
+      SELECT pr_number, state, position, locked_head_sha, temp_branch
+      FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+        AND state IN ('queued', 'preparing', 'verifying', 'merging')
+      ORDER BY position ASC, created_at ASC
+    `;
+    let rank = 1;
+    for (const entry of active) {
+      await upsertPrMergeQueueState(sql, {
+        repositoryId,
+        prNumber: Number(entry.pr_number),
+        source: 'launchpad',
+        state: String(entry.state) as PrMergeQueueStateValue,
+        baseBranch,
+        position: rank++,
+        lockedHeadSha: String(entry.locked_head_sha),
+        tempBranch: entry.temp_branch == null ? null : String(entry.temp_branch),
+        reason: null,
+      });
+    }
+    await sql`
+      UPDATE merge_queue_entries
+      SET next_poll_at = '1970-01-01T00:00:00Z'::timestamptz, updated_at = now()
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+        AND state IN ('queued', 'preparing', 'verifying', 'merging')
+    `;
+    return mapConfig(row as Record<string, unknown>);
+  });
+}
+
+export async function listRequiredChecks(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+  sql: Queryable = store.pg.sql,
+): Promise<RequiredCheckRow[]> {
+  const rows = await sql`
+    SELECT * FROM repository_required_checks
+    WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+    ORDER BY check_key ASC
+  `;
+  return rows.map(row => mapRequiredCheck(row as Record<string, unknown>));
+}
+
+export async function saveRequiredChecks(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+  checks: readonly RequiredCheckInput[],
+  updatedBy: string,
+  sql?: Queryable,
+): Promise<RequiredCheckRow[]> {
+  const normalized: { check_key: string; display_name: string; source: RequiredCheckRow['source'] }[] = [];
+  const seen = new Set<string>();
+  for (const item of checks) {
+    const parsed = normalizeRequiredCheckInput(item);
+    if (!parsed || seen.has(parsed.check_key)) continue;
+    seen.add(parsed.check_key);
+    normalized.push(parsed);
+  }
+  const run = async (db: Queryable) => {
+    await db`
+      DELETE FROM repository_required_checks
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+    `;
+    for (const item of normalized) {
+      await db`
+        INSERT INTO repository_required_checks (
+          repository_id, base_branch, check_key, display_name, source, updated_by, updated_at
+        ) VALUES (
+          ${repositoryId}, ${baseBranch}, ${item.check_key}, ${item.display_name},
+          ${item.source}, ${updatedBy}, now()
+        )
+      `;
+    }
+    return listRequiredChecks(store, repositoryId, baseBranch, db);
+  };
+  if (sql) return run(sql);
+  return store.pg.transaction(run);
+}
+
+/**
+ * Lists distinct `status:*` and `check:*` checks observed recently in `commit_checks` for this repository
+ * so administrators can pick required checks (including Commit Status gates like `status:Gate / Merge`) directly.
+ */
+export async function listRecentCommitCheckCandidates(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  limit = 100,
+): Promise<CommitCheckCandidate[]> {
+  const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+  const rows = await store.pg.sql`
+    SELECT DISTINCT ON (check_key)
+      check_key, name, status, conclusion, updated_at
+    FROM commit_checks
+    WHERE repository_id = ${repositoryId}
+      AND (check_key LIKE 'status:%' OR check_key LIKE 'check:%')
+    ORDER BY check_key ASC, updated_at DESC
+  `;
+  const list = rows
+    .map(row => {
+      const checkKey = String(row.check_key);
+      const kind: 'status' | 'check' = checkKey.startsWith('status:') ? 'status' : 'check';
+      return {
+        check_key: checkKey,
+        display_name: String(row.name || checkKey.slice(kind.length + 1)),
+        kind,
+        last_status: String(row.status || 'completed'),
+        last_conclusion: row.conclusion == null ? null : String(row.conclusion),
+        last_seen_at: toIso(row.updated_at),
+      };
+    })
+    .sort((a, b) => b.last_seen_at.localeCompare(a.last_seen_at) || a.check_key.localeCompare(b.check_key));
+  return list.slice(0, bounded);
+}
+
+export async function upsertPrMergeQueueState(
+  sql: Queryable,
+  input: {
+    repositoryId: string;
+    prNumber: number;
+    source: 'github_native' | 'launchpad';
+    state: PrMergeQueueStateValue;
+    baseBranch: string;
+    position?: number | null;
+    lockedHeadSha?: string | null;
+    tempBranch?: string | null;
+    reason?: string | null;
+  },
+): Promise<void> {
+  await sql`
+    INSERT INTO pr_merge_queue_states (
+      repository_id, pr_number, source, state, base_branch, position,
+      locked_head_sha, temp_branch, reason, updated_at
+    )
+    SELECT
+      ${input.repositoryId}, ${input.prNumber}, ${input.source}, ${input.state},
+      ${input.baseBranch}, ${input.position ?? null}, ${input.lockedHeadSha ?? null},
+      ${input.tempBranch ?? null}, ${input.reason ? input.reason.slice(0, 1000) : null}, now()
+    WHERE EXISTS (SELECT 1 FROM repositories WHERE id = ${input.repositoryId})
+    ON CONFLICT (repository_id, pr_number) DO UPDATE SET
+      source = excluded.source,
+      state = excluded.state,
+      base_branch = excluded.base_branch,
+      position = excluded.position,
+      locked_head_sha = excluded.locked_head_sha,
+      temp_branch = excluded.temp_branch,
+      reason = excluded.reason,
+      updated_at = now()
+  `;
+}
+
+export async function readPrMergeQueueState(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  prNumber: number,
+): Promise<PrMergeQueueStateRow | null> {
+  const [row] = await store.pg.sql`
+    SELECT * FROM pr_merge_queue_states
+    WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber}
+    LIMIT 1
+  `;
+  return row ? mapPrState(row as Record<string, unknown>) : null;
+}
+
+/** Recomputes contiguous 1-based rank positions in `pr_merge_queue_states` for remaining active entries of a branch. */
+async function syncQueueRankProjections(sql: Queryable, repositoryId: string, baseBranch: string): Promise<void> {
+  const [cfg] = await sql`
+    SELECT paused, paused_reason FROM merge_queue_configs
+    WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+  `;
+  const paused = Boolean(cfg?.paused);
+  const pausedReason = cfg?.paused_reason == null ? null : String(cfg.paused_reason);
+  const active = await sql`
+    SELECT id, pr_number, state, locked_head_sha, temp_branch
+    FROM merge_queue_entries
+    WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+      AND state IN ('queued', 'preparing', 'verifying', 'merging')
+    ORDER BY
+      CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+      position ASC,
+      created_at ASC
+  `;
+  let rank = 1;
+  for (const row of active) {
+    const state = paused && row.state !== 'merging' ? 'paused' : (String(row.state) as PrMergeQueueStateValue);
+    await upsertPrMergeQueueState(sql, {
+      repositoryId,
+      prNumber: Number(row.pr_number),
+      source: 'launchpad',
+      state,
+      baseBranch,
+      position: rank++,
+      lockedHeadSha: String(row.locked_head_sha),
+      tempBranch: row.temp_branch == null ? null : String(row.temp_branch),
+      reason: paused ? pausedReason : null,
+    });
+  }
+}
+
+export interface EnqueuePlatformPrInput {
+  repositoryId: string;
+  baseBranch: string;
+  prNumber: number;
+  prNodeId?: string | null;
+  prTitle?: string | null;
+  prUrl?: string | null;
+  isFork: boolean;
+  forkApprovedBy?: string | null;
+  lockedHeadSha: string;
+  enqueuedBy: string;
+  enqueuedSource: MergeQueueEnqueueSource;
+  mergeRequestRef?: string | null;
+}
+
+export type EnqueuePlatformPrResult =
+  | { ok: true; entry: MergeQueueEntryRow; alreadyQueued: boolean; queueRank: number }
+  | { ok: false; code: 'merge_queue_disabled' | 'merge_queue_paused' | 'required_checks_empty' | 'head_sha_mismatch'; detail: string };
+
+export async function enqueuePlatformQueueEntry(
+  store: Pick<Store, 'pg'>,
+  input: EnqueuePlatformPrInput,
+): Promise<EnqueuePlatformPrResult> {
+  const headSha = input.lockedHeadSha.toLowerCase();
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(input.repositoryId, input.baseBranch)}, 0))`;
+    const cfg = await readMergeQueueConfig(store, input.repositoryId, input.baseBranch, sql);
+    if (!cfg || !cfg.enabled) {
+      return { ok: false, code: 'merge_queue_disabled', detail: `Branch ${input.baseBranch} does not have the LaunchPad merge queue enabled.` };
+    }
+    if (cfg.paused) {
+      return {
+        ok: false,
+        code: 'merge_queue_paused',
+        detail: `The LaunchPad merge queue for ${input.baseBranch} is paused${cfg.paused_reason ? `: ${cfg.paused_reason}` : ''}.`,
+      };
+    }
+    const reqChecks = await listRequiredChecks(store, input.repositoryId, input.baseBranch, sql);
+    if (!reqChecks.length) {
+      return {
+        ok: false,
+        code: 'required_checks_empty',
+        detail: `Branch ${input.baseBranch} has no required checks configured for the LaunchPad merge queue.`,
+      };
+    }
+
+    const [existing] = await sql`
+      SELECT * FROM merge_queue_entries
+      WHERE repository_id = ${input.repositoryId} AND pr_number = ${input.prNumber}
+        AND state IN ('queued', 'preparing', 'verifying', 'merging')
+      LIMIT 1
+    `;
+    if (existing) {
+      const mapped = mapEntry(existing as Record<string, unknown>);
+      if (mapped.locked_head_sha !== headSha) {
+        return {
+          ok: false,
+          code: 'head_sha_mismatch',
+          detail: `Pull request #${input.prNumber} is already queued at commit ${mapped.locked_head_sha.slice(0, 12)}, not ${headSha.slice(0, 12)}.`,
+        };
+      }
+      const rankRow = await sql`
+        SELECT count(*)::int AS rank FROM merge_queue_entries
+        WHERE repository_id = ${input.repositoryId} AND base_branch = ${mapped.base_branch}
+          AND state IN ('queued', 'preparing', 'verifying', 'merging')
+          AND (position < ${mapped.position} OR (position = ${mapped.position} AND created_at <= ${mapped.created_at}::timestamptz))
+      `;
+      return { ok: true, entry: mapped, alreadyQueued: true, queueRank: Math.max(1, Number(rankRow[0]?.rank ?? 1)) };
+    }
+
+    const [maxPos] = await sql`
+      SELECT COALESCE(MAX(position), 0)::int AS max_pos
+      FROM merge_queue_entries
+      WHERE repository_id = ${input.repositoryId} AND base_branch = ${input.baseBranch}
+    `;
+    const nextPos = Number(maxPos?.max_pos ?? 0) + 1;
+    const id = randomId();
+    const [inserted] = await sql`
+      INSERT INTO merge_queue_entries (
+        id, repository_id, base_branch, pr_number, pr_node_id, pr_title, pr_url,
+        is_fork, fork_approved_by, locked_head_sha, merge_method, validation_mode,
+        state, position, attempt, enqueued_by, enqueued_source, merge_request_ref,
+        next_poll_at, created_at, updated_at
+      ) VALUES (
+        ${id}, ${input.repositoryId}, ${input.baseBranch}, ${input.prNumber},
+        ${input.prNodeId ?? null}, ${input.prTitle ?? null}, ${input.prUrl ?? null},
+        ${input.isFork}, ${input.forkApprovedBy ?? null}, ${headSha},
+        ${cfg.merge_method}, ${cfg.validation_mode},
+        'queued', ${nextPos}, 0, ${input.enqueuedBy}, ${input.enqueuedSource},
+        ${input.mergeRequestRef ?? null}, '1970-01-01T00:00:00Z'::timestamptz, now(), now()
+      )
+      RETURNING *
+    `;
+    await syncQueueRankProjections(sql, input.repositoryId, input.baseBranch);
+    const activeCount = await sql`
+      SELECT count(*)::int AS n FROM merge_queue_entries
+      WHERE repository_id = ${input.repositoryId} AND base_branch = ${input.baseBranch}
+        AND state IN ('queued', 'preparing', 'verifying', 'merging')
+    `;
+    return {
+      ok: true,
+      entry: mapEntry(inserted as Record<string, unknown>),
+      alreadyQueued: false,
+      queueRank: Math.max(1, Number(activeCount[0]?.n ?? 1)),
+    };
+  });
+}
+
+export async function readActiveEntryForPr(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  prNumber: number,
+): Promise<MergeQueueEntryRow | null> {
+  const [row] = await store.pg.sql`
+    SELECT * FROM merge_queue_entries
+    WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber}
+      AND state IN ('queued', 'preparing', 'verifying', 'merging')
+    LIMIT 1
+  `;
+  return row ? mapEntry(row as Record<string, unknown>) : null;
+}
+
+export async function readQueueEntryById(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  entryId: string,
+): Promise<MergeQueueEntryRow | null> {
+  const [row] = await store.pg.sql`
+    SELECT * FROM merge_queue_entries
+    WHERE repository_id = ${repositoryId} AND id = ${entryId}
+    LIMIT 1
+  `;
+  return row ? mapEntry(row as Record<string, unknown>) : null;
+}
+
+export async function listQueueEntries(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch?: string,
+  options: { recentLimit?: number } = {},
+): Promise<{ active: MergeQueueEntryRow[]; recent: MergeQueueEntryRow[] }> {
+  const recentLimit = Math.max(1, Math.min(100, Math.floor(options.recentLimit ?? 25)));
+  const activeRows = baseBranch
+    ? await store.pg.sql`
+        SELECT * FROM merge_queue_entries
+        WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+          AND state IN ('queued', 'preparing', 'verifying', 'merging')
+        ORDER BY
+          CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+          position ASC,
+          created_at ASC
+      `
+    : await store.pg.sql`
+        SELECT * FROM merge_queue_entries
+        WHERE repository_id = ${repositoryId}
+          AND state IN ('queued', 'preparing', 'verifying', 'merging')
+        ORDER BY base_branch ASC,
+          CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+          position ASC,
+          created_at ASC
+      `;
+  const recentRows = baseBranch
+    ? await store.pg.sql`
+        SELECT * FROM merge_queue_entries
+        WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+          AND state IN ('merged', 'removed', 'cancelled')
+        ORDER BY finished_at DESC NULLS LAST, updated_at DESC
+        LIMIT ${recentLimit}
+      `
+    : await store.pg.sql`
+        SELECT * FROM merge_queue_entries
+        WHERE repository_id = ${repositoryId}
+          AND state IN ('merged', 'removed', 'cancelled')
+        ORDER BY finished_at DESC NULLS LAST, updated_at DESC
+        LIMIT ${recentLimit}
+      `;
+  return {
+    active: activeRows.map(r => mapEntry(r as Record<string, unknown>)),
+    recent: recentRows.map(r => mapEntry(r as Record<string, unknown>)),
+  };
+}
+
+/**
+ * Lists distinct `(repository_id, base_branch)` queues that have at least one active entry due for processing
+ * (or any in-flight entry when `includeAllActive = true`, used for startup recovery).
+ */
+export async function listPendingQueueBranches(
+  store: Pick<Store, 'pg'>,
+  options: { includeAllActive?: boolean; nowIso?: string } = {},
+): Promise<{ repository_id: string; base_branch: string }[]> {
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const rows = options.includeAllActive
+    ? await store.pg.sql`
+        SELECT DISTINCT e.repository_id, e.base_branch
+        FROM merge_queue_entries e
+        JOIN merge_queue_configs c ON c.repository_id = e.repository_id AND c.base_branch = e.base_branch
+        JOIN policies p ON p.repository_id = e.repository_id
+        WHERE e.state IN ('queued', 'preparing', 'verifying', 'merging')
+          AND p.enabled = 1
+          AND (c.paused = FALSE OR e.state = 'merging')
+        ORDER BY e.repository_id ASC, e.base_branch ASC
+      `
+    : await store.pg.sql`
+        SELECT DISTINCT e.repository_id, e.base_branch
+        FROM merge_queue_entries e
+        JOIN merge_queue_configs c ON c.repository_id = e.repository_id AND c.base_branch = e.base_branch
+        JOIN policies p ON p.repository_id = e.repository_id
+        WHERE e.state IN ('queued', 'preparing', 'verifying', 'merging')
+          AND (e.state = 'queued' OR e.next_poll_at <= ${nowIso}::timestamptz)
+          AND p.enabled = 1
+          AND (c.paused = FALSE OR e.state = 'merging')
+        ORDER BY e.repository_id ASC, e.base_branch ASC
+      `;
+  return rows.map(r => ({ repository_id: String(r.repository_id), base_branch: String(r.base_branch) }));
+}
+
+/**
+ * Atomically retrieves the single in-flight entry for `(repositoryId, baseBranch)`, or promotes the head `queued`
+ * entry to `preparing` if none is in flight and the queue is enabled & not paused.
+ */
+export async function claimQueueHead(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+): Promise<{ entry: MergeQueueEntryRow; config: MergeQueueConfigRow; requiredChecks: RequiredCheckRow[] } | null> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const config = await readMergeQueueConfig(store, repositoryId, baseBranch, sql);
+    if (!config) return null;
+    const requiredChecks = await listRequiredChecks(store, repositoryId, baseBranch, sql);
+
+    const [inflight] = await sql`
+      SELECT * FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+        AND state IN ('preparing', 'verifying', 'merging')
+      LIMIT 1
+    `;
+    if (inflight) {
+      const mapped = mapEntry(inflight as Record<string, unknown>);
+      // While paused, only an already-merging entry is allowed to settle/reconcile (never start new verification/merge).
+      if (config.paused && mapped.state !== 'merging') return null;
+      return { entry: mapped, config, requiredChecks };
+    }
+
+    if (!config.enabled || config.paused) return null;
+
+    const [head] = await sql`
+      SELECT * FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+        AND state = 'queued'
+      ORDER BY position ASC, created_at ASC
+      LIMIT 1
+      FOR UPDATE
+    `;
+    if (!head) return null;
+    const [claimed] = await sql`
+      UPDATE merge_queue_entries
+      SET state = 'preparing', attempt = attempt + 1, updated_at = now(), last_checked_at = now()
+      WHERE id = ${String(head.id)} AND state = 'queued'
+      RETURNING *
+    `;
+    if (!claimed) return null;
+    await syncQueueRankProjections(sql, repositoryId, baseBranch);
+    return { entry: mapEntry(claimed as Record<string, unknown>), config, requiredChecks };
+  });
+}
+
+export async function updateQueueEntry(
+  store: Pick<Store, 'pg'>,
+  entryId: string,
+  repositoryId: string,
+  baseBranch: string,
+  patch: {
+    state?: MergeQueueEntryState;
+    candidateBaseSha?: string | null;
+    tempBranch?: string | null;
+    tempCommitSha?: string | null;
+    verifiedTreeSha?: string | null;
+    mergeCommitSha?: string | null;
+    reverifyDispatchedBaseSha?: string | null;
+    reverifyDispatchedAt?: string | null;
+    verificationStartedAt?: string | null;
+    nextPollAt?: string;
+    incrementAttempt?: boolean;
+    failureCode?: string | null;
+    failureReason?: string | null;
+    finished?: boolean;
+  },
+): Promise<MergeQueueEntryRow | null> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const [current] = await sql`
+      SELECT * FROM merge_queue_entries WHERE id = ${entryId} FOR UPDATE
+    `;
+    if (!current) return null;
+    const mappedCur = mapEntry(current as Record<string, unknown>);
+    // Terminal rows are immutable so an external cancel/remove never gets overwritten by a slow poll.
+    if (mappedCur.state === 'merged' || mappedCur.state === 'removed' || mappedCur.state === 'cancelled') {
+      return mappedCur;
+    }
+
+    const nextState = patch.state ?? mappedCur.state;
+    const nextBaseSha = patch.candidateBaseSha !== undefined ? patch.candidateBaseSha : mappedCur.candidate_base_sha;
+    const nextTempBranch = patch.tempBranch !== undefined ? patch.tempBranch : mappedCur.temp_branch;
+    const nextTempCommitSha = patch.tempCommitSha !== undefined ? patch.tempCommitSha : mappedCur.temp_commit_sha;
+    const nextTreeSha = patch.verifiedTreeSha !== undefined ? patch.verifiedTreeSha : mappedCur.verified_tree_sha;
+    const nextMergeCommitSha = patch.mergeCommitSha !== undefined ? patch.mergeCommitSha : mappedCur.merge_commit_sha;
+    const nextReverifyBase = patch.reverifyDispatchedBaseSha !== undefined ? patch.reverifyDispatchedBaseSha : mappedCur.reverify_dispatched_base_sha;
+    const nextReverifyAt = patch.reverifyDispatchedAt !== undefined ? patch.reverifyDispatchedAt : mappedCur.reverify_dispatched_at;
+    const nextVerifyStart = patch.verificationStartedAt !== undefined ? patch.verificationStartedAt : mappedCur.verification_started_at;
+    const nextPollAt = patch.nextPollAt ?? mappedCur.next_poll_at;
+    const nextAttempt = patch.incrementAttempt ? mappedCur.attempt + 1 : mappedCur.attempt;
+    const nextFailureCode = patch.failureCode !== undefined ? patch.failureCode : mappedCur.failure_code;
+    const nextFailureReason = patch.failureReason !== undefined
+      ? (patch.failureReason ? patch.failureReason.slice(0, 1500) : null)
+      : mappedCur.failure_reason;
+    const isTerminal = patch.finished || nextState === 'merged' || nextState === 'removed' || nextState === 'cancelled';
+
+    const [updated] = await sql`
+      UPDATE merge_queue_entries
+      SET
+        state = ${nextState},
+        candidate_base_sha = ${nextBaseSha},
+        temp_branch = ${nextTempBranch},
+        temp_commit_sha = ${nextTempCommitSha},
+        verified_tree_sha = ${nextTreeSha},
+        merge_commit_sha = ${nextMergeCommitSha},
+        reverify_dispatched_base_sha = ${nextReverifyBase},
+        reverify_dispatched_at = ${nextReverifyAt ? sql`${nextReverifyAt}::timestamptz` : null},
+        verification_started_at = ${nextVerifyStart ? sql`${nextVerifyStart}::timestamptz` : null},
+        last_checked_at = now(),
+        next_poll_at = ${nextPollAt}::timestamptz,
+        attempt = ${nextAttempt},
+        failure_code = ${nextFailureCode},
+        failure_reason = ${nextFailureReason},
+        updated_at = now(),
+        finished_at = ${isTerminal ? sql`COALESCE(finished_at, now())` : null}
+      WHERE id = ${entryId}
+      RETURNING *
+    `;
+    const mappedNext = mapEntry(updated as Record<string, unknown>);
+    if (isTerminal) {
+      await upsertPrMergeQueueState(sql, {
+        repositoryId,
+        prNumber: mappedNext.pr_number,
+        source: 'launchpad',
+        state: nextState as PrMergeQueueStateValue,
+        baseBranch,
+        position: null,
+        lockedHeadSha: mappedNext.locked_head_sha,
+        tempBranch: mappedNext.temp_branch,
+        reason: mappedNext.failure_reason,
+      });
+    }
+    await syncQueueRankProjections(sql, repositoryId, baseBranch);
+    return mappedNext;
+  });
+}
+
+/**
+ * Removes or cancels an active queue entry (either by entryId or by prNumber), returning the updated row
+ * so the caller can clean up any associated `launchpad-queue/*` branch and wake the next entry.
+ */
+export async function removeActiveQueueEntry(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  selector: { entryId?: string; prNumber?: number },
+  outcome: 'removed' | 'cancelled',
+  failureCode: string,
+  failureReason: string,
+): Promise<MergeQueueEntryRow | null> {
+  const existing = selector.entryId
+    ? await readQueueEntryById(store, repositoryId, selector.entryId)
+    : selector.prNumber
+      ? await readActiveEntryForPr(store, repositoryId, selector.prNumber)
+      : null;
+  if (!existing) return null;
+  if (existing.state === 'merged' || existing.state === 'removed' || existing.state === 'cancelled') {
+    return null;
+  }
+  return updateQueueEntry(store, existing.id, repositoryId, existing.base_branch, {
+    state: outcome,
+    failureCode,
+    failureReason,
+    finished: true,
+  });
+}
+
+/** Lists all active `temp_branch` names currently owned by in-flight entries of a repository. */
+export async function listActiveTempBranches(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+): Promise<Set<string>> {
+  const rows = await store.pg.sql`
+    SELECT temp_branch FROM merge_queue_entries
+    WHERE repository_id = ${repositoryId}
+      AND temp_branch IS NOT NULL
+      AND state IN ('queued', 'preparing', 'verifying', 'merging')
+  `;
+  return new Set(rows.map(r => String(r.temp_branch)));
+}

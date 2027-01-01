@@ -98,7 +98,8 @@ function basicSection() {
   if (!editable) {
     layout.append(projectReadOnlyBanner('项目基本设置与自动化策略'));
   }
-  layout.append(info, permissionsForm, branchLabelsForm, automationCallout, techInfoFold, dangerCard);
+  const mergeQueueCard = typeof projectMergeQueueCard === 'function' ? projectMergeQueueCard() : null;
+  layout.append(info, permissionsForm, branchLabelsForm, ...(mergeQueueCard ? [mergeQueueCard] : []), automationCallout, techInfoFold, dangerCard);
   if (editable) attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
   return [layout];
 }

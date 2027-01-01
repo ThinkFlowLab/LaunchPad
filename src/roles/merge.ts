@@ -12,7 +12,14 @@ import { readRepository, savedDevelopmentCandidate } from '../tasks/repo/reads.j
 import { readPolicy } from '../projects/repo/configuration.js';
 import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import {authorizeMerge,requestIntegration} from '../tasks/integration.js';
-import {mergeQueue} from '../github/merge-queue.js';
+import {
+ enqueueNativeMergeQueue,
+ enqueuePlatformMergeQueue,
+ resolveMergeRoute,
+ verifyPullRequestNoWorkflowChanges,
+} from '../github/merge-dispatch.js';
+import { readActiveEntryForPr, removeActiveQueueEntry } from '../merge-queue/storage.js';
+import { getPlatformMergeQueue } from '../merge-queue/worker.js';
 import {recordRetryFailure,resolveRetry} from '../tasks/retries.js';
 import {covers,projectCeiling} from '../projects/ceiling.js';
 import {recordMergeChecks} from '../tasks/external-links.js';
@@ -74,6 +81,15 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
   });
   if(!request)return {cancelled:true};
   if(request.state==='merged')return {cancelled:false,merged:true};
+  const taskResult=JSON.parse(task!.result||'null');
+  if(Number.isSafeInteger(Number(taskResult?.pr_number))&&Number(taskResult.pr_number)>=1){
+   const activePlatform=await readActiveEntryForPr(s,String(task!.repository_id),Number(taskResult.pr_number));
+   if(activePlatform){
+    const mqSvc=getPlatformMergeQueue(s);
+    if(mqSvc)await mqSvc.evictEntry(activePlatform,'cancelled_by_user','由控制台用户取消合入请求。','cancelled');
+    else await removeActiveQueueEntry(s,String(task!.repository_id),{entryId:activePlatform.id},'cancelled','cancelled_by_user','由控制台用户取消合入请求。');
+   }
+  }
   if((await s.pg.sql`SELECT 1 FROM github_effects WHERE task_id=${String(task!.id)} AND kind='merge_queue' AND state<>'pending'`).length){
    const github=new GitHub(s,(await readRepository(s,task!.repository_id))!,new Redactor(),async()=>{},githubUrl);await github.connect(true,undefined,{pull_requests:'write'},false);
    const result=JSON.parse(task!.result||'null');if(!result?.pr_number)fail(409,'merge_context_changed');
@@ -114,12 +130,18 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
  };
  await validate();await authorizeMerge(s,task!,user,head,String(input.merge_method));
  if(pr.merged)return evolved(s,task!,head,{merged:true,sha:pr.merge_commit_sha,pr_number:pr.number},user);
- const queue=await mergeQueue({get:path=>github.request('GET',path),graphql:async(query,variables)=>({data:await github.graphql(query,variables)})},github.fullName,github.defaultBranch);
+ // Unified hard gate (#609): never enqueue or auto-merge workflow-modifying PRs.
+ const wfCheck=await verifyPullRequestNoWorkflowChanges(github,pr.number);
+ if(!wfCheck.ok)return fail(409,wfCheck.code,wfCheck.detail);
+ const baseBranch=String(pr.base?.ref??github.defaultBranch);
+ const routeResult=await resolveMergeRoute(s,github,String(task!.repository_id),baseBranch);
+ // Fail closed when native merge queue state is unknown (never fall back to direct merge).
+ if(!routeResult.ok)return fail(409,'merge_queue_unknown',routeResult.detail);
  const candidate=await savedDevelopmentCandidate(s,String(task!.id));
  // PullRequest.base.sha can lag behind the actual branch after another PR merges.
- const base=candidate?.base_sha?(await github.ref(github.defaultBranch))?.object?.sha:pr.base?.sha;
+ const base=candidate?.base_sha?(await github.ref(baseBranch))?.object?.sha:pr.base?.sha;
  // Main advancing does not change the accepted candidate. Git/GitHub and configured checks decide mergeability.
- const versions={candidate_base:candidate?.base_sha??null,current_main:base??null,head_sha:head,mergeable:pr.mergeable??null,mergeable_state:pr.mergeable_state??null,queue:queue.state};
+ const versions={candidate_base:candidate?.base_sha??null,current_main:base??null,head_sha:head,mergeable:pr.mergeable??null,mergeable_state:pr.mergeable_state??null,queue:routeResult.nativeQueueState,route:routeResult.route};
  const sql=s.pg.sql,taskId=String(task!.id);
  const [lastVersions]=await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='merge_version_context' ORDER BY id DESC LIMIT 1`;
  if(lastVersions?.data!==JSON.stringify(versions))await traceEvent(s,taskId,'merge_version_context',versions,null,'framework');
@@ -127,7 +149,7 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
   const gate=async(via:'enqueue'|'merge')=>{const decision=await approvalGateMergeDecision({store:s,repositoryId:String(task!.repository_id),prNumber:Number(result.pr_number),headSha:head,initiator:'console',via});if(!decision.allowed)fail(409,'approval_gate_blocked',undefined,{reason:decision.reason,...(decision.detail_code?{detail:decision.detail_code}:{})});};
   // The approval gate (#46) holds back a head that the repository's enforced approval policy does not allow, as every
   // merge path of the platform does; it is read again right before each effect, with the rest of the context.
- if(queue.state==='enabled'){
+ if(routeResult.route==='github_native_queue'){
   const [owner,name]=github.fullName.split('/');
   const state=await github.graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id mergeQueueEntry{id position state baseCommit{oid} headCommit{oid}}}}}',{owner,name,number:pr.number});
   const remote=state?.repository?.pullRequest,entry=remote?.mergeQueueEntry;
@@ -150,10 +172,30 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
   if(previous&&!group){if(Date.now()-Date.parse(String(previous.created_at))>60000)fail(409,'merge_queue_removed');return {merged:false,status:'awaiting_queue_visibility',pr_number:pr.number};}
   const checked=await checks(s,github,taskId,head);if(checked.failed&&candidate?.local_sha&&task!.workspace_id){await retryFailedChecks(s,task!,base,head,pr);return {merged:false,status:'integrating',task_id:task!.id};}if(checked.failed||checked.pending)fail(409,'merge_checks_not_green');
   const publisher=new Publisher(s,github,task!,async()=>{await validate();await gate('enqueue');});
-  const enqueued=await publisher.effect('enqueue:'+head+':'+generation,'merge_queue',{head:head},()=>github.graphql('mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{id position}}}',{id:remote?.id??pr.node_id,head:head}),async()=>null,true);
-  await traceEvent(s,taskId,'merge_queue',{pr_number:pr.number,head_sha:head,entry_id:enqueued?.enqueuePullRequest?.mergeQueueEntry?.id??null,position:enqueued?.enqueuePullRequest?.mergeQueueEntry?.position??null,state:'ENQUEUED',base_sha:null,combined_sha:null},null,'framework');
+  const enqueued=await publisher.effect('enqueue:'+head+':'+generation,'merge_queue',{head:head},()=>enqueueNativeMergeQueue(s,github,{repositoryId:String(task!.repository_id),prNumber:pr.number,prNodeId:String(remote?.id??pr.node_id),headSha:head,baseBranch}),async()=>null,true);
+  await traceEvent(s,taskId,'merge_queue',{pr_number:pr.number,head_sha:head,entry_id:enqueued?.id??null,position:enqueued?.position??null,state:'ENQUEUED',base_sha:null,combined_sha:null},null,'framework');
   await sql`UPDATE task_merge_requests SET state='queued' WHERE task_id=${taskId}`;
   return {merged:false,status:'queued',pr_number:pr.number};
+ }
+ if(routeResult.route==='platform_queue'){
+  await validate();await gate('enqueue');
+  const enqueued=await enqueuePlatformMergeQueue({
+   store:s,
+   reader:github,
+   repositoryId:String(task!.repository_id),
+   pr,
+   headSha:head,
+   baseBranch,
+   enqueuedBy:'user:'+user.id,
+   enqueuedSource:'console',
+   explicitMaintainerApprover:'explicit:console:'+user.id,
+  });
+  if(!enqueued.ok)return fail(409,enqueued.code,enqueued.detail);
+  const event={pr_number:pr.number,head_sha:head,entry_id:enqueued.entry.id,position:enqueued.queueRank,state:enqueued.entry.state,base_sha:enqueued.entry.candidate_base_sha,combined_sha:enqueued.entry.temp_commit_sha,source:'launchpad'};
+  const [last]=await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='merge_queue' ORDER BY id DESC LIMIT 1`;
+  if(last?.data!==JSON.stringify(event))await traceEvent(s,taskId,'merge_queue',event,null,'framework');
+  await sql`UPDATE task_merge_requests SET state='queued',error=NULL,updated_at=now() WHERE task_id=${taskId}`;
+  return {merged:false,status:'queued',via:'platform_merge_queue',...event};
  }
  const checked=await checks(s,github,taskId,head);if(checked.failed&&candidate?.local_sha&&task!.workspace_id){await retryFailedChecks(s,task!,base,head,pr);return {merged:false,status:'integrating',task_id:task!.id};}if(checked.failed||checked.pending)fail(409,'merge_checks_not_green');
  await auditTask(s,user.id,'task.merge.authorized',taskId,String(task!.repository_id));

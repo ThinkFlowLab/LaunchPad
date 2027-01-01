@@ -36,6 +36,7 @@ import { approvalPolicyApi } from './approval/api.js';
 import { approvalBreakGlassApi } from './approval/break-glass/api.js';
 import { approvalTighteningApi } from './approval/tightening/api.js';
 import { approvalProposalApi } from './approval/assistant/api.js';
+import { mergeQueueApi, PlatformMergeQueueService, type PlatformMergeQueueOptions } from './merge-queue/index.js';
 import { reviewPruningApi } from './review/pruning/api.js';
 import type { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
 import { DeliveryWeeklyReportWorker, type DeliveryWeeklyReportWorkerOptions } from './pr-metrics/weekly-report-worker.js';
@@ -188,7 +189,10 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   onPersonalDelegates?: (engine: PersonalDelegateEngine) => void;
   /** Optional configuration for Personal Agent event subscriptions, consumer, and real-time WS/SSE broker (#340). */
   agentEvents?: AgentEventsServiceOptions & PersonalAgentEventConsumerOptions & PersonalEventBrokerOptions & { automatic?: boolean };
-  onAgentEvents?: (runtime: { service: PersonalAgentEventsService; consumer: PersonalAgentEventConsumer; broker: PersonalEventBroker }) => void; }
+  onAgentEvents?: (runtime: { service: PersonalAgentEventsService; consumer: PersonalAgentEventConsumer; broker: PersonalEventBroker }) => void;
+  /** Optional configuration for LaunchPad's platform-managed serial merge queue (#609). */
+  mergeQueue?: PlatformMergeQueueOptions & { automatic?: boolean };
+  onMergeQueue?: (service: PlatformMergeQueueService) => void; }
 function respond(res: ServerResponse, status: number, value: Json): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value));
 }
@@ -429,6 +433,11 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     ...options.personalDelegates,
   });
   options.onPersonalDelegates?.(personalDelegates);
+  const platformMergeQueue = new PlatformMergeQueueService(store, {
+    githubUrl: options.githubUrl,
+    ...options.mergeQueue,
+  });
+  options.onMergeQueue?.(platformMergeQueue);
   const webhooks = new WebhookProcessor(store, {
     githubUrl: options.githubUrl,
     boards: options.boards,
@@ -1109,6 +1118,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await approvalBreakGlassApi(store, user, method, url, input)
       ?? await approvalTighteningApi(store, user, method, url, input)
       ?? await approvalProposalApi(store, user, method, url, input)
+      ?? await mergeQueueApi(store, user, method, url, input, { githubUrl: options.githubUrl })
       ?? await reviewPruningApi(store, user, method, url, input)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin, {
         consoleOrigin: (mutation && req.headers.origin) || deploymentOrigin(req),
@@ -1154,7 +1164,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     context.principal_id, sessionHash);
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
-    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|approval-policy|approval-tightening|review-pruning|rsi-console|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|review-learnings|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
+    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|approval-policy|approval-tightening|merge-queue|review-pruning|rsi-console|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|review-learnings|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);
@@ -1197,6 +1207,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (options.consolidation?.automatic !== false) consolidation.start();
     if (options.webhooks?.automatic !== false) void webhooks.start().catch(error => console.error('[webhook-inbox] start failed:', error));
     if (options.personalDelegates?.automatic !== false) void personalDelegates.start().catch(error => console.error('[personal-delegates] start failed:', error));
+    if (options.mergeQueue?.automatic !== false) platformMergeQueue.start();
     agentEventsBroker.start();
     if (options.agentEvents?.automatic !== false) agentEventsConsumer.start();
     if (options.channels?.longConnections !== false) {
@@ -1217,7 +1228,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     channelConnections.close();
     cliSubscriptions.close();
     githubLogin.identity?.close();
-    drained = Promise.allSettled([cluster.close(), webhooks.close(), personalDelegates.close(), agentEventsConsumer.close(), agentEventsBroker.close('maintenance'), channelsStarted.then(() => channels.drain()),
+    drained = Promise.allSettled([cluster.close(), webhooks.close(), personalDelegates.close(), platformMergeQueue.close(), agentEventsConsumer.close(), agentEventsBroker.close('maintenance'), channelsStarted.then(() => channels.drain()),
       assistants.close(), projectTools.stop(), scheduler.close(), consolidation.stop(), managementApi.agent.close(), githubLogin.identity?.drain(), ...(ownedRuntimeHealth ? [runtimeHealth.stop()] : [])]);
   });
   const close=server.close.bind(server);
@@ -1228,5 +1239,5 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     agentEventsBroker.closeAll('maintenance');
     return close(error=>{void drained.then(()=>callback?.(error));});
   }) as typeof server.close;
-  return { server, sync, cluster, webhooks, personalDelegates, agentEvents: { service: agentEventsService, consumer: agentEventsConsumer, broker: agentEventsBroker }, deliveryWeeklyReport };
+  return { server, sync, cluster, webhooks, personalDelegates, platformMergeQueue, agentEvents: { service: agentEventsService, consumer: agentEventsConsumer, broker: agentEventsBroker }, deliveryWeeklyReport };
 }

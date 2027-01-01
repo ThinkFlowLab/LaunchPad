@@ -40,6 +40,7 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/knowledge.js': ['knowledge.js', 'text/javascript'],
   '/knowledge.css': ['knowledge.css', 'text/css'],
   '/approval-policy.css': ['approval-policy.css', 'text/css'],
+  '/merge-queue.css': ['merge-queue.css', 'text/css'],
   '/memory-consolidation.js': ['memory-consolidation.js', 'text/javascript'],
   '/memory-consolidation.css': ['memory-consolidation.css', 'text/css'],
   '/feedback.css': ['feedback.css', 'text/css'],

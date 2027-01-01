@@ -6,6 +6,13 @@ import { GithubGatewayNetworkError, storeGithubGateway } from '../github/gateway
 import { GithubPacerBlockedError, GithubPacerDeferredError } from '../github/pacer.js';
 import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import {
+  enqueuePlatformMergeQueue,
+  resolveMergeRoute,
+  verifyPullRequestNoWorkflowChanges,
+} from '../github/merge-dispatch.js';
+import { githubMaintainer, principalMaintainer } from '../github/merge-policy.js';
+import { upsertPrMergeQueueState } from '../merge-queue/storage.js';
+import {
   evaluatePersonalGitHubPermission,
   type PersonalGitHubCapability,
   type PersonalTriggerMode,
@@ -88,10 +95,11 @@ export class PersonalDelegateGitHubClient {
   private async sendScopedRequest(
     token: string,
     githubUserId: string,
-    method: 'POST' | 'PUT' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     path: string,
     body?: Json,
-  ): Promise<{ status: number; data: Json }> {
+    allow404 = false,
+  ): Promise<{ status: number; data: Json | null }> {
     const apiUrl = this.options.apiUrl || 'https://api.github.com';
     try {
       const { response, rateLimited } = await storeGithubGateway(this.store).request({
@@ -105,6 +113,10 @@ export class PersonalDelegateGitHubClient {
         fetcher: this.options.fetcher,
       });
       if (rateLimited) fail(429, 'github_rate_limited');
+      if (response.status === 404 && allow404) {
+        await response.body?.cancel().catch(() => {});
+        return { status: 404, data: null };
+      }
       const raw = await response.text();
       let data: Json = {};
       if (raw) {
@@ -127,6 +139,41 @@ export class PersonalDelegateGitHubClient {
       if (error instanceof GithubGatewayNetworkError) return fail(502, 'github_personal_write_failed');
       return fail(502, 'github_personal_write_failed');
     }
+  }
+
+  /** Lightweight read-only GitHub adapter backed by the user's scoped personal token for unified merge preflight. */
+  private personalMergeReader(token: string, githubUserId: string, fullName: string) {
+    const repoPrefix = `/repos/${fullName.split('/').map(encodeURIComponent).join('/')}`;
+    const request = async (method: string, path: string, body?: unknown, allow404 = false): Promise<any> => {
+      const m = method.toUpperCase() as 'GET' | 'POST' | 'PUT' | 'DELETE';
+      const { data } = await this.sendScopedRequest(token, githubUserId, m, path, body as Json | undefined, allow404);
+      return data;
+    };
+    const graphql = async (query: string, variables: Record<string, unknown> = {}): Promise<any> => {
+      const { data } = await this.sendScopedRequest(token, githubUserId, 'POST', '/graphql', { query, variables });
+      if (Array.isArray((data as any)?.errors) && (data as any).errors.length) {
+        fail(422, 'github_graphql_failed', String((data as any).errors[0]?.message || 'GraphQL failed'));
+      }
+      return (data as any)?.data ?? null;
+    };
+    const pages = async (path: string, maxPages = 30): Promise<any[]> => {
+      const out: any[] = [];
+      for (let page = 1; page <= maxPages; page++) {
+        const sep = path.includes('?') ? '&' : '?';
+        const batch = await request('GET', `${path}${sep}per_page=100&page=${page}`);
+        if (!Array.isArray(batch)) break;
+        out.push(...batch);
+        if (batch.length < 100) break;
+      }
+      return out;
+    };
+    return {
+      fullName,
+      path: (suffix = '') => repoPrefix + suffix,
+      request,
+      graphql,
+      pages,
+    };
   }
 
   /** Submits a Pull Request Review (`COMMENT` / `APPROVE` / `REQUEST_CHANGES`) pinned to `commitId`. */
@@ -165,6 +212,7 @@ export class PersonalDelegateGitHubClient {
         ...(reviewBody ? { body: reviewBody } : {}),
       },
     );
+    const reviewData = (data ?? {}) as Json;
 
     this.store.audit(
       params.principalId,
@@ -173,9 +221,9 @@ export class PersonalDelegateGitHubClient {
       params.repositoryId,
     );
     return {
-      id: Number(data.id ?? 0),
-      state: String(data.state || params.event),
-      html_url: typeof data.html_url === 'string' ? data.html_url : null,
+      id: Number(reviewData.id ?? 0),
+      state: String(reviewData.state || params.event),
+      html_url: typeof reviewData.html_url === 'string' ? reviewData.html_url : null,
       commit_id: commitId,
       github_login: resolved.github_login,
     };
@@ -281,19 +329,41 @@ export class PersonalDelegateGitHubClient {
       capability: 'pr.merge',
       triggerMode: 'interactive',
     });
+
+    // Unified merge preflight & routing (#609): workflow-file hard gate, fail-closed on unknown native queue,
+    // routing native queue -> LaunchPad platform merge queue -> direct merge.
+    const reader = this.personalMergeReader(resolved.token, resolved.github_user_id, resolved.full_name);
+    const livePr = await reader.request('GET', reader.path(`/pulls/${params.pullNumber}`), undefined, true);
+    if (!livePr) fail(404, 'github_pull_request_not_found', `Pull request #${params.pullNumber} was not found.`);
+    if (livePr.state !== 'open' || livePr.merged === true) fail(409, 'pr_not_open', `Pull request #${params.pullNumber} is not open.`);
+    if (livePr.draft === true) fail(409, 'pr_is_draft', `Pull request #${params.pullNumber} is a draft.`);
+    if (livePr.mergeable === false) fail(409, 'pr_has_conflicts', `Pull request #${params.pullNumber} has merge conflicts.`);
+    const liveHead = typeof livePr.head?.sha === 'string' ? livePr.head.sha.toLowerCase() : '';
+    if (liveHead && liveHead !== sha) fail(409, 'head_sha_mismatch', `Pull request #${params.pullNumber} head moved to ${liveHead.slice(0, 12)}.`);
+
+    const wfCheck = await verifyPullRequestNoWorkflowChanges(reader, params.pullNumber);
+    if (!wfCheck.ok) return fail(409, wfCheck.code, wfCheck.detail);
+
+    const baseBranch = String(livePr.base?.ref || 'main');
+    const routeResult = await resolveMergeRoute(this.store, reader, params.repositoryId, baseBranch);
+    if (!routeResult.ok) return fail(409, 'merge_queue_unknown', routeResult.detail);
+
     // The approval gate (#46) holds back a head that the repository's enforced approval policy does not allow; a merge
     // or enqueue asked for through the platform is refused like every other one.
+    const willQueue = routeResult.route !== 'direct_merge' || Boolean(params.useMergeQueue && (params.pullRequestNodeId || livePr.node_id));
     const gate = await approvalGateMergeDecision({
       store: this.store,
       repositoryId: params.repositoryId,
       prNumber: params.pullNumber,
       headSha: sha,
       initiator: 'personal_delegate',
-      via: params.useMergeQueue && params.pullRequestNodeId ? 'enqueue' : 'merge',
+      via: willQueue ? 'enqueue' : 'merge',
     });
     if (!gate.allowed) fail(409, 'approval_gate_blocked', undefined, { reason: gate.reason, ...(gate.detail_code ? { detail: gate.detail_code } : {}) });
 
-    if (params.useMergeQueue && params.pullRequestNodeId) {
+    if (routeResult.route === 'github_native_queue' || (routeResult.route === 'direct_merge' && params.useMergeQueue)) {
+      const nodeId = params.pullRequestNodeId || (typeof livePr.node_id === 'string' ? livePr.node_id : null);
+      if (!nodeId) fail(422, 'github_merge_queue_rejected', 'Pull request node_id is required to enqueue into Merge Queue.');
       const { data } = await this.sendScopedRequest(
         resolved.token,
         resolved.github_user_id,
@@ -301,12 +371,22 @@ export class PersonalDelegateGitHubClient {
         '/graphql',
         {
           query: 'mutation($id:ID!,$oid:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$oid}){mergeQueueEntry{state position}}}',
-          variables: { id: params.pullRequestNodeId, oid: sha },
+          variables: { id: nodeId, oid: sha },
         },
       );
       if (Array.isArray((data as any)?.errors) && (data as any).errors.length) {
         fail(422, 'github_merge_queue_rejected', String((data as any).errors[0]?.message || 'enqueuePullRequest failed'));
       }
+      const pos = (data as any)?.data?.enqueuePullRequest?.mergeQueueEntry?.position ?? null;
+      await upsertPrMergeQueueState(this.store.pg.sql, {
+        repositoryId: params.repositoryId,
+        prNumber: params.pullNumber,
+        source: 'github_native',
+        state: 'queued',
+        baseBranch,
+        position: typeof pos === 'number' ? pos : null,
+        lockedHeadSha: sha,
+      }).catch(() => {});
       this.store.audit(
         params.principalId,
         'personal_github.pr_enqueued',
@@ -322,6 +402,36 @@ export class PersonalDelegateGitHubClient {
       };
     }
 
+    if (routeResult.route === 'platform_queue') {
+      const isMaintainer = (await githubMaintainer(this.store, params.repositoryId, resolved.github_user_id))
+        || principalMaintainer(this.store, params.principalId, params.repositoryId);
+      const enqueued = await enqueuePlatformMergeQueue({
+        store: this.store,
+        reader,
+        repositoryId: params.repositoryId,
+        pr: livePr,
+        headSha: sha,
+        baseBranch,
+        enqueuedBy: `personal:${resolved.github_login}`,
+        enqueuedSource: 'personal_delegate',
+        explicitMaintainerApprover: isMaintainer ? `explicit:personal:${resolved.github_user_id}:${resolved.github_login}` : null,
+      });
+      if (!enqueued.ok) return fail(409, enqueued.code, enqueued.detail);
+      this.store.audit(
+        params.principalId,
+        'personal_github.pr_enqueued_platform',
+        `${resolved.full_name}#${params.pullNumber}@${sha.slice(0, 12)}`,
+        params.repositoryId,
+      );
+      return {
+        merged: false,
+        enqueued: true,
+        sha,
+        message: `已加入 LaunchPad 平台合并队列（第 ${enqueued.queueRank} 位）。`,
+        github_login: resolved.github_login,
+      };
+    }
+
     const method = params.mergeMethod ?? 'merge';
     const { data } = await this.sendScopedRequest(
       resolved.token,
@@ -330,6 +440,7 @@ export class PersonalDelegateGitHubClient {
       `/repos/${resolved.full_name}/pulls/${params.pullNumber}/merge`,
       { sha, merge_method: method },
     );
+    const mergeData = (data ?? {}) as Json;
 
     this.store.audit(
       params.principalId,
@@ -338,10 +449,10 @@ export class PersonalDelegateGitHubClient {
       params.repositoryId,
     );
     return {
-      merged: Boolean(data.merged ?? true),
+      merged: Boolean(mergeData.merged ?? true),
       enqueued: false,
-      sha: typeof data.sha === 'string' ? data.sha : sha,
-      message: typeof data.message === 'string' ? data.message : '已以个人身份合入 PR。',
+      sha: typeof mergeData.sha === 'string' ? mergeData.sha : sha,
+      message: typeof mergeData.message === 'string' ? mergeData.message : '已以个人身份合入 PR。',
       github_login: resolved.github_login,
     };
   }

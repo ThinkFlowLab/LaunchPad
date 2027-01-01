@@ -31,6 +31,7 @@ async function mockGitHub(t) {
     oauthUser: { id: 10001, login: 'alice' },
     accessToken: 'ghu_org_app_token_v1',
     refreshedToken: 'ghu_org_app_token_v2',
+    nativeMergeQueue: false,
   };
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -60,6 +61,26 @@ async function mockGitHub(t) {
     if (req.method === 'DELETE' && url.pathname.startsWith('/repos/fixture/project-102/issues/12/labels/')) {
       res.writeHead(204);
       return res.end();
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/pulls/12') {
+      return send({
+        number: 12,
+        node_id: 'PR_node_12',
+        state: 'open',
+        draft: false,
+        mergeable: true,
+        head: { sha: 'a'.repeat(40) },
+        base: { ref: 'main' },
+      });
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/pulls/12/files') {
+      return send([{ filename: 'src/feature.ts', status: 'modified' }]);
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/rules/branches/main') {
+      return send(state.nativeMergeQueue ? [{ type: 'merge_queue', ruleset_id: 1 }] : []);
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/branches/main') {
+      return send({ name: 'main', protected: false });
     }
     if (req.method === 'PUT' && url.pathname === '/repos/fixture/project-102/pulls/12/merge') {
       return send({ merged: true, sha: body.sha, message: 'Pull Request successfully merged' });
@@ -270,7 +291,8 @@ test('multi-working-App delegation coverage, OAuth binding, isolated revocation,
   assert.equal(merged.merged, true);
   assert.equal(gh.calls.at(-1).auth, `Bearer ${gh.state.refreshedToken}`);
 
-  // Merge queue enqueue path.
+  // Merge queue enqueue path (when target branch enables native GitHub Merge Queue).
+  gh.state.nativeMergeQueue = true;
   const enqueued = await client.mergePullRequest({
     principalId: 'p-alice',
     repositoryId: '102',
@@ -281,6 +303,7 @@ test('multi-working-App delegation coverage, OAuth binding, isolated revocation,
     triggerMode: 'interactive',
   });
   assert.equal(enqueued.enqueued, true);
+  gh.state.nativeMergeQueue = false;
 
   // 6. github_app_authorization.revoked webhook on orgApp revokes orgApp personal delegation immediately without revoking login!
   const webhookSecret = 'org-webhook-secret';

@@ -1,7 +1,12 @@
 import { Redactor, TaskError } from '../../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../../github/client.js';
 import { autoMergePolicy, isBotPullRequest, mergeNeedsRequest } from '../../github/merge-policy.js';
-import { baseMergeQueueState, enqueuePullRequest, pullRequestChangedFiles, pullRequestInMergeQueue, touchedWorkflowFiles } from '../../github/merge-enqueue.js';
+import { pullRequestInMergeQueue } from '../../github/merge-enqueue.js';
+import {
+  enqueueNativeMergeQueue,
+  resolveMergeRoute,
+  verifyPullRequestNoWorkflowChanges,
+} from '../../github/merge-dispatch.js';
 import { readPolicy } from '../../projects/repo/configuration.js';
 import type { Store } from '../../storage/database.js';
 import type { readRepository } from '../../tasks/repo/reads.js';
@@ -204,7 +209,7 @@ export async function approvalGateHeadEvaluated(store: Pick<Store, 'pg'>, reposi
 }
 
 export type AutoEnqueueRefusal = GateMergeRefusalReason
-  | 'pull_request_changed' | 'draft' | 'already_queued' | 'workflow_files' | 'auto_merge_policy' | 'no_merge_queue' | 'permission_missing' | 'github_api' | 'internal';
+  | 'pull_request_changed' | 'draft' | 'already_queued' | 'workflow_files' | 'auto_merge_policy' | 'no_merge_queue' | 'merge_queue_unknown' | 'permission_missing' | 'github_api' | 'internal';
 
 export type AutoEnqueueResult = { enqueued: true; position: number | null } | { enqueued: false; reason: AutoEnqueueRefusal };
 
@@ -301,15 +306,25 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
     if (!pr || pr.state !== 'open' || pr.merged || String(pr.head?.sha ?? '').toLowerCase() !== headSha) return await decline('pull_request_changed');
     if (pr.draft) return await decline('draft');
     if (await pullRequestInMergeQueue(client, prNumber)) return await decline('already_queued');
-    // Workflow changes are merged by people on GitHub, never automatically; an unreadable file list counts as a change.
-    const files = await pullRequestChangedFiles(client, prNumber);
-    if (!files || files.length >= 3000 || touchedWorkflowFiles(files).length) return await decline('workflow_files');
+    // Unified hard gate (#609): workflow changes are merged by people on GitHub, never automatically; an unreadable file list counts as a change.
+    const wfCheck = await verifyPullRequestNoWorkflowChanges(client, prNumber);
+    if (!wfCheck.ok) return await decline('workflow_files');
     const own = await isBotPullRequest(store, repositoryId, prNumber, pr.user ?? null, client.actorId);
     const policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
     if (mergeNeedsRequest(policy, own)) return await decline('auto_merge_policy');
-    const queue = await baseMergeQueueState(client, String(pr.base?.ref ?? ''));
-    if (queue.state !== 'enabled') return await decline('no_merge_queue');
-    const entry = await enqueuePullRequest(client, String(pr.node_id), headSha);
+    const baseBranch = String(pr.base?.ref ?? '');
+    // Step 1 scope (#609): automatic approval-gate enqueue uses the unified dispatcher (fail-closed on unknown) and
+    // enqueues into GitHub native merge queue; automatic enqueue into platform merge queue is deferred to Step 2.
+    const routeResult = await resolveMergeRoute(store, client, repositoryId, baseBranch, { allowPlatformQueue: false });
+    if (!routeResult.ok) return await decline('merge_queue_unknown');
+    if (routeResult.route !== 'github_native_queue') return await decline('no_merge_queue');
+    const entry = await enqueueNativeMergeQueue(store, client, {
+      repositoryId,
+      prNumber,
+      prNodeId: String(pr.node_id),
+      headSha,
+      baseBranch,
+    });
     await record('enqueued', 'policy_allowed', { position: entry.position });
     return { enqueued: true, position: entry.position };
   } catch (error) {

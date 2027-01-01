@@ -29,6 +29,7 @@ import { secretAccess } from './secret-access.js';
 import { clusterSql } from '../cluster/repo.js';
 import { serviceRolesChanged } from '../service-roles/view.js';
 import { invalidateBoardReportCache } from '../public-board/reports.js';
+import { getPlatformMergeQueue } from '../merge-queue/worker.js';
 
 // The task engine's running work on a repository's computer; a deletion waits for it before removing task rows.
 export interface RunningTasks { working(repositoryId: string): Promise<unknown>[] }
@@ -287,7 +288,13 @@ export class ProjectRemoval {
     }
   }
   private working(id: string): Promise<unknown>[] {
-    return [...(this.engine?.working(id) || []), ...(this.consolidation?.workingForProject(id) || []), ...(this.webhooks?.workingForProject(id) || []), ...(this.boards?.workingForProject(id) || [])];
+    return [
+      ...(this.engine?.working(id) || []),
+      ...(this.consolidation?.workingForProject(id) || []),
+      ...(this.webhooks?.workingForProject(id) || []),
+      ...(this.boards?.workingForProject(id) || []),
+      ...(getPlatformMergeQueue(this.store)?.workingForProject(id) || []),
+    ];
   }
   private async settled(id: string): Promise<boolean> {
     const work = this.working(id); if (!work.length) return true;

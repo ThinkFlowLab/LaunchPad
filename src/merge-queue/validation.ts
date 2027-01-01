@@ -1,0 +1,594 @@
+import YAML from 'yaml';
+import type { Store } from '../storage/database.js';
+import type { GitHub } from '../github/client.js';
+import { githubMaintainer } from '../github/merge-policy.js';
+import {
+  type MergeQueueMethod,
+  type MergeQueueValidationMode,
+  type RequiredCheckRow,
+  PLATFORM_QUEUE_BRANCH_PREFIX,
+} from './types.js';
+
+export interface CheckEvaluationItem {
+  check_key: string;
+  display_name: string;
+  state: 'passed' | 'failed' | 'pending' | 'missing';
+  raw_status: string | null;
+  raw_conclusion: string | null;
+  details_url: string | null;
+  updated_at: string | null;
+}
+
+export interface RequiredChecksEvaluation {
+  overall: 'passed' | 'failed' | 'pending';
+  items: CheckEvaluationItem[];
+  failed: CheckEvaluationItem[];
+  pending: CheckEvaluationItem[];
+  missing: CheckEvaluationItem[];
+}
+
+const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+
+/**
+ * Evaluates configured required checks (`status:<context>` and `check:<name>`) against GitHub check-runs
+ * and commit statuses for a commit SHA.
+ *
+ * Security / consistency invariants:
+ * - A missing required check is NEVER treated as passing; it stays `missing` (causing overall `pending` until
+ *   it appears or the queue timeout removes the PR).
+ * - When `minUpdatedAtMs` is provided (mode B after base branch advance / reverify dispatch), checks whose
+ *   recorded completion/update timestamp predates `minUpdatedAtMs` are treated as stale (`pending`) so old green
+ *   checks from a prior base commit cannot pass the new base.
+ */
+export function evaluateRequiredChecks(
+  requiredChecks: readonly Pick<RequiredCheckRow, 'check_key' | 'display_name'>[],
+  checkRuns: readonly any[],
+  commitStatuses: readonly any[],
+  options: { minUpdatedAtMs?: number | null } = {},
+): RequiredChecksEvaluation {
+  const minUpdatedAtMs = typeof options.minUpdatedAtMs === 'number' && Number.isFinite(options.minUpdatedAtMs)
+    ? options.minUpdatedAtMs
+    : null;
+
+  // Pick the newest check run per exact name.
+  const latestRunByName = new Map<string, any>();
+  for (const run of checkRuns) {
+    if (!run || typeof run !== 'object') continue;
+    const name = typeof run.name === 'string' ? run.name.trim() : '';
+    if (!name) continue;
+    const prev = latestRunByName.get(name);
+    if (!prev || Number(run.id ?? 0) >= Number(prev.id ?? 0)) {
+      latestRunByName.set(name, run);
+    }
+  }
+
+  // Pick the newest commit status per exact context.
+  const latestStatusByContext = new Map<string, any>();
+  for (const st of commitStatuses) {
+    if (!st || typeof st !== 'object') continue;
+    const ctx = typeof st.context === 'string' ? st.context.trim() : '';
+    if (!ctx) continue;
+    const prev = latestStatusByContext.get(ctx);
+    const curMs = Date.parse(String(st.updated_at || st.created_at || ''));
+    const prevMs = prev ? Date.parse(String(prev.updated_at || prev.created_at || '')) : -Infinity;
+    if (!prev || (Number.isFinite(curMs) && (!Number.isFinite(prevMs) || curMs >= prevMs))) {
+      latestStatusByContext.set(ctx, st);
+    }
+  }
+
+  const items: CheckEvaluationItem[] = [];
+  for (const req of requiredChecks) {
+    const key = req.check_key;
+    if (key.startsWith('status:')) {
+      const ctxName = key.slice('status:'.length);
+      const st = latestStatusByContext.get(ctxName);
+      if (!st) {
+        items.push({
+          check_key: key,
+          display_name: req.display_name,
+          state: 'missing',
+          raw_status: null,
+          raw_conclusion: null,
+          details_url: null,
+          updated_at: null,
+        });
+        continue;
+      }
+      const updatedIso = typeof st.updated_at === 'string' ? st.updated_at : typeof st.created_at === 'string' ? st.created_at : null;
+      const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
+      const stateRaw = String(st.state || 'pending').toLowerCase();
+      const detailsUrl = typeof st.target_url === 'string' && /^https?:\/\//i.test(st.target_url) ? st.target_url : null;
+      if (minUpdatedAtMs !== null && (!Number.isFinite(updatedMs) || updatedMs < minUpdatedAtMs)) {
+        items.push({
+          check_key: key,
+          display_name: req.display_name,
+          state: 'pending',
+          raw_status: 'stale',
+          raw_conclusion: stateRaw,
+          details_url: detailsUrl,
+          updated_at: updatedIso,
+        });
+        continue;
+      }
+      const state: CheckEvaluationItem['state'] = stateRaw === 'success'
+        ? 'passed'
+        : stateRaw === 'pending'
+          ? 'pending'
+          : 'failed';
+      items.push({
+        check_key: key,
+        display_name: req.display_name,
+        state,
+        raw_status: stateRaw === 'pending' ? 'in_progress' : 'completed',
+        raw_conclusion: stateRaw,
+        details_url: detailsUrl,
+        updated_at: updatedIso,
+      });
+    } else if (key.startsWith('check:')) {
+      const runName = key.slice('check:'.length);
+      const run = latestRunByName.get(runName);
+      if (!run) {
+        items.push({
+          check_key: key,
+          display_name: req.display_name,
+          state: 'missing',
+          raw_status: null,
+          raw_conclusion: null,
+          details_url: null,
+          updated_at: null,
+        });
+        continue;
+      }
+      const statusRaw = String(run.status || 'in_progress').toLowerCase();
+      const conclusionRaw = run.conclusion == null ? null : String(run.conclusion).toLowerCase();
+      const updatedIso = typeof run.completed_at === 'string'
+        ? run.completed_at
+        : typeof run.started_at === 'string'
+          ? run.started_at
+          : null;
+      const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
+      const detailsUrl = typeof run.html_url === 'string' && /^https?:\/\//i.test(run.html_url)
+        ? run.html_url
+        : typeof run.details_url === 'string' && /^https?:\/\//i.test(run.details_url)
+          ? run.details_url
+          : null;
+      if (minUpdatedAtMs !== null && (!Number.isFinite(updatedMs) || updatedMs < minUpdatedAtMs)) {
+        items.push({
+          check_key: key,
+          display_name: req.display_name,
+          state: 'pending',
+          raw_status: 'stale',
+          raw_conclusion: conclusionRaw,
+          details_url: detailsUrl,
+          updated_at: updatedIso,
+        });
+        continue;
+      }
+      let state: CheckEvaluationItem['state'];
+      if (statusRaw !== 'completed') {
+        state = 'pending';
+      } else if (conclusionRaw && PASSING_CHECK_CONCLUSIONS.has(conclusionRaw)) {
+        state = 'passed';
+      } else {
+        state = 'failed';
+      }
+      items.push({
+        check_key: key,
+        display_name: req.display_name,
+        state,
+        raw_status: statusRaw,
+        raw_conclusion: conclusionRaw,
+        details_url: detailsUrl,
+        updated_at: updatedIso,
+      });
+    }
+  }
+
+  const failed = items.filter(i => i.state === 'failed');
+  const pending = items.filter(i => i.state === 'pending');
+  const missing = items.filter(i => i.state === 'missing');
+  const overall: RequiredChecksEvaluation['overall'] = !items.length
+    ? 'pending'
+    : failed.length
+      ? 'failed'
+      : pending.length || missing.length
+        ? 'pending'
+        : 'passed';
+  return { overall, items, failed, pending, missing };
+}
+
+/** Matches a GitHub Actions branch glob pattern (e.g. `launchpad-queue/**`, `**`, `*`) against a candidate branch. */
+function matchWorkflowBranchGlob(pattern: string, branch: string): boolean {
+  const clean = pattern.trim();
+  if (!clean || clean.startsWith('!')) return false;
+  // Convert GitHub Actions glob to regex: `**` matches any path segments, `*` matches within one segment.
+  let regex = '^';
+  for (let i = 0; i < clean.length; i++) {
+    if (clean[i] === '*' && clean[i + 1] === '*') {
+      regex += '.*';
+      i++;
+    } else if (clean[i] === '*') {
+      regex += '[^/]*';
+    } else if (clean[i] === '?') {
+      regex += '[^/]';
+    } else {
+      regex += clean[i]!.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  regex += '$';
+  try {
+    return new RegExp(regex).test(branch);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks whether a parsed GitHub Actions workflow YAML triggers on `push` to `launchpad-queue/<baseBranch>/pr-1-0123456789ab`.
+ * Also handles YAML 1.1 quirk where unquoted `on:` parses as boolean key `true`.
+ */
+export function workflowTriggersLaunchpadQueue(yamlContent: string, baseBranch: string): boolean {
+  const sampleBranch = `${PLATFORM_QUEUE_BRANCH_PREFIX}${baseBranch}/pr-1-0123456789ab`;
+  let doc: unknown;
+  try {
+    doc = YAML.parse(yamlContent);
+  } catch {
+    return false;
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
+  const record = doc as Record<string, unknown>;
+  const onNode = record.on ?? record.true;
+  if (onNode == null) return false;
+  if (typeof onNode === 'string') {
+    return onNode.trim() === 'push';
+  }
+  if (Array.isArray(onNode)) {
+    return onNode.some(item => typeof item === 'string' && item.trim() === 'push');
+  }
+  if (typeof onNode !== 'object') return false;
+  const onObj = onNode as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(onObj, 'push')) return false;
+  const push = onObj.push;
+  // `on: { push: null }` or `on: { push: {} }` triggers on all branch pushes.
+  if (push == null) return true;
+  if (typeof push !== 'object' || Array.isArray(push)) return false;
+  const pushObj = push as Record<string, unknown>;
+  const branches = Array.isArray(pushObj.branches) ? pushObj.branches.map(String) : null;
+  const branchesIgnore = Array.isArray(pushObj['branches-ignore']) ? pushObj['branches-ignore'].map(String) : null;
+
+  if (branches && branches.length > 0) {
+    let matched = false;
+    for (const pat of branches) {
+      if (pat.startsWith('!')) {
+        if (matchWorkflowBranchGlob(pat.slice(1), sampleBranch)) matched = false;
+      } else if (matchWorkflowBranchGlob(pat, sampleBranch)) {
+        matched = true;
+      }
+    }
+    return matched;
+  }
+  if (branchesIgnore && branchesIgnore.length > 0) {
+    let ignored = false;
+    for (const pat of branchesIgnore) {
+      if (pat.startsWith('!')) {
+        if (matchWorkflowBranchGlob(pat.slice(1), sampleBranch)) ignored = false;
+      } else if (matchWorkflowBranchGlob(pat, sampleBranch)) {
+        ignored = true;
+      }
+    }
+    return !ignored;
+  }
+  // If only `tags` / `tags-ignore` is configured without `branches`, branch pushes do not trigger.
+  if (pushObj.tags !== undefined || pushObj['tags-ignore'] !== undefined) return false;
+  return true;
+}
+
+export function workflowHasWorkflowDispatch(yamlContent: string): boolean {
+  let doc: unknown;
+  try {
+    doc = YAML.parse(yamlContent);
+  } catch {
+    return false;
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
+  const record = doc as Record<string, unknown>;
+  const onNode = record.on ?? record.true;
+  if (typeof onNode === 'string') return onNode.trim() === 'workflow_dispatch';
+  if (Array.isArray(onNode)) return onNode.some(item => typeof item === 'string' && item.trim() === 'workflow_dispatch');
+  if (onNode && typeof onNode === 'object') {
+    return Object.prototype.hasOwnProperty.call(onNode, 'workflow_dispatch');
+  }
+  return false;
+}
+
+export interface RepositoryMergeCapabilities {
+  allow_merge_commit: boolean;
+  allow_squash_merge: boolean;
+  allow_rebase_merge: boolean;
+  default_branch: string;
+}
+
+export async function readRepositoryMergeCapabilities(github: Pick<GitHub, 'request' | 'path' | 'defaultBranch'>): Promise<RepositoryMergeCapabilities> {
+  const repo = await github.request('GET', github.path(''));
+  return {
+    allow_merge_commit: repo?.allow_merge_commit !== false,
+    allow_squash_merge: repo?.allow_squash_merge !== false,
+    allow_rebase_merge: repo?.allow_rebase_merge !== false,
+    default_branch: typeof repo?.default_branch === 'string' && repo.default_branch ? repo.default_branch : github.defaultBranch || 'main',
+  };
+}
+
+export function isMergeMethodAllowed(method: MergeQueueMethod, caps: RepositoryMergeCapabilities): boolean {
+  if (method === 'merge') return caps.allow_merge_commit;
+  if (method === 'squash') return caps.allow_squash_merge;
+  return caps.allow_rebase_merge;
+}
+
+export function allowedMergeMethods(caps: RepositoryMergeCapabilities): MergeQueueMethod[] {
+  const list: MergeQueueMethod[] = [];
+  if (caps.allow_squash_merge) list.push('squash');
+  if (caps.allow_merge_commit) list.push('merge');
+  if (caps.allow_rebase_merge) list.push('rebase');
+  return list;
+}
+
+export type EnablementValidationResult =
+  | { ok: true; capabilities: RepositoryMergeCapabilities; matchingWorkflows: string[] }
+  | { ok: false; code: string; detail: string; allowed_methods?: MergeQueueMethod[] };
+
+/**
+ * Strong pre-enablement check enforced whenever an administrator enables the LaunchPad platform merge queue:
+ * 1. At least one required check (`status:*` or `check:*`) must be configured.
+ * 2. The chosen `merge_method` must be allowed by GitHub repository settings (`allow_*_merge`).
+ * 3. In `temp_branch` mode, at least one workflow under `.github/workflows/` on `baseBranch` must trigger on
+ *    `push` to `launchpad-queue/**`.
+ * 4. In `pr_checks_reverify` mode, if `reverifyWorkflow` is specified, verify that workflow file exists on `baseBranch`
+ *    and supports `workflow_dispatch` (when specified as a filename).
+ */
+export async function validateMergeQueueEnablement(
+  github: Pick<GitHub, 'request' | 'path' | 'defaultBranch'>,
+  params: {
+    baseBranch: string;
+    validationMode: MergeQueueValidationMode;
+    mergeMethod: MergeQueueMethod;
+    requiredChecks: readonly { check_key: string; display_name: string }[];
+    reverifyWorkflow?: string | null;
+  },
+): Promise<EnablementValidationResult> {
+  if (!params.requiredChecks.length) {
+    return {
+      ok: false,
+      code: 'required_checks_empty',
+      detail: '开启平台合并队列前至少需要配置 1 个必需检查（支持 Commit Status 与 Check Run）。',
+    };
+  }
+
+  let capabilities: RepositoryMergeCapabilities;
+  try {
+    capabilities = await readRepositoryMergeCapabilities(github);
+  } catch {
+    return {
+      ok: false,
+      code: 'repository_settings_unreadable',
+      detail: '无法读取 GitHub 仓库合入设置（allow_*_merge），请确认应用令牌权限后重试。',
+    };
+  }
+
+  if (!isMergeMethodAllowed(params.mergeMethod, capabilities)) {
+    const allowed = allowedMergeMethods(capabilities);
+    return {
+      ok: false,
+      code: 'merge_method_not_allowed',
+      detail: `当前 GitHub 仓库未启用 ${params.mergeMethod} 合入方式（仓库允许：${allowed.join(' / ') || '无'}）。`,
+      allowed_methods: allowed,
+    };
+  }
+
+  const matchingWorkflows: string[] = [];
+  if (params.validationMode === 'temp_branch') {
+    let entries: any;
+    try {
+      entries = await github.request(
+        'GET',
+        github.path(`/contents/.github/workflows?ref=${encodeURIComponent(params.baseBranch)}`),
+        undefined,
+        true,
+      );
+    } catch {
+      return {
+        ok: false,
+        code: 'workflows_unreadable',
+        detail: `无法读取目标分支 ${params.baseBranch} 的 .github/workflows/ 目录，无法确认是否包含 launchpad-queue/** 触发配置。`,
+      };
+    }
+    const files = Array.isArray(entries)
+      ? entries.filter((item: any) => item?.type === 'file' && /\.(?:ya?ml)$/i.test(String(item?.name || '')))
+      : [];
+    for (const file of files.slice(0, 60)) {
+      const filePath = String(file.path || `.github/workflows/${file.name}`);
+      try {
+        const contentRes = await github.request(
+          'GET',
+          github.path(`/contents/${filePath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(params.baseBranch)}`),
+          undefined,
+          true,
+        );
+        if (!contentRes || typeof contentRes.content !== 'string') continue;
+        const decoded = Buffer.from(contentRes.content, 'base64').toString('utf8');
+        if (workflowTriggersLaunchpadQueue(decoded, params.baseBranch)) {
+          matchingWorkflows.push(String(file.name));
+        }
+      } catch {
+        // Ignore single unreadable workflow file; others may still match.
+      }
+    }
+    if (!matchingWorkflows.length) {
+      return {
+        ok: false,
+        code: 'temp_branch_workflow_trigger_missing',
+        detail: `目标分支 ${params.baseBranch} 的 .github/workflows/ 中未检测到监听 launchpad-queue/** 的 push 工作流。请在工作流添加 on.push.branches: ['launchpad-queue/**']，或改用「PR 门禁复验模式」。`,
+      };
+    }
+  } else if (params.reverifyWorkflow && /\.(?:ya?ml)$/i.test(params.reverifyWorkflow)) {
+    const cleanName = params.reverifyWorkflow.replace(/^\.github\/workflows\//, '');
+    const wfPath = `.github/workflows/${cleanName}`;
+    try {
+      const contentRes = await github.request(
+        'GET',
+        github.path(`/contents/${wfPath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(params.baseBranch)}`),
+        undefined,
+        true,
+      );
+      if (!contentRes || typeof contentRes.content !== 'string') {
+        return {
+          ok: false,
+          code: 'reverify_workflow_not_found',
+          detail: `目标分支 ${params.baseBranch} 上找不到复验工作流 ${wfPath}。`,
+        };
+      }
+      const decoded = Buffer.from(contentRes.content, 'base64').toString('utf8');
+      if (!workflowHasWorkflowDispatch(decoded)) {
+        return {
+          ok: false,
+          code: 'reverify_workflow_missing_dispatch',
+          detail: `复验工作流 ${wfPath} 未声明 workflow_dispatch 触发器，主干前进后将无法自动触发复验。`,
+        };
+      }
+      matchingWorkflows.push(cleanName);
+    } catch {
+      return {
+        ok: false,
+        code: 'reverify_workflow_unreadable',
+        detail: `无法读取复验工作流 ${wfPath}，请确认文件名及权限。`,
+      };
+    }
+  }
+
+  return { ok: true, capabilities, matchingWorkflows };
+}
+
+/** Determines whether a GitHub PR object originates from a fork (or a deleted head fork repository). */
+export function isForkPullRequest(pr: any): boolean {
+  const head = pr?.head;
+  const base = pr?.base;
+  if (head && typeof head === 'object' && Object.prototype.hasOwnProperty.call(head, 'repo') && head.repo === null) {
+    // GitHub sets `head.repo = null` when the contributor deleted their fork repository.
+    return true;
+  }
+  const headRepo = head?.repo;
+  const baseRepo = base?.repo;
+  if (headRepo && baseRepo) {
+    if (headRepo.id != null && baseRepo.id != null) {
+      return String(headRepo.id) !== String(baseRepo.id);
+    }
+    if (typeof headRepo.full_name === 'string' && typeof baseRepo.full_name === 'string') {
+      return headRepo.full_name.toLowerCase() !== baseRepo.full_name.toLowerCase();
+    }
+  }
+  if (headRepo?.fork === true) return true;
+  if (typeof head?.label === 'string' && typeof base?.label === 'string') {
+    const headOwner = head.label.split(':')[0]?.toLowerCase();
+    const baseOwner = base.label.split(':')[0]?.toLowerCase();
+    if (headOwner && baseOwner && headOwner !== baseOwner) return true;
+  }
+  return false;
+}
+
+export interface ForkApprovalCheckResult {
+  allowed: boolean;
+  approvedBy: string | null;
+  reason?: string;
+}
+
+/**
+ * Enforces the Fork PR security boundary (aligned with GitHub's native merge queue policy):
+ * - A Fork PR may enter and stay in the platform merge queue ONLY if a human maintainer with write/maintain/admin
+ *   repository access has either:
+ *     (a) explicitly requested/confirmed enqueueing this exact `headSha` (e.g. console maintainer action, verified
+ *         maintainer `merge_request`, or interactive personal delegate), OR
+ *     (b) submitted an active (non-dismissed, non-superseded) `APPROVED` GitHub review pinned to this exact `headSha`.
+ * - Furthermore, if any human maintainer's latest review on this PR is `CHANGES_REQUESTED`, or if a previously
+ *   relied-upon `github_review:<id>` approval is dismissed/superseded, the Fork PR is immediately rejected / evicted.
+ */
+export async function verifyForkPrMaintainerApproval(
+  store: Store,
+  github: Pick<GitHub, 'pages' | 'path'>,
+  repositoryId: string,
+  prNumber: number,
+  lockedHeadSha: string,
+  options: {
+    explicitApprover?: string | null;
+    priorApprovedBy?: string | null;
+  } = {},
+): Promise<ForkApprovalCheckResult> {
+  const sha = lockedHeadSha.toLowerCase();
+  let reviews: any[];
+  try {
+    reviews = await github.pages(github.path(`/pulls/${prNumber}/reviews`));
+  } catch {
+    return {
+      allowed: false,
+      approvedBy: null,
+      reason: '无法读取 Fork PR 的维护者检视记录，按安全默认拒绝入队/继续验证。',
+    };
+  }
+
+  // Track each human reviewer's latest decisive review state (`APPROVED` / `CHANGES_REQUESTED` / `DISMISSED`).
+  const latestByUser = new Map<string, { state: string; commitId: string; login: string }>();
+  for (const rev of reviews) {
+    if (!rev || typeof rev !== 'object') continue;
+    const user = rev.user;
+    if (!user || user.type === 'Bot' || user.id == null) continue;
+    const userId = String(user.id);
+    const state = String(rev.state || '').toUpperCase();
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(state)) continue;
+    const commitId = typeof rev.commit_id === 'string' ? rev.commit_id.toLowerCase() : '';
+    latestByUser.set(userId, { state, commitId, login: String(user.login || userId) });
+  }
+
+  let validMaintainerApprover: { userId: string; login: string } | null = null;
+  for (const [userId, info] of latestByUser) {
+    const isMaint = await githubMaintainer(store, repositoryId, userId);
+    if (!isMaint) continue;
+    // Any active maintainer CHANGES_REQUESTED vetoes Fork PR execution even if previously approved.
+    if (info.state === 'CHANGES_REQUESTED') {
+      return {
+        allowed: false,
+        approvedBy: null,
+        reason: `维护者 @${info.login} 对该 Fork PR 提交了修改要求（CHANGES_REQUESTED），已禁止/移出队列。`,
+      };
+    }
+    if (info.state === 'APPROVED' && info.commitId === sha) {
+      validMaintainerApprover = { userId, login: info.login };
+    }
+  }
+
+  // If this entry previously relied on a GitHub review approval, that review (or another maintainer's exact-SHA
+  // approval) must still be active; dismissal immediately evicts it.
+  if (options.priorApprovedBy?.startsWith('github_review:')) {
+    if (validMaintainerApprover) {
+      return { allowed: true, approvedBy: `github_review:${validMaintainerApprover.userId}:${validMaintainerApprover.login}` };
+    }
+    return {
+      allowed: false,
+      approvedBy: null,
+      reason: `Fork PR 对当前提交 ${sha.slice(0, 12)} 的维护者批准已被撤销或失效，已立即移出队列。`,
+    };
+  }
+
+  if (options.explicitApprover) {
+    return { allowed: true, approvedBy: options.explicitApprover };
+  }
+  if (options.priorApprovedBy?.startsWith('explicit:')) {
+    return { allowed: true, approvedBy: options.priorApprovedBy };
+  }
+  if (validMaintainerApprover) {
+    return { allowed: true, approvedBy: `github_review:${validMaintainerApprover.userId}:${validMaintainerApprover.login}` };
+  }
+
+  return {
+    allowed: false,
+    approvedBy: null,
+    reason: `Fork PR 必须先由具备仓库写权限的人类维护者对当前精确提交 ${sha.slice(0, 12)} 提交 APPROVED 检视或显式确认入队，才能进入平台合并队列。`,
+  };
+}
