@@ -1335,7 +1335,9 @@ test('review round 2 hardening: Mode B b1->b2 stale status race blocked, unverif
 
   const { getPlatformMergeQueue } = await import('../../../../dist/merge-queue/index.js');
   await getPlatformMergeQueue(h.store)?.close();
-  let fakeNow = Date.now();
+  // Anchor fake clock at `.300` ms of a second to exercise whole-second GitHub timestamp truncation.
+  let fakeNow = Math.floor(Date.now() / 1000) * 1000 + 300;
+  const wholeSecondIso = ms => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z');
   const queue = new PlatformMergeQueueService(h.store, {
     githubUrl: gh.url,
     now: () => fakeNow,
@@ -1356,92 +1358,98 @@ test('review round 2 hardening: Mode B b1->b2 stale status race blocked, unverif
     required_checks: [{ check_key: 'status:Gate / Merge', display_name: 'Gate / Merge' }],
   });
 
-  // === Blocking: exact b1 -> b2 -> b1 finishes stale Commit Status race ===
+  // === Blocking: exact b1 -> b2 -> b1 finishes stale Commit Status race + whole-second same-second run creation ===
   const base0 = gh.state.refs.get('main');
   const pr801 = gh.addPr(801, { baseSha: base0 });
   const baseB1 = hex40('base-b1');
   const baseB2 = hex40('base-b2');
 
-  // Step 1: main moves to b1 -> dispatch #1 at t1 (Actions run #9001 on b1).
-  gh.advanceBase('main', baseB1, new Date(fakeNow).toISOString());
+  // Step 1: main moves to b1 -> dispatch #1 at t1 (Actions run #9001 on b1, whole-second GitHub timestamps).
+  gh.advanceBase('main', baseB1, wholeSecondIso(fakeNow));
   const t1 = fakeNow;
   await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 801 });
   await queue.tick();
   assert.equal(gh.state.dispatchCalls.length, 1);
   gh.state.actionRuns.set(9001, {
     id: 9001, event: 'workflow_dispatch', head_branch: 'main', head_sha: baseB1,
-    created_at: new Date(t1 + 100).toISOString(), run_started_at: new Date(t1 + 200).toISOString(),
+    created_at: wholeSecondIso(t1 + 100), run_started_at: wholeSecondIso(t1 + 200),
     status: 'completed', conclusion: 'success',
   });
-  // Also seed an earlier normal PR run #9000 that started before b2.
+  // Also seed a normal PR run #9000 created in the same second BEFORE t2 (whole-second truncated -> must still be rejected).
+  fakeNow += 10_000;
+  const t2 = fakeNow; // still ends in .300ms
   gh.state.actionRuns.set(9000, {
     id: 9000, event: 'pull_request', head_branch: pr801.head.ref, head_sha: pr801.head.sha,
-    created_at: new Date(t1 - 60_000).toISOString(), run_started_at: new Date(t1 - 59_000).toISOString(),
+    created_at: wholeSecondIso(t2 - 200), run_started_at: wholeSecondIso(t2 - 100),
     status: 'completed', conclusion: 'success',
   });
 
-  // Step 2: main moves to b2 -> dispatch #2 at t2 (Actions run #9002 on b2).
-  fakeNow += 10_000;
-  const t2 = fakeNow;
-  gh.advanceBase('main', baseB2, new Date(t2).toISOString());
+  // Step 2: main moves to b2 -> dispatch #2 at t2 (.300ms).
+  gh.advanceBase('main', baseB2, wholeSecondIso(t2));
   await queue.tick();
   assert.equal(gh.state.dispatchCalls.length, 2);
 
   // Step 3a: b1's run posts a BARE status after t2 (no target_url, no base_sha) -> MUST NOT merge onto b2!
   fakeNow += 5000;
   gh.state.statusesBySha.set(pr801.head.sha, [{
-    context: 'Gate / Merge', state: 'success', updated_at: new Date(fakeNow).toISOString(),
+    context: 'Gate / Merge', state: 'success', updated_at: wholeSecondIso(fakeNow),
   }]);
   await queue.tick();
   assert.equal(gh.state.prs.get(801).merged, false, 'bare post-dispatch status without provenance MUST NOT merge onto b2');
 
-  // Step 3b: b1's run posts status linking to run #9001 (created at t1 < t2, head_sha=b1) -> MUST NOT merge onto b2!
+  // Step 3b: b1's run posts status linking to run #9001 (even if created in the same second as t2, head_sha=b1 !== b2!) -> MUST NOT merge!
   fakeNow += 5000;
+  gh.state.actionRuns.set(9001, {
+    id: 9001, event: 'workflow_dispatch', head_branch: 'main', head_sha: baseB1,
+    created_at: wholeSecondIso(t2), run_started_at: wholeSecondIso(t2),
+    status: 'completed', conclusion: 'success',
+  });
   gh.state.statusesBySha.set(pr801.head.sha, [{
     context: 'Gate / Merge', state: 'success',
     target_url: `https://github.invalid/${gh.fullName}/actions/runs/9001`,
-    updated_at: new Date(fakeNow).toISOString(),
+    updated_at: wholeSecondIso(fakeNow),
   }]);
   await queue.tick();
-  assert.equal(gh.state.prs.get(801).merged, false, 'status from b1 Actions run #9001 finishing after t2 MUST NOT merge onto b2');
+  assert.equal(gh.state.prs.get(801).merged, false, 'status from b1 Actions run #9001 MUST NOT merge onto b2');
 
-  // Step 3c: pre-dispatch normal PR run #9000 posts status after t2 -> MUST NOT merge onto b2!
+  // Step 3c: same-second pre-dispatch normal PR run #9000 posts status after t2 -> MUST NOT merge onto b2!
   fakeNow += 5000;
   gh.state.statusesBySha.set(pr801.head.sha, [{
     context: 'Gate / Merge', state: 'success',
     target_url: `https://github.invalid/${gh.fullName}/actions/runs/9000`,
-    updated_at: new Date(fakeNow).toISOString(),
+    updated_at: wholeSecondIso(fakeNow),
   }]);
   await queue.tick();
-  assert.equal(gh.state.prs.get(801).merged, false, 'status from pre-dispatch PR run #9000 MUST NOT merge onto b2');
+  assert.equal(gh.state.prs.get(801).merged, false, 'same-second pre-dispatch PR run #9000 MUST NOT merge onto b2');
 
   // Step 3d: status referencing b1 in description -> MUST NOT merge onto b2!
   fakeNow += 5000;
   gh.state.statusesBySha.set(pr801.head.sha, [{
     context: 'Gate / Merge', state: 'success',
     description: `Verified against ${baseB1.slice(0, 12)}`,
-    updated_at: new Date(fakeNow).toISOString(),
+    updated_at: wholeSecondIso(fakeNow),
   }]);
   await queue.tick();
   assert.equal(gh.state.prs.get(801).merged, false, 'status mentioning b1 SHA MUST NOT merge onto b2');
 
-  // Step 4: b2's genuine run #9002 (created >= t2, head_sha=b2) posts status with target_url -> merges onto b2!
+  // Step 4: b2's genuine run #9002 created 500ms after dispatch (SAME clock second, truncated to whole seconds!)
+  // posts whole-second status with target_url -> MUST pass and merge onto b2!
   // Also test Non-blocking #3: first GET /git/commits/:mergedSha returns transient 502, second succeeds -> NO false pause!
-  fakeNow += 5000;
   gh.state.actionRuns.set(9002, {
     id: 9002, event: 'workflow_dispatch', head_branch: 'main', head_sha: baseB2,
-    created_at: new Date(t2 + 500).toISOString(), run_started_at: new Date(t2 + 600).toISOString(),
+    created_at: wholeSecondIso(t2 + 500), run_started_at: wholeSecondIso(t2 + 600),
     status: 'completed', conclusion: 'success',
   });
   gh.state.statusesBySha.set(pr801.head.sha, [{
     context: 'Gate / Merge', state: 'success',
     target_url: `https://github.invalid/${gh.fullName}/actions/runs/9002`,
-    updated_at: new Date(fakeNow).toISOString(),
+    updated_at: wholeSecondIso(t2 + 650),
   }]);
+  fakeNow += 5000;
   const expectedMerged801Sha = hex40(`merged:main:${baseB2}:${pr801.head.sha}:squash`);
   gh.state.failCommitReadOnce.add(expectedMerged801Sha);
   await queue.tick();
-  assert.equal(gh.state.prs.get(801).merged, true, 'verified b2 Actions run #9002 merges PR #801 cleanly');
+  assert.equal(gh.state.prs.get(801).merged, true, 'verified same-second whole-second b2 Actions run #9002 merges PR #801 cleanly');
   assert.equal((await readMergeQueueConfig(h.store, repo.id, 'main'))?.paused, false, 'transient single 502 reading merged commit is retried without false-pausing queue');
 
   // === Unverifiable bare status repo never merges and is removed with unverified_status_origin on timeout ===

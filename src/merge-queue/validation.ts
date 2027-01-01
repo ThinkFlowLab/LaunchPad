@@ -156,7 +156,18 @@ export function evaluateRequiredChecks(
       const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
       const stateRaw = String(st.state || 'pending').toLowerCase();
       const detailsUrl = typeof st.target_url === 'string' && /^https?:\/\//i.test(st.target_url) ? st.target_url : null;
-      if (minUpdatedAtMs !== null && (!Number.isFinite(updatedMs) || updatedMs < minUpdatedAtMs)) {
+      const hasBaseToken = Boolean(expectedBaseSha && statusContainsBaseSha(st, expectedBaseSha));
+      const linkedRunId = expectedBaseSha ? extractActionsRunId(st.target_url, options.repoFullName) : null;
+      const linkedRunVerified = linkedRunId !== null && Boolean(options.verifiedActionRunIds?.has(linkedRunId));
+      // GitHub Commit Status timestamps are truncated to whole seconds. When provenance already proves the status
+      // belongs to `expectedBaseSha` (base SHA token or verified base-bound Actions run), compare against the
+      // dispatch timestamp floored to whole seconds so a genuine same-second status is never falsely rejected.
+      const statusMinMs = minUpdatedAtMs === null
+        ? null
+        : (expectedBaseSha && (hasBaseToken || linkedRunVerified))
+          ? Math.floor(minUpdatedAtMs / 1000) * 1000
+          : minUpdatedAtMs;
+      if (statusMinMs !== null && (!Number.isFinite(updatedMs) || updatedMs < statusMinMs)) {
         items.push({
           check_key: key,
           display_name: req.display_name,
@@ -169,9 +180,6 @@ export function evaluateRequiredChecks(
         continue;
       }
       if (minUpdatedAtMs !== null && expectedBaseSha) {
-        const hasBaseToken = statusContainsBaseSha(st, expectedBaseSha);
-        const linkedRunId = extractActionsRunId(st.target_url, options.repoFullName);
-        const linkedRunVerified = linkedRunId !== null && Boolean(options.verifiedActionRunIds?.has(linkedRunId));
         // If the status explicitly links to an Actions run that failed freshness/base verification, ignore it as stale
         // (even if it posted success or failure after our dispatch, because it ran on an older base).
         if (!hasBaseToken && linkedRunId !== null && !linkedRunVerified) {
