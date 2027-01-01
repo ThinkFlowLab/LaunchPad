@@ -1785,6 +1785,45 @@ test('Step 2: approval-gate auto-enqueue routes to platform queue while enforcin
   assert.deepEqual(afterFailure, { enqueued: false, reason: 'prior_queue_failure' });
   assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0);
 
+  // Unknown/null failure_code on a removed entry also fails closed as prior_queue_failure!
+  const prUnknownFail = gh.addPr(915, { title: 'Unknown removed reason fails closed' });
+  await seedEval(prUnknownFail);
+  await enqueuePlatformQueueEntry(h.store, {
+    repositoryId: repo.id, baseBranch: 'main', prNumber: 915, prTitle: prUnknownFail.title, prUrl: prUnknownFail.html_url,
+    isFork: false, lockedHeadSha: prUnknownFail.head.sha, enqueuedBy: 'approval_gate', enqueuedSource: 'approval_gate',
+  });
+  const active915 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 915);
+  await updateQueueEntry(h.store, active915.id, repo.id, 'main', {
+    state: 'removed', failureCode: null, failureReason: 'unknown', finished: true,
+  });
+  const afterUnknown = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 915, headSha: prUnknownFail.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(afterUnknown, { enqueued: false, reason: 'prior_queue_failure' });
+
+  // Recoverable precondition removals (e.g. approval revoked then re-approved, or converted to draft then ready)
+  // MUST allow auto-enqueue again on the same head once the precondition is restored!
+  const prRecover = gh.addPr(916, { title: 'Recoverable precondition PR' });
+  await seedEval(prRecover);
+  for (const recoverableCode of ['approval_gate_blocked', 'pr_converted_to_draft']) {
+    const recEnq = await autoEnqueueAfterEvaluation({
+      store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 916, headSha: prRecover.head.sha, githubUrl: gh.url, log: () => {},
+    });
+    assert.deepEqual(recEnq, { enqueued: true, position: 1 }, `expected auto-enqueue to succeed before/after ${recoverableCode}`);
+    const live916 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 916);
+    await updateQueueEntry(h.store, live916.id, repo.id, 'main', {
+      state: 'removed', failureCode: recoverableCode, failureReason: `removed for ${recoverableCode}`, finished: true,
+    });
+  }
+  const reEnqAfterDraft = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 916, headSha: prRecover.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(reEnqAfterDraft, { enqueued: true, position: 1 }, 're-evaluating after recoverable precondition removal must auto-enqueue again');
+  const live916Final = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 916);
+  await updateQueueEntry(h.store, live916Final.id, repo.id, 'main', {
+    state: 'cancelled', failureCode: 'cancelled_by_user', failureReason: 'cleanup', finished: true,
+  });
+
   // Explicit human enqueue on PR #911 still works even after prior cancellation!
   const humanReEnq = await admin(`/api/repositories/${repo.id}/merge-queue/entries`, 'POST', { pr_number: 911 });
   assert.equal(humanReEnq.status, 201);
