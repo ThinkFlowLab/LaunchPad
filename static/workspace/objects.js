@@ -14,10 +14,27 @@ const dispatchEventTypeLabels = {
   'check_suite.completed': 'CI 检查完成',
 };
 
-function formatReviewFreshnessContext(review) {
+function reviewStaleBadgeLabel(review, obj) {
+  if (!review?.stale) return '';
+  const commitMismatch = Boolean(
+    review.head_sha && review.current_head_sha
+    && String(review.head_sha).toLowerCase() !== String(review.current_head_sha).toLowerCase(),
+  );
+  if (review.stale_reason === 'pr_closed' && !commitMismatch) {
+    return (obj?.status === 'merged' || obj?.merged) ? '合入前结论' : '关闭前结论';
+  }
+  if (review.stale_reason === 'issue_closed') return '关闭前结论';
+  return '旧版本结论';
+}
+
+function formatReviewFreshnessContext(review, obj) {
   if (!review) return '';
   const sha7 = review.head_sha ? String(review.head_sha).slice(0, 7) : '';
   const curSha7 = review.current_head_sha ? String(review.current_head_sha).slice(0, 7) : '';
+  const commitMismatch = Boolean(
+    review.head_sha && review.current_head_sha
+    && String(review.head_sha).toLowerCase() !== String(review.current_head_sha).toLowerCase(),
+  );
   const timeText = review.updated_at ? (timestamp(review.updated_at) || review.updated_at) : '';
   if (review.stale) {
     let reasonText = '已被最新进展替代';
@@ -28,7 +45,10 @@ function formatReviewFreshnessContext(review) {
     } else if (review.stale_reason === 'revising') {
       reasonText = `${sha7 ? `对应旧提交 ${sha7}，` : ''}bot 正在跟进修改`;
     } else if (review.stale_reason === 'pr_closed') {
-      reasonText = `${sha7 ? `对应提交 ${sha7}，` : ''}该 PR 已结束`;
+      const endLabel = (obj?.status === 'merged' || obj?.merged) ? '该 PR 已合入' : '该 PR 已关闭';
+      reasonText = commitMismatch
+        ? `对应旧提交 ${sha7}${curSha7 ? `（最终提交 ${curSha7}）` : ''}，${endLabel}`
+        : `${sha7 ? `对应提交 ${sha7}，` : ''}${endLabel}`;
     } else if (review.stale_reason === 'developing') {
       reasonText = 'Issue 已进入开发阶段';
     } else if (review.stale_reason === 'pr_opened') {
@@ -53,8 +73,8 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
     const summaryBox = element('div', '', 'issue-chain-block' + (issue.review.stale ? ' issue-chain-review-stale' : ''));
     const headRow = element('div', '', 'issue-chain-meta issue-chain-review-meta');
     headRow.append(element('h3', '检视结论与建议', 'issue-chain-heading'));
-    if (issue.review.stale) headRow.append(badge('旧版本结论', 'neutral'));
-    const ctxText = formatReviewFreshnessContext(issue.review);
+    if (issue.review.stale) headRow.append(badge(reviewStaleBadgeLabel(issue.review, issue), 'neutral'));
+    const ctxText = formatReviewFreshnessContext(issue.review, issue);
     if (ctxText) headRow.append(element('span', ctxText, 'muted issue-chain-review-ctx'));
     summaryBox.append(headRow);
     if (issue.review.human_action) {

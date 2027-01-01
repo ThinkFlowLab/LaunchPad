@@ -513,4 +513,153 @@ test('board prs distinguishes merged and closed_unmerged terminal states, exclud
   assert.equal(detail40.status, 200);
   assert.equal(detail40.value.pr.status, 'merged');
   assert.equal(detail40.value.pr.merged_at, '2026-11-20T12:00:00.000Z');
+
+  // #45: closed-then-reopened PR keeps historical closed_at in pr_lifecycle_metrics while state='open' -> stays open, never closed_unmerged
+  await seedPr(store, '101', 45, 'Reopened PR with historical closed_at', { state: 'open', lastSeen: '2026-11-20T12:10:00.000Z' });
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,merged_at,closed_at,updated_at)
+    VALUES('101',45,'Reopened PR with historical closed_at','open',0,0,'alice','main','feat/reopened',${shaNew},'clean','2026-11-19T08:00:00.000Z',NULL,'2026-11-19T12:00:00.000Z','2026-11-20T12:10:00.000Z')`;
+  const openAfterReopen = await admin('/api/board/prs?repository_id=101');
+  const reopened = openAfterReopen.value.prs.find(p => p.number === 45);
+  assert.ok(reopened, 'reopened PR must stay visible in default open PR list');
+  assert.equal(reopened.status, 'pending');
+  assert.equal(reopened.github_state, 'open');
+  assert.equal(reopened.closed_at, null);
+  assert.equal(openAfterReopen.value.counts.closed_unmerged, 0);
+});
+
+test('real pull_request webhooks preserve reopened PRs and keep draft bot PR latest review and CI fresh (#608)', async t => {
+  const { h, admin, a } = await fixture(t);
+  const store = h.store;
+  const shaOld = 'a'.repeat(40);
+  const shaNew = 'b'.repeat(40);
+  const prHeaders = { 'X-GitHub-Event': 'pull_request' };
+  const hook = (delivery, payload) => h.hook(a.path, a.secret, delivery, {
+    repository: { id: 101, full_name: 'acme/widgets' },
+    ...payload,
+  }, prHeaders);
+
+  // 1. Real opened -> closed (unmerged) -> reopened webhooks: historical closed_at must not hide reopened PR
+  const pr50 = (overrides = {}) => ({
+    number: 50,
+    title: 'Reopened via real webhooks',
+    state: 'open',
+    draft: false,
+    merged: false,
+    merged_at: null,
+    closed_at: null,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+    user: { login: 'alice' },
+    head: { sha: shaOld, ref: 'feat/reopen' },
+    base: { ref: 'main' },
+    html_url: 'https://github.com/acme/widgets/pull/50',
+    ...overrides,
+  });
+  await hook('pr-50-open', { action: 'opened', pull_request: pr50() });
+  await hook('pr-50-close', {
+    action: 'closed',
+    pull_request: pr50({ state: 'closed', closed_at: '2026-12-02T00:00:00Z', updated_at: '2026-12-02T00:00:00Z' }),
+  });
+  await hook('pr-50-reopen', {
+    action: 'reopened',
+    pull_request: pr50({ state: 'open', closed_at: null, updated_at: '2026-12-03T00:00:00Z' }),
+  });
+
+  // Verify the metric row really retained historical closed_at while state returned to 'open'
+  const [m50] = await store.pg.sql`SELECT state, closed_at FROM pr_lifecycle_metrics WHERE repository_id='101' AND pr_number=50`;
+  assert.equal(m50.state, 'open');
+  assert.ok(m50.closed_at, 'historical closed_at is retained on reopen');
+
+  const listAfterReopen = await admin('/api/board/prs?repository_id=101');
+  assert.equal(listAfterReopen.status, 200);
+  const row50 = listAfterReopen.value.prs.find(p => p.number === 50);
+  assert.ok(row50, 'reopened PR must remain in default open PR list');
+  assert.equal(row50.status, 'pending');
+  assert.equal(row50.github_state, 'open');
+  assert.equal(row50.closed_at, null);
+  const detail50 = await admin('/api/board/prs/101/50');
+  assert.equal(detail50.status, 200);
+  assert.equal(detail50.value.pr.status, 'pending');
+  assert.equal(detail50.value.pr.closed_at, null);
+
+  // Reopened PR #50 with a human_decision_required review also stays in the collaboration workbench decision queue
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+    VALUES('t-pr-50-rev','101','review.pr','succeeded','检视 PR #50',?,50,?,'2026-12-03T01:00:00Z','2026-12-03T01:05:00Z')`,
+    JSON.stringify({
+      conclusion: 'human_decision_required',
+      recommendation: 'Confirm rollback plan.',
+      findings: [{ id: 'F1', format: 'discussion', body: 'Migration change', requires_human_decision: true, human_action: '请确认回滚方案' }],
+    }),
+    shaOld,
+  );
+  const wbReopened = await admin('/api/repositories/101/workbench');
+  assert.equal(wbReopened.status, 200);
+  assert.ok(wbReopened.value.decisions.some(d => d.source_type === 'pr' && d.object_number === 50), 'reopened PR must stay in workbench decision queue');
+
+  // 2. Real draft bot PR opened at shaOld -> synchronize to shaNew -> human_decision_required review on shaNew
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
+    VALUES('t-iss-51','101','development.issue','pr_opened','开发 Issue #51',51,'2026-12-01T00:00:00Z','2026-12-01T00:05:00Z')`);
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+    VALUES('101',51,'pr-51','999','101','bot/issue-51',?,'t-iss-51',0)`, shaOld);
+  const pr51 = (overrides = {}) => ({
+    number: 51,
+    title: 'Draft bot PR pushed new commit',
+    state: 'open',
+    draft: true,
+    merged: false,
+    merged_at: null,
+    closed_at: null,
+    created_at: '2026-12-01T00:05:00Z',
+    updated_at: '2026-12-01T00:05:00Z',
+    user: { login: 'launchpad-bot[bot]' },
+    head: { sha: shaOld, ref: 'bot/issue-51' },
+    base: { ref: 'main' },
+    html_url: 'https://github.com/acme/widgets/pull/51',
+    ...overrides,
+  });
+  await hook('pr-51-open', { action: 'opened', pull_request: pr51() });
+  await hook('pr-51-sync', {
+    action: 'synchronize',
+    pull_request: pr51({ head: { sha: shaNew, ref: 'bot/issue-51' }, updated_at: '2026-12-02T01:00:00Z' }),
+  });
+
+  // Confirm bot_pull_requests.sha remained shaOld while observed head advanced to shaNew
+  const [bp51] = await store.pg.sql`SELECT sha FROM bot_pull_requests WHERE repository_id='101' AND number=51`;
+  assert.equal(bp51.sha, shaOld);
+
+  // Add failing check on stale shaOld and passing check on current shaNew
+  await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+    VALUES('101',?,'check:unit','unit','completed','failure',NULL,'2026-12-01T00:10:00Z')`, shaOld);
+  await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+    VALUES('101',?,'check:unit','unit','completed','success',NULL,'2026-12-02T01:05:00Z')`, shaNew);
+
+  // Latest review covers shaNew and asks for a human decision
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+    VALUES('t-pr-51-rev','101','review.pr','succeeded','检视 PR #51',?,51,?,'2026-12-02T01:10:00Z','2026-12-02T01:15:00Z')`,
+    JSON.stringify({
+      conclusion: 'human_decision_required',
+      recommendation: 'Need confirmation on API compatibility.',
+      findings: [{ id: 'F1', format: 'discussion', body: 'Schema change', requires_human_decision: true, human_action: '请确认是否保留旧字段' }],
+    }),
+    shaNew,
+  );
+
+  const listDraft = await admin('/api/board/prs?repository_id=101');
+  assert.equal(listDraft.status, 200);
+  const row51 = listDraft.value.prs.find(p => p.number === 51);
+  assert.ok(row51, 'draft bot PR must appear in PR list');
+  assert.equal(row51.status, 'needs_attention');
+  assert.equal(row51.head_sha, shaNew);
+  assert.equal(row51.review.stale, false);
+  assert.equal(row51.review.stale_reason, null);
+  assert.equal(row51.review.current_head_sha, shaNew);
+  assert.ok(row51.human_decision, 'pending human decision on latest draft commit must remain visible');
+  assert.deepEqual(row51.checks, { total: 1, passed: 1, failed: 0, running: 0, failed_names: [] });
+
+  const detail51 = await admin('/api/board/prs/101/51');
+  assert.equal(detail51.status, 200);
+  assert.equal(detail51.value.pr.status, 'needs_attention');
+  assert.equal(detail51.value.pr.review.stale, false);
+  assert.ok(detail51.value.pr.human_decision);
+  assert.deepEqual(detail51.value.pr.checks, { total: 1, passed: 1, failed: 0, running: 0, failed_names: [] });
 });

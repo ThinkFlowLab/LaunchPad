@@ -767,7 +767,8 @@ function workspaceOverview() {
     const req = ++prReqSeq;
     if (isPrsView) prRows.setAttribute('aria-busy', 'true');
     try {
-      const effectiveOffset = (prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly || prIncludeClosed) ? 0 : offset;
+      const hasTransientFilter = Boolean(prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly || (prIncludeClosed && !isTerminalPrGroup));
+      const effectiveOffset = hasTransientFilter ? 0 : offset;
       const params = new URLSearchParams({
         repository_id: id,
         status: isPrsView ? group : 'all',
@@ -810,7 +811,7 @@ function workspaceOverview() {
       if (prPaging.dataset.pageKey !== pageKey) {
         prPaging.dataset.pageKey = pageKey; prPaging.replaceChildren();
         if (effectiveOffset) prPaging.append(consoleLink(prAddress(group, Math.max(0, effectiveOffset - prSize)), '上一页'));
-        if (hasNext && !prSearchQuery && !prBotOnly && !prHighRiskStaleOnly && !prConflictedOnly && !prIncludeClosed) prPaging.append(consoleLink(prAddress(group, effectiveOffset + prSize), '下一页'));
+        if (hasNext && !hasTransientFilter) prPaging.append(consoleLink(prAddress(group, effectiveOffset + prSize), '下一页'));
       }
     } catch (err) {
       if (!alive() || req !== prReqSeq || revoke(err)) return;

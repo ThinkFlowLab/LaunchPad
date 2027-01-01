@@ -61,6 +61,8 @@ function clip(value: unknown, limit = 240): string {
 export interface BotPrInfo {
   branch: string | null;
   sha: string | null;
+  state_head_sha?: string | null;
+  state_updated_at?: string | null;
   revisions: number;
   source_task_id: string | null;
   source_issue_number: number | null;
@@ -73,6 +75,35 @@ export interface PrLifecycleInfo {
   merged_at: string | null;
   closed_at: string | null;
   head_sha: string | null;
+  updated_at?: string | null;
+}
+
+function resolveObservedPrHeadSha(
+  botPr: BotPrInfo | null,
+  lifecycle: PrLifecycleInfo | null,
+  review: Row | undefined,
+  dev: Row | undefined,
+): string | null {
+  const stateSha = botPr?.state_head_sha || null;
+  const lifecycleSha = lifecycle?.head_sha || null;
+  if (stateSha && lifecycleSha) {
+    if (stateSha.toLowerCase() === lifecycleSha.toLowerCase()) return stateSha;
+    const stateAt = botPr?.state_updated_at || botPr?.head_updated_at || '';
+    const lifecycleAt = lifecycle?.updated_at || '';
+    if (lifecycleAt && stateAt && lifecycleAt > stateAt) return lifecycleSha;
+    return stateSha;
+  }
+  if (stateSha) return stateSha;
+  if (lifecycleSha) return lifecycleSha;
+  if (botPr?.sha) return botPr.sha;
+  const reviewHeadSha = review && typeof review.head_sha === 'string' && review.head_sha ? review.head_sha : null;
+  const devHeadSha = dev && typeof dev.head_sha === 'string' && dev.head_sha ? dev.head_sha : null;
+  if (reviewHeadSha && devHeadSha) {
+    const reviewTime = review ? String(review.updated_at || review.created_at || '') : '';
+    const devTime = dev ? String(dev.updated_at || dev.created_at || '') : '';
+    return reviewTime >= devTime ? reviewHeadSha : devHeadSha;
+  }
+  return reviewHeadSha || devHeadSha || null;
 }
 
 function checkSummaryLabel(checks: CheckSummary | null): string {
@@ -119,9 +150,10 @@ export function derivePrRow(
     : null;
   const isDraft = Number(obj.draft) === 1;
   const mergedAt = lifecycle?.merged_at ? String(lifecycle.merged_at) : null;
-  const closedAt = lifecycle?.closed_at ? String(lifecycle.closed_at) : null;
+  const rawClosedAt = lifecycle?.closed_at ? String(lifecycle.closed_at) : null;
   const isMerged = Boolean(lifecycle?.merged || lifecycle?.state === 'merged' || mergedAt);
-  const isClosed = isMerged || String(obj.github_state || 'open') === 'closed' || lifecycle?.state === 'closed' || Boolean(closedAt);
+  const isClosed = isMerged || String(obj.github_state || 'open') === 'closed' || lifecycle?.state === 'closed';
+  const closedAt = isClosed ? rawClosedAt : null;
 
   const devStatus = dev ? String(dev.status) : '';
   const reviewStatus = review ? String(review.status) : '';
@@ -136,11 +168,7 @@ export function derivePrRow(
   const governingDispatch = review ? activeReviewDispatch : intakeDispatch;
 
   const reviewHeadSha = review && typeof review.head_sha === 'string' && review.head_sha ? review.head_sha : null;
-  const devHeadSha = dev && typeof dev.head_sha === 'string' && dev.head_sha ? dev.head_sha : null;
-  const newestTaskHeadSha = reviewHeadSha && devHeadSha
-    ? (reviewTime >= devTime ? reviewHeadSha : devHeadSha)
-    : (reviewHeadSha || devHeadSha);
-  const currentHeadSha = botPr?.sha || lifecycle?.head_sha || newestTaskHeadSha || null;
+  const currentHeadSha = resolveObservedPrHeadSha(botPr, lifecycle, review, dev);
 
   const devBlocked = !!dev && (
     attentionStates.has(devStatus)
@@ -152,7 +180,7 @@ export function derivePrRow(
     || (!!review.human_action && !['ready_for_development', 'no_code_change'].includes(String(review.conclusion ?? '')))
   );
   const devCompletedNewerThanReview = !!dev && doneStates.has(devStatus) && devNewerThanReview;
-  const reviewCommitMismatch = Boolean(reviewHeadSha && currentHeadSha && reviewHeadSha !== currentHeadSha);
+  const reviewCommitMismatch = Boolean(reviewHeadSha && currentHeadSha && reviewHeadSha.toLowerCase() !== currentHeadSha.toLowerCase());
   const reviewStaleReason: 'pr_closed' | 'newer_commit' | 'newer_revision' | 'revising' | null = !review ? null
     : (isMerged || isClosed) ? 'pr_closed'
       : reviewCommitMismatch ? 'newer_commit'
@@ -399,7 +427,7 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
     keys.repos.length ? sql`SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id, it.object_number AS source_issue_number,
         it.task_id AS source_it_task_id, it.status AS source_it_status, it.error_code AS source_it_error_code,
         it.no_changes AS source_it_no_changes, it.summary AS source_it_summary, it.created_at AS source_it_created_at,
-        ps.head_updated_at,
+        ps.head_sha AS state_head_sha, ps.updated_at AS state_updated_at, ps.head_updated_at,
         it.diff_files_count AS source_it_diff_files_count,
         it.workflows_touched AS source_it_workflows_touched,
         it.delivered_at AS source_it_delivered_at,
@@ -410,10 +438,10 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
       JOIN unnest(${keys.repos}::text[], ${keys.numbers}::bigint[]) AS k(r, n) ON p.repository_id=k.r AND p.number=k.n
       LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number
       LEFT JOIN board_issue_tasks it ON it.task_id=p.source_task_id AND it.role_kind='development'` : Promise.resolve([]),
-    keys.repos.length ? sql`SELECT m.repository_id, m.pr_number, m.state, m.merged_at, m.closed_at, m.head_sha
+    keys.repos.length ? sql`SELECT m.repository_id, m.pr_number, m.state, m.merged_at, m.closed_at, m.head_sha, m.updated_at
       FROM pr_lifecycle_metrics m
       JOIN unnest(${keys.repos}::text[], ${keys.numbers}::integer[]) AS k(r, n) ON m.repository_id=k.r AND m.pr_number=k.n` : Promise.resolve([]),
-    keys.repos.length ? sql`SELECT DISTINCT ON (l.repository_id, l.pr_number) l.repository_id, l.pr_number, l.state, l.head_sha
+    keys.repos.length ? sql`SELECT DISTINCT ON (l.repository_id, l.pr_number) l.repository_id, l.pr_number, l.state, l.head_sha, l.last_seen_at
       FROM pull_request_links l
       JOIN unnest(${keys.repos}::text[], ${keys.numbers}::bigint[]) AS k(r, n) ON l.repository_id=k.r AND l.pr_number=k.n
       ORDER BY l.repository_id, l.pr_number, CASE l.state WHEN 'merged' THEN 0 WHEN 'closed' THEN 1 ELSE 2 END, l.last_seen_at DESC` : Promise.resolve([]),
@@ -430,6 +458,7 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
       merged_at: mergedAt,
       closed_at: closedAt,
       head_sha: r.head_sha ? String(r.head_sha) : null,
+      updated_at: r.updated_at ? String(r.updated_at) : null,
     });
   }
   for (const r of oldRows(linkRows)) {
@@ -437,6 +466,7 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
     const existing = lifecycleByPr.get(key);
     const linkState = r.state === 'merged' ? 'merged' : r.state === 'closed' ? 'closed' : r.state === 'open' ? 'open' : null;
     const linkSha = r.head_sha ? String(r.head_sha) : null;
+    const linkSeenAt = r.last_seen_at ? String(r.last_seen_at) : null;
     if (!existing) {
       lifecycleByPr.set(key, {
         state: linkState,
@@ -444,17 +474,20 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
         merged_at: null,
         closed_at: null,
         head_sha: linkSha,
+        updated_at: linkSeenAt,
       });
     } else {
       if (!existing.merged && linkState === 'merged') {
         existing.merged = true;
         existing.state = 'merged';
       }
-      if (!existing.head_sha && linkSha) existing.head_sha = linkSha;
+      if (!existing.head_sha && linkSha) {
+        existing.head_sha = linkSha;
+        if (!existing.updated_at && linkSeenAt) existing.updated_at = linkSeenAt;
+      }
     }
   }
 
-  const shaByPr = new Map<string, { repoId: string; sha: string }>();
   // Source tasks of bot PRs that the Issue projection does not hold (scheduled or manual requests): read by id below.
   const missingSourcePrsByTaskId = new Map<string, Array<{ key: string; repoId: string }>>();
   for (const r of oldRows(botRows)) {
@@ -464,12 +497,13 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
     botPrMap.set(key, {
       branch: r.branch ? String(r.branch) : null,
       sha,
+      state_head_sha: r.state_head_sha ? String(r.state_head_sha) : null,
+      state_updated_at: r.state_updated_at ? String(r.state_updated_at) : null,
       revisions: Number(r.revisions ?? 0),
       source_task_id: sourceTaskId,
       head_updated_at: r.head_updated_at ? String(r.head_updated_at) : null,
       source_issue_number: r.source_issue_number ? Number(r.source_issue_number) : null,
     });
-    if (sha) shaByPr.set(key, { repoId: String(r.repository_id), sha });
     // The development task that opened the PR governs its status until the PR's own tasks are newer (or active).
     if (r.source_it_task_id) {
       const srcRow: Row = {
@@ -517,27 +551,21 @@ export async function loadPrContextMaps(store: Store, objects: Row[]) {
     }
   }
 
-  // Prefer lifecycle head SHA (latest webhook/sync) when not a bot PR, else fallback to newest PR review/dev task.
-  for (const [key, lc] of lifecycleByPr.entries()) {
-    if (!shaByPr.has(key) && lc.head_sha) {
-      const repoId = key.slice(0, key.lastIndexOf(':'));
-      shaByPr.set(key, { repoId, sha: lc.head_sha });
-    }
-  }
-  const taskKeys = new Set([...latestDev.keys(), ...latestReview.keys()]);
-  for (const key of taskKeys) {
+  // Use the same observed head SHA precedence for CI checks as derivePrRow uses for review freshness.
+  const shaByPr = new Map<string, { repoId: string; sha: string }>();
+  for (const obj of objects) {
+    const repoId = String(obj.repository_id ?? '');
+    const number = Number(obj.object_number);
+    if (!repoId || !Number.isSafeInteger(number) || number < 1) continue;
+    const key = `${repoId}:${number}`;
     if (shaByPr.has(key)) continue;
-    const rev = latestReview.get(key);
-    const dev = latestDev.get(key);
-    const revSha = rev && typeof rev.head_sha === 'string' && rev.head_sha ? rev.head_sha : null;
-    const devSha = dev && typeof dev.head_sha === 'string' && dev.head_sha ? dev.head_sha : null;
-    if (!revSha && !devSha) continue;
-    const revTime = rev ? String(rev.updated_at || rev.created_at || '') : '';
-    const devTime = dev ? String(dev.updated_at || dev.created_at || '') : '';
-    const chosen = revSha && devSha ? (revTime >= devTime ? rev : dev) : (revSha ? rev : dev);
-    if (chosen && typeof chosen.head_sha === 'string' && chosen.head_sha) {
-      shaByPr.set(key, { repoId: String(chosen.repository_id), sha: chosen.head_sha });
-    }
+    const sha = resolveObservedPrHeadSha(
+      botPrMap.get(key) ?? null,
+      lifecycleByPr.get(key) ?? null,
+      latestReview.get(key),
+      latestDev.get(key),
+    );
+    if (sha) shaByPr.set(key, { repoId, sha });
   }
 
   const checksBySha = await checkSummaries(sql, [...new Map([...shaByPr.values()].map(p => [`${p.repoId}:${p.sha}`, p])).values()], { failedNames: true });

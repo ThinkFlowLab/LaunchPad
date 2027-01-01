@@ -171,6 +171,7 @@ export async function issuePullRequests(store: Store, repositoryId: string, issu
       ORDER BY CASE l.state WHEN 'open' THEN 0 WHEN 'merged' THEN 1 ELSE 2 END, l.last_seen_at DESC, l.pr_number DESC
       LIMIT ${linkedPullRequestLimit}`,
     sql`SELECT DISTINCT ON (p.number) p.number AS pr_number, p.branch, p.sha,
+        ps.head_sha AS state_head_sha, ps.updated_at AS state_updated_at,
         o.title AS board_title, o.github_state AS board_state, o.draft AS board_draft, o.last_seen AS board_last_seen,
         m.title AS metric_title, m.state AS metric_state, m.is_draft AS metric_draft, m.author_login AS metric_author,
         m.additions, m.deletions, m.changed_files, m.head_sha AS metric_head_sha, m.base_ref, m.head_ref,
@@ -179,6 +180,7 @@ export async function issuePullRequests(store: Store, repositoryId: string, issu
       FROM board_issue_tasks t
       JOIN bot_pull_requests p ON p.source_task_id=t.task_id AND p.repository_id=t.repository_id
       JOIN repositories r ON r.id=p.repository_id
+      LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number
       LEFT JOIN board_objects o ON o.repository_id=p.repository_id AND o.object_type='pr' AND o.object_number=p.number
       LEFT JOIN pr_lifecycle_metrics m ON m.repository_id=p.repository_id AND m.pr_number=p.number
       WHERE t.repository_id=${repositoryId} AND t.object_number=${issueNumber} AND t.role_kind='development'
@@ -231,11 +233,14 @@ export async function issuePullRequests(store: Store, repositoryId: string, issu
     const mergedAt = row.merged_at ? String(row.merged_at) : null;
     const state: 'open' | 'merged' | 'closed' =
       row.metric_state === 'merged' || mergedAt ? 'merged'
-        : row.metric_state === 'closed' || row.board_state === 'closed' || row.closed_at ? 'closed' : 'open';
+        : row.metric_state === 'closed' || row.board_state === 'closed' ? 'closed' : 'open';
     const fullName = String(row.full_name || '');
-    const headSha = typeof row.sha === 'string' && sha40.test(row.sha)
-      ? row.sha
-      : (typeof row.metric_head_sha === 'string' && sha40.test(row.metric_head_sha) ? row.metric_head_sha : null);
+    const stateHeadSha = typeof row.state_head_sha === 'string' && sha40.test(row.state_head_sha) ? row.state_head_sha : null;
+    const metricHeadSha = typeof row.metric_head_sha === 'string' && sha40.test(row.metric_head_sha) ? row.metric_head_sha : null;
+    const botSha = typeof row.sha === 'string' && sha40.test(row.sha) ? row.sha : null;
+    const headSha = stateHeadSha && metricHeadSha
+      ? (String(row.metric_updated_at || '') > String(row.state_updated_at || '') ? metricHeadSha : stateHeadSha)
+      : (stateHeadSha || metricHeadSha || botSha);
     const mergeableState = row.mergeable_state ? String(row.mergeable_state) : null;
     const mergeable = mergeableState === 'clean' || mergeableState === 'unstable' || mergeableState === 'has_hooks'
       ? true
