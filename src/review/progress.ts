@@ -20,6 +20,7 @@ import { readTaskProgress } from '../tasks/progress.js';
 import { deliveryDeclaration, hasClosingKeywordForIssue, type DeliveryDeclaration } from './delivery-state.js';
 import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from './delivery-history.js';
 import { afterPartialDeliverySettled } from './delivery-continuation.js';
+import { MAX_PROGRESS_FAILURES } from './progress-refresh.js';
 export { deliveryDeclaration, hasClosingKeywordForIssue } from './delivery-state.js';
 export {
   recordEmbeddedPrProgressCards,
@@ -543,7 +544,7 @@ async function addIssueLabel(github: GitHub, number: number, label: typeof devel
   }
   await write('POST', github.path(`/issues/${number}/labels`), { labels: [label.name] });
 }
-const maxFailures = 12;
+const maxFailures = MAX_PROGRESS_FAILURES;
 const progressLeaseMs = 5 * 60_000;
 /** Installation-token permissions every Issue progress settlement client needs (Issue labels/comments + PR body check and PR progress card/reminder comments). */
 export const progressGithubPermissions = { issues: 'write', pull_requests: 'write', metadata: 'read' };

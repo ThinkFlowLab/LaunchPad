@@ -4,8 +4,8 @@ import type { Store } from '../storage/database.js';
 /** Minimum interval between routine in-place GitHub progress card edits. */
 export const PROGRESS_CARD_MIN_INTERVAL_MS = 60_000;
 
-/** Matches `maxFailures` in `src/review/progress.ts`; exhausted rows are never re-armed automatically. */
-const MAX_PROGRESS_FAILURES = 24;
+/** Single source of truth for progress settlement max retry failures; exhausted rows (`failures >= 12`) are never re-armed. */
+export const MAX_PROGRESS_FAILURES = 12;
 const HEX40 = /^[0-9a-f]{40}$/i;
 
 function normalizeSha(value: unknown): string | null {
@@ -49,10 +49,15 @@ export async function schedulePrProgressCardRefreshSql(
       SET pending = 1,
           final = 0,
           next_at = CASE
-            WHEN ${immediate} THEN 0
-            WHEN coalesce(card_written_at, 0) > 0 AND card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS} > ${nowMs}
-              THEN card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS}
-            ELSE 0
+            WHEN ${immediate} AND failures = 0 THEN 0
+            ELSE GREATEST(
+              coalesce(next_at, 0),
+              CASE
+                WHEN NOT ${immediate} AND coalesce(card_written_at, 0) > 0 AND card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS} > ${nowMs}
+                  THEN card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS}
+                ELSE 0
+              END
+            )
           END,
           updated_at = ${nowIso}
       WHERE repository_id = ${repositoryId}
@@ -77,10 +82,15 @@ export async function schedulePrProgressCardRefreshSql(
       SET pending = 1,
           final = 0,
           next_at = CASE
-            WHEN ${immediate} THEN 0
-            WHEN coalesce(card_written_at, 0) > 0 AND card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS} > ${nowMs}
-              THEN card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS}
-            ELSE 0
+            WHEN ${immediate} AND failures = 0 THEN 0
+            ELSE GREATEST(
+              coalesce(next_at, 0),
+              CASE
+                WHEN NOT ${immediate} AND coalesce(card_written_at, 0) > 0 AND card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS} > ${nowMs}
+                  THEN card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS}
+                ELSE 0
+              END
+            )
           END,
           updated_at = ${nowIso}
       WHERE repository_id = ${repositoryId}
@@ -94,10 +104,15 @@ export async function schedulePrProgressCardRefreshSql(
     SET pending = 1,
         final = 0,
         next_at = CASE
-          WHEN ${immediate} THEN 0
-          WHEN coalesce(card_written_at, 0) > 0 AND card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS} > ${nowMs}
-            THEN card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS}
-          ELSE 0
+          WHEN ${immediate} AND failures = 0 THEN 0
+          ELSE GREATEST(
+            coalesce(next_at, 0),
+            CASE
+              WHEN NOT ${immediate} AND coalesce(card_written_at, 0) > 0 AND card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS} > ${nowMs}
+                THEN card_written_at + ${PROGRESS_CARD_MIN_INTERVAL_MS}
+              ELSE 0
+            END
+          )
         END,
         updated_at = ${nowIso}
     WHERE repository_id = ${repositoryId}

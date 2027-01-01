@@ -2,6 +2,7 @@ import { Redactor } from '../../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../../github/client.js';
 import { pullRequestInMergeQueue } from '../../github/merge-enqueue.js';
 import { postNamedCheckRun } from '../../review/check-run.js';
+import { schedulePrProgressCardRefresh } from '../../review/progress-refresh.js';
 import type { Store } from '../../storage/database.js';
 import { readRepository } from '../../tasks/repo/reads.js';
 import { evaluateApproval } from '../engine.js';
@@ -155,6 +156,7 @@ async function fail(context: EvaluationFailureContext, errorCategory: GateErrorC
     } catch {
       record = null;
     }
+    if (record) await schedulePrProgressCardRefresh(context.store, context.repositoryId, prNumber).catch(() => 0);
   }
   if (checkRunId && shownOn) {
     // Every check published inside a merge queue is audited, and on a head every failing check of an enforced policy.
@@ -356,6 +358,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     } catch {
       return fail(context, 'storage', headSha, prNumber);
     }
+    await schedulePrProgressCardRefresh(store, repositoryId, pullRequest.number).catch(() => 0);
   }
   // Every check published inside a merge queue is audited, and on a head every failing check of an enforced policy.
   if (queueSha) {

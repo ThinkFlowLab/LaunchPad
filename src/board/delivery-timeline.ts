@@ -1062,7 +1062,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
   };
 }
 
-function pickGoverningPr(prs: readonly DeliveryPrMainline[]): DeliveryPrMainline | null {
+export function pickGoverningPr(prs: readonly DeliveryPrMainline[]): DeliveryPrMainline | null {
   if (!prs.length) return null;
   const openPrs = prs.filter(p => !p.merged && p.github_state !== 'closed');
   const pool = openPrs.length ? openPrs : prs;
