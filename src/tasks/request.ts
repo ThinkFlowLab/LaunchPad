@@ -1102,7 +1102,10 @@ export async function runRequest(
         // If a bot PR already exists for this Issue and we are revising it, check out its head. When this continuous task
         // already owns a PR (round > 1 or recorded source_task_id), pin strictly to THAT PR so #1314 multi-baseline PRs
         // on the same Issue never cross-contaminate. Otherwise select the newest open PR matching any requested branch.
-        const issuePrNumbers = ((await grantedWrites(store, task.id)) ?? []).includes('pull_request')
+        // #288 Phase 2: a continuation stage is a fresh PR on a new stage branch from the latest base; never adopt
+        // the previous partial PR of the same Issue into it.
+        const freshContinuationStage = Boolean(input.delivery_continuation && typeof input.delivery_continuation === 'object');
+        const issuePrNumbers = !freshContinuationStage && ((await grantedWrites(store, task.id)) ?? []).includes('pull_request')
           ? pinnedBotPrNumber
             ? [pinnedBotPrNumber]
             : (await store.pg.sql`SELECT b.number FROM bot_pull_requests b JOIN tasks t ON t.id=b.source_task_id

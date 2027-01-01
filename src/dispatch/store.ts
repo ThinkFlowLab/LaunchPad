@@ -1,4 +1,5 @@
 import { lockProjectConfigurationForRead, readPolicy } from '../projects/repo/configuration.js';
+import { partialDeliveryBudgetState } from '../review/delivery-history.js';
 import { readEffectiveManagerPrompt, type ManagerPrompt } from './settings.js';
 import { recordBotPrRequests } from '../review/repo.js';
 import { deferStewardEvent, shouldDeferStewardEvent } from '../review/steward.js';
@@ -560,14 +561,16 @@ export async function continuations(
       ? 'issue'
       : (String(merge?.kinds?.[0] || '').endsWith('.pr') ? 'pr' : 'issue');
 
+  const continuationEvent = String(event.type || '') === 'development.continuation';
   const issueBotPrs = objectType === 'issue' ? await botPullRequestsOfIssue(store, repo, objectNumber) : [];
   const objectDev = await findObjectDevelopmentContinuation(store, repo, objectType, objectNumber, issueBotPrs);
   const botPrOpen = objectType === 'pr' && (objectDev?.kind === 'resumable' || await isBotPrOpen(store, repo, objectNumber));
 
   // Linked open bot PRs of an Issue share the same Object Manager thread (`<repo>:issue:<N>`): expose their
-  // resumable dormant development tasks so targeting `pr #<M>` from an Issue event never deadlocks.
+  // resumable dormant development tasks so targeting `pr #<M>` from an Issue event never deadlocks. A multi-PR
+  // continuation event (#288 Phase 2) must start a new stage task instead of joining the older partial PR task.
   const issueLinkedResumable: Row[] = [];
-  if (objectType === 'issue' && issueBotPrs.length) {
+  if (objectType === 'issue' && issueBotPrs.length && !continuationEvent) {
     for (const prNumber of issueBotPrs) {
       const prDev = await findObjectDevelopmentContinuation(store, repo, 'pr', prNumber);
       if (prDev?.kind === 'resumable' && !issueLinkedResumable.some(t => String(t.id) === String(prDev.task.id))) {
@@ -919,6 +922,13 @@ export async function genericRefusal(
   if (writes.includes('pull_request') && target && (target.type === 'issue' || target.type === 'pr') && target.number) {
     if (target.type === 'issue' && !await actionsDevelopmentAllowed(store, repo, target.number)) {
       return { work: 'pull_request', code: 'actions_development_not_allowed', reason: '这是 Actions 失败提报的 Issue，项目已关闭 Actions 失败处理或权限上限不到「可开 PR」（develop）。' };
+    }
+    if (target.type === 'issue' && (context.event.type === 'development.continuation' || Boolean((context.facts as any)?.continuation))) {
+      const budget = await partialDeliveryBudgetState(store, repo, target.number, policy);
+      if (budget.exceeded) {
+        return { work: 'pull_request', code: 'partial_delivery_budget_exceeded',
+          reason: `Issue #${target.number} 已连续开出 ${budget.count} 个部分交付 PR，达到项目上限 ${budget.budget}（max_partial_prs）；自动续接已停止并转 bot-needs-human，请等待人工决定，不要继续拆分。` };
+      }
     }
     const existing = await findObjectDevelopmentContinuation(store, repo, target.type, target.number);
     if (existing?.kind === 'active') {
@@ -1715,15 +1725,28 @@ export async function applyDecision(store: Store, event: Row, decision: Decision
               refuse({ work: 'pull_request', code: 'development_basis_required', reason: '开发这个 Issue 需要依据（开发标签、维护者的要求或 Manager 提示词里的规则），这次决定没有给出。' });
               declined.push('pull_request');
             } else {
-              const task = await createManagedTask(store, caller!, checked.role ?? null, executor =>
-                createGenericDispatchedTask(store, current, checked, executor, options, after)
-              );
-              if (task) {
-                if (basis) await recordBasis(store, task, basis);
-                created.push(task);
-                if (await linked(task, 'created')) await log(store, task, { type: 'dispatch', relation: 'created', event_id: current.id, event_type: current.type, role: checked.role ?? null, writes, reason: checked.reason, detail: `Manager 因事件「${current.summary}」新建任务（${checked.role ?? 'team'}）：${checked.reason}` });
-              } else {
-                declined.push(checked.option_ids[0] ?? checked.role ?? 'task.request');
+              let budgetRefused = false;
+              if (isIssueDev && basis && (basis.kind === 'project_rule' || basis.kind === 'own_issue')) {
+                const budgetPolicy = context.configuration?.policy ?? await readPolicy(store, String(current.repository_id));
+                const budget = await partialDeliveryBudgetState(store, String(current.repository_id), Number(checked.target!.number), budgetPolicy);
+                if (budget.exceeded) {
+                  refuse({ work: 'pull_request', code: 'partial_delivery_budget_exceeded',
+                    reason: `Issue #${checked.target!.number} 已连续开出 ${budget.count} 个部分交付 PR，达到项目上限 ${budget.budget}（max_partial_prs）；自动续接已停止并转 bot-needs-human，请等待人工决定，不要继续拆分。` });
+                  declined.push('pull_request');
+                  budgetRefused = true;
+                }
+              }
+              if (!budgetRefused) {
+                const task = await createManagedTask(store, caller!, checked.role ?? null, executor =>
+                  createGenericDispatchedTask(store, current, checked, executor, options, after)
+                );
+                if (task) {
+                  if (basis) await recordBasis(store, task, basis);
+                  created.push(task);
+                  if (await linked(task, 'created')) await log(store, task, { type: 'dispatch', relation: 'created', event_id: current.id, event_type: current.type, role: checked.role ?? null, writes, reason: checked.reason, detail: `Manager 因事件「${current.summary}」新建任务（${checked.role ?? 'team'}）：${checked.reason}` });
+                } else {
+                  declined.push(checked.option_ids[0] ?? checked.role ?? 'task.request');
+                }
               }
             }
           }

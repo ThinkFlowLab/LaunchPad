@@ -23,6 +23,7 @@ import { querySameHeadBotReviewStatus, type SameHeadBotReviewStatus } from './bl
 import { publishBotPrCodeReviewCheckRunIfVerified, type BotPrCheckRunCandidate } from './check-run.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { HEX40 } from '../github/git-push.js';
+import { handleClosedIssueContinuation, handleMergedPullRequestContinuation } from './delivery-continuation.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
 // A person's go-ahead for development: the development label is on the Issue. Whether the Issue should be developed
@@ -663,6 +664,17 @@ export async function queueWebhook(
   if (!policy?.enabled) return filtered('project_disabled', '项目已停用，事件不交给 Manager。');
   if (event === 'issues' && !policy.actions_failures_enabled && await actionsReport(store, repositoryId, number))
     return filtered('actions_failures_disabled', '这是 Actions 失败提报的 Issue，项目关闭了 Actions 失败处理。');
+  // Phase 2 of #288: merged PRs and completed dependency Issues wake open Issues' Managers (deduplicated by event key).
+  if (event === 'pull_request' && action === 'closed') {
+    await handleMergedPullRequestContinuation(store, repositoryId, payload).catch(error => {
+      console.warn(`[delivery-continuation] merged PR wake failed: ${(error as Error)?.message}`);
+    });
+  }
+  if (event === 'issues' && action === 'closed' && !(payload as any).issue?.pull_request) {
+    await handleClosedIssueContinuation(store, repositoryId, payload).catch(error => {
+      console.warn(`[delivery-continuation] closed Issue wake failed: ${(error as Error)?.message}`);
+    });
+  }
   const record = (input: EventInput) => recordEvent(store, input);
   // PR Steward (#47): track default-branch CI health and replay deferred automatic PR repairs after recovery.
   const steward = await recordStewardDefaultBranchEvent(store, repositoryId, event, payload, { policy, nowMs: processing?.now });

@@ -985,7 +985,7 @@ function classifyEventCategory(eventType: string): EventTriggerView['event_categ
   if (eventType === 'board_data.uploaded') return 'board_data';
   if (eventType === 'workflow_run' || eventType === 'workflow_job' || eventType === 'status' || eventType === 'check_run') return 'ci_webhook';
   if (eventType === 'actions.run_failed') return 'actions';
-  if (eventType.startsWith('issue.') || eventType.startsWith('pull_request.') || eventType === 'review.published' || eventType === 'development.stopped') return 'issue_pr';
+  if (eventType.startsWith('issue.') || eventType.startsWith('pull_request.') || eventType === 'review.published' || eventType === 'development.stopped' || eventType === 'development.continuation') return 'issue_pr';
   return 'other';
 }
 

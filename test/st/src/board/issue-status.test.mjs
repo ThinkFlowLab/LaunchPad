@@ -417,3 +417,68 @@ test('board issues marks earlier human_decision_required review as stale once de
   assert.equal(detail.value.linked_pull_requests_total, 1);
   assert.equal(detail.value.linked_pull_requests[0].number, 9125);
 });
+
+test('board issues exposes the multi-PR delivery chain and budget escalation without changing the 7 status ids', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+  const seedIssue = async (number, title) => {
+    await seed(store, `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
+      VALUES('101','issue',?,?,'open',0,?,?,?,?)`, number, title, '2026-11-23T10:00:00.000Z', '2026-11-23T10:00:00.000Z', '2026-11-23T10:00:00.000Z', '2026-11-23T10:00:00.000Z');
+  };
+  const seedTask = async ({ issue, taskId, pr, state, merged, milestones, updated, budgetEscalated = 0, closingPr = null, closingOk = 0 }) => {
+    await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      taskId, '101', 'task.request', 'pr_opened', `开发 Issue #${issue}`,
+      JSON.stringify({ generic: true, target: { type: 'issue', number: issue } }),
+      JSON.stringify({ pr_number: pr, pr_url: `https://github.com/org/repo/pull/${pr}` }),
+      issue, '2026-11-23T09:00:00.000Z', updated);
+    await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', taskId, JSON.stringify(['pull_request']), '2026-11-23T09:00:00.000Z');
+    await store.pg.sql`INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+      VALUES('101',${pr},${`pr-${pr}`},'999','101',${`bot/issue-${issue}-${pr}`},${'a'.repeat(40)},${taskId},0)`;
+    await store.pg.sql`INSERT INTO bot_pr_states(repository_id,number,state,draft,merged,head_sha,html_url,updated_at)
+      VALUES('101',${pr},${state},0,${merged ? 1 : 0},${'a'.repeat(40)},${`https://github.com/org/repo/pull/${pr}`},'now')`;
+    await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,handoff_pr,closing_keyword_pr,closing_keyword_ok,budget_escalated,settled_status,pending,final,created_at,updated_at)
+      VALUES(${taskId},'101',${issue},'zh',${JSON.stringify(milestones)},${pr},${closingPr},${closingOk},${budgetEscalated},'pr_opened',0,1,${updated},${updated})`;
+  };
+  // Issue 40: two partial deliveries, second is open and budget escalated.
+  await seedIssue(40, 'Multi-PR budget issue');
+  await seedTask({ issue: 40, taskId: 't40-1', pr: 140, state: 'closed', merged: true, updated: '2026-11-23T10:00:00.000Z',
+    milestones: { completed: { changes: ['Stage 1'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Stage 2', 'Stage 3'] } } });
+  await seedTask({ issue: 40, taskId: 't40-2', pr: 141, state: 'open', merged: false, updated: '2026-11-23T11:00:00.000Z', budgetEscalated: 1,
+    milestones: { completed: { changes: ['Stage 2'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Stage 3'] } } });
+  // Issue 41: an older partial PR merged, then a closing complete PR currently open.
+  await seedIssue(41, 'Closing PR after partial issue');
+  await seedTask({ issue: 41, taskId: 't41-1', pr: 142, state: 'closed', merged: true, updated: '2026-11-23T10:00:00.000Z',
+    milestones: { completed: { changes: ['Part 1'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Part 2'] } } });
+  await seedTask({ issue: 41, taskId: 't41-2', pr: 143, state: 'open', merged: false, updated: '2026-11-23T11:00:00.000Z', closingPr: 143, closingOk: 1,
+    milestones: { completed: { changes: ['Part 2'], tests: ['npm test'], delivery_status: 'complete' } } });
+
+  const list = await admin('/api/board/issues?repository_id=101');
+  assert.equal(list.status, 200);
+  const byNum = new Map(list.value.issues.map(item => [item.number, item]));
+  const escalated = byNum.get(40), closing = byNum.get(41);
+  assert.equal(escalated.status, 'blocked');
+  assert.match(escalated.reason, /连续部分交付 PR 已达到上限（2\/3）/);
+  assert.match(escalated.reason, /#140、#141/);
+  assert.equal(escalated.delivery.budget_escalated, true);
+  assert.equal(escalated.delivery.partial_count, 2);
+  assert.equal(escalated.delivery.max_partial_prs, 3);
+  assert.deepEqual(escalated.delivery.prs.map(pr => [pr.number, pr.state, pr.status, pr.closing_keyword]), [
+    [140, 'merged', 'partial', 'refs'], [141, 'open', 'partial', 'refs'],
+  ]);
+  assert.equal(closing.status, 'pr_opened');
+  assert.equal(closing.delivery.status, 'complete');
+  assert.equal(closing.delivery.closing_keyword, true);
+  assert.deepEqual(closing.delivery.prs.map(pr => [pr.number, pr.state, pr.status, pr.closing_keyword]), [
+    [142, 'merged', 'partial', 'refs'], [143, 'open', 'complete', 'closes'],
+  ]);
+  assert.equal(list.value.counts.blocked, 1);
+  assert.equal(list.value.counts.needs_human, 1);
+  assert.equal(list.value.counts.pr_opened, 1);
+  // Stable filter ids still work: blocked includes budget escalation, pr_opened only the closing PR.
+  assert.deepEqual((await admin('/api/board/issues?repository_id=101&status=blocked')).value.issues.map(item => item.number), [40]);
+  assert.deepEqual((await admin('/api/board/issues?repository_id=101&status=pr_opened')).value.issues.map(item => item.number), [41]);
+  const detail = await admin('/api/board/issues/101/40');
+  assert.equal(detail.status, 200);
+  assert.equal(detail.value.issue.delivery.prs.length, 2);
+  assert.equal(detail.value.issue.delivery.budget_escalated, true);
+});

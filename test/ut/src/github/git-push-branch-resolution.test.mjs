@@ -150,3 +150,22 @@ test('resolveTaskBotBranch allows pushing to continued open/draft bot PR branch 
   assert.equal(protectedPush.error, 'branch_not_owned');
   assert.match(protectedPush.detail, /protected\/base branch/);
 });
+
+
+test('a continuation stage task gets its own deterministic stage branch and never adopts the older partial PR', async t => {
+  const store = await makeStore(t);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('old-stage','101','task.request','pr_opened','old',411)");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('new-stage','101','task.request','queued','new',411)");
+  await seed(store, "INSERT INTO bot_branches(repository_id,branch,task_id) VALUES('101','bot/issue-411','old-stage')");
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',55,'5500','999','101','bot/issue-411',?,'old-stage',0)", 'a'.repeat(40));
+  await seed(store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,updated_at) VALUES('101',55,'open',0,'main',?,?,'now')", 'b'.repeat(40), 'a'.repeat(40));
+  const newTask = copyGet(store, "SELECT * FROM tasks WHERE id='new-stage'");
+  const input = { target: { type: 'issue', number: 411 }, default_branch: 'main', delivery_continuation: { issue_number: 411, trigger: 'partial_pr_opened', stage: 2, previous_pr: { number: 55 } } };
+  assert.equal(defaultTaskBotBranch(newTask, input, 'main'), 'bot/issue-411-stage-2');
+  const resolved = await resolveTaskBotBranch(store, newTask, input, undefined, 'main', 'main');
+  assert.equal(resolved.ok, true, JSON.stringify(resolved));
+  assert.equal(resolved.branch, 'bot/issue-411-stage-2');
+  assert.equal(resolved.existingPr, null, 'stage 2 must not adopt the earlier partial PR on bot/issue-411');
+  assert.equal(resolved.ownerTaskId, 'new-stage');
+  assert.equal(defaultTaskBotBranch(newTask, { ...input, base_branch: 'release/v2' }, 'main'), 'bot/issue-411-stage-2-release-v2');
+});

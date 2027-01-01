@@ -136,7 +136,7 @@ function automationSection() {
   rulesSectionCard.dataset.overviewAnchor = 'automation-rules-table';
   const rulesHead = element('div', '', 'automation-section-head');
   const rulesTitle = element('div', '', 'automation-section-title');
-  rulesTitle.append(element('h2', '统一确定性规则与脚本'), badge('全部 23 类事件 · 单次匹配去重', 'info'));
+  rulesTitle.append(element('h2', '统一确定性规则与脚本'), badge('全部 24 类事件 · 单次匹配去重', 'info'));
   rulesHead.append(rulesTitle);
   const rulesMount = element('div', '');
   rulesSectionCard.append(rulesHead, rulesMount);

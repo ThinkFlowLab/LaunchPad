@@ -37,6 +37,7 @@ import { accountScopeSummary, deleteAccountRecord, ownerNames } from './account-
 import { accountAppPermissionsUrl } from './github-links.js';
 import { isAccountUsedForGithubLogin, revokeGithubLoginForAccount } from '../identity/github-login.js';
 import { clearProfileOnDisable, profileMetaBatch } from '../identity/profile/service.js';
+import { maxPartialPrsValue } from '../review/delivery-history.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -477,11 +478,12 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
   repository(store,user,id);
       fields(body, ['model_id', 'capability_ceiling', 'review_enabled', 'development_enabled', 'actions_failures_enabled', 'steward_enabled', 'enabled', 'base_branch',
         'review_issues','review_pull_requests','review_pr_updates','review_issue_updates','review_pr_discussion','review_language','review_learning_mode','task_concurrency','review_reserved_slots','role_concurrency','command_timeout_seconds','delivery_gates',
-        'review_label','development_label','developing_label','needs_human_label','auto_merge_policy','direct_branch_writes']);
+        'review_label','development_label','developing_label','needs_human_label','auto_merge_policy','direct_branch_writes','max_partial_prs']);
       const labels = Object.fromEntries(['review_label', 'development_label', 'developing_label', 'needs_human_label']
         .filter(key => body[key] !== undefined).map(key => [key, body[key]])) as Partial<Labels>;
       if (body.auto_merge_policy !== undefined && !isAutoMergePolicy(body.auto_merge_policy)) fail(400, 'invalid_auto_merge_policy', 'auto_merge_policy');
       if (body.direct_branch_writes !== undefined && typeof body.direct_branch_writes !== 'boolean') fail(400, 'invalid_direct_branch_writes', 'direct_branch_writes');
+      if (body.max_partial_prs !== undefined && maxPartialPrsValue(body.max_partial_prs) === null) fail(400, 'invalid_max_partial_prs', 'max_partial_prs');
       const taskConcurrency = body.task_concurrency === undefined || body.task_concurrency === null ? body.task_concurrency : concurrencyValue(body.task_concurrency);
       const commandTimeout = body.command_timeout_seconds === undefined || body.command_timeout_seconds === null ? body.command_timeout_seconds
         : (Number.isSafeInteger(body.command_timeout_seconds) && (body.command_timeout_seconds as number) >= 10 && (body.command_timeout_seconds as number) <= 7200 ? body.command_timeout_seconds as number : fail(400, 'invalid_command_timeout', 'command_timeout_seconds'));
@@ -538,6 +540,7 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
           base_branch: keep('base_branch', String(body.base_branch)),
           ...(body.auto_merge_policy !== undefined ? { auto_merge_policy: String(body.auto_merge_policy) } : {}),
           ...(body.direct_branch_writes !== undefined ? { direct_branch_writes: Number(body.direct_branch_writes) } : {}),
+          ...(body.max_partial_prs !== undefined ? { max_partial_prs: Number(body.max_partial_prs) } : {}),
           ...(taskConcurrency === undefined ? {} : { task_concurrency: taskConcurrency as number | null }),
           ...(nextReviewReserved === undefined ? {} : { review_reserved_slots: nextReviewReserved }),
           ...(commandTimeout === undefined ? {} : { command_timeout_seconds: commandTimeout }),
@@ -561,6 +564,8 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
             store.audit(user.id, 'policy.auto_merge', `${autoMergePolicy(store, id, previous)} -> ${body.auto_merge_policy}`, id);
           if (body.direct_branch_writes !== undefined && body.direct_branch_writes !== directBranchWrites(store, id, previous))
             store.audit(user.id, 'policy.direct_branch_writes', `${directBranchWrites(store, id, previous)} -> ${body.direct_branch_writes}`, id);
+          if (body.max_partial_prs !== undefined && Number(body.max_partial_prs) !== Number(previous.max_partial_prs ?? 3))
+            store.audit(user.id, 'policy.max_partial_prs', `${previous.max_partial_prs ?? 3} -> ${body.max_partial_prs}`, id);
           if (body.review_learning_mode !== undefined && body.review_learning_mode !== (previous.review_learning_mode || 'confirm'))
             store.audit(user.id, 'policy.review_learning_mode', `${previous.review_learning_mode || 'confirm'} -> ${body.review_learning_mode}`, id);
           if (clampedReviewReserved)

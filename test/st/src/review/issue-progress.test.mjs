@@ -1440,3 +1440,58 @@ test('round > 1 with final=0, settled_status=pr_opened, developed_on=1 and compl
   assert.equal((await f.row(r1Task.id)).settled_status, 'retry_wait');
   assert.equal((await dueProgress(store)).length, 0, 'round 1 noop transition must advance settled_status and exit dueProgress');
 });
+
+test('multi-PR partial deliveries show the PR chain, and reaching max_partial_prs escalates to bot-needs-human with chain/remaining summary', async t => {
+  const f = await fixture(t), store = f.h.store;
+  assert.equal((await f.admin('/api/repositories/101/policy', 'PATCH', { max_partial_prs: 2 })).status, 200);
+  const stage = async (prNumber, remaining) => {
+    const task = await f.task('pr_opened', { result: JSON.stringify({ pr_number: prNumber, pr_url: `https://github.invalid/pull/${prNumber}`, summary: `Stage ${prNumber}` }) });
+    await startProgress(store, task, f.issue);
+    const completed = await reportMilestone(store, task.id, {
+      milestone: 'completed', delivery_status: 'partial', remaining_items: remaining,
+      changes: [`Stage ${prNumber}`], tests: ['npm test: 5 passed'],
+    });
+    assert.equal(completed.recorded, true);
+    assert.equal(await settleProgress(store, task.id, f.github), true);
+    return task;
+  };
+  const t1 = await stage(10, ['Finish stage 3']);
+  assert.equal(Number((await f.row(t1.id)).budget_escalated), 0);
+  const t2 = await stage(11, ['Finish stage 3']);
+  // The second partial reaches max_partial_prs=2: settlement of the PR triggers escalation instead of continuation.
+  let row = await f.row(t2.id);
+  assert.deepEqual([Number(row.budget_escalated), Number(row.pending), Number(row.final)], [1, 1, 0]);
+  // Next settlement applies bot-needs-human and updates the PR progress card with the full chain and budget summary.
+  assert.equal(await settleProgress(store, t2.id, f.github, { now: Date.now() + 61_000 }), true);
+  row = await f.row(t2.id);
+  assert.deepEqual([Number(row.budget_escalated), Number(row.pending), Number(row.final), Number(row.needs_human_on)], [1, 0, 1, 1]);
+  assert.ok(f.state.labels.includes('bot-needs-human'));
+  assert.ok(!f.state.labels.includes('bot-developed'), 'partial deliveries must never receive bot-developed');
+  const issueComment = f.state.comments.find(c => c.issue === 5 && String(c.body).includes(`dept-bot:development-status:${t2.id}`) && !String(c.body).includes('dept-bot:closing-keyword'));
+  assert.ok(issueComment, 'latest stage Issue status comment exists');
+  assert.match(issueComment.body, /#### Opened \/ merged pull requests/);
+  assert.match(issueComment.body, /\[#10\].*partial · open · Refs #5/);
+  assert.match(issueComment.body, /\[#11\].*partial · open · Refs #5/);
+  assert.match(issueComment.body, /- Stage 11\n/);
+  assert.match(issueComment.body, /- npm test: 5 passed/);
+  assert.match(issueComment.body, /- Finish stage 3/);
+  const prCard = f.state.comments.find(c => c.issue === 11 && String(c.body).includes(`dept-bot:progress-card:${t2.id}:start`));
+  assert.ok(prCard, 'latest stage PR progress card exists');
+  assert.match(prCard.body, /#### Opened \/ merged pull requests/);
+  assert.match(prCard.body, /\[#10\].*partial · open · Refs #5/);
+  assert.match(prCard.body, /\[#11\].*partial · open · Refs #5/);
+  assert.match(prCard.body, /#### Needs a person to continue/);
+  assert.match(prCard.body, /2 consecutive partial delivery pull requests reached the limit of 2/);
+  assert.match(prCard.body, /- Finish stage 3/);
+  assert.match(prCard.body, /\*\*Next step\*\*: Consecutive partial delivery limit reached \(2\/2\)/);
+  // A human-started development clears the needs-human label and starts a fresh streak.
+  const human = await f.task();
+  await seed(store, 'UPDATE task_development_basis SET kind=?,detail=? WHERE task_id=?', 'label', JSON.stringify({ kind: 'label', label: 'bot-develop', labeled_by: 'alice' }), human.id);
+  await startProgress(store, human, { ...f.issue, labels: f.state.labels.map(name => ({ name })) });
+  await settleProgress(store, human.id, f.github);
+  assert.ok(!f.state.labels.includes('bot-needs-human'), 'a fresh human-started development removes bot-needs-human');
+  assert.deepEqual(await reportMilestone(store, human.id, { milestone: 'completed', delivery_status: 'partial', remaining_items: ['Final item'], changes: ['Human stage'], tests: ['npm test'] }), { recorded: true, milestone: 'completed' });
+  await f.set(human.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
+  assert.equal(await settleProgress(store, human.id, f.github, { now: Date.now() + 122_000 }), true);
+  assert.equal(Number((await f.row(human.id)).budget_escalated), 0, 'human label basis resets the consecutive partial streak');
+});

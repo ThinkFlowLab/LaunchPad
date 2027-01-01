@@ -9,6 +9,7 @@ import { boardDetailHistory, boardObject, boardObjects, checkSummaries, latestBo
 import { synthesizeHumanDecision } from './decision.js';
 import { issuePullRequests } from './pull-request-links.js';
 import { deliveryDeclaration, type DeliveryDeclaration } from '../review/delivery-state.js';
+import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from '../review/delivery-history.js';
 
 export type IssueDevStatus =
   | 'pr_opened'
@@ -78,7 +79,7 @@ export function deriveIssueRow(
   pr: PrInfo | null,
   reviewDispatch: Row | undefined,
   intakeDispatch: Row | undefined,
-  progress: { plan?: any; stopped?: any; delivery?: DeliveryDeclaration; closingKeyword?: boolean | null } | null,
+  progress: { plan?: any; stopped?: any; delivery?: DeliveryDeclaration; closingKeyword?: boolean | null; deliveries?: IssueDeliveryPr[]; budget?: { count: number; budget: number; exceeded: boolean } | null; budgetEscalated?: boolean } | null,
   ceiling: Ceiling,
 ): Json {
   const repoId = String(obj.repository_id);
@@ -104,6 +105,8 @@ export function deriveIssueRow(
   const deliveryDeclarationValue = progress?.delivery ?? { status: 'partial' as const, declared: false, remaining_items: [], blocked_by: [] };
   const completeDelivery = deliveryDeclarationValue.status === 'complete';
   const closingKeyword = completeDelivery ? (progress?.closingKeyword ?? null) : null;
+  const deliveryPrs = Array.isArray(progress?.deliveries) ? progress!.deliveries! : [];
+  const budgetEscalated = progress?.budgetEscalated === true;
 
   const devStatus = dev ? String(dev.status) : '';
   const activeDevelopment = !!dev && activeDevStates.has(devStatus);
@@ -130,6 +133,12 @@ export function deriveIssueRow(
     reason = progress?.plan?.conclusion
       ? `正在开发（${stageText}）：${clip(progress.plan.conclusion, 180)}`
       : `正在开发（${stageText}）`;
+  } else if (budgetEscalated && effectivePr && !devBlocked) {
+    status = 'blocked';
+    const partialNumbers = deliveryPrs.filter(pr => pr.delivery_status === 'partial').map(pr => `#${pr.number}`);
+    const budget = progress?.budget;
+    reason = `连续部分交付 PR 已达到上限（${budget?.count ?? partialNumbers.length}/${budget?.budget ?? 3}）${partialNumbers.length ? `：${partialNumbers.join('、')}` : ''}，已转 bot-needs-human`;
+    nextStep = '等待人工决定如何拆分或继续剩余验收项；确认后可重新开始开发';
   } else if (effectivePr && !devBlocked) {
     const stateLabel = effectivePr.merged ? '已合入' : effectivePr.github_state === 'closed' ? '已关闭，未合入' : effectivePr.draft ? '草稿' : '开放中';
     const checkLabel = effectivePr.checks && effectivePr.checks.total > 0
@@ -290,6 +299,15 @@ export function deriveIssueRow(
           pr_number: effectivePr.number,
           pr_url: effectivePr.url,
           closing_keyword: closingKeyword,
+          prs: deliveryPrs.map(pr => ({
+            number: pr.number, url: pr.url, state: pr.state, merged: pr.merged,
+            status: pr.delivery_status, declared: pr.declared,
+            remaining_items: pr.remaining_items, blocked_by: pr.blocked_by,
+            closing_keyword: pr.closing_keyword, task_id: pr.task_id, stage: pr.stage,
+          })),
+          partial_count: progress?.budget?.count ?? deliveryPrs.filter(pr => pr.delivery_status === 'partial').length,
+          max_partial_prs: progress?.budget?.budget ?? null,
+          budget_escalated: budgetEscalated,
         }
       : null,
     review: review
@@ -330,7 +348,9 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
   const sql = store.pg.sql, keys = objectKeys(objects);
   const ceilings = new Map<string, Ceiling>();
   const latestPr = new Map<string, PrInfo>();
-  const progressByTask = new Map<string, { plan?: any; stopped?: any; delivery?: DeliveryDeclaration; closingKeywordPr?: number | null; closingKeywordOk?: boolean }>();
+  const progressByTask = new Map<string, { plan?: any; stopped?: any; delivery?: DeliveryDeclaration; closingKeywordPr?: number | null; closingKeywordOk?: boolean; budgetEscalated?: boolean }>();
+  const deliveriesByIssue = new Map<string, IssueDeliveryPr[]>();
+  const budgetByIssue = new Map<string, { count: number; budget: number; exceeded: boolean }>();
   const repos = [...new Set(keys.repos)];
   const [{ review: latestReview, development: latestDev }, dispatch, prRows, policies] = await Promise.all([
     latestBoardTasks(sql, 'board_issue_tasks', keys),
@@ -373,7 +393,7 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
   }
   const devTaskIds = [...new Set([...latestDev.values()].map(r => String(r.task_id)))];
   if (devTaskIds.length) {
-    for (const row of await sql`SELECT task_id, milestones, closing_keyword_pr, closing_keyword_ok FROM issue_development_progress WHERE task_id=ANY(${devTaskIds}::text[])`) {
+    for (const row of await sql`SELECT task_id, milestones, closing_keyword_pr, closing_keyword_ok, budget_escalated FROM issue_development_progress WHERE task_id=ANY(${devTaskIds}::text[])`) {
       const parsed = parseJson(row.milestones);
       if (parsed && typeof parsed === 'object') progressByTask.set(String(row.task_id), {
         plan: parsed.plan,
@@ -381,10 +401,21 @@ export async function loadContextMaps(store: Store, objects: Row[]) {
         delivery: deliveryDeclaration(parsed),
         closingKeywordPr: row.closing_keyword_pr == null ? null : Number(row.closing_keyword_pr),
         closingKeywordOk: Number(row.closing_keyword_ok) === 1,
+        budgetEscalated: Number(row.budget_escalated ?? 0) === 1,
       });
     }
   }
-  return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake, progressByTask };
+  await Promise.all(keys.repos.map(async (repoId, index) => {
+    const number = keys.numbers[index]!;
+    const key = `${repoId}:${number}`;
+    const [deliveries, budget] = await Promise.all([
+      listIssueDeliveries(store, repoId, number).catch(() => []),
+      partialDeliveryBudgetState(store, repoId, number, policyOf.get(repoId)).catch(() => null),
+    ]);
+    if (deliveries.length) deliveriesByIssue.set(key, deliveries);
+    if (budget) budgetByIssue.set(key, { count: budget.count, budget: budget.budget, exceeded: budget.exceeded });
+  }));
+  return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake, progressByTask, deliveriesByIssue, budgetByIssue };
 }
 
 function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadContextMaps>>): Json {
@@ -392,10 +423,15 @@ function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadContextMap
   const dev = maps.latestDev.get(key);
   const pr = maps.latestPr.get(key) ?? null;
   const progress = dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null;
-  const withKeyword = progress ? {
-    ...progress,
-    closingKeyword: progress.closingKeywordPr != null && pr?.number === progress.closingKeywordPr ? !!progress.closingKeywordOk : null,
-  } : null;
+  const deliveries = maps.deliveriesByIssue.get(key) ?? [];
+  const budget = maps.budgetByIssue.get(key) ?? null;
+  const withKeyword = {
+    ...(progress ?? {}),
+    ...(progress ? { closingKeyword: progress.closingKeywordPr != null && pr?.number === progress.closingKeywordPr ? !!progress.closingKeywordOk : null } : {}),
+    deliveries,
+    budget,
+    budgetEscalated: Boolean(progress?.budgetEscalated),
+  };
   return deriveIssueRow(
     obj,
     maps.latestReview.get(key),

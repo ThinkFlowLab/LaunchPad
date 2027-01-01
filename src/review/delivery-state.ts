@@ -3,6 +3,25 @@ import { extractLinkedIssueNumbers } from './pr-overlap.js';
 export type DeliveryStatus = 'complete' | 'partial';
 export interface DeliveryDeclaration { status: DeliveryStatus; declared: boolean; remaining_items: string[]; blocked_by: string[] }
 
+/**
+ * Same-repository dependency references from a partial delivery's `blocked_by` (#288 Phase 2).
+ * Accepts `#123`, `123` and `PR #123` (also `pull request #123`); cross-repo references (`owner/repo#123`,
+ * Issue/PR URLs) and malformed entries are ignored in v1. Returns unique positive numbers in input order.
+ */
+export function parseSameRepoDependencyRefs(values: unknown): number[] {
+  const list = typeof values === 'string' ? [values] : Array.isArray(values) ? values : [];
+  const out: number[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const raw = item.trim();
+    if (!raw || raw.includes('/')) continue;
+    const match = /^(?:#([1-9]\d*)|(?:PR|pr|pull request|Pull request)\s*#?([1-9]\d*)|([1-9]\d*))$/.exec(raw);
+    const number = Number(match?.[1] ?? match?.[2] ?? match?.[3] ?? NaN);
+    if (Number.isSafeInteger(number) && number > 0 && !out.includes(number)) out.push(number);
+  }
+  return out;
+}
+
 const stringList = (value: unknown): string[] => Array.isArray(value)
   ? value.filter((item): item is string => typeof item === 'string' && !!item.trim()).map(item => item.trim())
   : [];

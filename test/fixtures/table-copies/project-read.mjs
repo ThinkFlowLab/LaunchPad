@@ -41,7 +41,7 @@ export const projectReadCopies = {
     review_language TEXT NOT NULL DEFAULT 'auto',review_learning_mode TEXT NOT NULL DEFAULT 'confirm',review_instructions TEXT NOT NULL DEFAULT '',rule_overrides TEXT NOT NULL DEFAULT '{}',task_concurrency INTEGER,review_reserved_slots INTEGER,
     task_models TEXT NOT NULL DEFAULT '{}',role_concurrency TEXT NOT NULL DEFAULT '{}',command_timeout_seconds INTEGER,
     actions_failures_enabled INTEGER NOT NULL DEFAULT 0,delivery_gates TEXT NOT NULL DEFAULT '{}',work_settings TEXT NOT NULL DEFAULT '{}',
-    event_filters TEXT NOT NULL DEFAULT '{}',capability_ceiling TEXT,steward_enabled INTEGER NOT NULL DEFAULT 0`, 'repository_id'),
+    event_filters TEXT NOT NULL DEFAULT '{}',capability_ceiling TEXT,steward_enabled INTEGER NOT NULL DEFAULT 0,max_partial_prs INTEGER NOT NULL DEFAULT 3`, 'repository_id'),
   manager_revisions: copy('manager_revisions', `repository_id TEXT NOT NULL,revision INTEGER NOT NULL,content TEXT NOT NULL,work_settings TEXT NOT NULL DEFAULT '{}',
     event_filters TEXT NOT NULL,source TEXT NOT NULL,actor TEXT,created_at TEXT NOT NULL,PRIMARY KEY(repository_id,revision)`, 'repository_id, revision'),
   manager_dispatch_prompts: copy('manager_dispatch_prompts', 'repository_id TEXT NOT NULL,revision INTEGER NOT NULL,content TEXT NOT NULL,PRIMARY KEY(repository_id,revision)',

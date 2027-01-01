@@ -250,8 +250,14 @@ export function defaultTaskBotBranch(task: Row, input: any, defaultBranch: strin
   if (issueNumber != null) {
     const def = String(input?.default_branch || defaultBranch || '').trim();
     const base = resolveTaskBaseBranch(input, { defaultBranch: def }) ?? '';
-    if (!base || base === def) return `bot/issue-${issueNumber}`;
     const slug = base.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'base';
+    const continuationStage = Number(input?.delivery_continuation?.stage);
+    if (Number.isSafeInteger(continuationStage) && continuationStage > 1) {
+      return !base || base === def
+        ? `bot/issue-${issueNumber}-stage-${continuationStage}`
+        : `bot/issue-${issueNumber}-stage-${continuationStage}-${slug}`;
+    }
+    if (!base || base === def) return `bot/issue-${issueNumber}`;
     return `bot/issue-${issueNumber}-${slug}`;
   }
   return `bot/task-${task.id}`;

@@ -100,3 +100,25 @@ test('Issue progress group captions keep stable status ids while splitting compl
   assert.equal(JSON.parse(page.run('JSON.stringify(issueStatusMeta.pr_opened[0])')), '已完整开 PR');
   assert.equal(JSON.parse(page.run('JSON.stringify(issueStatusMeta.developing[0])')), '开发中');
 });
+
+test('multi-PR delivery rows render the PR chain with merged/open states and budget escalation notice', () => {
+  const chain = render({
+    number: 40, title: 'Multi-PR issue', status: 'blocked', pr: { number: 141, url: 'https://github.invalid/pull/141' },
+    delivery: {
+      status: 'partial', declared: true, remaining_items: ['Stage 3'], blocked_by: [], pr_number: 141,
+      closing_keyword: null, partial_count: 2, max_partial_prs: 2, budget_escalated: true,
+      prs: [
+        { number: 140, url: 'https://github.invalid/pull/140', state: 'merged', merged: true, status: 'partial', declared: true, remaining_items: ['Stage 2'], blocked_by: [], closing_keyword: 'refs', task_id: 't1', stage: 1 },
+        { number: 141, url: 'https://github.invalid/pull/141', state: 'open', merged: false, status: 'partial', declared: true, remaining_items: ['Stage 3'], blocked_by: [], closing_keyword: 'refs', task_id: 't2', stage: 2 },
+      ],
+    },
+    reason: '连续部分交付 PR 已达到上限（2/2）：#140、#141，已转 bot-needs-human',
+    next_step: '等待人工决定如何拆分或继续剩余验收项；确认后可重新开始开发',
+  });
+  assert.match(chain.text, /部分交付预算已满/);
+  assert.match(chain.text, /PR 链：\s*#140（已合入）\s*→\s*#141（开放中）/);
+  assert.equal((chain.text.match(/PR 链：/g) ?? []).length, 1, 'the PR chain is rendered once per row');
+  assert.match(chain.text, /已连续 2\/2 个，转 bot-needs-human/);
+  assert.match(chain.text, /剩余项：Stage 3/);
+  assert.match(chain.text, /等待人工决定如何拆分或继续剩余验收项/);
+});

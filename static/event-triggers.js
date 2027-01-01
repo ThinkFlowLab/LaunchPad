@@ -38,6 +38,7 @@ const AUTOMATION_EVENT_GROUPS = [
   ['检视、Actions 与定时事件', [
     ['review.published', '检视发布（review.published）'],
     ['development.stopped', '开发停下（development.stopped）'],
+    ['development.continuation', '开发续接（development.continuation）'],
     ['actions.run_failed', '默认分支/标签 Actions 失败（actions.run_failed）'],
     ['release.manual', '手动发版本（release.manual）'],
     ['schedule.due', '定时任务到期（schedule.due）'],
@@ -69,6 +70,7 @@ const AUTOMATION_EVENT_SHORT_LABELS = {
   'pull_request.patrol': 'bot PR 巡检',
   'review.published': '检视发布',
   'development.stopped': '开发停下',
+  'development.continuation': '开发续接',
   'actions.run_failed': 'Actions 失败',
   'release.manual': '手动发版本',
   'schedule.due': '定时检查',
@@ -1039,7 +1041,7 @@ function renderUnifiedAutomationRules(panel, ctx) {
     table.list.setAttribute('data-testid', 'automation-rules-table');
 
     if (!rules.length && !editing) {
-      host.append(note('暂无自动化规则。新建规则后，可覆盖 CI 完成、Commit Status / Check Run、看板数据写入及 Issue/PR 全部 23 类事件。'));
+      host.append(note('暂无自动化规则。新建规则后，可覆盖 CI 完成、Commit Status / Check Run、看板数据写入及 Issue/PR 全部 24 类事件。'));
     } else if (!filtered.length) {
       host.append(note('当前筛选条件下没有匹配的自动化规则。'));
     } else {
@@ -2177,7 +2179,7 @@ function renderUnifiedAutomationRules(panel, ctx) {
 
       form.append(
         wrap('规则名称', nameIn),
-        wrap('触发事件类型（全部 23 类事件）', eventSel),
+        wrap('触发事件类型（全部 24 类事件）', eventSel),
         eventPreflightWarn,
         wrap('匹配优先级（1–10000，数字越小越优先）', priorityIn),
         actionModeSel,
