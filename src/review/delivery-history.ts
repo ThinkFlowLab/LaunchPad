@@ -1,6 +1,10 @@
 import type { Store, Row } from '../storage/database.js';
 import type { Queryable } from '../db/database.js';
 import { readPolicy } from '../projects/repo/configuration.js';
+import { developmentLabel } from '../rules/service.js';
+import { GitHub } from '../github/client.js';
+import { Redactor } from '../agent/common.js';
+import { readRepository } from '../tasks/repo/reads.js';
 import { deliveryDeclaration, parseSameRepoDependencyRefs } from './delivery-state.js';
 
 /** A pull request opened by one development task of an Issue (#288 Phase 2). */
@@ -33,6 +37,8 @@ interface DeliveryRow extends Row {
   delivery_creation_event_id: string | null;
   delivery_creation_event_type: string | null;
   delivery_label_event_id: string | null;
+  delivery_label_event_facts: string | null;
+  delivery_any_label_event_id: string | null;
   delivery_continuation_task: boolean;
 }
 
@@ -71,7 +77,7 @@ async function issueDeliveryRows(store: Store, repositoryId: string, issueNumber
   const rows = await sql<Row[]>`SELECT p.task_id,p.repository_id,p.number,p.seq,p.milestones,p.created_at,p.updated_at,
       p.handoff_pr,p.closing_keyword_pr,p.closing_keyword_ok,
       b.kind AS delivery_basis_kind,b.detail AS delivery_basis_detail,
-      ce.id AS delivery_creation_event_id,ce.type AS delivery_creation_event_type,le.label_event_id AS delivery_label_event_id,
+      ce.id AS delivery_creation_event_id,ce.type AS delivery_creation_event_type,le.label_event_id AS delivery_label_event_id,le.label_event_facts AS delivery_label_event_facts,anyle.any_label_event_id AS delivery_any_label_event_id,
       (CASE
         WHEN jsonb_typeof(t.input)='object' THEN t.input -> 'delivery_continuation' IS NOT NULL
         WHEN jsonb_typeof(t.input)='string' THEN strpos(t.input #>> '{}', '"delivery_continuation"') > 0
@@ -88,11 +94,29 @@ async function issueDeliveryRows(store: Store, repositoryId: string, issueNumber
       ORDER BY de.seq LIMIT 1
     ) ce ON true
     LEFT JOIN LATERAL (
-      SELECT de2.id AS label_event_id FROM dispatch_events de2
-      WHERE ce.seq IS NOT NULL AND de2.repository_id=t.repository_id AND de2.object_type='issue'
-        AND de2.object_number=t.object_number AND de2.type='issue.labeled' AND de2.seq <= ce.seq
+      SELECT de2.id AS label_event_id,de2.facts AS label_event_facts FROM dispatch_events de2
+      WHERE de2.repository_id=t.repository_id AND de2.object_type='issue'
+        AND de2.object_number=t.object_number AND de2.type='issue.labeled' AND de2.state <> 'filtered'
+        AND (ce.seq IS NULL OR de2.seq <= ce.seq)
+        AND (
+          coalesce(CASE WHEN pg_input_is_valid(b.detail,'jsonb') THEN b.detail::jsonb->>'label' END, '') = ''
+          OR lower(coalesce(
+            CASE WHEN pg_input_is_valid(de2.facts,'jsonb') THEN coalesce(de2.facts::jsonb->>'label',de2.facts::jsonb->'trigger'->>'label',de2.facts::jsonb->>'added_label') END,
+            ''
+          )) = lower(coalesce(
+            CASE WHEN pg_input_is_valid(b.detail,'jsonb') THEN b.detail::jsonb->>'label' END,
+            ''
+          ))
+        )
       ORDER BY de2.seq DESC LIMIT 1
     ) le ON true
+    LEFT JOIN LATERAL (
+      SELECT de3.id AS any_label_event_id FROM dispatch_events de3
+      WHERE de3.repository_id=t.repository_id AND de3.object_type='issue'
+        AND de3.object_number=t.object_number AND de3.type='issue.labeled'
+        AND (ce.seq IS NULL OR de3.seq <= ce.seq)
+      ORDER BY de3.seq DESC LIMIT 1
+    ) anyle ON true
     JOIN repositories r ON r.id=p.repository_id
     LEFT JOIN LATERAL (
       SELECT bpr.number FROM bot_pull_requests bpr
@@ -137,6 +161,8 @@ function enrichDeliveryRow(row: Row): EnrichedDeliveryRow {
     delivery_creation_event_id: row.delivery_creation_event_id == null ? null : String(row.delivery_creation_event_id),
     delivery_creation_event_type: row.delivery_creation_event_type == null ? null : String(row.delivery_creation_event_type),
     delivery_label_event_id: row.delivery_label_event_id == null ? null : String(row.delivery_label_event_id),
+    delivery_label_event_facts: row.delivery_label_event_facts == null ? null : String(row.delivery_label_event_facts),
+    delivery_any_label_event_id: row.delivery_any_label_event_id == null ? null : String(row.delivery_any_label_event_id),
     delivery_continuation_task: Number(row.delivery_continuation_task ?? 0) === 1,
     delivery_declaration: declaration,
     delivery_changes: Array.isArray(completed?.changes) ? completed.changes.filter((x: unknown) => typeof x === 'string') : [],
@@ -199,6 +225,7 @@ export interface PartialBudgetState {
 }
 
 const humanBasisKinds = new Set(['label', 'maintainer_request', 'requester', 'group_grant']);
+const sameLabel = (a: unknown, b: unknown) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
 
 function canonicalBasisDetail(value: string | null): Record<string, unknown> {
   if (!value) return {};
@@ -208,33 +235,72 @@ function canonicalBasisDetail(value: string | null): Record<string, unknown> {
   } catch { return {}; }
 }
 
+function eventFacts(value: string | null): Record<string, unknown> {
+  return canonicalBasisDetail(value);
+}
+
+function humanLabelAction(row: EnrichedDeliveryRow, configuredLabel: string | null): string | null {
+  const detail = canonicalBasisDetail(row.delivery_basis_detail);
+  const expectedLabel = configuredLabel || String(detail.label ?? '').trim();
+  if (!expectedLabel || (detail.label != null && !sameLabel(detail.label, expectedLabel))) return null;
+  if (!row.delivery_label_event_id) {
+    // No issue.labeled event exists at all (legacy/pruned event): keep the old detail-based reuse-safe identity, but
+    // never when some other label event was observed for this task (unrelated/bot labels must not reset the budget).
+    if (row.delivery_any_label_event_id) return null;
+    return `label:${String(detail.label ?? expectedLabel)}:${String(detail.labeled_by ?? '')}`;
+  }
+  const facts = eventFacts(row.delivery_label_event_facts);
+  const trigger = facts.trigger && typeof facts.trigger === 'object' && !Array.isArray(facts.trigger)
+    ? facts.trigger as Record<string, unknown> : {};
+  const actorType = [
+    facts.actor_type, facts.user_type, facts.sender_type, trigger.actor_type, trigger.sender_type,
+    (facts.sender as Record<string, unknown> | undefined)?.type,
+    (facts.actor && typeof facts.actor === 'object' ? (facts.actor as Record<string, unknown>).type : undefined),
+    (trigger.actor && typeof trigger.actor === 'object' ? (trigger.actor as Record<string, unknown>).type : undefined),
+  ].find(value => typeof value === 'string' && value.trim());
+  if (actorType && String(actorType).trim().toLowerCase() !== 'user') return null;
+  const development = facts.development && typeof facts.development === 'object' && !Array.isArray(facts.development)
+    ? facts.development as Record<string, unknown> : {};
+  const actor = [
+    facts.actor, trigger.actor, facts.sender && typeof facts.sender === 'object' ? (facts.sender as Record<string, unknown>).login : undefined,
+    facts.actor && typeof facts.actor === 'object' ? (facts.actor as Record<string, unknown>).login : undefined,
+    facts.labeled_by, development.labeled_by,
+  ].find(value => typeof value === 'string' && value.trim());
+  if (!actor) return null;
+  const actorLogin = String(actor).trim();
+  if (/\[bot\]$/i.test(actorLogin) || actorLogin.toLowerCase() === 'github-actions') return null;
+  const eventLabel = facts.label ?? trigger.label ?? facts.added_label;
+  if (!sameLabel(eventLabel, expectedLabel)) return null;
+  return `label-event:${String(row.delivery_label_event_id)}`;
+}
+
 /**
  * A human action identity that starts a new consecutive partial-PR streak. A development.continuation task never
  * resets the streak, even if its basis reuses the still-present label or old maintainer comment. The same label
- * (without a new issue.labeled event) or the same comment id is the same action, so reused bases do not reset either.
+ * event, maintainer comment, or human request identity (task creation) is the same action, so reused bases do not
+ * reset either.
  */
-function humanActionResetKey(row: EnrichedDeliveryRow): string | null {
+function humanActionResetKey(row: EnrichedDeliveryRow, configuredLabel: string | null): string | null {
   if (row.delivery_continuation_task || row.delivery_creation_event_type === 'development.continuation') return null;
   const kind = row.delivery_basis_kind ? String(row.delivery_basis_kind) : null;
   if (!kind || !humanBasisKinds.has(kind)) return null;
   const detail = canonicalBasisDetail(row.delivery_basis_detail);
-  if (kind === 'label') {
-    if (row.delivery_label_event_id) return `label-event:${String(row.delivery_label_event_id)}`;
-    return `label:${String(detail.label ?? '')}:${String(detail.labeled_by ?? '')}`;
-  }
+  if (kind === 'label') return humanLabelAction(row, configuredLabel);
   if (kind === 'maintainer_request') {
     const commentId = detail.comment_id == null ? '' : String(detail.comment_id).trim();
     return commentId ? `maintainer_request:${commentId}` : `maintainer_request:${JSON.stringify(detail)}`;
   }
-  if (kind === 'requester') return `requester:${String(detail.principal ?? '')}`;
-  return `group_grant:${String(detail.group ?? '')}:${String(detail.grantor ?? '')}`;
+  const requestId = [detail.request_id, detail.request_task_id, detail.action_id, detail.event_id, detail.task_id]
+    .map(value => value == null ? '' : String(value).trim()).find(Boolean) || String(row.task_id || '');
+  if (kind === 'requester') return `requester:${String(detail.principal ?? '')}:${requestId}`;
+  return `group_grant:${String(detail.group ?? '')}:${String(detail.grantor ?? '')}:${requestId}`;
 }
 
-function budgetStateFromRows(rows: EnrichedDeliveryRow[], policy: Row | null | undefined): PartialBudgetState {
+function budgetStateFromRows(rows: EnrichedDeliveryRow[], policy: Row | null | undefined, configuredLabel: string | null = null): PartialBudgetState {
   let start = 0;
   const seenHumanActions = new Set<string>();
   for (let i = 0; i < rows.length; i++) {
-    const key = humanActionResetKey(rows[i]!);
+    const key = humanActionResetKey(rows[i]!, configuredLabel);
     if (!key || seenHumanActions.has(key)) continue;
     seenHumanActions.add(key);
     start = i;
@@ -261,7 +327,8 @@ export async function partialDeliveryBudgetState(
 ): Promise<PartialBudgetState> {
   const effectivePolicy = policy ?? await readPolicy(store, repositoryId);
   const rows = await issueDeliveryRows(store, repositoryId, issueNumber);
-  return budgetStateFromRows(rows, effectivePolicy);
+  const configuredLabel = await developmentLabel(store, repositoryId).catch(() => '');
+  return budgetStateFromRows(rows, effectivePolicy, configuredLabel || null);
 }
 
 /**
@@ -288,7 +355,7 @@ export async function partialDeliveryBudgetStates(
   const rows = (await sql<Row[]>`SELECT p.task_id,p.repository_id,p.number,p.seq,p.milestones,p.created_at,p.updated_at,
       p.handoff_pr,p.closing_keyword_pr,p.closing_keyword_ok,
       b.kind AS delivery_basis_kind,b.detail AS delivery_basis_detail,
-      ce.id AS delivery_creation_event_id,ce.type AS delivery_creation_event_type,le.label_event_id AS delivery_label_event_id,
+      ce.id AS delivery_creation_event_id,ce.type AS delivery_creation_event_type,le.label_event_id AS delivery_label_event_id,le.label_event_facts AS delivery_label_event_facts,anyle.any_label_event_id AS delivery_any_label_event_id,
       (CASE
         WHEN jsonb_typeof(t.input)='object' THEN t.input -> 'delivery_continuation' IS NOT NULL
         WHEN jsonb_typeof(t.input)='string' THEN strpos(t.input #>> '{}', '"delivery_continuation"') > 0
@@ -306,11 +373,29 @@ export async function partialDeliveryBudgetStates(
       ORDER BY de.seq LIMIT 1
     ) ce ON true
     LEFT JOIN LATERAL (
-      SELECT de2.id AS label_event_id FROM dispatch_events de2
-      WHERE ce.seq IS NOT NULL AND de2.repository_id=t.repository_id AND de2.object_type='issue'
-        AND de2.object_number=t.object_number AND de2.type='issue.labeled' AND de2.seq <= ce.seq
+      SELECT de2.id AS label_event_id,de2.facts AS label_event_facts FROM dispatch_events de2
+      WHERE de2.repository_id=t.repository_id AND de2.object_type='issue'
+        AND de2.object_number=t.object_number AND de2.type='issue.labeled' AND de2.state <> 'filtered'
+        AND (ce.seq IS NULL OR de2.seq <= ce.seq)
+        AND (
+          coalesce(CASE WHEN pg_input_is_valid(b.detail,'jsonb') THEN b.detail::jsonb->>'label' END, '') = ''
+          OR lower(coalesce(
+            CASE WHEN pg_input_is_valid(de2.facts,'jsonb') THEN coalesce(de2.facts::jsonb->>'label',de2.facts::jsonb->'trigger'->>'label',de2.facts::jsonb->>'added_label') END,
+            ''
+          )) = lower(coalesce(
+            CASE WHEN pg_input_is_valid(b.detail,'jsonb') THEN b.detail::jsonb->>'label' END,
+            ''
+          ))
+        )
       ORDER BY de2.seq DESC LIMIT 1
     ) le ON true
+    LEFT JOIN LATERAL (
+      SELECT de3.id AS any_label_event_id FROM dispatch_events de3
+      WHERE de3.repository_id=t.repository_id AND de3.object_type='issue'
+        AND de3.object_number=t.object_number AND de3.type='issue.labeled'
+        AND (ce.seq IS NULL OR de3.seq <= ce.seq)
+      ORDER BY de3.seq DESC LIMIT 1
+    ) anyle ON true
     JOIN repositories r ON r.id=p.repository_id
     LEFT JOIN LATERAL (
       SELECT bpr.number FROM bot_pull_requests bpr
@@ -339,12 +424,14 @@ export async function partialDeliveryBudgetStates(
     grouped.set(key, list);
   }
   const policyMap = new Map(policies ?? []);
+  const labelMap = new Map<string, string | null>();
   for (const repositoryId of new Set(unique.map(k => k.repositoryId))) {
     if (!policyMap.has(repositoryId)) policyMap.set(repositoryId, (await readPolicy(store, repositoryId))!);
+    labelMap.set(repositoryId, (await developmentLabel(store, repositoryId).catch(() => '')) || null);
   }
   for (const key of unique) {
     const id = `${key.repositoryId}:${key.issueNumber}`;
-    out.set(id, budgetStateFromRows(grouped.get(id) ?? [], policyMap.get(key.repositoryId)));
+    out.set(id, budgetStateFromRows(grouped.get(id) ?? [], policyMap.get(key.repositoryId), labelMap.get(key.repositoryId) ?? null));
   }
   return out;
 }
@@ -393,47 +480,231 @@ export interface DeliveryDependencyResolution {
   state: 'merged' | 'closed' | 'open' | 'closed_unmerged' | 'issue_closed' | 'issue_closed_incomplete' | 'unknown';
 }
 
-/** Whether a recorded same-repo blocked_by reference is satisfied (merged PR or closed Issue; closed-unmerged PR is not). */
+export interface DeliveryDependencyReadOptions {
+  /** Explicit GitHub API base URL (local mock or configured GitHub Enterprise endpoint). */
+  githubUrl?: string;
+  /** An already configured GitHub client, used by controlled read fallback. */
+  github?: GitHub;
+}
+
+function normalizedIssueReason(value: unknown): string | null {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return text ? text.slice(0, 64) : null;
+}
+
+function issueResolutionFromObservation(number: number, state: string, reason: string | null): DeliveryDependencyResolution {
+  if (state === 'open') return { number, resolved: false, state: 'open' };
+  if (state === 'closed') {
+    return reason === 'completed'
+      ? { number, resolved: true, state: 'issue_closed' }
+      : { number, resolved: false, state: 'issue_closed_incomplete' };
+  }
+  return { number, resolved: false, state: 'unknown' };
+}
+
+async function historicalIssueFromDeliveries(store: Store, repositoryId: string, number: number): Promise<{ state: 'open' | 'closed'; state_reason: string | null; html_url: string | null } | null> {
+  try {
+    const rows = await store.pg.sql<Row[]>`SELECT payload,payload_ref,payload_removed_at,body_complete FROM deliveries
+      WHERE repository_id=${repositoryId} AND event='issues' AND body_complete=1 AND payload_removed_at IS NULL AND payload_ref IS NULL
+      ORDER BY received_at DESC,seq DESC LIMIT 250`;
+    for (const row of rows) {
+      const raw = row.payload;
+      const text = typeof raw === 'string'
+        ? raw
+        : raw && typeof raw === 'object' && 'length' in raw
+          ? Buffer.from(raw as Uint8Array).toString('utf8')
+          : '';
+      if (!text) continue;
+      let payload: any;
+      try { payload = JSON.parse(text); } catch { continue; }
+      const issue = payload?.issue;
+      if (!issue || issue.pull_request || Number(issue.number) !== number) continue;
+      const state = String(issue.state ?? '').trim().toLowerCase();
+      if (state !== 'open' && state !== 'closed') continue;
+      const reason = state === 'closed' ? normalizedIssueReason(issue.state_reason) : null;
+      const htmlUrl = typeof issue.html_url === 'string' && /^https?:\/\//.test(issue.html_url) ? issue.html_url.slice(0, 500) : null;
+      return { state, state_reason: reason, html_url: htmlUrl };
+    }
+  } catch { /* historical fallback is best effort */ }
+  return null;
+}
+
+async function historicalIssueFromLifecycleEvents(store: Store, repositoryId: string, number: number): Promise<{ state: 'open' | 'closed'; state_reason: string | null; html_url: string | null } | null> {
+  try {
+    const [event] = await store.pg.sql<Row[]>`SELECT event_type,meta FROM issue_lifecycle_events
+      WHERE repository_id=${repositoryId} AND issue_number=${number} AND event_type IN ('opened','closed','reopened')
+      ORDER BY occurred_at DESC,seq DESC LIMIT 1`;
+    if (!event) return null;
+    const eventType = String(event.event_type ?? '').toLowerCase();
+    if (eventType === 'opened' || eventType === 'reopened') return { state: 'open', state_reason: null, html_url: null };
+    if (eventType === 'closed') {
+      let meta: any = {};
+      try { meta = typeof event.meta === 'string' ? JSON.parse(event.meta) : event.meta; } catch { meta = {}; }
+      const rawReason = normalizedIssueReason(meta?.state_reason ?? meta?.close_reason ?? meta?.reason);
+      const reason = rawReason && rawReason !== 'closed' && rawReason !== 'close' ? rawReason : null;
+      return { state: 'closed', state_reason: reason, html_url: null };
+    }
+  } catch { /* best effort */ }
+  return null;
+}
+
+async function persistHistoricalIssueObservation(
+  store: Store,
+  repositoryId: string,
+  number: number,
+  observed: { state: 'open' | 'closed'; state_reason: string | null; html_url: string | null } | null,
+): Promise<void> {
+  if (!observed) return;
+  await recordIssueObservation(store, repositoryId, {
+    number, state: observed.state, state_reason: observed.state_reason, html_url: observed.html_url,
+  }).catch(() => false);
+}
+
+async function connectDependencyGitHub(store: Store, repositoryId: string, options: DeliveryDependencyReadOptions): Promise<GitHub | null> {
+  if (options.github) return options.github;
+  if (!options.githubUrl) return null;
+  const repo = await readRepository(store, repositoryId);
+  if (!repo) return null;
+  const github = new GitHub(store, repo, new Redactor(), async () => {}, options.githubUrl);
+  await github.connect(false, undefined, { issues: 'read', pull_requests: 'read' }, false);
+  return github;
+}
+
+async function readGitHubIssue(store: Store, repositoryId: string, number: number, options: DeliveryDependencyReadOptions): Promise<DeliveryDependencyResolution | null> {
+  if (!options.github && !options.githubUrl) return null;
+  try {
+    const github = await connectDependencyGitHub(store, repositoryId, options);
+    if (!github) return null;
+    const issue = await github.request('GET', github.path(`/issues/${number}`), undefined, true).catch(() => null);
+    if (!issue || issue.pull_request) return null;
+    const state = String(issue.state ?? '').trim().toLowerCase();
+    if (state !== 'open' && state !== 'closed') return null;
+    const reason = state === 'closed' ? normalizedIssueReason(issue.state_reason) : null;
+    await recordIssueObservation(store, repositoryId, { ...issue, number }).catch(() => false);
+    return issueResolutionFromObservation(number, state, reason);
+  } catch { return null; }
+}
+
+async function readGitHubPullRequest(store: Store, repositoryId: string, number: number, options: DeliveryDependencyReadOptions): Promise<DeliveryDependencyResolution | null> {
+  if (!options.github && !options.githubUrl) return null;
+  try {
+    const github = await connectDependencyGitHub(store, repositoryId, options);
+    if (!github) return null;
+    const pr = await github.request('GET', github.path(`/pulls/${number}`), undefined, true).catch(() => null);
+    if (!pr) return null;
+    const merged = pr.merged === true || (typeof pr.merged_at === 'string' && Number.isFinite(Date.parse(pr.merged_at)));
+    const rawState = String(pr.state ?? '').trim().toLowerCase();
+    const state = merged ? 'merged' : rawState === 'closed' ? 'closed' : rawState === 'open' ? 'open' : null;
+    if (!state) return null;
+    await recordPullRequestObservation(store, repositoryId, { ...pr, number }).catch(() => false);
+    if (state === 'merged') return { number, resolved: true, state: 'merged' };
+    if (state === 'closed') return { number, resolved: false, state: 'closed_unmerged' };
+    return { number, resolved: false, state: 'open' };
+  } catch { return null; }
+}
+
+/** Whether a recorded same-repo blocked_by reference is satisfied (merged PR or completed-closed Issue; closed-unmerged PR is not). */
 export async function resolveDeliveryDependency(
   store: Store,
   repositoryId: string,
   number: number,
   hints: Map<number, 'merged' | 'closed_unmerged' | 'issue_closed'> = new Map(),
+  options: DeliveryDependencyReadOptions = {},
 ): Promise<DeliveryDependencyResolution> {
   const hint = hints.get(number);
   if (hint === 'merged') return { number, resolved: true, state: 'merged' };
   if (hint === 'issue_closed') return { number, resolved: true, state: 'issue_closed' };
   if (hint === 'closed_unmerged') return { number, resolved: false, state: 'closed_unmerged' };
   const sql = store.pg.sql;
-  const [[botPr], [prObservation]] = await Promise.all([
+  const [[botPr], [prObservation], [prMetric], [prBoard]] = await Promise.all([
     sql`SELECT state,merged FROM bot_pr_states WHERE repository_id=${repositoryId} AND number=${number}`,
     sql`SELECT state FROM pull_request_observations WHERE repository_id=${repositoryId} AND number=${number}`,
+    sql`SELECT state,merged_at FROM pr_lifecycle_metrics WHERE repository_id=${repositoryId} AND pr_number=${number}`,
+    sql`SELECT github_state FROM board_objects WHERE repository_id=${repositoryId} AND object_type='pr' AND object_number=${number}`,
   ]);
   const prObservedState = prObservation ? String(prObservation.state ?? '').toLowerCase() : null;
   const botPrState = botPr ? String(botPr.state ?? '').toLowerCase() : null;
-  if (Number(botPr?.merged ?? 0) === 1 || prObservedState === 'merged') return { number, resolved: true, state: 'merged' };
+  const metricState = prMetric
+    ? (prMetric.merged_at != null || String(prMetric.state ?? '').toLowerCase() === 'merged'
+      ? 'merged' : String(prMetric.state ?? '').toLowerCase())
+    : null;
+  const prBoardState = prBoard ? String(prBoard.github_state ?? '').toLowerCase() : null;
+  if (Number(botPr?.merged ?? 0) === 1 || prObservedState === 'merged' || metricState === 'merged') {
+    return { number, resolved: true, state: 'merged' };
+  }
   const [link] = await sql`SELECT state FROM pull_request_links WHERE repository_id=${repositoryId} AND pr_number=${number}
     ORDER BY CASE state WHEN 'merged' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, last_seen_at DESC LIMIT 1`;
   if (String(link?.state) === 'merged') return { number, resolved: true, state: 'merged' };
-  if (botPrState === 'closed' || prObservedState === 'closed' || String(link?.state) === 'closed') {
+  if (botPrState === 'closed' || prObservedState === 'closed' || metricState === 'closed' || String(link?.state) === 'closed' || prBoardState === 'closed') {
     return { number, resolved: false, state: 'closed_unmerged' };
   }
-  if (botPr || prObservation || link) return { number, resolved: false, state: 'open' };
-  const [issueObservation] = await sql`SELECT state,state_reason FROM issue_observations WHERE repository_id=${repositoryId} AND number=${number}`;
-  if (issueObservation) {
-    if (String(issueObservation.state ?? '').toLowerCase() === 'closed') {
-      if (String(issueObservation.state_reason ?? '').toLowerCase() === 'completed') return { number, resolved: true, state: 'issue_closed' };
+  if (botPr || prObservation || prMetric || link || prBoard) return { number, resolved: false, state: 'open' };
+
+  const [[issueObservation], [issueBoard], [issueMetric], [issueLifecycle]] = await Promise.all([
+    sql`SELECT state,state_reason,observed_at FROM issue_observations WHERE repository_id=${repositoryId} AND number=${number}`,
+    sql`SELECT github_state,coalesce(state_at,last_seen) AS state_at FROM board_objects
+      WHERE repository_id=${repositoryId} AND object_type='issue' AND object_number=${number}`,
+    sql`SELECT state FROM issue_lifecycle_metrics WHERE repository_id=${repositoryId} AND issue_number=${number}`,
+    sql`SELECT event_type,meta,occurred_at FROM issue_lifecycle_events
+      WHERE repository_id=${repositoryId} AND issue_number=${number} AND event_type IN ('opened','closed','reopened')
+      ORDER BY occurred_at DESC,seq DESC LIMIT 1`,
+  ]);
+  const boardState = issueBoard ? String(issueBoard.github_state ?? '').trim().toLowerCase() : null;
+  const observationState = issueObservation ? String(issueObservation.state ?? '').trim().toLowerCase() : null;
+  const observationReason = normalizedIssueReason(issueObservation?.state_reason);
+  const observationAt = issueObservation?.observed_at ? Date.parse(String(issueObservation.observed_at)) : NaN;
+  const boardAt = issueBoard?.state_at ? Date.parse(String(issueBoard.state_at)) : NaN;
+  const lifecycleAt = issueLifecycle?.occurred_at ? Date.parse(String(issueLifecycle.occurred_at)) : NaN;
+  const boardNewer = Number.isFinite(boardAt) && (!Number.isFinite(observationAt) || boardAt >= observationAt);
+  const lifecycleType = String(issueLifecycle?.event_type ?? '').trim().toLowerCase();
+  const lifecycleNewer = Number.isFinite(lifecycleAt) && (!Number.isFinite(observationAt) || lifecycleAt >= observationAt);
+  if (observationState === 'open') return { number, resolved: false, state: 'open' };
+  if (lifecycleNewer && (lifecycleType === 'open' || lifecycleType === 'reopened')) return { number, resolved: false, state: 'open' };
+  if (observationState === 'closed') {
+    // Reconcile against a newer board projection or lifecycle event: a reopened Issue must not trust a stale completed observation.
+    if (boardState === 'open' && (boardNewer || !Number.isFinite(observationAt))) return { number, resolved: false, state: 'open' };
+    if (observationReason) return issueResolutionFromObservation(number, 'closed', observationReason);
+  }
+  if (boardState === 'open') return { number, resolved: false, state: 'open' };
+
+  const knownClosedIssue = Boolean(
+    observationState === 'closed' || boardState === 'closed'
+    || String(issueMetric?.state ?? '').toLowerCase() === 'closed'
+    || String(issueLifecycle?.event_type ?? '').toLowerCase() === 'closed',
+  );
+  if (observationState === 'closed' || knownClosedIssue || issueBoard || issueMetric || issueLifecycle) {
+    const lifecycleObserved = await historicalIssueFromLifecycleEvents(store, repositoryId, number);
+    const deliveryObserved = await historicalIssueFromDeliveries(store, repositoryId, number);
+    const observed = deliveryObserved ?? lifecycleObserved;
+    if (observed) {
+      await persistHistoricalIssueObservation(store, repositoryId, number, observed);
+      if (observed.state === 'open') return { number, resolved: false, state: 'open' };
+      if (observed.state_reason) return issueResolutionFromObservation(number, 'closed', observed.state_reason);
+    }
+    if (knownClosedIssue || observationState === 'closed') {
+      const githubRead = await readGitHubIssue(store, repositoryId, number, options);
+      if (githubRead) return githubRead;
       return { number, resolved: false, state: 'issue_closed_incomplete' };
     }
     return { number, resolved: false, state: 'open' };
   }
-  const [issue] = await sql`SELECT github_state FROM board_objects
-    WHERE repository_id=${repositoryId} AND object_type='issue' AND object_number=${number}`;
-  if (issue) {
-    // A bare closed Issue on the board has no close reason; only completed observations satisfy a dependency.
-    if (String(issue.github_state ?? '').toLowerCase() === 'closed') return { number, resolved: false, state: 'issue_closed_incomplete' };
-    return { number, resolved: false, state: 'open' };
+
+  // No local PR/Issue projection: historical issue webhook payloads/lifecycle events still carry the close reason.
+  const historical = await historicalIssueFromDeliveries(store, repositoryId, number)
+    ?? await historicalIssueFromLifecycleEvents(store, repositoryId, number);
+  if (historical) {
+    await persistHistoricalIssueObservation(store, repositoryId, number, historical);
+    if (historical.state === 'open') return { number, resolved: false, state: 'open' };
+    if (historical.state_reason) return issueResolutionFromObservation(number, 'closed', historical.state_reason);
   }
+  // No local projection yet (for example a dependency only known after deployment): controlled read fallback if configured.
+  if (options.github || options.githubUrl) {
+    const prRead = await readGitHubPullRequest(store, repositoryId, number, options);
+    if (prRead) return prRead;
+    const issueRead = await readGitHubIssue(store, repositoryId, number, options);
+    if (issueRead) return issueRead;
+  }
+  if (historical) return { number, resolved: false, state: 'issue_closed_incomplete' };
   return { number, resolved: false, state: 'unknown' };
 }
 
@@ -442,11 +713,12 @@ export async function unresolvedDeliveryDependencies(
   repositoryId: string,
   refs: string[],
   hints: Map<number, 'merged' | 'closed_unmerged' | 'issue_closed'> = new Map(),
+  options: DeliveryDependencyReadOptions = {},
 ): Promise<{ refs: number[]; pending: DeliveryDependencyResolution[] }> {
   const refsOut = parseSameRepoDependencyRefs(refs);
   const pending: DeliveryDependencyResolution[] = [];
   for (const number of refsOut) {
-    const resolution = await resolveDeliveryDependency(store, repositoryId, number, hints);
+    const resolution = await resolveDeliveryDependency(store, repositoryId, number, hints, options);
     if (!resolution.resolved) pending.push(resolution);
   }
   return { refs: refsOut, pending };

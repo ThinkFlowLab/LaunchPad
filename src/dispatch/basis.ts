@@ -18,8 +18,8 @@ export type Basis =
   | { kind: 'label'; label: string; labeled_by: string }
   | { kind: 'maintainer_request'; comment_id: string; author: string; permission: string; url: string | null; excerpt: string }
   | { kind: 'project_rule'; passage: string; prompt_revision: string }
-  | { kind: 'group_grant'; group: string; grantor: string; level: string }
-  | { kind: 'requester'; principal: string }
+  | { kind: 'group_grant'; group: string; grantor: string; level: string; request_id?: string }
+  | { kind: 'requester'; principal: string; request_id?: string }
   | { kind: 'own_issue'; reason: string };
 export const basisKinds = ['label', 'maintainer_request', 'project_rule'] as const;
 export interface BasisRefusal { code: string; reason: string }
@@ -94,11 +94,12 @@ export async function promptRevision(store: Store, repositoryId: string, content
  * The basis of a task created outside dispatch that delivers a PR: a Feishu group acts with the grant its binding holds (the
  * speaker is never checked); anyone else acts on their own authority, which creation already checked.
  */
-export async function requestBasis(store: Store, principal: string | null | undefined): Promise<Basis | null> {
+export async function requestBasis(store: Store, principal: string | null | undefined, requestId?: string): Promise<Basis | null> {
   if (!principal) return null;
+  const id = requestId == null ? '' : String(requestId).trim();
   const [binding] = await store.pg.sql`SELECT chat_id,configured_by,permissions FROM channel_service_bindings WHERE principal_id=${principal}`;
-  if (!binding) return { kind: 'requester', principal };
+  if (!binding) return { kind: 'requester', principal, ...(id ? { request_id: id } : {}) };
   let level = 'custom';
   try { level = bindingLevel(JSON.parse(String(binding.permissions || '{}'))); } catch { level = 'custom'; }
-  return { kind: 'group_grant', group: String(binding.chat_id), grantor: String(binding.configured_by), level };
+  return { kind: 'group_grant', group: String(binding.chat_id), grantor: String(binding.configured_by), level, ...(id ? { request_id: id } : {}) };
 }

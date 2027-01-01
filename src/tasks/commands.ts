@@ -381,7 +381,7 @@ export class TaskCommands {
         await updateTask(this.store,id,{input:await storedInput(this.store,{request:input.request,contract:(await new TaskRecords(this.store).get(id)).contract,...saved},repositoryId)});
         await setGrant(this.store,{id,repository_id:input.repository_id},writes,caller?.role?'role:'+caller.role:'user:'+user.id,null);
         // A PR asked for by a person or a Feishu group keeps its basis (#815): the group's grant, or the person's own authority.
-        if(writes.includes('pull_request')&&!caller){const basis=await requestBasis(this.store,user.context?.principal_id);if(basis)await recordBasis(this.store,id,basis);}
+        if(writes.includes('pull_request')&&!caller){const basis=await requestBasis(this.store,user.context?.principal_id,id);if(basis)await recordBasis(this.store,id,basis);}
         await captureTaskConfiguration(this.store,id);
         if(input.as_child)await attachChild(this.store,caller!.source_task_id!,id);
         if (user.context) {

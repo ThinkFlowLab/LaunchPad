@@ -4,11 +4,13 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { configureDispatch } from '../../../../dist/dispatch/worker.js';
 import { applyDecision, continuations, dispatchContext, genericRefusal } from '../../../../dist/dispatch/store.js';
 import { afterPartialDeliverySettled, handleClosedIssueContinuation, handleMergedPullRequestContinuation } from '../../../../dist/review/delivery-continuation.js';
-import { partialDeliveryBudgetState, partialDeliveryBudgetStates } from '../../../../dist/review/delivery-history.js';
+import { partialDeliveryBudgetState, partialDeliveryBudgetStates, resolveDeliveryDependency } from '../../../../dist/review/delivery-history.js';
 import { defaultTaskBotBranch, resolveTaskBotBranch } from '../../../../dist/github/git-push.js';
 import { taskPermissions } from '../../../../dist/tasks/configuration.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { readDispatchEvent } from '../../../../dist/dispatch/repo.js';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 import { taskInput } from '../../../../dist/storage/task-payload-blobs.js';
 
@@ -391,4 +393,147 @@ test('a not_planned closed dependency Issue never satisfies blocked_by on the pe
   const events = await continuationEvents(store, 68);
   assert.equal(events.length, 1);
   assert.equal(JSON.parse(events[0].facts).continuation.trigger, 'dependency_issue_closed');
+});
+
+
+test('human budget-reset identity is unique per request and label event and ignores unrelated or bot labels', async t => {
+  const { store } = await fixture(t);
+  // Same requester's repeated request_id does not reset, a later genuine request id resets, and a continuation-derived
+  // task never resets even if its basis carries a fresh-looking requester identity.
+  for (let i = 1; i <= 3; i++) {
+    await seedPartial(store, { issue: 70, taskId: `t70-${i}`, prNumber: 700 + i, remaining: [`Stage ${i + 1}`], basis: 'project_rule' });
+  }
+  await seedPartial(store, { issue: 70, taskId: 't70-4', prNumber: 704, remaining: ['Stage 5'], basis: 'requester', basisDetail: { kind: 'requester', principal: 'alice', request_id: 'req-1' } });
+  assert.deepEqual([(await partialDeliveryBudgetState(store, '101', 70)).count, (await partialDeliveryBudgetState(store, '101', 70)).exceeded], [1, false]);
+  await seedPartial(store, { issue: 70, taskId: 't70-5', prNumber: 705, remaining: ['Stage 6'], basis: 'requester', basisDetail: { kind: 'requester', principal: 'alice', request_id: 'req-1' } });
+  assert.equal((await partialDeliveryBudgetState(store, '101', 70)).count, 2, 'reusing the same request identity does not reset');
+  await seedPartial(store, { issue: 70, taskId: 't70-6', prNumber: 706, remaining: ['Stage 7'], basis: 'requester', basisDetail: { kind: 'requester', principal: 'alice', request_id: 'req-2' } });
+  let state = await partialDeliveryBudgetState(store, '101', 70);
+  assert.deepEqual([state.count, state.exceeded], [1, false], 'a same person later genuine request resets the streak');
+  await seedPartial(store, { issue: 70, taskId: 't70-7', prNumber: 707, remaining: ['Stage 8'], basis: 'requester', basisDetail: { kind: 'requester', principal: 'alice', request_id: 'req-3' }, continuationInput: { issue_number: 70, stage: 7 } });
+  state = await partialDeliveryBudgetState(store, '101', 70);
+  assert.equal(state.count, 2, 'continuation-derived requester basis never resets');
+
+  // A matching development-label issue.labeled event by a human resets once using its unique event id; reusing it and
+  // unrelated docs labels (or bot label events) never reset.
+  const labelEvent = async (id, issue, label, actor = 'alice', actorType = 'User') => {
+    const facts = { event: 'issues', action: 'labeled', actor, actor_type: actorType, label,
+      trigger: { event: 'issues', action: 'labeled', actor, actor_type: actorType, label } };
+    await store.pg.sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,created_at)
+      VALUES(${id},'101',${id},'issue.labeled','github','issue',${issue},'label event',${JSON.stringify(facts)},'[]',${`101:issue:${issue}`},'decided',${stamp()})`;
+  };
+  const linkEvent = async (taskId, eventId) => {
+    await store.pg.sql`INSERT INTO task_events(task_id,event_id,relation,created_at) VALUES(${taskId},${eventId},'created',${stamp()})`;
+  };
+  for (let i = 1; i <= 3; i++) {
+    await seedPartial(store, { issue: 71, taskId: `t71-${i}`, prNumber: 710 + i, remaining: [`Stage ${i + 1}`], basis: 'project_rule' });
+  }
+  await labelEvent('ev-label-human', 71, 'bot-develop');
+  const detail = { kind: 'label', label: 'bot-develop', labeled_by: 'alice' };
+  await seedPartial(store, { issue: 71, taskId: 't71-4', prNumber: 714, remaining: ['Stage 5'], basis: 'label', basisDetail: detail });
+  await linkEvent('t71-4', 'ev-label-human');
+  state = await partialDeliveryBudgetState(store, '101', 71);
+  assert.deepEqual([state.count, state.exceeded], [1, false], 'human development label event resets the streak');
+  await seedPartial(store, { issue: 71, taskId: 't71-5', prNumber: 715, remaining: ['Stage 6'], basis: 'label', basisDetail: detail });
+  await linkEvent('t71-5', 'ev-label-human');
+  assert.equal((await partialDeliveryBudgetState(store, '101', 71)).count, 2, 'reused label event does not reset again');
+  await labelEvent('ev-label-human-2', 71, 'bot-develop');
+  await seedPartial(store, { issue: 71, taskId: 't71-6', prNumber: 716, remaining: ['Stage 7'], basis: 'label', basisDetail: detail });
+  await linkEvent('t71-6', 'ev-label-human-2');
+  assert.equal((await partialDeliveryBudgetState(store, '101', 71)).count, 1, 'a new human labeling event starts a fresh streak');
+
+  for (let i = 1; i <= 3; i++) {
+    await seedPartial(store, { issue: 72, taskId: `t72-${i}`, prNumber: 720 + i, remaining: [`Stage ${i + 1}`], basis: 'project_rule' });
+  }
+  await labelEvent('ev-label-docs', 72, 'docs');
+  await seedPartial(store, { issue: 72, taskId: 't72-4', prNumber: 724, remaining: ['Stage 5'], basis: 'label', basisDetail: detail });
+  await linkEvent('t72-4', 'ev-label-docs');
+  state = await partialDeliveryBudgetState(store, '101', 72);
+  assert.deepEqual([state.count, state.exceeded], [4, true], 'an unrelated label event does not reset the streak');
+
+  for (let i = 1; i <= 3; i++) {
+    await seedPartial(store, { issue: 73, taskId: `t73-${i}`, prNumber: 730 + i, remaining: [`Stage ${i + 1}`], basis: 'project_rule' });
+  }
+  await labelEvent('ev-label-bot', 73, 'bot-develop', 'renovate[bot]', 'Bot');
+  await seedPartial(store, { issue: 73, taskId: 't73-4', prNumber: 734, remaining: ['Stage 5'], basis: 'label', basisDetail: detail });
+  await linkEvent('t73-4', 'ev-label-bot');
+  state = await partialDeliveryBudgetState(store, '101', 73);
+  assert.deepEqual([state.count, state.exceeded], [4, true], 'a bot labeling event does not reset the streak');
+});
+
+test('reopened dependency Issue stops satisfying blocked_by and a later completed close satisfies again', async t => {
+  const { store } = await fixture(t);
+  await queueWebhook(store, '101', 'issues', issueClosedPayload(54, 'completed'), 'issue-54-closed-1');
+  assert.equal((await resolveDeliveryDependency(store, '101', 54)).resolved, true);
+  const reopened = { ...issueClosedPayload(54, 'completed'), action: 'reopened',
+    issue: { ...issueClosedPayload(54, 'completed').issue, state: 'open', state_reason: null } };
+  await queueWebhook(store, '101', 'issues', reopened, 'issue-54-reopened');
+  const afterReopen = await resolveDeliveryDependency(store, '101', 54);
+  assert.deepEqual([afterReopen.resolved, afterReopen.state], [false, 'open']);
+  await seedPartial(store, { issue: 74, taskId: 't74', prNumber: 740, remaining: ['After #54'], blockedBy: ['#54'] });
+  assert.equal((await afterPartialDeliverySettled(store, 't74')).emitted, false, 'reopened dependency must not wake blocked work');
+  await queueWebhook(store, '101', 'issues', issueClosedPayload(54, 'completed'), 'issue-54-closed-2');
+  assert.equal((await resolveDeliveryDependency(store, '101', 54)).resolved, true);
+  assert.equal((await continuationEvents(store, 74)).length, 1, 'later completed close wakes the blocked Issue');
+
+  // A stale completed observation is reconciled against a newer open board projection.
+  await queueWebhook(store, '101', 'issues', issueClosedPayload(55, 'completed'), 'issue-55-closed');
+  await store.pg.sql`UPDATE issue_observations SET observed_at=now()-interval '1 minute' WHERE repository_id='101' AND number=55`;
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,state_at,last_seen)
+    VALUES('101','issue',55,'Issue 55','open',0,now(),now())
+    ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state='open',state_at=now(),last_seen=now()`;
+  assert.deepEqual(await resolveDeliveryDependency(store, '101', 55).then(r => [r.resolved, r.state]), [false, 'open']);
+});
+
+test('pre-existing dependency projections and historical payloads resolve without new observations', async t => {
+  const { store, h } = await fixture(t);
+  // Pre-deploy merged ordinary PR only in the old pr_lifecycle_metrics projection resolves.
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,
+      mergeable_state,created_at,updated_at,merged_at) VALUES('101',1767,'Old PR','merged',0,0,'alice','main','feature','clean',now(),now(),now())`;
+  await seedPartial(store, { issue: 75, taskId: 't75', prNumber: 750, remaining: ['After #1767'], blockedBy: ['#1767'] });
+  assert.equal((await afterPartialDeliverySettled(store, 't75')).emitted, true);
+
+  // Pre-deploy completed-closed Issue in persisted webhook payload resolves; not_planned/bare closed stay unresolved.
+  await store.pg.sql`INSERT INTO deliveries(id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
+    VALUES('del-58','101','del-58','issues','github','accepted',0,now(),200,'{}',
+      ${Buffer.from(JSON.stringify({ action: 'closed', issue: { number: 58, state: 'closed', state_reason: 'completed', html_url: 'https://github.invalid/issues/58' } }))},1,'{}')`;
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','issue',58,'Issue 58','closed',0,now()) ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state='closed'`;
+  await seedPartial(store, { issue: 76, taskId: 't76', prNumber: 760, remaining: ['After #58'], blockedBy: ['#58'] });
+  assert.equal((await afterPartialDeliverySettled(store, 't76')).emitted, true);
+
+  await store.pg.sql`INSERT INTO deliveries(id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
+    VALUES('del-59','101','del-59','issues','github','accepted',0,now(),200,'{}',
+      ${Buffer.from(JSON.stringify({ action: 'closed', issue: { number: 59, state: 'closed', state_reason: 'not_planned' } }))},1,'{}')`;
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','issue',59,'Issue 59','closed',0,now()) ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state='closed'`;
+  const notPlanned = await resolveDeliveryDependency(store, '101', 59);
+  assert.deepEqual([notPlanned.resolved, notPlanned.state], [false, 'issue_closed_incomplete']);
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','issue',57,'Issue 57','closed',0,now()) ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state='closed'`;
+  const bareClosed = await resolveDeliveryDependency(store, '101', 57);
+  assert.deepEqual([bareClosed.resolved, bareClosed.state], [false, 'issue_closed_incomplete']);
+
+  // Controlled GitHub read fallback (minimal read-only permissions) resolves a completed Issue absent from local projections.
+  const requests = [];
+  const api = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    let body = null;
+    if (req.url === '/repositories/101') body = { id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' };
+    else if (req.url === '/repos/fixture/project-101/issues/60') body = { number: 60, state: 'closed', state_reason: 'completed', html_url: 'https://github.invalid/issues/60' };
+    else if (req.url === '/repos/fixture/project-101/issues/61') body = { number: 61, state: 'closed', state_reason: 'not_planned' };
+    if (!body) { res.statusCode = 404; res.end(JSON.stringify({ message: 'Not Found' })); return; }
+    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body));
+  });
+  api.listen(0, '127.0.0.1'); await once(api, 'listening');
+  t.after(() => api.close());
+  const githubUrl = `http://127.0.0.1:${api.address().port}`;
+  await store.pg.sql`INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+    VALUES('101','issue',60,'Issue 60','closed',0,now()) ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET github_state='closed'`;
+  const read = await resolveDeliveryDependency(store, '101', 60, new Map(), { githubUrl });
+  assert.deepEqual([read.resolved, read.state], [true, 'issue_closed']);
+  assert.ok(requests.includes('GET /repositories/101') && requests.includes('GET /repos/fixture/project-101/issues/60'));
+  assert.ok(requests.every(line => !line.includes('/issues/60/comments') && !line.includes('PATCH') && !line.includes('POST')));
+  const notPlannedRead = await resolveDeliveryDependency(store, '101', 61, new Map(), { githubUrl });
+  assert.deepEqual([notPlannedRead.resolved, notPlannedRead.state], [false, 'issue_closed_incomplete']);
 });

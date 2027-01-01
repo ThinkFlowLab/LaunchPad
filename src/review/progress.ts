@@ -575,10 +575,14 @@ export async function settleProgress(store: Store, taskId: string, github: GitHu
     if (!rows.length) throw new Error('issue_progress_claim_lost');
   };
   let progressed = false;
+  let githubApiUrl: string | undefined = typeof github === 'function' ? undefined : github.apiUrl;
+  const resolveGithub = typeof github === 'function'
+    ? async () => { const client = await github(); githubApiUrl = client.apiUrl; return client; }
+    : github;
   try {
-    const result = await settle(store, taskId, github, { repository, number, token }, renew, options, () => { progressed = true; });
+    const result = await settle(store, taskId, resolveGithub, { repository, number, token }, renew, options, () => { progressed = true; });
     recordProgressSettleAttempt(store, { at: attemptAt, taskId, repositoryId: repository, progressed: result && progressed });
-    if (result) await afterPartialDeliverySettled(store, taskId).catch(error => {
+    if (result) await afterPartialDeliverySettled(store, taskId, { githubUrl: githubApiUrl }).catch(error => {
       console.warn(`[delivery-continuation] partial delivery wake failed for ${taskId}: ${(error as Error)?.message}`);
       return { emitted: false, escalated: false, eventKey: null };
     });
