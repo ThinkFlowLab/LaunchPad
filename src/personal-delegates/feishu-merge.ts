@@ -144,7 +144,7 @@ async function fetchLivePrBasic(
   await github.connect(
     false,
     isApp ? { pull_requests: 'read', metadata: 'read' } : undefined,
-    undefined,
+    isApp && options.resolveRoute ? { contents: 'read' } : undefined,
     false,
   );
   try {
