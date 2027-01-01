@@ -41,7 +41,7 @@ import { GitHub } from '../github/client.js';
 import { repositoryExecutionDenied } from '../installations/archive.js';
 import { assigneesOf } from '../review/queue.js';
 import { issueClaims } from '../review/claims.js';
-import { dueProgress, dueProgressWhereSql, progressGithubPermissions, settleProgress, settleStuckMultiRoundProgress } from '../review/progress.js';
+import { dueProgress, dueProgressWhereSql, progressGithubPermissions, schedulePrProgressCardRefresh, settleProgress, settleStuckMultiRoundProgress } from '../review/progress.js';
 import { developmentApproved, developmentStopped, ownedPullRequest, developmentLabelForTask, queueDevelopment, type DevelopmentOffer, type GoAhead } from '../review/development.js';
 import { BotPrWakeScanner, carryUnconsumedTaskUpdates } from '../review/bot-pr-wake.js';
 import { emitReviewOverlapEvents } from '../review/pr-overlap.js';
@@ -1152,6 +1152,23 @@ export class TaskEngine {
             await gh.connect(false, undefined, progressGithubPermissions);
             return gh;
           }).catch(() => false);
+        }
+        // If a PR task (review or PR follow-up) finished, re-arm any handed-off progress card on that PR
+        // so live review/delivery state stays current even when no new summary comment was published.
+        const parsedEndedInput = (() => {
+          const raw = current.input ?? task.input;
+          if (raw && typeof raw === 'object') return raw as Record<string, any>;
+          if (typeof raw !== 'string' || !raw.trim()) return null;
+          try { const p = JSON.parse(raw); return p && typeof p === 'object' ? p as Record<string, any> : null; } catch { return null; }
+        })();
+        const endedTarget = parsedEndedInput?.target;
+        const endedPrNum = endedTarget?.type === 'pr'
+          ? Number(endedTarget.number ?? task.object_number)
+          : String(task.kind || '').endsWith('.pr')
+            ? Number(task.object_number)
+            : null;
+        if (endedPrNum && Number.isSafeInteger(endedPrNum) && endedPrNum >= 1) {
+          await schedulePrProgressCardRefresh(this.store, String(task.repository_id), endedPrNum).catch(() => 0);
         }
       }
       // A task that ended lets go of its worktree (#769); one that waits or retries keeps it until it prepares again.

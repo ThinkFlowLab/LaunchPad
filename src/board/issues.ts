@@ -10,6 +10,7 @@ import { synthesizeHumanDecision } from './decision.js';
 import { issuePullRequests } from './pull-request-links.js';
 import { deliveryDeclaration, type DeliveryDeclaration } from '../review/delivery-state.js';
 import { partialDeliveryBudgetStates, type IssueDeliveryPr } from '../review/delivery-history.js';
+import { blockedStatusCaption } from './delivery-timeline.js';
 
 export type IssueDevStatus =
   | 'pr_opened'
@@ -31,20 +32,18 @@ export const issueDevStatuses: { id: IssueDevStatus; name: string; tone: string 
 ];
 
 const validFilters = new Set(['all', 'needs_human', ...issueDevStatuses.map(s => s.id)]);
-const BLOCKED_STATUS_LABELS: Record<string, string> = {
-  needs_help: '等待人工介入',
-  needs_replan: '需要人工重新规划',
-  paused: '任务已暂停',
-  failed: '任务执行失败',
-  waiting_configuration: '缺少项目配置',
-  waiting_environment: '等待项目电脑就绪',
-  waiting_permission: '等待权限确认',
-  waiting_publication: '等待发布确认',
-  retry_wait: '等待重试',
-};
 
-function blockedStatusCaption(status: string): string {
-  return BLOCKED_STATUS_LABELS[status] || '';
+/** Non-enumerable symbol preserving delivery declaration & closing-keyword context across active continuation dev. */
+const ISSUE_DELIVERY_CONTEXT = Symbol('issueDeliveryContext');
+
+export interface IssueDeliveryMainlineContext {
+  deliveryDeclaration?: DeliveryDeclaration | null;
+  closingKeywordOk?: boolean | null;
+}
+
+export function getIssueDeliveryContext(row: Record<string, any> | null | undefined): IssueDeliveryMainlineContext {
+  const ctx = row && typeof row === 'object' ? (row as any)[ISSUE_DELIVERY_CONTEXT] : null;
+  return ctx && typeof ctx === 'object' ? ctx as IssueDeliveryMainlineContext : {};
 }
 
 const needsHumanSet = new Set<IssueDevStatus>(['needs_information', 'human_decision_required', 'blocked']);
@@ -295,7 +294,19 @@ export function deriveIssueRow(
             : null;
   const reviewStale = reviewStaleReason !== null;
 
-  return {
+  const latestPriorPartial = deliveryPrs.find(p => p.delivery_status === 'partial') ?? null;
+  const mainlineDeliveryDeclaration: DeliveryDeclaration | null = activeDevelopment
+    ? (latestPriorPartial
+        ? {
+            status: 'partial',
+            declared: latestPriorPartial.declared === true,
+            remaining_items: Array.isArray(latestPriorPartial.remaining_items) ? latestPriorPartial.remaining_items : [],
+            blocked_by: Array.isArray(latestPriorPartial.blocked_by) ? latestPriorPartial.blocked_by : [],
+          }
+        : (progress?.delivery ?? null))
+    : (effectivePr ? deliveryDeclarationValue : (progress?.delivery ?? null));
+
+  const row: Json = {
     repository_id: repoId,
     full_name: fullName,
     number,
@@ -360,6 +371,15 @@ export function deriveIssueRow(
         }
       : null,
   };
+  Object.defineProperty(row, ISSUE_DELIVERY_CONTEXT, {
+    value: {
+      deliveryDeclaration: mainlineDeliveryDeclaration,
+      closingKeywordOk: closingKeyword,
+    } satisfies IssueDeliveryMainlineContext,
+    enumerable: false,
+    configurable: true,
+  });
+  return row;
 }
 
 export async function loadContextMaps(store: Store, objects: Row[]) {

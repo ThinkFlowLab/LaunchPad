@@ -295,9 +295,11 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
         : typeof parsedInput?.endpoint === 'string' && parsedInput.endpoint
           ? parsedInput.endpoint
           : null;
+    const writesDetail = await taskWritesDetail(store, row);
     const isReview = isReviewTaskRow({
       kind: kindStr,
       input: parsedInput,
+      writes: writesDetail?.granted ?? null,
       contractEndpoint: resolvedEndpoint,
       originExecutorRole: baseTask.origin?.executor_role ?? null,
     });
@@ -327,7 +329,7 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
       event_subscriptions:await taskEventSubscriptionsDetail(store,row.id),
       browser_evidence:await listBrowserEvidence(store,row.id),
       // The writes a generic task holds and the delivery tools each run had (#814); null for older tasks.
-      writes:await taskWritesDetail(store,row),
+      writes: writesDetail,
       // Why this development was allowed to start (#815); null when none was recorded.
       basis:await taskBasis(store,row.id) };
   }

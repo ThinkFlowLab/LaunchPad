@@ -21,6 +21,12 @@ import { deliveryDeclaration, hasClosingKeywordForIssue, type DeliveryDeclaratio
 import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from './delivery-history.js';
 import { afterPartialDeliverySettled } from './delivery-continuation.js';
 export { deliveryDeclaration, hasClosingKeywordForIssue } from './delivery-state.js';
+export {
+  recordEmbeddedPrProgressCards,
+  schedulePrProgressCardRefresh,
+  schedulePrProgressCardRefreshForWebhook,
+  schedulePrProgressCardRefreshSql,
+} from './progress-refresh.js';
 
 /**
  * What an Issue development shows on the Issue while it runs (#1047): the project's developing label (default
@@ -631,29 +637,41 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       WHERE task_id=${taskId} AND ${holdsProgressClaim(sql, claim)} RETURNING task_id`;
     if (!rows.length) throw new Error('issue_progress_claim_lost');
   };
+  const handedOff = row.handoff_pr != null, handoffPr = handedOff ? Number(row.handoff_pr) : null;
   const inputRound = taskInputRound(task.input), detailed = inputRound <= 1;
-  const owned = ['pr_opened', 'completed', 'succeeded'].includes(String(task.status)) ? await ownedOpenPrForTask(store, task) : null;
+  let owned = ['pr_opened', 'completed', 'succeeded'].includes(String(task.status)) ? await ownedOpenPrForTask(store, task) : null;
+  // Once a handed-off PR merges or closes, ownedOpenPrForTask returns null because the PR is no longer open;
+  // preserve its number/URL from handoff_pr so live PR card refreshes never treat the task as ended-without-PR.
+  if (!owned && handedOff && handoffPr && ['pr_opened', 'completed', 'succeeded'].includes(String(task.status))) {
+    const [prMeta] = await sql`SELECT s.html_url, r.full_name
+      FROM repositories r
+      LEFT JOIN bot_pr_states s ON s.repository_id=r.id AND s.number=${handoffPr}
+      WHERE r.id=${String(row.repository_id)} LIMIT 1`;
+    const url = typeof prMeta?.html_url === 'string' && prMeta.html_url
+      ? prMeta.html_url
+      : (typeof prMeta?.full_name === 'string' && prMeta.full_name ? `https://github.com/${prMeta.full_name}/pull/${handoffPr}` : '');
+    if (url) owned = { number: handoffPr, url };
+  }
   const now = state(task, owned), number = Number(row.number);
   const milestones = (() => { try { const parsed = JSON.parse(String(row.milestones || '{}')); return parsed && typeof parsed === 'object' ? parsed : {}; } catch { return {}; } })();
   const delivery = deliveryDeclaration(milestones), completeDelivery = delivery.status === 'complete';
+  const isHandedOffRefreshRequest = Boolean(handedOff && handoffPr && Number(row.pending) === 1);
   // An already settled round 2+ PR with no complete declaration never needs GitHub again (keeps the startup/sweep
-  // short-circuit free of task_logs/task_history scans). A complete declaration is re-checked so a later round that
-  // adds or removes the PR closing keyword still reconciles bot-developed.
-  if (inputRound > 1 && row.settled_status === 'pr_opened' && !completeDelivery && Number(row.developed_on) === 0) {
+  // short-circuit free of task_logs/task_history scans) unless explicitly re-armed for a live handed-off PR card refresh.
+  if (inputRound > 1 && row.settled_status === 'pr_opened' && !completeDelivery && Number(row.developed_on) === 0 && !isHandedOffRefreshRequest) {
     if (Number(row.pending) !== 0 || Number(row.final) !== 1 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
       await update({ pending: 0, final: 1, failures: 0, next_at: 0, error: null });
       markProgressed?.();
     }
     return true;
   }
-  if (inputRound > 1 && !now.pr) {
+  if (inputRound > 1 && !now.pr && !isHandedOffRefreshRequest) {
     if (Number(row.pending) !== 0 || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) {
       await update({ pending: 0, failures: 0, next_at: 0, error: null });
       markProgressed?.();
     }
     return true;
   }
-  const handedOff = row.handoff_pr != null, handoffPr = handedOff ? Number(row.handoff_pr) : null;
   // The task-only trust fields appended to the same status comment (#49 S5); a read failure leaves the existing body.
   const deliverySummary = detailed ? await readTaskDeliverySummary(store, taskId, { now: nowMs }).catch(() => null) : null;
   // Round 2+ PR settlements need the same S1 progress to preserve the card's stage/files/verification; the early
@@ -668,22 +686,24 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     : null;
   const budgetCount = budgetState?.count ?? deliveries.filter(item => item.delivery_status === 'partial').length;
   const budgetMax = budgetState?.budget ?? 3;
-  const mainline = await (async () => {
-    if (Number.isSafeInteger(number) && number > 0) {
-      const m = await loadDeliveryMainlineForObject(store, String(row.repository_id), 'issue', number).catch(() => null);
-      if (m) return m;
-    }
-    const prCandidate = now.pr?.number ?? handoffPr;
-    if (prCandidate && Number.isSafeInteger(prCandidate) && prCandidate > 0) {
-      return await loadDeliveryMainlineForObject(store, String(row.repository_id), 'pr', prCandidate).catch(() => null);
-    }
-    return null;
-  })();
+  const prCandidate = now.pr?.number ?? handoffPr;
+  const [issueMainline, prMainlineRaw] = await Promise.all([
+    Number.isSafeInteger(number) && number > 0
+      ? loadDeliveryMainlineForObject(store, String(row.repository_id), 'issue', number).catch(() => null)
+      : Promise.resolve(null),
+    prCandidate && Number.isSafeInteger(prCandidate) && prCandidate > 0
+      ? loadDeliveryMainlineForObject(store, String(row.repository_id), 'pr', prCandidate).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  // Issue comments always show the Issue mainline; PR progress cards always show that PR's own mainline
+  // (falling back to the Issue mainline only if the PR object is not yet indexed).
+  const prMainline = prMainlineRaw ?? issueMainline;
   const makeIssueBody = (redactor: PublicationValues, frozen?: { prNumber: number; url: string } | null, closingKeywordOk: boolean | null = null) =>
-    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk, deliveries, budgetEscalated, budgetCount, budgetMax, mainline });
+    renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk, deliveries, budgetEscalated, budgetCount, budgetMax, mainline: issueMainline });
   const makePrSection = (redactor: PublicationValues, prNumber: number, closingKeywordOk: boolean | null = null) =>
     renderProgressCard({ language, taskId, task: task as any, milestones, progress, origin, repositoryId: String(row.repository_id), prNumber, issueNumber: number,
-      pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, closingKeywordOk, redactor, mainline,
+      pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : (handedOff && handoffPr && ['pr_opened', 'completed', 'succeeded'].includes(now.status) ? { number: handoffPr, updated: now.status === 'completed' } : null),
+      closingKeywordOk, redactor, mainline: prMainline,
       deliveries, budgetEscalated, budgetCount, budgetMax });
   const supersededByNewer = await hasNewerIssueProgress(store, row);
   const wanted = !now.pr && !now.stopped ? developingIssueLabel(String(row.label ?? '')) : null;
@@ -704,8 +724,81 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const settledNoop = async () => {
     if (row.settled_status !== now.status || Number(row.pending) !== 0 || Number(row.final) !== (now.ended ? 1 : 0) || Number(row.failures) !== 0 || Number(row.next_at) !== 0 || row.error != null) await settledFromRow();
   };
+  const alreadySettledHandoffRefresh = Boolean(
+    handedOff
+    && handoffPr
+    && Number(row.pending) === 1
+    && row.settled_status === now.status
+    && !changeDeveloping
+    && !changeNeedsHuman
+    && !budgetEscalated
+    && row.error !== 'pr_body_missing_closing_keyword'
+    && (!completeDelivery
+      ? Number(row.developed_on) === 0
+      : (inputRound <= 1 && Number(row.developed_on) === 1 && Number(row.closing_keyword_pr ?? 0) === handoffPr && Number(row.closing_keyword_ok) === 1)),
+  );
   let connectedGithub: GitHub | null = typeof client === 'function' ? null : client;
   try {
+    if (alreadySettledHandoffRefresh && handoffPr) {
+      const storedClosingOk = completeDelivery ? true : null;
+      const baseRedactor = registeredRedactor(store);
+      const preSection = makePrSection(baseRedactor, handoffPr, storedClosingOk);
+      const preDigest = sha(preSection);
+      if (preDigest === row.pr_card_sha) {
+        await settledFromRow();
+        return true;
+      }
+      const lastWrite = Number(row.card_written_at || 0);
+      const prTerminal = Boolean(prMainline && (prMainline.merged || prMainline.github_state === 'closed'));
+      if (!prTerminal && !!lastWrite && nowMs - lastWrite < PROGRESS_CARD_MIN_INTERVAL_MS) {
+        await update({ pending: 1, next_at: lastWrite + PROGRESS_CARD_MIN_INTERVAL_MS });
+        markProgressed?.();
+        return true;
+      }
+      const github = typeof client === 'function' ? (connectedGithub = await client()) : client;
+      const write: GitHub['request'] = async (...args) => {
+        await renew();
+        return github.request(...args);
+      };
+      const redactor = registeredRedactor(store);
+      for (const value of github.redactor?.values ?? []) redactor.add(value);
+      const section = makePrSection(redactor, handoffPr, storedClosingOk);
+      const digest = sha(section);
+      if (digest !== row.pr_card_sha) {
+        const indexedAnchor = await indexedReviewSummary(store, row.repository_id as string, handoffPr);
+        let anchor = indexedAnchor, currentBody: string | null = null, stale: string | null = null;
+        if (anchor) {
+          const current = await write('GET', github.path('/issues/comments/' + anchor), undefined, true);
+          if (current && typeof current.body === 'string') currentBody = current.body;
+          else anchor = null;
+        }
+        const body = upsertProgressCardSection(currentBody ?? '', taskId, section);
+        let id = anchor;
+        if (anchor) {
+          if (body !== currentBody) {
+            try {
+              await write('PATCH', github.path('/issues/comments/' + anchor), { body });
+            } catch (error) {
+              if (!(error instanceof TaskError && error.code === 'github_permission_403')) throw error;
+              stale = anchor; anchor = null;
+            }
+          }
+        }
+        if (!anchor) {
+          const startMarker = progressCardBounds(taskId).start;
+          const made = (await github.pages(github.path(`/issues/${handoffPr}/comments`))).find(c => String(c.id) !== String(stale ?? '') && String(c.user?.id) === github.actorId && String(c.body ?? '').includes(startMarker));
+          let created = made;
+          if (made) {
+            if (String(made.body) !== body) { const updated = await write('PATCH', github.path('/issues/comments/' + made.id), { body }); created = updated ?? made; }
+          } else created = await write('POST', github.path(`/issues/${handoffPr}/comments`), { body });
+          id = String(created.id);
+          await saveReviewSummary(store, String(row.repository_id), handoffPr, id, indexedAnchor, new Date(nowMs).toISOString());
+        }
+        await update({ pr_card_sha: digest, card_written_at: nowMs });
+      }
+      await settledFromRow();
+      return true;
+    }
     if (typeof client === 'function' && !now.pr && !changeDeveloping && !changeNeedsHuman) {
       const redactor = registeredRedactor(store);
       if (sha(makeIssueBody(redactor)) === row.body_sha) { await settledNoop(); return true; }
@@ -1001,6 +1094,7 @@ export async function settleStuckMultiRoundProgress(store: Store): Promise<numbe
     FROM tasks t
     WHERE t.id=p.task_id
       AND p.final=0
+      AND p.handoff_pr IS NULL
       AND ${round2ImmediateFinalizeSql(sql)}
       AND coalesce(p.error,'')<>'pr_body_missing_closing_keyword'
       AND ${multiRoundTaskSql(sql)}

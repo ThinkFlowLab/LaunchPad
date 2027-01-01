@@ -7,7 +7,10 @@ import { readTaskProgress } from '../tasks/progress.js';
 import { deliveryDeclaration } from './delivery-state.js';
 import { listIssueDeliveries, partialDeliveryBudgetState, type IssueDeliveryPr } from './delivery-history.js';
 import { loadDeliveryMainlineForObject } from '../board/delivery-progress.js';
-import type { DeliveryMainline } from '../board/delivery-timeline.js';
+import type { CompletingReviewOverride, DeliveryMainline, DeliveryStage } from '../board/delivery-timeline.js';
+import { sha } from '../agent/common.js';
+import { PROGRESS_CARD_MIN_INTERVAL_MS } from './progress-refresh.js';
+export { PROGRESS_CARD_MIN_INTERVAL_MS } from './progress-refresh.js';
 
 /**
  * The single throttled in-place development progress card (#49 S2). The card is rendered from structured, already-recorded
@@ -15,7 +18,6 @@ import type { DeliveryMainline } from '../board/delivery-timeline.js';
  * never reads model messages, raw tool output or logs, and every dynamic string passes the configured redactor.
  */
 
-export const PROGRESS_CARD_MIN_INTERVAL_MS = 60_000;
 const MAX_FILES = 12, MAX_COMMANDS = 5, MAX_ITEMS = 8;
 type PublicationValues = Pick<Redactor, 'publicationPattern'>;
 export type CardLanguage = 'zh' | 'en';
@@ -144,6 +146,182 @@ export interface ProgressCardInput {
   redactor?: PublicationValues;
 }
 
+function englishStageLabel(mainline: DeliveryMainline, st: DeliveryStage): string {
+  const primaryPr = mainline.pull_requests?.[0] ?? null;
+  if (st.key === 'issue') {
+    if (st.state === 'done') {
+      if (mainline.object_type === 'pr') {
+        const linked = mainline.linked_issues ?? [];
+        if (linked.length === 1) return `linked #${linked[0]!.number}`;
+        if (linked.length > 1) return `linked ${linked.length} issues`;
+        return 'linked';
+      }
+      if (mainline.github_state === 'closed') return 'closed';
+      if (mainline.delivery?.status === 'partial') return 'partial delivery';
+      return mainline.pull_requests?.length ? 'in delivery' : 'ready';
+    }
+    if (st.state === 'active') return 'triaging';
+    if (st.state === 'blocked') return 'needs input';
+    if (st.state === 'waiting') return 'pending triage';
+    if (st.state === 'skipped') return mainline.object_type === 'pr' ? 'unlinked' : 'skipped';
+    return 'unknown';
+  }
+  if (st.key === 'pr') {
+    if (mainline.object_type === 'pr') {
+      if (st.state === 'done') return mainline.merged ? `PR #${mainline.number} merged` : `PR #${mainline.number} opened`;
+      if (st.state === 'active') return `updating PR #${mainline.number}`;
+      if (st.state === 'blocked') return mainline.has_conflict ? 'merge conflict' : 'follow-up blocked';
+      if (st.state === 'waiting') return 'draft';
+      if (st.state === 'skipped') return 'closed unmerged';
+      return `PR #${mainline.number}`;
+    }
+    if (st.state === 'active') return mainline.pull_requests?.length ? 'developing next PR' : 'developing';
+    if (st.state === 'blocked') return mainline.has_conflict ? 'merge conflict' : 'blocked';
+    if (st.state === 'skipped') return mainline.github_state === 'closed' ? 'closed' : 'not required';
+    if (st.state === 'waiting') return 'not opened';
+    if ((mainline.pull_requests?.length ?? 0) > 1) return `${mainline.pull_requests.length} PRs`;
+    if (primaryPr) return `PR #${primaryPr.number}`;
+    return 'opened';
+  }
+  if (st.key === 'gate') {
+    if (st.state === 'skipped') return '—';
+    const gate = primaryPr?.gate ?? null;
+    if (gate) {
+      if (gate.configured) {
+        if (gate.required.failed > 0) return `${gate.required.failed} required failed`;
+        if (gate.required.missing > 0) return `${gate.required.missing} required missing`;
+        if (gate.required.running > 0) return `${gate.required.passed}/${gate.required.total} running`;
+        if (gate.required.total > 0 && gate.required.passed === gate.required.total) return `${gate.required.passed}/${gate.required.total} passed`;
+        return `${gate.required.passed}/${gate.required.total}`;
+      }
+      if (gate.other.failed > 0) return `${gate.other.failed} check${gate.other.failed === 1 ? '' : 's'} failed`;
+      if (gate.other.running > 0) return 'checks running';
+      if (st.state === 'unknown') return 'no required checks configured';
+      if (st.state === 'done') return 'checks passed';
+    }
+    if (st.state === 'done') return 'passed';
+    if (st.state === 'active') return 'running';
+    if (st.state === 'failed') return 'failed';
+    if (st.state === 'blocked') return 'blocked';
+    if (st.state === 'unknown') return 'unconfigured';
+    return 'pending';
+  }
+  if (st.key === 'review') {
+    if (st.state === 'skipped') return mainline.github_state === 'closed' ? 'closed' : '—';
+    const rev = primaryPr?.review ?? null;
+    if (st.state === 'done') {
+      if (mainline.merged) return 'merged';
+      if (rev?.human?.state === 'done') {
+        return rev.human.human_approvals_count > 0 ? `approved (${rev.human.human_approvals_count})` : 'approved';
+      }
+      return 'passed';
+    }
+    if (st.state === 'active') return 'AI reviewing';
+    if (st.state === 'blocked') {
+      if (rev?.human?.state === 'blocked') return 'changes requested';
+      if (rev?.ai?.state === 'blocked') return 'needs human decision';
+      return 'blocked';
+    }
+    if (st.state === 'waiting') {
+      if (rev?.human?.policy_enforced && rev.human.evaluation_outcome === 'pending') {
+        return rev.human.missing_approvals ? `approval required (${rev.human.missing_approvals} missing)` : 'approval required';
+      }
+      if (rev?.ai?.stale) return 'awaiting re-review';
+      if (rev?.ai?.state === 'done') return 'awaiting human review';
+      return 'pending review';
+    }
+    return 'unknown';
+  }
+  // merge
+  if (st.state === 'done') return mainline.merged ? 'merged' : 'closed';
+  if (st.state === 'skipped') return mainline.object_type === 'pr' ? 'closed unmerged' : 'not required';
+  const mq = primaryPr?.merge_queue ?? null;
+  const mqStale = Boolean(mq?.locked_head_sha && primaryPr?.head_sha && mq.locked_head_sha.toLowerCase() !== primaryPr.head_sha.toLowerCase());
+  if (mq && !mqStale) {
+    if (mq.state === 'queued') return mq.position ? `queued #${mq.position}` : 'queued';
+    if (mq.state === 'preparing' || mq.state === 'verifying') return 'queue verifying';
+    if (mq.state === 'merging') return 'merging';
+    if (mq.state === 'removed') return 'removed from queue';
+    if (mq.state === 'paused') return 'queue paused';
+  }
+  if (st.state === 'blocked') {
+    if (mainline.workflows_touched) return 'manual merge required';
+    if (mainline.has_conflict) return 'merge conflict';
+    return 'blocked';
+  }
+  if (mainline.delivery?.status === 'partial' && mainline.object_type === 'issue' && mainline.pull_requests?.some(p => p.merged)) {
+    return 'partial PR merged';
+  }
+  return 'pending merge';
+}
+
+function englishHeadlineMeta(mainline: DeliveryMainline): { status: string; waiting: string | null } {
+  const primaryPr = mainline.pull_requests?.[0] ?? null;
+  const mq = primaryPr?.merge_queue ?? null;
+  const mqStale = Boolean(mq?.locked_head_sha && primaryPr?.head_sha && mq.locked_head_sha.toLowerCase() !== primaryPr.head_sha.toLowerCase());
+  const rev = primaryPr?.review ?? null;
+  const issueStage = mainline.stages.find(s => s.key === 'issue');
+  const prStage = mainline.stages.find(s => s.key === 'pr');
+  const gateStage = mainline.stages.find(s => s.key === 'gate');
+  const reviewStage = mainline.stages.find(s => s.key === 'review');
+
+  const actorMap: Record<string, string> = {
+    human: 'Human / maintainer',
+    bot: 'Bot',
+    ci: 'CI',
+    github: 'GitHub merge queue',
+  };
+  const actor = mainline.headline?.waiting_on?.actor ?? 'none';
+  const waiting = actor !== 'none' ? (actorMap[actor] ?? null) : null;
+
+  if (mainline.bucket === 'done') {
+    if (mainline.merged) return { status: mainline.object_type === 'pr' ? `PR #${mainline.number} merged` : 'Merged and completed', waiting: null };
+    if (mainline.object_type === 'pr' && mainline.github_state === 'closed') return { status: 'Closed unmerged', waiting: null };
+    if (mainline.object_type === 'issue' && mainline.github_state === 'closed') return { status: 'Issue closed', waiting: null };
+    return { status: 'Completed', waiting: null };
+  }
+  if (mainline.bucket === 'bot_working') {
+    // Keep blocker-free active bot status stable across transient queued/retry_wait sub-states for throttling idempotency.
+    const status = reviewStage?.state === 'active'
+      ? 'Bot reviewing'
+      : issueStage?.state === 'active'
+        ? 'Bot triaging'
+        : 'Bot working';
+    return { status, waiting: null };
+  }
+  if (mainline.bucket === 'waiting_ci_or_queue') {
+    if (mq && !mqStale && ['queued', 'preparing', 'verifying', 'merging'].includes(mq.state)) {
+      return { status: mq.position ? `In merge queue (#${mq.position})` : 'In merge queue', waiting };
+    }
+    if (gateStage?.state === 'active' || gateStage?.state === 'waiting') {
+      return { status: 'Waiting on required checks', waiting };
+    }
+    if (primaryPr?.draft) return { status: 'Draft pull request', waiting };
+    return { status: 'Waiting on CI or merge queue', waiting };
+  }
+  // needs_human
+  if (mq && !mqStale && (mq.state === 'removed' || mq.state === 'paused')) {
+    return { status: mq.state === 'removed' ? 'Removed from merge queue' : 'Merge queue paused', waiting };
+  }
+  if (mainline.has_conflict) return { status: 'Merge conflict', waiting };
+  if (gateStage?.state === 'failed') return { status: 'Required checks failed', waiting };
+  if (rev?.human?.state === 'blocked') return { status: 'Changes requested', waiting };
+  if (rev?.ai?.state === 'blocked') return { status: 'AI review needs human decision', waiting };
+  if (mainline.workflows_touched) return { status: 'Workflow changes require maintainer merge', waiting };
+  if (rev?.human?.policy_enforced && rev.human.evaluation_outcome === 'pending') {
+    return { status: 'Human approval required', waiting };
+  }
+  if (mainline.delivery?.status === 'complete' && mainline.delivery.closing_keyword === false) {
+    return { status: `Missing Closes #${mainline.number} in PR body`, waiting };
+  }
+  if (mainline.delivery?.status === 'partial' && mainline.object_type === 'issue' && mainline.pull_requests?.some(p => p.merged)) {
+    return { status: 'Partial delivery in progress (remaining items)', waiting };
+  }
+  if (prStage?.state === 'blocked') return { status: 'Development blocked', waiting };
+  if (issueStage?.state === 'blocked') return { status: 'Needs human input or decision', waiting };
+  return { status: 'Needs human review or action', waiting };
+}
+
 /** Renders the canonical 5-stage Delivery Mainline track and headline for GitHub progress cards (#608). */
 export function renderMainlineSummaryLines(
   mainline: DeliveryMainline | null | undefined,
@@ -158,10 +336,19 @@ export function renderMainlineSummaryLines(
   const track = mainline.stages.map(st => {
     const icon = mainlineStageIcons[st.state] ?? '◷';
     const title = mainlineStageTitles[st.key]?.[language] ?? st.title;
-    const label = clip(st.label, 80, redactor);
+    const rawLabel = language === 'en' ? englishStageLabel(mainline, st) : st.label;
+    const label = clip(rawLabel, 80, redactor);
     return `${icon} ${title}${label ? `${openParen}${label}${closeParen}` : ''}`;
   }).join(' → ');
   const lines = [`**${w.mainline}**${colon}${track}`];
+  if (language === 'en') {
+    const enMeta = englishHeadlineMeta(mainline);
+    const metaParts: string[] = [];
+    if (enMeta.status) metaParts.push(`**${w.mainlineStatus}**${colon}${clip(enMeta.status, 200, redactor)}`);
+    if (enMeta.waiting) metaParts.push(`**${w.mainlineWaiting}**${colon}${clip(enMeta.waiting, 120, redactor)}`);
+    if (metaParts.length) lines.push(metaParts.join(' · '));
+    return lines;
+  }
   const headline = mainline.headline;
   if (headline) {
     const metaParts: string[] = [];
@@ -324,9 +511,12 @@ export function renderProgressCard(input: ProgressCardInput): string {
   const origin = typeof input.origin === 'string' ? input.origin.replace(/\/+$/, '') : '';
   if (origin) {
     const repoId = input.repositoryId ?? (typeof input.task?.repository_id === 'string' ? input.task.repository_id : null);
+    const prTarget = input.prNumber ?? input.pr?.number;
     const mainlineLink = input.mainline?.detail_url
       ? `${origin}/${input.mainline.detail_url.replace(/^\/+/, '')}`
-      : consoleMainlineUrl(origin, repoId, input.issueNumber, input.prNumber ?? input.pr?.number);
+      : prTarget
+        ? consoleMainlineUrl(origin, repoId, null, prTarget) ?? consoleMainlineUrl(origin, repoId, input.issueNumber, null)
+        : consoleMainlineUrl(origin, repoId, input.issueNumber, null);
     const taskLink = `[${w.openConsole}](${origin}/#/tasks/${encodeURIComponent(input.taskId)})`;
     parts.push(`**${w.console}**${colon}${mainlineLink ? `${taskLink} · [${w.openMainline}](${mainlineLink})` : taskLink}`);
   }
@@ -344,7 +534,11 @@ export const markedProgressCard = (taskId: string, section: string): string => {
 export const consoleTaskOrigin = (store: Store): string | null => consoleOriginCandidates(store).find(origin => /^https?:\/\//.test(origin)) ?? null;
 
 /** Reads the card section for a task from stored rows. Never writes; returns null when the task has no progress card. */
-export async function readProgressCardSection(store: Store, taskId: string, options: { now?: number; prNumber?: number | null } = {}): Promise<string | null> {
+export async function readProgressCardSection(
+  store: Store,
+  taskId: string,
+  options: { now?: number; prNumber?: number | null; completingReview?: CompletingReviewOverride | null } = {},
+): Promise<string | null> {
   const sql = store.pg.sql;
   const [row] = await sql`SELECT milestones,language,handoff_pr,closing_keyword_pr,closing_keyword_ok,budget_escalated FROM issue_development_progress WHERE task_id=${taskId}`;
   const [task] = await sql`SELECT id,repository_id,object_number,status,result FROM tasks WHERE id=${taskId}`;
@@ -367,13 +561,16 @@ export async function readProgressCardSection(store: Store, taskId: string, opti
   const budgetState = deliveries.length || budgetEscalated
     ? await partialDeliveryBudgetState(store, String(task.repository_id), issueNumber!).catch(() => null)
     : null;
+  // A card rendered on a PR must reflect that PR's own mainline (never a sibling PR governing the parent Issue).
   const mainline = await (async () => {
-    if (issueNumber && Number.isSafeInteger(issueNumber) && issueNumber > 0) {
-      const m = await loadDeliveryMainlineForObject(store, String(task.repository_id), 'issue', issueNumber).catch(() => null);
+    if (prNumber && Number.isSafeInteger(prNumber) && prNumber > 0) {
+      const m = await loadDeliveryMainlineForObject(store, String(task.repository_id), 'pr', prNumber, {
+        completingReview: options.completingReview ?? null,
+      }).catch(() => null);
       if (m) return m;
     }
-    if (prNumber && Number.isSafeInteger(prNumber) && prNumber > 0) {
-      return await loadDeliveryMainlineForObject(store, String(task.repository_id), 'pr', prNumber).catch(() => null);
+    if (issueNumber && Number.isSafeInteger(issueNumber) && issueNumber > 0) {
+      return await loadDeliveryMainlineForObject(store, String(task.repository_id), 'issue', issueNumber).catch(() => null);
     }
     return null;
   })();
@@ -385,19 +582,41 @@ export async function readProgressCardSection(store: Store, taskId: string, opti
 
 /**
  * Renders the handed-off progress card sections for a PR's single summary comment (from the source development task's
- * progress row). Review publications include them in the body and semanticSha so they never drop or fight the card.
+ * progress row), returning both the marked markdown blocks and each task's raw section digest for SHA synchronization.
  */
-export async function readPrProgressCards(store: Store, repositoryId: string, prNumber: number, options: { now?: number } = {}): Promise<string[]> {
+export async function readPrProgressCardEntries(
+  store: Store,
+  repositoryId: string,
+  prNumber: number,
+  options: { now?: number; completingReview?: CompletingReviewOverride | null } = {},
+): Promise<Array<{ taskId: string; marked: string; digest: string }>> {
   const sources = await store.pg.sql`SELECT task_id FROM issue_development_progress
     WHERE repository_id=${repositoryId} AND handoff_pr=${prNumber}
     ORDER BY handoff_at NULLS LAST, task_id LIMIT 5`;
-  const cards: string[] = [];
+  const entries: Array<{ taskId: string; marked: string; digest: string }> = [];
   for (const source of sources) {
     const taskId = String(source.task_id);
-    const section = await readProgressCardSection(store, taskId, { now: options.now, prNumber });
-    if (section) cards.push(markedProgressCard(taskId, section));
+    const section = await readProgressCardSection(store, taskId, {
+      now: options.now,
+      prNumber,
+      completingReview: options.completingReview ?? null,
+    });
+    if (section) entries.push({ taskId, marked: markedProgressCard(taskId, section), digest: sha(section) });
   }
-  return cards;
+  return entries;
+}
+
+/**
+ * Renders the handed-off progress card sections for a PR's single summary comment (from the source development task's
+ * progress row). Review publications include them in the body and semanticSha so they never drop or fight the card.
+ */
+export async function readPrProgressCards(
+  store: Store,
+  repositoryId: string,
+  prNumber: number,
+  options: { now?: number; completingReview?: CompletingReviewOverride | null } = {},
+): Promise<string[]> {
+  return (await readPrProgressCardEntries(store, repositoryId, prNumber, options)).map(entry => entry.marked);
 }
 
 /** Compact stage/scope/verification/console block appended to the Issue milestone card (same whitelisted facts). */

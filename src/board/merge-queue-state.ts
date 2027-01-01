@@ -1,6 +1,7 @@
 import type { Queryable } from '../db/database.js';
 import type { Store } from '../storage/database.js';
 import { parseMergeQueueBranch } from '../review/merge-queue.js';
+import { schedulePrProgressCardRefreshSql } from '../review/progress-refresh.js';
 
 export type MergeQueueStateSource = 'github_native' | 'launchpad';
 export type MergeQueueProjectionState =
@@ -92,6 +93,9 @@ export async function upsertPrMergeQueueState(sql: Queryable, input: UpsertMerge
       temp_branch=coalesce(excluded.temp_branch, pr_merge_queue_states.temp_branch),
       reason=excluded.reason,
       updated_at=excluded.updated_at`;
+  await schedulePrProgressCardRefreshSql(sql, input.repositoryId, input.prNumber, {
+    immediate: input.state === 'merged',
+  });
 }
 
 /** Batch-reads latest merge queue states for a set of `(repository_id, pr_number)` keys. */

@@ -177,19 +177,7 @@ function renderTaskSummaryBody(task, detail) {
       mainlineBar.replaceChildren();
       if (mainlineBar.dataset) delete mainlineBar.dataset.signature;
     } else {
-      const resolvedStage = detail?.delivery_task_stage || (() => {
-        const kind = String(task.kind || '');
-        const endpoint = String(task.structured?.contract?.endpoint || '');
-        const targetType = String(task.target?.type || (isPrTask(task) ? 'pr' : 'issue'));
-        if (kind === 'review.issue') return 'issue';
-        if (kind === 'review.pr') return 'review';
-        if (kind.startsWith('actions.') || kind.includes('ci')) return 'gate';
-        if (kind.startsWith('development.')) return 'pr';
-        if (endpoint === 'review') return targetType === 'issue' ? 'issue' : 'review';
-        if (endpoint === 'reviewable_pull_request') return 'pr';
-        if (kind === 'task.request' && targetType === 'issue' && (endpoint === 'report' || !endpoint)) return 'issue';
-        return 'pr';
-      })();
+      const resolvedStage = detail?.delivery_task_stage || 'pr';
       const stageScopeNotes = {
         issue: '本任务是该交付主线「Issue」阶段的一轮内部执行步骤；完整 PR、门禁、检视与合入状态请以下方五阶段主线为准。',
         pr: '本任务是该交付主线「PR / 开发」阶段的一轮内部执行步骤；完整门禁、检视与合入状态请以下方五阶段主线为准。',

@@ -12,7 +12,8 @@ import { assertTaskExternalEffect } from '../tasks/management.js';
 import { objectReviewPublishHistory, recordReviewPublishState, reviewPacingConfig } from '../review/pacing.js';
 import { tracePublication } from '../tasks/trace.js';
 import type { DeliverySummary } from '../tasks/delivery-summary.js';
-import { readPrProgressCards } from '../review/pr-progress-card.js';
+import { readPrProgressCardEntries } from '../review/pr-progress-card.js';
+import { recordEmbeddedPrProgressCards } from '../review/progress-refresh.js';
 
 /**
  * A bot pull request now at `sha`. Only a confirmed head and its refreshed description count, once across retries. `revisions`
@@ -295,7 +296,20 @@ export class Publisher {
     // new inline comments, no newly resolved threads, and no explicit person trigger to acknowledge).
     const count=await this.earlierReviews(objectNumber),conclusion=!pr&&typeof result.conclusion==='string'?result.conclusion:null;
     // A card already posted in the summary comment must not disappear on a transient read failure: fail the publication to retry instead.
-    const progressCards=pr?await readPrProgressCards(this.store,String(this.task.repository_id),objectNumber):[];
+    // Pass this completing review's structured result so the embedded card never claims this very review is still running.
+    const completingReview = pr ? {
+      taskId: String(this.task.id),
+      reviewedSha: result.reviewed_sha ?? null,
+      conclusion,
+      recommendation,
+      humanAction: human.length ? (human[0]?.text || null) : null,
+      findingsCount: pending.length,
+      actionableFindingsCount: pending.filter((f: any) => f.actionable === true).length,
+    } : null;
+    const progressCardEntries = pr
+      ? await readPrProgressCardEntries(this.store, String(this.task.repository_id), objectNumber, { completingReview })
+      : [];
+    const progressCards = progressCardEntries.map(entry => entry.marked);
     const semanticSha=sha(JSON.stringify({layout:2,language,kind:pr?'pr':'issue',conclusion,recommendation,humanDecision,overview:text.overview,discussion:text.discussion,coverage,human,resolved,pending,skipped,walkthrough,compliance,deliverySummary,progressCards,sha:result.reviewed_sha}));
     const skipUnchanged=!inline.length&&!resolved.length&&!options.trigger?.actor;
     const body=summaryComment({language,kind:pr?'pr':'issue',conclusion,
@@ -304,6 +318,14 @@ export class Publisher {
       ...(progressCards.length?{progressCards}:{}),
       review:{count:count+1,at:new Date().toISOString().replace('T',' ').slice(0,16)+' UTC',sha:result.reviewed_sha,actor:options.trigger?.actor,url:options.trigger?.url,what:options.trigger?.what}});
     outputs.push({...await this.summary(body,objectNumber,{semanticSha,skipUnchanged}),...(resolved.length?{resolved_threads:resolved.map(r=>r.id),resolved_comments:resolved.map(r=>Number(r.id))}:{})});
+    if (pr && progressCardEntries.length) {
+      await recordEmbeddedPrProgressCards(
+        this.store,
+        String(this.task.repository_id),
+        objectNumber,
+        progressCardEntries.map(e => ({ taskId: e.taskId, digest: e.digest })),
+      ).catch(() => {});
+    }
     await this.validate();return outputs;
   }
   // How many other reviews of this Issue or PR published a summary comment: other tasks, and this task's earlier rounds.
