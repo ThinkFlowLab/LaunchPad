@@ -48,6 +48,7 @@ export async function schedulePrProgressCardRefreshSql(
     const rows = await sql`UPDATE issue_development_progress
       SET pending = 1,
           final = 0,
+          refresh_seq = refresh_seq + 1,
           next_at = CASE
             WHEN ${immediate} AND failures = 0 THEN 0
             ELSE GREATEST(
@@ -81,6 +82,7 @@ export async function schedulePrProgressCardRefreshSql(
     const rows = await sql`UPDATE issue_development_progress
       SET pending = 1,
           final = 0,
+          refresh_seq = refresh_seq + 1,
           next_at = CASE
             WHEN ${immediate} AND failures = 0 THEN 0
             ELSE GREATEST(
@@ -103,6 +105,7 @@ export async function schedulePrProgressCardRefreshSql(
   const rows = await sql`UPDATE issue_development_progress
     SET pending = 1,
         final = 0,
+        refresh_seq = refresh_seq + 1,
         next_at = CASE
           WHEN ${immediate} AND failures = 0 THEN 0
           ELSE GREATEST(
