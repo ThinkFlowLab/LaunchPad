@@ -4570,3 +4570,105 @@ export async function deliverCarriedTaskUpdates(store: Store, action: Extract<Di
     }
   }
 }
+
+/**
+ * Wakes an owned open bot PR's Manager when LaunchPad's platform serial merge queue evicts it due to a
+ * repairable failure (`required_checks_failed`, `merge_conflict`, `verification_timeout`, `unverified_status_origin`).
+ * Reuses the exact same deduplication, conflict suppression, and dispatch event pipeline as GitHub native
+ * Merge Queue `merge_group` / `pull_request.dequeued` failures (#609 Step 2).
+ */
+export async function notifyPlatformMergeQueueFailure(
+  store: Store,
+  repositoryId: string,
+  input: {
+    prNumber: number;
+    headSha: string;
+    baseBranch: string;
+    baseSha?: string | null;
+    failureCode: string;
+    failureReason: string;
+    tempBranch?: string | null;
+    tempCommitSha?: string | null;
+    entryId: string;
+  },
+): Promise<{ recorded: boolean; type?: 'pull_request.checks_failed' | 'pull_request.conflicted' }> {
+  const policy = await readPolicy(store, repositoryId);
+  if (!policy?.enabled || !covers(projectCeiling(store, repositoryId, policy), 'comment')) {
+    return { recorded: false };
+  }
+  if (!await isOwnedBotPrRecord(store, repositoryId, input.prNumber)) {
+    return { recorded: false };
+  }
+  const verified = await verifiedOwnedOpenBotPr(store, repositoryId, input.prNumber);
+  if (!verified) return { recorded: false };
+  const headNorm = normSha(input.headSha);
+  if (headNorm && headNorm !== verified.headSha) return { recorded: false };
+
+  if (input.failureCode === 'merge_conflict') {
+    if (await isConflictWakeSuppressed(store, repositoryId, verified)) {
+      return { recorded: false };
+    }
+    const baseSha = normSha(input.baseSha) ?? verified.baseSha ?? digest(`base:${input.baseBranch}:${verified.headSha}`).slice(0, 40);
+    const ev = await buildConflictEventInput(
+      store,
+      repositoryId,
+      'pull_request',
+      'dequeued',
+      'launchpad-merge-queue',
+      null,
+      verified,
+      baseSha,
+      input.baseBranch,
+      'dirty',
+      'pull_request',
+    );
+    await recordEvent(store, ev);
+    return { recorded: true, type: 'pull_request.conflicted' };
+  }
+
+  const target = botPrToTarget(repositoryId, verified);
+  if (await hasRecentMergeGroupCheckFailure(store, repositoryId, input.prNumber, target.headSha)) {
+    return { recorded: false };
+  }
+  const canonicalId = `platform_mq:${input.entryId}`;
+  const parsed: ParsedFailedCheck = {
+    source: 'pull_request_dequeued',
+    headSha: target.headSha,
+    headBranch: input.tempBranch ?? null,
+    headRepositoryId: String(repositoryId),
+    workflowEvent: 'merge_group',
+    mergeGroup: true,
+    mergeGroupSha: normSha(input.tempCommitSha),
+    mergeGroupBranch: input.tempBranch ?? null,
+    mergeGroupBaseRef: input.baseBranch,
+    mergeGroupPrNumber: input.prNumber,
+    dequeuedReason: input.failureCode,
+    runOrSuiteId: canonicalId,
+    canonicalGroup: canonicalId,
+    workflowRunId: null,
+    checkSuiteId: null,
+    checkRunId: null,
+    attempt: 1,
+    conclusion: input.failureCode === 'verification_timeout' ? 'timed_out' : 'failure',
+    name: 'LaunchPad Merge Queue',
+    workflowName: 'LaunchPad Merge Queue',
+    url: target.htmlUrl,
+    summary: clip(input.failureReason || `PR #${input.prNumber} was removed from LaunchPad platform merge queue (${input.failureCode}).`, 1500),
+    pullRequests: [{ number: input.prNumber }],
+  };
+  if (await hasRecordedCheckFailure(store, repositoryId, input.prNumber, parsed)) {
+    return { recorded: false };
+  }
+  const ev = await buildCheckFailedEventInput(
+    store,
+    repositoryId,
+    'pull_request',
+    'dequeued',
+    'launchpad-merge-queue',
+    null,
+    target,
+    parsed,
+  );
+  await recordEvent(store, ev);
+  return { recorded: true, type: 'pull_request.checks_failed' };
+}

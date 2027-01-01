@@ -3,14 +3,21 @@ import type { Json } from '../core/security.js';
 import { Redactor, TaskError } from '../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { pullRequestChangedFiles, touchedWorkflowFiles } from '../github/merge-enqueue.js';
-import { githubMaintainer } from '../github/merge-policy.js';
+import {
+  enqueuePlatformMergeQueue,
+  resolveMergeRoute,
+  verifyPullRequestNoWorkflowChanges,
+} from '../github/merge-dispatch.js';
+import { autoMergePolicy, githubMaintainer, mergeNeedsRequest } from '../github/merge-policy.js';
 import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
-import { readAccount, readRepository } from '../tasks/repo/reads.js';
+import { readAccount, readRepository, savedDevelopmentCandidate } from '../tasks/repo/reads.js';
+import { readTask } from '../tasks/repo/tasks.js';
+import { requestIntegration } from '../tasks/integration.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
 import { recordMergeChecks } from '../tasks/external-links.js';
 import { traceEvent } from '../tasks/trace.js';
-import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
+import { notifyPlatformMergeQueueFailure, syncBotPullRequestState } from '../review/bot-pr-wake.js';
 import { parseMergeQueueBranch } from '../review/merge-queue.js';
 import {
   buildTempQueueBranch,
@@ -21,10 +28,18 @@ import {
 } from './types.js';
 import {
   claimQueueHead,
+  countBotRepairReenqueues,
   listActiveTempBranches,
+  listMergeQueueConfigs,
   listPendingQueueBranches,
+  listRequiredChecks,
   listTempBranchSweepRepoIds,
   readActiveEntryForPr,
+  readActiveEntryRank,
+  readLatestFinishedEntryForPr,
+  readLatestFinishedEntryForPrHead,
+  readMergeQueueConfig,
+  readQueueEntryById,
   removeActiveQueueEntry,
   settleMergedQueueEntry,
   updateQueueEntry,
@@ -33,6 +48,7 @@ import {
   evaluateRequiredChecks,
   extractActionsRunId,
   isForkPullRequest,
+  parseMergeQueueCommentCommand,
   statusContainsBaseSha,
   verifyForkPrMaintainerApproval,
 } from './validation.js';
@@ -42,6 +58,15 @@ const DEFAULT_ORPHAN_SWEEP_MS = 15 * 60_000;
 const MAX_BASE_ADVANCE_ATTEMPTS = 20;
 const DEFAULT_TREE_READ_RETRY_DELAYS_MS = [250, 750];
 const FAILED_ACTION_RUN_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'startup_failure']);
+const PASSING_CHECK_WEBHOOK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+const REPAIRABLE_QUEUE_FAILURE_CODES = new Set([
+  'required_checks_failed',
+  'merge_conflict',
+  'verification_timeout',
+  'unverified_status_origin',
+]);
+const BOT_REPAIR_REENQUEUE_WINDOW_MS = 24 * 60 * 60_000;
+const MAX_BOT_REPAIR_REENQUEUES_24H = 3;
 
 const registry = new WeakMap<Store, PlatformMergeQueueService>();
 
@@ -301,23 +326,33 @@ export class PlatformMergeQueueService {
             return;
           }
         }
+      } else if (event === 'issue_comment') {
+        await this.handleCommentCommand(repositoryId, payload);
       } else if (event === 'check_run' || event === 'check_suite' || event === 'status' || event === 'workflow_run') {
         let sha = '';
         let branch: string | null = null;
+        let isGreenCompletion = false;
         if (event === 'status') {
           sha = typeof payload.sha === 'string' ? payload.sha.toLowerCase() : '';
+          isGreenCompletion = String(payload.state || '').toLowerCase() === 'success';
         } else if (event === 'check_run') {
           const cr = payload.check_run as any;
           sha = typeof cr?.head_sha === 'string' ? cr.head_sha.toLowerCase() : '';
           branch = typeof cr?.check_suite?.head_branch === 'string' ? cr.check_suite.head_branch : null;
+          isGreenCompletion = String(payload.action || '').toLowerCase() === 'completed'
+            && PASSING_CHECK_WEBHOOK_CONCLUSIONS.has(String(cr?.conclusion || '').toLowerCase());
         } else if (event === 'check_suite') {
           const cs = payload.check_suite as any;
           sha = typeof cs?.head_sha === 'string' ? cs.head_sha.toLowerCase() : '';
           branch = typeof cs?.head_branch === 'string' ? cs.head_branch : null;
+          isGreenCompletion = String(payload.action || '').toLowerCase() === 'completed'
+            && PASSING_CHECK_WEBHOOK_CONCLUSIONS.has(String(cs?.conclusion || '').toLowerCase());
         } else if (event === 'workflow_run') {
           const wf = payload.workflow_run as any;
           sha = typeof wf?.head_sha === 'string' ? wf.head_sha.toLowerCase() : '';
           branch = typeof wf?.head_branch === 'string' ? wf.head_branch : null;
+          isGreenCompletion = String(payload.action || '').toLowerCase() === 'completed'
+            && PASSING_CHECK_WEBHOOK_CONCLUSIONS.has(String(wf?.conclusion || '').toLowerCase());
         }
         const parsedBranch = parseMergeQueueBranch(branch);
         if (parsedBranch) {
@@ -333,6 +368,9 @@ export class PlatformMergeQueueService {
           `;
           for (const row of matches) {
             this.wake(repositoryId, String(row.base_branch));
+          }
+          if (!matches.length && isGreenCompletion && /^[a-f0-9]{40}$/.test(sha)) {
+            await this.maybeAutoReenqueueRepairedBotPr(repositoryId, sha);
           }
         }
       } else if (event === 'push') {
@@ -353,6 +391,291 @@ export class PlatformMergeQueueService {
       }
     } catch (error) {
       this.log({ event: 'webhook_error', repository_id: repositoryId, github_event: event, error: String(error) });
+    }
+  }
+
+  /**
+   * Handles deterministic PR comment commands (`/enqueue`, `/merge-queue`, `/dequeue`, `/merge-queue remove`)
+   * posted by verified human repository maintainers (#609 Step 2). Only activates for repositories that have
+   * enabled LaunchPad's platform merge queue (or hold an active queue entry for `/dequeue`).
+   */
+  private async handleCommentCommand(repositoryId: string, payload: Json): Promise<void> {
+    if (String(payload.action || '').toLowerCase() !== 'created') return;
+    const issue = payload.issue as any;
+    const comment = payload.comment as any;
+    if (!issue?.pull_request || !comment || typeof comment !== 'object') return;
+    const prNumber = Number(issue.number);
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1) return;
+    const body = typeof comment.body === 'string' ? comment.body : '';
+    if (!body || /<!--\s*dept-bot[:-]/.test(body)) return;
+    const commenter = comment.user as any;
+    if (!commenter || commenter.type === 'Bot' || commenter.id == null) return;
+    const commenterId = String(commenter.id);
+    const commenterLogin = String(commenter.login || commenterId);
+    if (commenterLogin.toLowerCase().endsWith('[bot]')) return;
+
+    const cmd = parseMergeQueueCommentCommand(body);
+    if (!cmd) return;
+
+    const policy = await readPolicy(this.store, repositoryId);
+    if (!policy?.enabled) return;
+
+    const configs = await listMergeQueueConfigs(this.store, repositoryId);
+    const hasEnabledQueue = configs.some(c => c.enabled);
+    const existingActive = await readActiveEntryForPr(this.store, repositoryId, prNumber);
+    if (!hasEnabledQueue && !existingActive) return;
+
+    const isMaint = await githubMaintainer(this.store, repositoryId, commenterId);
+    if (!isMaint) {
+      this.store.audit('system', 'merge_queue.comment_denied', `${repositoryId}#${prNumber}:${cmd.action}:user=${commenterLogin}`, repositoryId);
+      return;
+    }
+
+    const commentId = comment.id != null ? String(comment.id) : `${prNumber}:${Date.now()}`;
+    const refTag = `github_comment:${commentId}`;
+    const marker = `<!-- dept-bot:merge-queue-cmd:${commentId} -->`;
+    const repo = await readRepository(this.store, repositoryId);
+    if (!repo) return;
+
+    const postReply = async (github: GitHub, text: string) => {
+      await github.request('POST', github.path(`/issues/${prNumber}/comments`), {
+        body: `${text}\n\n${marker}`,
+      }).catch(() => {});
+    };
+
+    if (cmd.action === 'dequeue') {
+      await this.withGithub(repo, { metadata: 'read' }, async github => {
+        if (!existingActive) {
+          await postReply(github, `PR #${prNumber} 当前不在 LaunchPad 平台合并队列中。`);
+          return;
+        }
+        if (existingActive.state === 'merging') {
+          await postReply(github, `PR #${prNumber} 正在执行合入，暂不可移出合并队列。`);
+          return;
+        }
+        const removed = await this.evictEntry(
+          existingActive,
+          'cancelled_by_user',
+          `已由维护者 @${commenterLogin} 通过 PR 评论移出队列。`,
+          'cancelled',
+        );
+        if (!removed) {
+          const latest = await readQueueEntryById(this.store, repositoryId, existingActive.id);
+          if (latest?.state === 'merging') {
+            await postReply(github, `PR #${prNumber} 正在执行合入，暂不可移出合并队列。`);
+          } else {
+            await postReply(github, `PR #${prNumber} 当前已不在合并队列中。`);
+          }
+          return;
+        }
+        await postReply(github, `已由 @${commenterLogin} 将 PR #${prNumber} 移出 \`${existingActive.base_branch}\` 平台合并队列并清理临时分支。`);
+      }, { issues: 'write' });
+      return;
+    }
+
+    // Webhook redelivery idempotency: if this exact comment already enqueued an entry, skip quietly.
+    const dup = await this.store.pg.sql`
+      SELECT id FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND merge_request_ref = ${refTag}
+      LIMIT 1
+    `;
+    if (dup.length) return;
+
+    await this.withGithub(repo, { pull_requests: 'read', contents: 'read', metadata: 'read' }, async github => {
+      if (!covers(projectCeiling(this.store, repositoryId, policy), 'merge')) {
+        await postReply(github, `无法将 PR #${prNumber} 加入平台合并队列：当前项目权限上限低于「可合并」，请先在控制台「能力与交付权限」调整上限。`);
+        return;
+      }
+
+      const pr = await github.request('GET', github.path(`/pulls/${prNumber}`), undefined, true);
+      if (!pr || pr.state !== 'open' || pr.merged === true) {
+        await postReply(github, `PR #${prNumber} 当前不是开放状态，无法加入平台合并队列。`);
+        return;
+      }
+      if (pr.draft === true) {
+        await postReply(github, `PR #${prNumber} 当前为草稿（Draft），请先标记为 Ready for review 后再入队。`);
+        return;
+      }
+      if (pr.mergeable === false) {
+        await postReply(github, `PR #${prNumber} 存在合并冲突，请先解决冲突后再入队。`);
+        return;
+      }
+      const headSha = typeof pr.head?.sha === 'string' ? pr.head.sha.toLowerCase() : '';
+      if (!/^[a-f0-9]{40}$/.test(headSha)) {
+        await postReply(github, `无法读取 PR #${prNumber} 当前 head 提交，暂不能入队。`);
+        return;
+      }
+      if (cmd.expectedSha && !headSha.startsWith(cmd.expectedSha)) {
+        await postReply(github, `PR #${prNumber} 当前最新提交为 \`${headSha.slice(0, 12)}\`，与评论指定的 \`${cmd.expectedSha}\` 不一致，本次未入队。`);
+        return;
+      }
+
+      const wfCheck = await verifyPullRequestNoWorkflowChanges(github, prNumber);
+      if (!wfCheck.ok) {
+        await postReply(github, `无法将 PR #${prNumber} 加入平台合并队列：${wfCheck.detail}`);
+        return;
+      }
+
+      const baseBranch = String(pr.base?.ref || policy.base_branch || 'main');
+      const routeResult = await resolveMergeRoute(this.store, github, repositoryId, baseBranch);
+      if (!routeResult.ok) {
+        await postReply(github, `无法将 PR #${prNumber} 加入合并队列：${routeResult.detail}`);
+        return;
+      }
+      if (routeResult.route === 'github_native_queue') {
+        await postReply(github, `目标分支 \`${baseBranch}\` 已启用 GitHub 原生 Merge Queue，请在 GitHub PR 页面直接使用「Merge when ready」入队。`);
+        return;
+      }
+      if (routeResult.route !== 'platform_queue') {
+        await postReply(github, `目标分支 \`${baseBranch}\` 尚未开启 LaunchPad 平台合并队列。`);
+        return;
+      }
+
+      const gate = await approvalGateMergeDecision({
+        store: this.store,
+        repositoryId,
+        prNumber,
+        headSha,
+        initiator: 'github_write',
+        via: 'enqueue',
+      });
+      if (!gate.allowed) {
+        await postReply(github, `审批门禁暂不允许 PR #${prNumber} 入队：${gate.detail}`);
+        return;
+      }
+
+      // Fork PR TOCTOU defense: a bare `/enqueue` comment cannot prove which head SHA the maintainer viewed if the
+      // fork pushed right before the webhook fired. Allow explicit maintainer override on a Fork PR ONLY when the
+      // comment explicitly pins `headSha` (e.g. `/enqueue <sha>`); otherwise require an existing GitHub `APPROVED`
+      // review pinned to `headSha`.
+      const isFork = isForkPullRequest(pr);
+      const explicitApprover = !isFork || Boolean(cmd.expectedSha)
+        ? `explicit:comment:${commenterId}:${commenterLogin}`
+        : null;
+
+      const enqueued = await enqueuePlatformMergeQueue({
+        store: this.store,
+        reader: github,
+        repositoryId,
+        pr,
+        headSha,
+        baseBranch,
+        enqueuedBy: `github_comment:${commenterLogin}`,
+        enqueuedSource: 'github_write',
+        mergeRequestRef: refTag,
+        explicitMaintainerApprover: explicitApprover,
+      });
+      if (!enqueued.ok) {
+        const extraHint = isFork && enqueued.code === 'fork_pr_maintainer_approval_required'
+          ? `（请先对该提交提交 APPROVED 检视，或评论 \`/enqueue ${headSha.slice(0, 12)}\` 锁定精确提交后入队。）`
+          : '';
+        await postReply(github, `无法将 PR #${prNumber} 加入平台合并队列：${enqueued.detail}${extraHint}`);
+        return;
+      }
+
+      const rank = enqueued.alreadyQueued ? await readActiveEntryRank(this.store, enqueued.entry) : enqueued.queueRank;
+      const msg = enqueued.alreadyQueued
+        ? `PR #${prNumber}（提交 \`${headSha.slice(0, 12)}\`）已在 \`${baseBranch}\` 平台合并队列中（当前排位 #${rank}）。`
+        : `已由 @${commenterLogin} 将 PR #${prNumber}（提交 \`${headSha.slice(0, 12)}\`）加入 \`${baseBranch}\` 平台合并队列（当前排位 #${rank}）。平台将按序自动运行门禁，验证通过且主干与 PR 未变动后自动合入。`;
+      this.store.audit('system', 'merge_queue.comment_enqueued', `${repositoryId}#${prNumber}@${headSha.slice(0, 12)}:by=${commenterLogin}`, repositoryId);
+      await postReply(github, msg);
+    }, { issues: 'write' });
+  }
+
+  /**
+   * Automatically re-enqueues a repaired bot PR after a green check/status arrives on its new head SHA,
+   * strictly when:
+   * - The PR is an owned bot PR whose immediately preceding platform queue entry failed with a repairable
+   *   failure (`required_checks_failed`, `merge_conflict`, `verification_timeout`, `unverified_status_origin`)
+   *   within 24 hours on an older head SHA (never re-enqueuing manually cancelled, closed, or already-tried heads);
+   * - Project policy allows automatic bot merging (`!mergeNeedsRequest(policy, true)` — only under `allow_all`,
+   *   preserving human-control default under `disallow` / `non_bot_only`) and `capability_ceiling` covers `merge`;
+   * - All unified hard gates pass (no `.github/workflows/`, non-draft, non-conflicted, `approvalGateMergeDecision`
+   *   with `automatic: true`, and Mode B required checks green on the repaired head).
+   */
+  private async maybeAutoReenqueueRepairedBotPr(repositoryId: string, headSha: string): Promise<void> {
+    const botRows = await this.store.pg.sql`
+      SELECT number FROM bot_pull_requests
+      WHERE repository_id = ${repositoryId} AND sha = ${headSha}
+      LIMIT 5
+    `;
+    if (!botRows.length) return;
+
+    const policy = await readPolicy(this.store, repositoryId);
+    if (!policy?.enabled || !covers(projectCeiling(this.store, repositoryId, policy), 'merge')) return;
+    if (mergeNeedsRequest(autoMergePolicy(this.store, repositoryId, policy), true)) return;
+
+    const repo = await readRepository(this.store, repositoryId);
+    if (!repo) return;
+    const nowMs = this.now();
+    const sinceIso = new Date(nowMs - BOT_REPAIR_REENQUEUE_WINDOW_MS).toISOString();
+
+    for (const row of botRows) {
+      const prNumber = Number(row.number);
+      if (!Number.isSafeInteger(prNumber) || prNumber < 1) continue;
+      if (await readActiveEntryForPr(this.store, repositoryId, prNumber)) continue;
+
+      const prev = await readLatestFinishedEntryForPr(this.store, repositoryId, prNumber);
+      if (!prev || prev.state !== 'removed' || !prev.failure_code || !REPAIRABLE_QUEUE_FAILURE_CODES.has(prev.failure_code)) continue;
+      if (prev.locked_head_sha === headSha) continue;
+      const finishedMs = prev.finished_at ? Date.parse(prev.finished_at) : NaN;
+      if (!Number.isFinite(finishedMs) || nowMs - finishedMs > BOT_REPAIR_REENQUEUE_WINDOW_MS) continue;
+      // Never auto-reenqueue a head that was already attempted and finished before.
+      if (await readLatestFinishedEntryForPrHead(this.store, repositoryId, prNumber, headSha)) continue;
+      if ((await countBotRepairReenqueues(this.store, repositoryId, prNumber, sinceIso)) >= MAX_BOT_REPAIR_REENQUEUES_24H) continue;
+
+      const cfg = await readMergeQueueConfig(this.store, repositoryId, prev.base_branch);
+      if (!cfg || !cfg.enabled || cfg.paused) continue;
+
+      const gate = await approvalGateMergeDecision({
+        store: this.store,
+        repositoryId,
+        prNumber,
+        headSha,
+        initiator: 'approval_check',
+        via: 'enqueue',
+        automatic: true,
+      });
+      if (!gate.allowed) continue;
+
+      await this.withGithub(repo, { pull_requests: 'read', contents: 'read', checks: 'read', statuses: 'read', metadata: 'read' }, async github => {
+        const pr = await github.request('GET', github.path(`/pulls/${prNumber}`), undefined, true);
+        if (!pr || pr.state !== 'open' || pr.merged === true || pr.draft === true || pr.mergeable === false) return;
+        const liveHead = typeof pr.head?.sha === 'string' ? pr.head.sha.toLowerCase() : '';
+        if (liveHead !== headSha || String(pr.base?.ref || '') !== prev.base_branch) return;
+
+        const wfCheck = await verifyPullRequestNoWorkflowChanges(github, prNumber);
+        if (!wfCheck.ok) return;
+
+        const routeResult = await resolveMergeRoute(this.store, github, repositoryId, prev.base_branch);
+        if (!routeResult.ok || routeResult.route !== 'platform_queue') return;
+
+        const requiredChecks = await listRequiredChecks(this.store, repositoryId, prev.base_branch);
+        if (!requiredChecks.length) return;
+        const { runs, statuses } = await this.fetchCommitChecks(github, repositoryId, headSha);
+        const evalRes = evaluateRequiredChecks(requiredChecks, runs, statuses);
+        if (cfg.validation_mode === 'pr_checks_reverify') {
+          if (evalRes.overall !== 'passed') return;
+        } else if (evalRes.overall === 'failed') {
+          return;
+        }
+
+        const enqueued = await enqueuePlatformMergeQueue({
+          store: this.store,
+          reader: github,
+          repositoryId,
+          pr,
+          headSha,
+          baseBranch: prev.base_branch,
+          enqueuedBy: 'bot_repair',
+          enqueuedSource: 'github_write',
+          mergeRequestRef: `bot_repair_reenqueue:${prev.id}`,
+          explicitMaintainerApprover: null,
+        });
+        if (enqueued.ok && !enqueued.alreadyQueued) {
+          this.store.audit('system', 'merge_queue.bot_repair_reenqueued', `${repositoryId}#${prNumber}@${headSha.slice(0, 12)}:prev=${prev.id}`, repositoryId);
+        }
+      });
     }
   }
 
@@ -1133,6 +1456,48 @@ export class PlatformMergeQueueService {
     outcome: 'removed' | 'cancelled',
     failureCode: string,
   ): Promise<void> {
+    if (outcome === 'removed' && (failureCode === 'required_checks_failed' || failureCode === 'merge_conflict')) {
+      // When a console-authorized task merge has a live integration snapshot, hand it back to same-contract
+      // integration + fresh QA so the repaired head re-enqueues cleanly via `integratedPublication` (#609 Step 2).
+      const pendingTasks = await this.store.pg.sql`
+        SELECT m.task_id
+        FROM task_merge_requests m
+        JOIN tasks t ON t.id = m.task_id
+        WHERE t.repository_id = ${entry.repository_id}
+          AND m.expected_sha = ${entry.locked_head_sha}
+          AND m.state IN ('waiting', 'queued')
+      `;
+      for (const row of pendingTasks) {
+        const taskId = String(row.task_id);
+        let handedOff = false;
+        try {
+          const task = await readTask(this.store, taskId);
+          const candidate = task ? await savedDevelopmentCandidate(this.store, taskId) : null;
+          const sourceWs = candidate?.source_workspace_id ?? task?.workspace_id;
+          if (task && candidate?.local_sha && candidate.tree_sha && candidate.source_tree && sourceWs) {
+            await requestIntegration(
+              this.store,
+              task,
+              entry.candidate_base_sha || entry.base_branch,
+              `merge_queue_combination_failed:${entry.temp_commit_sha || entry.locked_head_sha}`,
+              { number: entry.pr_number, head: { sha: entry.locked_head_sha }, base: { ref: entry.base_branch } },
+            );
+            handedOff = true;
+          }
+        } catch {
+          handedOff = false;
+        }
+        if (!handedOff) {
+          await this.store.pg.sql`
+            UPDATE task_merge_requests
+            SET state = 'blocked', error = ${failureCode}, updated_at = now()
+            WHERE task_id = ${taskId} AND expected_sha = ${entry.locked_head_sha} AND state IN ('waiting', 'queued')
+          `.catch(() => {});
+        }
+      }
+      return;
+    }
+
     const nextState = outcome === 'cancelled' ? 'cancelled' : 'blocked';
     const errVal = outcome === 'cancelled' ? null : failureCode;
     await this.store.pg.sql`
@@ -1159,6 +1524,21 @@ export class PlatformMergeQueueService {
     });
     this.store.audit('system', 'merge_queue.removed', `${repo.id}#${entry.pr_number}:${code}`, String(repo.id));
     await this.settleUnmergedTaskMergeRequests(entry, 'removed', code);
+    if (REPAIRABLE_QUEUE_FAILURE_CODES.has(code)) {
+      await notifyPlatformMergeQueueFailure(this.store, entry.repository_id, {
+        prNumber: entry.pr_number,
+        headSha: entry.locked_head_sha,
+        baseBranch: entry.base_branch,
+        baseSha: entry.candidate_base_sha,
+        failureCode: code,
+        failureReason: reason,
+        tempBranch: entry.temp_branch,
+        tempCommitSha: entry.temp_commit_sha,
+        entryId: entry.id,
+      }).catch(error => {
+        this.log({ event: 'bot_pr_wake_failed', repository_id: entry.repository_id, pr_number: entry.pr_number, error: String(error) });
+      });
+    }
     if (entry.temp_branch) {
       if (github) await this.deleteTempBranch(github, entry.temp_branch);
       else await this.cleanupTempBranchSafe(entry.repository_id, entry.temp_branch);
@@ -1256,13 +1636,23 @@ export class PlatformMergeQueueService {
     }
 
     // Enforced approval gate must still allow this exact head.
+    const isAutomaticEntry = entry.enqueued_source === 'approval_gate'
+      || Boolean(entry.merge_request_ref?.startsWith('bot_repair_reenqueue:'));
+    const gateInitiator = entry.enqueued_source === 'console'
+      ? 'console'
+      : entry.enqueued_source === 'personal_delegate'
+        ? 'personal_delegate'
+        : isAutomaticEntry
+          ? 'approval_check'
+          : 'github_write';
     const gate = await approvalGateMergeDecision({
       store: this.store,
       repositoryId: entry.repository_id,
       prNumber: entry.pr_number,
       headSha: entry.locked_head_sha,
-      initiator: entry.enqueued_source === 'console' ? 'console' : entry.enqueued_source === 'personal_delegate' ? 'personal_delegate' : 'github_write',
+      initiator: gateInitiator,
       via: 'enqueue',
+      automatic: isAutomaticEntry,
     });
     if (!gate.allowed) {
       return {

@@ -15,6 +15,7 @@ import {
   evaluateRequiredChecks,
   extractActionsRunId,
   isForkPullRequest,
+  parseMergeQueueCommentCommand,
   statusContainsBaseSha,
   workflowHasWorkflowDispatch,
   workflowTriggersLaunchpadQueue,
@@ -412,4 +413,35 @@ test('isForkPullRequest, normalizeBaseBranch, and normalizeRequiredCheckInput en
   assert.equal(normalizeRequiredCheckInput({ check_key: 'status:' }), null);
   assert.equal(normalizeRequiredCheckInput({ check_key: 'check:   ' }), null);
   assert.equal(normalizeRequiredCheckInput({ check_key: 'bad\u0007key' }), null);
+});
+
+test('parseMergeQueueCommentCommand parses deterministic slash commands while ignoring quotes, code fences, comments, and conflicts', () => {
+  assert.deepEqual(parseMergeQueueCommentCommand('/enqueue'), { action: 'enqueue', raw: '/enqueue', expectedSha: null });
+  assert.deepEqual(parseMergeQueueCommentCommand('  /ENQUEUE  1A2B3C4D5E6F  '), {
+    action: 'enqueue',
+    raw: '/ENQUEUE  1A2B3C4D5E6F',
+    expectedSha: '1a2b3c4d5e6f',
+  });
+  assert.deepEqual(parseMergeQueueCommentCommand('Looks great!\n/merge-queue add abcdef1'), {
+    action: 'enqueue',
+    raw: '/merge-queue add abcdef1',
+    expectedSha: 'abcdef1',
+  });
+  assert.deepEqual(parseMergeQueueCommentCommand('/mq'), { action: 'enqueue', raw: '/mq', expectedSha: null });
+  assert.deepEqual(parseMergeQueueCommentCommand('/dequeue'), { action: 'dequeue', raw: '/dequeue', expectedSha: null });
+  assert.deepEqual(parseMergeQueueCommentCommand('/merge-queue cancel'), { action: 'dequeue', raw: '/merge-queue cancel', expectedSha: null });
+  assert.deepEqual(parseMergeQueueCommentCommand('/merge-queue remove'), { action: 'dequeue', raw: '/merge-queue remove', expectedSha: null });
+  assert.deepEqual(parseMergeQueueCommentCommand('/unqueue'), { action: 'dequeue', raw: '/unqueue', expectedSha: null });
+
+  // Quoted, fenced, HTML-commented, or prose lines must NOT trigger queue mutations.
+  assert.equal(parseMergeQueueCommentCommand('> /enqueue'), null);
+  assert.equal(parseMergeQueueCommentCommand('```\n/enqueue\n```'), null);
+  assert.equal(parseMergeQueueCommentCommand('~~~\n/dequeue\n~~~'), null);
+  assert.equal(parseMergeQueueCommentCommand('<!-- /enqueue -->\nThanks!'), null);
+  assert.equal(parseMergeQueueCommentCommand('Please run /enqueue after CI passes'), null);
+  assert.equal(parseMergeQueueCommentCommand('/enqueue 12345'), null, 'SHA shorter than 7 hex chars is ignored');
+  assert.equal(parseMergeQueueCommentCommand('/enqueue not-a-sha'), null);
+
+  // Conflicting commands in the same comment fail closed.
+  assert.equal(parseMergeQueueCommentCommand('/enqueue\n/dequeue'), null);
 });

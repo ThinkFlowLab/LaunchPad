@@ -572,6 +572,21 @@ test('all four merge entry points converge on unified preflight: refuse unknown 
   assert.equal(pdQueued.enqueued, true);
   assert.match(pdQueued.message, /平台合并队列/);
 
+  // Approval gate automatic enqueue (#609 Step 2) routes to platform queue when `allow_all` allows it!
+  const pr1Auto = gh.addPr(11, { title: 'Auto-enqueued PR' });
+  await seedSatisfiedEval(pr1Auto);
+  const agQueued = await autoEnqueueAfterEvaluation({
+    store: h.store,
+    repository: repoRow,
+    repositoryId: repo.id,
+    prNumber: 11,
+    headSha: pr1Auto.head.sha,
+    githubUrl: gh.url,
+    log: () => {},
+  });
+  assert.equal(agQueued.enqueued, true);
+  assert.equal(agQueued.position, 2);
+
   // === 4) Native queue ENABLED -> prioritizes native enqueuePullRequest and records pr_merge_queue_states(source='github_native') ===
   gh.state.nativeQueueMode = 'enabled';
   const pr3 = gh.addPr(3, { title: 'Native queued PR' });
@@ -1515,4 +1530,395 @@ test('review round 2 hardening: Mode B b1->b2 stale status race blocked, unverif
   );
   const [tmr803] = await sql`SELECT state FROM task_merge_requests WHERE task_id = 't-r2'`;
   assert.equal(tmr803?.state, 'queued', 'refused cancel during merging must restore queued state, not mark cancelled');
+});
+
+test('Step 2: GitHub PR comment /enqueue & /dequeue enforces maintainer auth, Fork SHA pinning, workflow gate, and merging race', async t => {
+  const gh = await startMockGithub(t, { allowSquashMerge: true });
+  const h = await harness(t, undefined, { githubUrl: gh.url, mergeQueue: { automatic: false } });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId, gh.fullName);
+  const sql = h.store.pg.sql;
+  // Keep default human-control auto_merge_policy='disallow' to verify explicit human comment /enqueue works cleanly!
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge', auto_merge_policy='disallow' WHERE repository_id=?", repo.id);
+
+  // Seed repository maintainer cache (Alice = maintain; Bob = read/non-maintainer).
+  await sql`INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,status,completeness,scope_pending,updated_at)
+    VALUES ('inst-c','github.com','1','1',${acc.id},'10','Organization','acme','active','complete',false,now())`;
+  await sql`INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+    VALUES ('inst-c',${repo.id},${gh.fullName},'10','acme',true,true,now())`;
+  await sql`INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role)
+    VALUES ('inst-c',${repo.id},'7001','alice-maint','maintain'), ('inst-c',${repo.id},'7002','bob-reader','read')`;
+  await h.store.directory.changed(['github_installations', 'installation_repositories']);
+
+  await upsertMergeQueueConfig(h.store, {
+    repositoryId: repo.id,
+    baseBranch: 'main',
+    enabled: true,
+    validationMode: 'temp_branch',
+    mergeMethod: 'squash',
+    timeoutMinutes: 60,
+    reverifyWorkflow: null,
+    reverifyWorkflowInputs: {},
+    updatedBy: 'admin',
+  });
+  await saveRequiredChecks(h.store, repo.id, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+
+  let fakeNow = Date.now() + 5_000;
+  const queue = new PlatformMergeQueueService(h.store, { githubUrl: gh.url, pollIntervalMs: 250, now: () => fakeNow, automatic: false });
+  const prNormal = gh.addPr(901, { title: 'Normal comment enqueue' });
+  const prWorkflow = gh.addPr(902, { title: 'Workflow PR', files: [{ filename: '.github/workflows/ci.yml', status: 'modified' }] });
+  const prFork = gh.addPr(903, { title: 'Fork PR comment enqueue', isFork: true });
+
+  const commentPayload = (prNumber, commentId, userId, login, body, type = 'User') => ({
+    action: 'created',
+    issue: { number: prNumber, pull_request: { url: `https://github.invalid/${gh.fullName}/pulls/${prNumber}` } },
+    comment: { id: commentId, body, user: { id: userId, login, type } },
+  });
+
+  // 1. Non-maintainer comment is silently denied (audited, no queue entry, no reply spam).
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1001, 7002, 'bob-reader', '/enqueue'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0);
+  assert.equal(gh.state.comments.length, 0);
+
+  // 2. Quoted or bot comment is ignored cleanly.
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1002, 7001, 'alice-maint', '> /enqueue'));
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1003, 9999, 'some-bot[bot]', '/enqueue', 'Bot'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0);
+
+  // 3. Maintainer /enqueue enqueues PR #901, sets merge_request_ref, replies with rank; redelivering same comment ID is idempotent.
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1004, 7001, 'alice-maint', '/enqueue'));
+  const activeAfterEnq = (await listQueueEntries(h.store, repo.id, 'main')).active;
+  assert.equal(activeAfterEnq.length, 1);
+  assert.equal(activeAfterEnq[0].pr_number, 901);
+  assert.equal(activeAfterEnq[0].merge_request_ref, 'github_comment:1004');
+  assert.equal(gh.state.comments.length, 1);
+  assert.match(gh.state.comments[0].body, /排位 #1/);
+  assert.match(gh.state.comments[0].body, /<!-- dept-bot:merge-queue-cmd:1004 -->/);
+
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1004, 7001, 'alice-maint', '/enqueue'));
+  assert.equal(gh.state.comments.length, 1, 'redelivered webhook with same comment.id must be idempotent');
+
+  // 4. Workflow-modifying PR #902 is refused cleanly.
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(902, 1005, 7001, 'alice-maint', '/enqueue'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 902), false);
+  assert.match(gh.state.comments.at(-1).body, /\.github\/workflows\//);
+
+  // 5. Fork PR TOCTOU protection:
+  // 5a) Bare /enqueue without APPROVED review -> refused with SHA-pinning guidance!
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1006, 7001, 'alice-maint', '/enqueue'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 903), false);
+  assert.match(gh.state.comments.at(-1).body, new RegExp(`/enqueue ${prFork.head.sha.slice(0, 12)}`));
+
+  // 5b) /enqueue with wrong SHA prefix -> refused!
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1007, 7001, 'alice-maint', '/enqueue deadbeef1234'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 903), false);
+  assert.match(gh.state.comments.at(-1).body, /不一致/);
+
+  // 5c) /enqueue with exact pinned SHA -> succeeds with explicit comment maintainer approval!
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1008, 7001, 'alice-maint', `/enqueue ${prFork.head.sha.slice(0, 12)}`));
+  const forkEntry = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 903);
+  assert.ok(forkEntry);
+  assert.equal(forkEntry.fork_approved_by, 'explicit:comment:7001:alice-maint');
+
+  // 6. Advance PR #901 to verifying (creating temp branch), then /dequeue cancels it and deletes temp branch!
+  await queue.tick();
+  const verifying901 = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 901);
+  assert.equal(verifying901?.state, 'verifying');
+  assert.ok(verifying901?.temp_branch);
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(901, 1009, 7001, 'alice-maint', '/dequeue'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 901), false);
+  assert.equal(gh.state.deletedRefs.includes(verifying901.temp_branch), true, '/dequeue must delete temp branch');
+
+  // 7. /dequeue while entry is in `merging` state is refused without cancelling!
+  await sql`UPDATE merge_queue_entries SET state = 'merging' WHERE id = ${forkEntry.id}`;
+  await queue.handleWebhook(repo.id, 'issue_comment', commentPayload(903, 1010, 7001, 'alice-maint', '/merge-queue remove'));
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.some(e => e.pr_number === 903 && e.state === 'merging'), true);
+  assert.match(gh.state.comments.at(-1).body, /正在执行合入/);
+});
+
+test('Step 2: approval-gate auto-enqueue routes to platform queue while enforcing auto_merge_policy, pause, and Fork approval', async t => {
+  const gh = await startMockGithub(t, { allowSquashMerge: true });
+  const h = await harness(t, undefined, { githubUrl: gh.url, mergeQueue: { automatic: false } });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId, gh.fullName);
+  const sql = h.store.pg.sql;
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge', auto_merge_policy='disallow' WHERE repository_id=?", repo.id);
+  await upsertMergeQueueConfig(h.store, {
+    repositoryId: repo.id,
+    baseBranch: 'main',
+    enabled: true,
+    validationMode: 'temp_branch',
+    mergeMethod: 'squash',
+    timeoutMinutes: 60,
+    reverifyWorkflow: null,
+    reverifyWorkflowInputs: {},
+    updatedBy: 'admin',
+  });
+  await saveRequiredChecks(h.store, repo.id, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+
+  await saveApprovalPolicy(h.store, repo.id, {
+    definitions_version: '2026-12-approval-policy-v1',
+    mode: 'enforced',
+    background: 'test',
+    risk_types: [{ id: 'routine', name: 'Routine', description: 'Routine', required_approvals: 0, required_signals: [], auto_enqueue_when_green: true }],
+    invariants: [],
+    human_decision_triggers: [],
+  }, 'admin');
+
+  const seedEval = pr => upsertApprovalGateEvaluation(h.store, repo.id, {
+    head_sha: pr.head.sha,
+    pr_number: pr.number,
+    policy_revision: 1,
+    policy_definitions_version: '2026-12-approval-policy-v1',
+    mode: 'enforced',
+    trigger_source: 'pr_opened',
+    outcome: 'satisfied',
+    conclusion: 'success',
+    required_approvals: 0,
+    qualifying_approvals: 0,
+    missing_approvals: 0,
+    would_auto_enqueue: true,
+    platform_floor_triggered: false,
+    platform_floor_hits: [],
+    matched_risk_types: [],
+    signals: [],
+    missing_signals: [],
+    classifier_error_category: null,
+    error_category: null,
+    check_run_id: null,
+    evaluated_at: new Date().toISOString(),
+  });
+
+  const repoRow = copyGet(h.store, 'SELECT * FROM repositories WHERE id=?', repo.id);
+  const prSame = gh.addPr(911, { title: 'Same-repo auto-enqueue' });
+  const prFork = gh.addPr(912, { title: 'Unapproved fork auto-enqueue', isFork: true });
+  await seedEval(prSame);
+  await seedEval(prFork);
+
+  // 1. Default human-control policy (`disallow`) blocks automatic enqueue.
+  const reqRefused = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 911, headSha: prSame.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(reqRefused, { enqueued: false, reason: 'auto_merge_policy' });
+
+  // 2. Allow all -> same-repo PR enqueues into platform queue, records approval_gate_actions, and duplicate returns already_queued.
+  await seed(h.store, "UPDATE policies SET auto_merge_policy='allow_all' WHERE repository_id=?", repo.id);
+  const ok = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 911, headSha: prSame.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(ok, { enqueued: true, position: 1 });
+  const active911 = (await listQueueEntries(h.store, repo.id, 'main')).active[0];
+  assert.equal(active911?.enqueued_source, 'approval_gate');
+  const [actRow] = await sql`SELECT outcome, detail FROM approval_gate_actions WHERE repository_id=${repo.id} AND pr_number=911 ORDER BY last_at DESC LIMIT 1`;
+  assert.equal(actRow?.outcome, 'enqueued');
+  assert.match(JSON.stringify(actRow?.detail), /platform_merge_queue/);
+
+  const dup = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 911, headSha: prSame.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(dup, { enqueued: false, reason: 'already_queued' });
+
+  // 3. Fork PR without human maintainer APPROVED review on exact head is refused even under allow_all!
+  const forkRefused = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 912, headSha: prFork.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(forkRefused, { enqueued: false, reason: 'fork_pr_maintainer_approval_required' });
+
+  // 4. Paused queue refuses with merge_queue_paused!
+  const prPaused = gh.addPr(913, { title: 'While paused' });
+  await seedEval(prPaused);
+  await admin(`/api/repositories/${repo.id}/merge-queue/pause`, 'POST', { base_branch: 'main', reason: '维护窗口暂停' });
+  const pausedRes = await autoEnqueueAfterEvaluation({
+    store: h.store, repository: repoRow, repositoryId: repo.id, prNumber: 913, headSha: prPaused.head.sha, githubUrl: gh.url, log: () => {},
+  });
+  assert.deepEqual(pausedRes, { enqueued: false, reason: 'merge_queue_paused' });
+});
+
+test('Step 2: bot PR queue failure wakes bot manager, auto-reenqueues repaired green heads under allow_all only, and hands console integration tasks to requestIntegration', async t => {
+  const gh = await startMockGithub(t, { allowSquashMerge: true });
+  const h = await harness(t, undefined, { githubUrl: gh.url, mergeQueue: { automatic: false } });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId, gh.fullName);
+  const sql = h.store.pg.sql;
+  await seed(h.store, "UPDATE policies SET capability_ceiling='merge', auto_merge_policy='disallow' WHERE repository_id=?", repo.id);
+  await upsertMergeQueueConfig(h.store, {
+    repositoryId: repo.id,
+    baseBranch: 'main',
+    enabled: true,
+    validationMode: 'temp_branch',
+    mergeMethod: 'squash',
+    timeoutMinutes: 60,
+    reverifyWorkflow: null,
+    reverifyWorkflowInputs: {},
+    updatedBy: 'admin',
+  });
+  await saveRequiredChecks(h.store, repo.id, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+
+  let fakeNow = Date.now() + 5_000;
+  const queue = new PlatformMergeQueueService(h.store, { githubUrl: gh.url, pollIntervalMs: 250, now: () => fakeNow, automatic: false });
+
+  // Seed owned bot PR #921 + a console task with a saved development candidate so integration handoff is also verified.
+  const head1 = hex40('bot-pr-921-head-1');
+  const pr921 = gh.addPr(921, { title: 'Bot PR repair loop', headSha: head1, headRef: 'bot/fix-921', user: { id: 900, login: 'launchpad-app[bot]', type: 'Bot' } });
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,workspace_id) VALUES('t-int',?,'task.request','running','integration handoff','{}','ws-921')", repo.id);
+  const records = new TaskRecords(h.store);
+  await records.contract('t-int', { goal: 'fix bug', scope: ['src'], criteria: ['green'], endpoint: 'reviewable_pull_request' });
+  const cand = await records.submit('t-int', [{
+    kind: 'code',
+    reference: 'ws-921',
+    version: head1,
+    content: { local_sha: head1, tree_sha: hex40('tree-921'), source_tree: hex40('src-tree-921'), source_workspace_id: 'ws-921' },
+  }], [], { summary: 'done' });
+  await records.decide('t-int', cand.id, cand.revision, { outcome: 'pass', reason: 'ok', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true, policy_hash: sha256('') }, 'pr_opened');
+  await seed(h.store, 'UPDATE tasks SET result=? WHERE id=?', JSON.stringify({ pr_number: 921, sha: head1 }), 't-int');
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES(?,921,?,'900',?,'bot/fix-921',?,'t-int',0)", repo.id, String(pr921.id), repo.id, head1);
+  await sql`INSERT INTO task_merge_requests(task_id,expected_sha,method,actor,revision,state) VALUES('t-int',${head1},'squash','admin',1,'queued')`;
+
+  // Enqueue PR #921 and fail its required check on temp_branch.
+  gh.state.onTempMerge = ({ commitSha }) => {
+    gh.state.checkRunsBySha.set(commitSha, [{ id: 1, name: 'unit', status: 'completed', conclusion: 'failure', completed_at: new Date().toISOString() }]);
+  };
+  await enqueuePlatformQueueEntry(h.store, {
+    repositoryId: repo.id, baseBranch: 'main', prNumber: 921, prTitle: pr921.title, prUrl: pr921.html_url,
+    isFork: false, lockedHeadSha: head1, enqueuedBy: 'user:admin', enqueuedSource: 'console',
+  });
+  await queue.tick(); // prepares temp branch & creates failing check run
+  fakeNow += 1000;
+  await queue.tick(); // evaluates failing check run & evicts!
+  const recent921 = (await listQueueEntries(h.store, repo.id, 'main')).recent.find(e => e.pr_number === 921);
+  assert.equal(recent921?.state, 'removed');
+  assert.equal(recent921?.failure_code, 'required_checks_failed');
+
+  // Verify bot PR wake event recorded in dispatch_events AND console task handed off to requestIntegration!
+  const wakeEvents = await sql`SELECT type, object_number FROM dispatch_events WHERE repository_id=${repo.id} AND object_number=921`;
+  assert.equal(wakeEvents.some(e => e.type === 'pull_request.checks_failed'), true, 'platform queue failure must wake owned bot PR');
+  const [taskRow] = await sql`SELECT status FROM tasks WHERE id='t-int'`;
+  const [tmrRow] = await sql`SELECT state FROM task_merge_requests WHERE task_id='t-int'`;
+  const [histRow] = await sql`SELECT data FROM task_history WHERE task_id='t-int' AND type='integration_requested' ORDER BY id DESC LIMIT 1`;
+  assert.equal(taskRow?.status, 'queued', 'requestIntegration must re-queue task for same-contract integration');
+  assert.equal(tmrRow?.state, 'integrating', 'task_merge_requests must transition to integrating');
+  assert.equal(JSON.parse(String(histRow?.data || '{}')).previous_head, head1, 'integration_requested must pin previous_head for integratedPublication');
+
+  // Bot pushes repaired head2; green check_run arrives.
+  const head2 = hex40('bot-pr-921-head-2');
+  pr921.head.sha = head2;
+  await sql`UPDATE bot_pull_requests SET sha = ${head2} WHERE repository_id = ${repo.id} AND number = 921`;
+  gh.state.checkRunsBySha.set(head2, [{ id: 2, name: 'unit', status: 'completed', conclusion: 'success', completed_at: new Date().toISOString() }]);
+
+  // 1. Under default `disallow` and `non_bot_only` (human-control defaults for bot PRs), green check MUST NOT auto-reenqueue!
+  await queue.handleWebhook(repo.id, 'check_run', {
+    action: 'completed',
+    check_run: { head_sha: head2, conclusion: 'success', check_suite: { head_branch: 'bot/fix-921' } },
+  });
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0, 'disallow must NOT auto-reenqueue bot PR');
+  await seed(h.store, "UPDATE policies SET auto_merge_policy='non_bot_only' WHERE repository_id=?", repo.id);
+  await queue.handleWebhook(repo.id, 'check_run', {
+    action: 'completed',
+    check_run: { head_sha: head2, conclusion: 'success', check_suite: { head_branch: 'bot/fix-921' } },
+  });
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0, 'non_bot_only must NOT auto-reenqueue bot PR');
+
+  // 2. Under `allow_all`, green check DOES auto-reenqueue head2 with bot_repair_reenqueue ref!
+  await seed(h.store, "UPDATE policies SET auto_merge_policy='allow_all' WHERE repository_id=?", repo.id);
+  await queue.handleWebhook(repo.id, 'check_run', {
+    action: 'completed',
+    check_run: { head_sha: head2, conclusion: 'success', check_suite: { head_branch: 'bot/fix-921' } },
+  });
+  const reenqueued = (await listQueueEntries(h.store, repo.id, 'main')).active.find(e => e.pr_number === 921);
+  assert.ok(reenqueued, 'allow_all must auto-reenqueue repaired bot PR on green check');
+  assert.equal(reenqueued.locked_head_sha, head2);
+  assert.equal(reenqueued.merge_request_ref, `bot_repair_reenqueue:${recent921.id}`);
+
+  // 3. If maintainer manually cancels head2 -> pushing head3 must NOT auto-reenqueue because latest finished state is `cancelled`!
+  await queue.evictEntry(reenqueued, 'cancelled_by_user', '管理员手动移出', 'cancelled');
+  const head3 = hex40('bot-pr-921-head-3');
+  pr921.head.sha = head3;
+  await sql`UPDATE bot_pull_requests SET sha = ${head3} WHERE repository_id = ${repo.id} AND number = 921`;
+  gh.state.checkRunsBySha.set(head3, [{ id: 3, name: 'unit', status: 'completed', conclusion: 'success', completed_at: new Date().toISOString() }]);
+  await queue.handleWebhook(repo.id, 'check_run', {
+    action: 'completed',
+    check_run: { head_sha: head3, conclusion: 'success', check_suite: { head_branch: 'bot/fix-921' } },
+  });
+  assert.equal((await listQueueEntries(h.store, repo.id, 'main')).active.length, 0, 'manually cancelled bot PR must never auto-reenqueue');
+});
+
+test('Step 2: queue reordering (up/down/top) atomically permutes queued entries, syncs #608 ranks, and refuses in-flight heads', async t => {
+  const gh = await startMockGithub(t, { allowSquashMerge: true });
+  const h = await harness(t, undefined, { githubUrl: gh.url, mergeQueue: { automatic: false } });
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '1', private_key: privateKey, token: undefined });
+  const repo = await repository(admin, acc.id, gh.repoId, gh.fullName);
+  await upsertMergeQueueConfig(h.store, {
+    repositoryId: repo.id,
+    baseBranch: 'main',
+    enabled: true,
+    validationMode: 'temp_branch',
+    mergeMethod: 'squash',
+    timeoutMinutes: 60,
+    reverifyWorkflow: null,
+    reverifyWorkflowInputs: {},
+    updatedBy: 'admin',
+  });
+  await saveRequiredChecks(h.store, repo.id, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');
+
+  const mk = async prNum => {
+    const res = await enqueuePlatformQueueEntry(h.store, {
+      repositoryId: repo.id,
+      baseBranch: 'main',
+      prNumber: prNum,
+      prTitle: `PR #${prNum}`,
+      prUrl: `https://github.invalid/${gh.fullName}/pull/${prNum}`,
+      isFork: false,
+      lockedHeadSha: hex40(`reorder-pr-${prNum}`),
+      enqueuedBy: 'user:admin',
+      enqueuedSource: 'console',
+    });
+    assert.equal(res.ok, true);
+    return res.entry;
+  };
+  const eHead = await mk(931);
+  const eA = await mk(932);
+  const eB = await mk(933);
+  const eC = await mk(934);
+  await updateQueueEntry(h.store, eHead.id, repo.id, 'main', { state: 'verifying' });
+
+  // 1. Reordering the verifying head is refused with 409 merge_queue_entry_in_flight.
+  const badHead = await admin(`/api/repositories/${repo.id}/merge-queue/entries/${eHead.id}/reorder`, 'POST', { direction: 'down' });
+  assert.equal(badHead.status, 409);
+  assert.equal(badHead.value.error, 'merge_queue_entry_in_flight');
+
+  // 2. Move PR #934 (C) to `top` of queued slice -> order becomes [931(verifying), 934, 932, 933] with rank 2!
+  const topRes = await admin(`/api/repositories/${repo.id}/merge-queue/entries/${eC.id}/reorder`, 'POST', { direction: 'top' });
+  assert.equal(topRes.status, 201);
+  assert.equal(topRes.value.moved, true);
+  assert.equal(topRes.value.new_rank, 2);
+  assert.deepEqual(topRes.value.active_entries.map(e => e.pr_number), [931, 934, 932, 933]);
+  assert.equal((await readPrMergeQueueState(h.store, repo.id, 934))?.position, 2);
+  assert.equal((await readPrMergeQueueState(h.store, repo.id, 932))?.position, 3);
+  assert.equal((await readPrMergeQueueState(h.store, repo.id, 933))?.position, 4);
+
+  // 3. Move PR #933 `up` -> [931, 934, 933, 932], then `down` -> [931, 934, 932, 933].
+  const upRes = await admin(`/api/repositories/${repo.id}/merge-queue/entries/${eB.id}/reorder`, 'POST', { direction: 'up' });
+  assert.equal(upRes.status, 201);
+  assert.deepEqual(upRes.value.active_entries.map(e => e.pr_number), [931, 934, 933, 932]);
+  const downRes = await admin(`/api/repositories/${repo.id}/merge-queue/entries/${eB.id}/reorder`, 'POST', { direction: 'down' });
+  assert.equal(downRes.status, 201);
+  assert.deepEqual(downRes.value.active_entries.map(e => e.pr_number), [931, 934, 932, 933]);
+
+  // 4. Pause & resume via REST API updates pr_merge_queue_states cleanly.
+  const pauseRes = await admin(`/api/repositories/${repo.id}/merge-queue/pause`, 'POST', { base_branch: 'main', reason: '手动暂停发布窗口' });
+  assert.equal(pauseRes.status, 201);
+  assert.equal(pauseRes.value.config.paused, true);
+  assert.equal((await readPrMergeQueueState(h.store, repo.id, 934))?.state, 'paused');
+  const resumeRes = await admin(`/api/repositories/${repo.id}/merge-queue/resume`, 'POST', { base_branch: 'main' });
+  assert.equal(resumeRes.status, 201);
+  assert.equal(resumeRes.value.config.paused, false);
+  assert.equal((await readPrMergeQueueState(h.store, repo.id, 934))?.state, 'queued');
 });

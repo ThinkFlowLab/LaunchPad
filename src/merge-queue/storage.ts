@@ -605,6 +605,121 @@ export async function readLatestFinishedEntryForPrHead(
   return row ? mapEntry(row as Record<string, unknown>) : null;
 }
 
+export async function readLatestFinishedEntryForPr(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  prNumber: number,
+): Promise<MergeQueueEntryRow | null> {
+  const [row] = await store.pg.sql`
+    SELECT * FROM merge_queue_entries
+    WHERE repository_id = ${repositoryId}
+      AND pr_number = ${prNumber}
+      AND state IN ('merged', 'removed', 'cancelled')
+    ORDER BY finished_at DESC NULLS LAST, updated_at DESC
+    LIMIT 1
+  `;
+  return row ? mapEntry(row as Record<string, unknown>) : null;
+}
+
+export async function countBotRepairReenqueues(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  prNumber: number,
+  sinceIso: string,
+): Promise<number> {
+  const [row] = await store.pg.sql`
+    SELECT count(*)::int AS n FROM merge_queue_entries
+    WHERE repository_id = ${repositoryId}
+      AND pr_number = ${prNumber}
+      AND merge_request_ref LIKE 'bot_repair_reenqueue:%'
+      AND created_at >= ${sinceIso}::timestamptz
+  `;
+  return Number(row?.n ?? 0);
+}
+
+export type ReorderDirection = 'up' | 'down' | 'top';
+
+export type ReorderQueueResult =
+  | { ok: true; moved: boolean; baseBranch: string; newRank: number }
+  | { ok: false; code: 'merge_queue_entry_not_found' | 'merge_queue_entry_in_flight' };
+
+/**
+ * Atomically reorders a waiting (`queued`) entry within its `(repository_id, base_branch)` serial queue
+ * without disturbing the currently verifying or merging head entry. Permutes existing position integers
+ * under the branch advisory lock so monotonic `MAX(position)` never regresses and syncs `#608` rank projections.
+ */
+export async function reorderQueueEntry(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  entryId: string,
+  direction: ReorderDirection,
+): Promise<ReorderQueueResult> {
+  const initial = await readQueueEntryById(store, repositoryId, entryId);
+  if (!initial) return { ok: false, code: 'merge_queue_entry_not_found' };
+  const baseBranch = initial.base_branch;
+
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const [live] = await sql`
+      SELECT * FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND id = ${entryId}
+      LIMIT 1
+    `;
+    if (!live) return { ok: false, code: 'merge_queue_entry_not_found' };
+    if (String(live.state) !== 'queued') return { ok: false, code: 'merge_queue_entry_in_flight' };
+
+    const queuedRows = await sql`
+      SELECT id, position FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch} AND state = 'queued'
+      ORDER BY position ASC, created_at ASC
+    `;
+    const ids = queuedRows.map(r => String(r.id));
+    const idx = ids.indexOf(entryId);
+    if (idx < 0) return { ok: false, code: 'merge_queue_entry_in_flight' };
+
+    const targetIdx = direction === 'top'
+      ? 0
+      : direction === 'up'
+        ? Math.max(0, idx - 1)
+        : Math.min(ids.length - 1, idx + 1);
+
+    const hasInflight = (await sql`
+      SELECT 1 FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+        AND state IN ('preparing', 'verifying', 'merging')
+      LIMIT 1
+    `).length > 0;
+
+    if (targetIdx === idx) {
+      await syncQueueRankProjections(sql, repositoryId, baseBranch);
+      return { ok: true, moved: false, baseBranch, newRank: idx + 1 + (hasInflight ? 1 : 0) };
+    }
+
+    // Build strictly ascending position slots from existing positions so relative order is deterministic.
+    const slots: number[] = [];
+    for (const row of queuedRows) {
+      const p = Number(row.position);
+      const prev = slots.length ? slots[slots.length - 1]! : 0;
+      slots.push(p > prev ? p : prev + 1);
+    }
+
+    const reordered = [...ids];
+    const [picked] = reordered.splice(idx, 1);
+    reordered.splice(targetIdx, 0, picked!);
+
+    for (let i = 0; i < reordered.length; i++) {
+      await sql`
+        UPDATE merge_queue_entries
+        SET position = ${slots[i]!}, updated_at = now()
+        WHERE repository_id = ${repositoryId} AND id = ${reordered[i]!} AND state = 'queued'
+      `;
+    }
+
+    await syncQueueRankProjections(sql, repositoryId, baseBranch);
+    return { ok: true, moved: true, baseBranch, newRank: targetIdx + 1 + (hasInflight ? 1 : 0) };
+  });
+}
+
 export async function readActiveEntryForPr(
   store: Pick<Store, 'pg'>,
   repositoryId: string,

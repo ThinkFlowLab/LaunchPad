@@ -62,7 +62,11 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
   assert.match(page.run("mqErrorMessage({ code: 'fork_pr_maintainer_approval_required' })"), /Fork PR/);
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_unknown' })"), /安全策略拒绝/);
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_entry_merging' })"), /正在执行合入/);
+  assert.match(page.run("mqErrorMessage({ code: 'merge_queue_entry_in_flight' })"), /仅支持调整等待中/);
   assert.match(page.run("mqErrorMessage({ code: 'unverified_status_origin' })"), /Commit Status/);
+  assert.equal(page.run("mqEntrySourceLabel({ enqueued_source: 'github_write', merge_request_ref: 'github_comment:42' })"), 'GitHub 评论入队');
+  assert.equal(page.run("mqEntrySourceLabel({ enqueued_source: 'github_write', merge_request_ref: 'bot_repair_reenqueue:e1' })"), 'Bot 修复重入队');
+  assert.equal(page.run("mqEntrySourceLabel({ enqueued_source: 'approval_gate' })"), '审批策略自动入队');
   assert.match(
     page.run("mqErrorMessage({ code: 'merge_method_not_allowed', field: '当前 GitHub 仓库未启用 rebase 合入方式', detail: { allowed_methods: ['squash'] } })"),
     /未启用 rebase 合入方式/,
@@ -92,8 +96,10 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
   assert.match(page.run("mqCard.querySelector('[data-testid=mq-unrestricted-push-warning] span').textContent"), /deploy\.yml/);
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-entry-88]')"), true);
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-save-btn]')"), false, 'read-only user must not see save button');
+  assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-pause-btn]')"), false, 'read-only user must not see pause button');
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-resume-btn]')"), false, 'read-only user must not see resume button');
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-remove-88]')"), false, 'read-only user must not see remove button');
+  assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-reorder-top-88]')"), false, 'read-only user must not see reorder buttons');
   assert.equal(page.run("mqCard.querySelector('[data-testid=mq-edit-required-checks-btn]').textContent"), '查看上方必需检查 ↑');
 });
 
@@ -267,4 +273,77 @@ test('saving projectRequiredChecksCard and then saving projectMergeQueueCard in 
     reqCard.querySelector('[data-testid=required-checks-add-btn]').click();
   `);
   assert.match(page.run("reqCard.querySelector('.required-checks-feedback').textContent"), /不支持 workflow:/);
+});
+
+test('merge-queue UI renders pause button, queued-only reorder buttons, and disables remove during merging for editable users', async () => {
+  const requests = [];
+  const page = loadConsole(['static/i18n.js', 'static/app.js', 'static/project/catalog.js', 'static/project/merge-queue.js'], (method, path, body) => {
+    requests.push({ method, path, body });
+    if (method === 'GET' && path.startsWith(`/api/repositories/${REPO}/merge-queue`)) {
+      return [200, {
+        repository_id: REPO,
+        base_branch: 'main',
+        configs: [],
+        config: {
+          repository_id: REPO,
+          base_branch: 'main',
+          enabled: true,
+          validation_mode: 'temp_branch',
+          merge_method: 'squash',
+          timeout_minutes: 60,
+          reverify_workflow: null,
+          reverify_workflow_inputs: {},
+          paused: false,
+          paused_reason: null,
+        },
+        required_checks: [{ check_key: 'check:unit', display_name: 'unit', source: 'manual' }],
+        check_candidates: [],
+        active_entries: [
+          {
+            id: 'e-merge', pr_number: 90, pr_title: 'Merging head', pr_url: 'https://github.invalid/acme/r/pull/90',
+            is_fork: false, locked_head_sha: 'a'.repeat(40), validation_mode: 'temp_branch',
+            merge_method: 'squash', state: 'merging', enqueued_source: 'github_write', merge_request_ref: 'github_comment:7',
+          },
+          {
+            id: 'e-q1', pr_number: 91, pr_title: 'First queued', pr_url: 'https://github.invalid/acme/r/pull/91',
+            is_fork: false, locked_head_sha: 'b'.repeat(40), validation_mode: 'temp_branch',
+            merge_method: 'squash', state: 'queued', enqueued_source: 'personal_delegate',
+          },
+          {
+            id: 'e-q2', pr_number: 92, pr_title: 'Second queued', pr_url: 'https://github.invalid/acme/r/pull/92',
+            is_fork: false, locked_head_sha: 'c'.repeat(40), validation_mode: 'temp_branch',
+            merge_method: 'squash', state: 'queued', enqueued_source: 'github_write', merge_request_ref: 'bot_repair_reenqueue:old',
+          },
+        ],
+        recent_entries: [],
+      }];
+    }
+    return [200, {}];
+  });
+
+  page.run(`
+    me = { id: 'u1', role: 'super_admin', csrf_token: 'c' };
+    renderToken = 1;
+    current = { id: '${REPO}', section: 'basic', canConfigure: true, policy: { base_branch: 'main' } };
+    badge = (caption, tone) => element('span', caption, 'status' + (tone ? ' status-' + tone : ''));
+    button = (caption, onClick, className = 'quiet') => { const b = element('button', caption, className); b.type = 'button'; b.addEventListener('click', onClick); return b; };
+    note = text => element('p', text, 'muted');
+    field = (labelText, control) => { const l = element('label', labelText); l.append(control); return l; };
+    input = (name, value) => { const i = document.createElement('input'); i.name = name; i.value = value || ''; return i; };
+    checkbox = (name, checked, labelText) => { const l = element('label', labelText); const i = document.createElement('input'); i.type = 'checkbox'; i.name = name; i.checked = !!checked; l.prepend(i); return l; };
+    link = (href, text, cls) => { const a = element('a', text, cls || ''); a.href = href; return a; };
+    Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { for (let n = this; n; n = n.parentElement) if (n === document.body) return true; return false; } });
+    var mqCard = projectMergeQueueCard();
+    document.body.append(mqCard);
+  `);
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-pause-btn]')"), true, 'editable user sees pause button when enabled and active');
+  assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-reorder-top-90]')"), false, 'in-flight merging head must not show reorder buttons');
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-remove-90]').disabled"), true, 'merging head remove button must be disabled');
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-reorder-top-91]').disabled"), true, 'first queued entry cannot move up/top');
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-reorder-down-91]').disabled"), false, 'first queued entry can move down');
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-reorder-top-92]').disabled"), false, 'second queued entry can move top');
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-reorder-up-92]').disabled"), false, 'second queued entry can move up');
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-reorder-down-92]').disabled"), true, 'last queued entry cannot move down');
 });
