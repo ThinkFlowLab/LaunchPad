@@ -7,6 +7,7 @@ import { Redactor } from '../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { readRepository } from '../tasks/repo/reads.js';
+import { normalizeRequiredCheckInput } from '../merge-queue/types.js';
 
 export type RequiredCheckSource = 'manual' | 'github_ruleset' | 'github_protection';
 export type RequiredCheckConfigSource = RequiredCheckSource | 'unconfigured';
@@ -253,14 +254,18 @@ export async function saveManualRequiredChecks(
   const branch = normalizeBranchName(baseBranch);
   const dedup = new Map<string, { check_key: string; display_name: string }>();
   for (const entry of checks) {
-    const rawKey = typeof entry?.check_key === 'string' ? entry.check_key.trim() : '';
-    if (!rawKey || rawKey.length > MAX_CHECK_KEY_LEN || /[\u0000-\u001f]/.test(rawKey)) {
-      fail(400, 'invalid_required_check_key');
+    const normalized = normalizeRequiredCheckInput({
+      check_key: entry?.check_key,
+      display_name: entry?.display_name ?? undefined,
+      source: 'manual',
+    });
+    if (!normalized) {
+      return fail(400, 'invalid_required_check_key');
     }
-    if (!dedup.has(rawKey)) {
-      dedup.set(rawKey, {
-        check_key: rawKey,
-        display_name: displayNameForCheckKey(rawKey, entry.display_name),
+    if (!dedup.has(normalized.check_key)) {
+      dedup.set(normalized.check_key, {
+        check_key: normalized.check_key,
+        display_name: normalized.display_name,
       });
     }
   }
@@ -295,13 +300,21 @@ export async function replaceGitHubRequiredChecksSnapshot(
 ): Promise<number> {
   const branch = normalizeBranchName(baseBranch);
   const now = new Date().toISOString();
-  const unique = [...new Set(checkNames.map(c => c.trim()).filter(c => c && c.length <= MAX_CHECK_KEY_LEN))].slice(0, MAX_REQUIRED_CHECKS);
+  const seen = new Set<string>();
+  const unique: Array<{ check_key: string; display_name: string }> = [];
+  for (const raw of checkNames) {
+    const normalized = normalizeRequiredCheckInput({ check_key: raw, source });
+    if (!normalized || seen.has(normalized.check_key)) continue;
+    seen.add(normalized.check_key);
+    unique.push({ check_key: normalized.check_key, display_name: normalized.display_name });
+    if (unique.length >= MAX_REQUIRED_CHECKS) break;
+  }
   await store.pg.transaction(async sql => {
     await sql`DELETE FROM repository_required_checks
       WHERE repository_id=${repositoryId} AND base_branch=${branch} AND source IN ('github_ruleset', 'github_protection')`;
-    for (const name of unique) {
+    for (const item of unique) {
       await sql`INSERT INTO repository_required_checks(repository_id, base_branch, check_key, display_name, source, updated_by, updated_at)
-        VALUES(${repositoryId}, ${branch}, ${name}, ${displayNameForCheckKey(name)}, ${source}, ${updatedBy}, ${now})
+        VALUES(${repositoryId}, ${branch}, ${item.check_key}, ${item.display_name}, ${source}, ${updatedBy}, ${now})
         ON CONFLICT (repository_id, base_branch, check_key) DO UPDATE SET
           display_name=excluded.display_name,
           source=excluded.source,
@@ -313,7 +326,7 @@ export async function replaceGitHubRequiredChecksSnapshot(
   return unique.length;
 }
 
-/** Recent distinct `commit_checks` seen in this repository so admins can check them directly in the console. */
+/** Recent distinct `status:*` / `check:*` checks seen in this repository so admins can check them directly in the console. */
 export async function listRequiredCheckCandidates(store: Store, repositoryId: string, limit = 100): Promise<RequiredCheckCandidate[]> {
   const rows = await store.pg.sql`SELECT check_key,
       (array_agg(name ORDER BY updated_at DESC))[1] AS name,
@@ -323,6 +336,7 @@ export async function listRequiredCheckCandidates(store: Store, repositoryId: st
       max(updated_at) AS last_seen_at
     FROM commit_checks
     WHERE repository_id=${repositoryId}
+      AND (check_key LIKE 'status:%' OR check_key LIKE 'check:%')
     GROUP BY check_key
     ORDER BY CASE WHEN check_key LIKE 'status:%' THEN 0 WHEN check_key LIKE 'check:%' THEN 1 ELSE 2 END,
       max(updated_at) DESC, count(*) DESC, check_key ASC

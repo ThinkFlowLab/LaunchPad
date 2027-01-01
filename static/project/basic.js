@@ -78,7 +78,18 @@ function basicSection() {
   const permissionsForm = projectPermissionsPolicyForm(save, editable);
   const branchLabelsForm = projectBranchLabelsForm(save, editable);
   branchLabelsForm.classList.add('project-branch-labels-card');
-  const requiredChecksCard = projectRequiredChecksCard(editable);
+  const requiredChecksListeners = new Set();
+  const requiredChecksBridge = {
+    onUpdated(fn) {
+      requiredChecksListeners.add(fn);
+      return () => requiredChecksListeners.delete(fn);
+    },
+    notifyUpdated(detail) {
+      for (const fn of [...requiredChecksListeners]) fn(detail);
+    },
+    focusBranch: null,
+  };
+  const requiredChecksCard = projectRequiredChecksCard(editable, requiredChecksBridge);
   const techInfoFold = projectTechInfoFold();
   const dangerCard = projectDangerCard();
 
@@ -99,21 +110,21 @@ function basicSection() {
   if (!editable) {
     layout.append(projectReadOnlyBanner('项目基本设置与自动化策略'));
   }
-  const mergeQueueCard = typeof projectMergeQueueCard === 'function' ? projectMergeQueueCard() : null;
+  const mergeQueueCard = typeof projectMergeQueueCard === 'function' ? projectMergeQueueCard(requiredChecksBridge) : null;
   layout.append(info, permissionsForm, branchLabelsForm, requiredChecksCard, ...(mergeQueueCard ? [mergeQueueCard] : []), automationCallout, techInfoFold, dangerCard);
   if (editable) attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
   return [layout];
 }
 
-function projectRequiredChecksCard(editable) {
+function projectRequiredChecksCard(editable, bridge) {
   const target = current, id = String(target.id);
   const box = card('必需检查（门禁配置）');
   box.classList.add('project-required-checks-card');
   box.dataset.overviewAnchor = 'required-checks';
   box.dataset.testid = 'project-required-checks-card';
-  box.append(note('用于「交付进展」的门禁阶段与合入条件判定。优先读取 GitHub 分支规则集 / 分支保护；若私有免费仓无法自动读取，可在此勾选近期上报的检查（支持 Status 与 Check Run）或手动添加。'));
+  box.append(note('与下方「平台合并队列」共用同一份必需检查配置，同时用于「交付进展」门禁判定与平台合并队列合入卡点。优先读取 GitHub 分支规则集 / 分支保护；若私有免费仓无法自动读取，可在此勾选近期上报的检查（支持 Status 与 Check Run）或手动添加。'));
 
-  const statusLine = element('p', '正在读取必需检查配置…', 'muted required-checks-status');
+  const statusLine = element('div', '正在读取必需检查配置…', 'muted required-checks-status');
   statusLine.dataset.testid = 'required-checks-status';
   statusLine.setAttribute('role', 'status');
   const bodyHost = element('div', '', 'required-checks-body');
@@ -127,12 +138,13 @@ function projectRequiredChecksCard(editable) {
     manual: ['项目手动配置', 'info'],
     unconfigured: ['未配置必需检查', 'warning'],
   };
-  const kindLabels = { status: 'Status', check: 'Check', workflow: 'Workflow', other: 'Check' };
+  const kindLabels = { status: 'Status', check: 'Check', other: '通用' };
 
   let state = null;
   let manualSelected = new Set();
   let candidateFilter = '';
   let busy = false;
+  let loadSeq = 0;
 
   const setFeedback = (text, tone = '') => {
     feedback.textContent = text || '';
@@ -140,13 +152,53 @@ function projectRequiredChecksCard(editable) {
     feedback.setAttribute('role', tone === 'error' ? 'alert' : 'status');
   };
 
+  const manualChipParts = key => {
+    if (key.startsWith('status:')) return { kind: 'Status', name: key.slice('status:'.length) };
+    if (key.startsWith('check:')) return { kind: 'Check', name: key.slice('check:'.length) };
+    return { kind: '通用', name: key };
+  };
+
+  const loadBranch = async (branch = '') => {
+    const seq = ++loadSeq;
+    const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+    try {
+      const data = await api(`/api/repositories/${encodeURIComponent(id)}/required-checks${qs}`);
+      if (seq !== loadSeq || current !== target) return;
+      applyPayload(data);
+    } catch (err) {
+      if (seq !== loadSeq || current !== target) return;
+      statusLine.classList.add('view-error');
+      statusLine.setAttribute('role', 'alert');
+      statusLine.textContent = `无法读取必需检查配置：${readErrorText(err)}`;
+    }
+  };
+
   const renderState = () => {
     if (!state) return;
     const [srcLabel, srcTone] = sourceLabels[state.source] || [state.source, ''];
     const syncedItems = (state.items || []).filter(i => i.source !== 'manual');
     const canEdit = editable && state.can_configure !== false;
+    const branchInput = document.createElement('input');
+    branchInput.type = 'text';
+    branchInput.value = state.base_branch || 'main';
+    branchInput.maxLength = 200;
+    branchInput.className = 'required-checks-branch-input';
+    branchInput.setAttribute('aria-label', '必需检查目标分支');
+    branchInput.dataset.testid = 'required-checks-branch-input';
+    branchInput.disabled = busy;
+    branchInput.addEventListener('change', () => {
+      const nextBranch = branchInput.value.trim();
+      if (nextBranch && nextBranch !== state.base_branch) {
+        setFeedback('');
+        void loadBranch(nextBranch);
+      }
+    });
+    const branchWrap = element('label', '', 'required-checks-branch-field');
+    branchWrap.append(element('span', '目标分支'), branchInput);
+    statusLine.classList.remove('view-error');
+    statusLine.setAttribute('role', 'status');
     statusLine.replaceChildren(
-      element('span', `目标分支：${state.base_branch} `),
+      branchWrap,
       badge(srcLabel, srcTone),
       element('span', ` · 当前共 ${(state.items || []).length} 项必需检查${syncedItems.length ? `（GitHub 同步 ${syncedItems.length} 项）` : ''}`),
     );
@@ -173,8 +225,10 @@ function projectRequiredChecksCard(editable) {
       selectedChips.append(element('span', '尚未手动添加必需检查。', 'muted'));
     } else {
       for (const key of manualSelected) {
+        const parts = manualChipParts(key);
         const chip = element('span', '', 'required-check-chip');
-        chip.append(element('span', key));
+        chip.dataset.checkKey = key;
+        chip.append(element('span', parts.kind, 'dm-check-kind'), element('span', parts.name));
         if (canEdit) {
           const rm = button('×', () => {
             manualSelected.delete(key);
@@ -190,15 +244,43 @@ function projectRequiredChecksCard(editable) {
 
     if (canEdit) {
       const addRow = element('div', '', 'required-checks-add-row');
+      const kindSelect = document.createElement('select');
+      kindSelect.className = 'required-checks-add-kind';
+      kindSelect.setAttribute('aria-label', '必需检查类型');
+      kindSelect.dataset.testid = 'required-checks-add-kind';
+      for (const [val, label] of [['auto', '自动识别'], ['status', 'Commit Status'], ['check', 'Check Run']]) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = label;
+        kindSelect.append(opt);
+      }
       const customInput = document.createElement('input');
       customInput.type = 'text';
-      customInput.placeholder = '输入检查名或 check_key（如 status:Gate / L1 或 unit）';
+      customInput.placeholder = '输入检查名（如 status:Gate / L1、check:unit 或 unit）';
       customInput.setAttribute('aria-label', '手动添加必需检查');
       customInput.dataset.testid = 'required-checks-custom-input';
       const addCustom = () => {
-        const val = customInput.value.trim();
-        if (!val) return;
-        manualSelected.add(val);
+        const raw = customInput.value.trim();
+        if (!raw) return;
+        if (/^workflow:/i.test(raw)) {
+          setFeedback('不支持 workflow: 前缀；请选择 Commit Status（status:）、Check Run（check:）或输入检查名。', 'error');
+          return;
+        }
+        const chosenKind = kindSelect.value;
+        let finalKey = raw;
+        if (chosenKind === 'status' && !raw.startsWith('status:') && !raw.startsWith('check:')) {
+          finalKey = `status:${raw}`;
+        } else if (chosenKind === 'check' && !raw.startsWith('status:') && !raw.startsWith('check:')) {
+          finalKey = `check:${raw}`;
+        }
+        const suffix = finalKey.replace(/^(?:status|check):/, '').trim();
+        if (!suffix) {
+          setFeedback('请在前缀后填写具体的检查名称。', 'error');
+          return;
+        }
+        if (finalKey.startsWith('status:')) finalKey = `status:${suffix}`;
+        else if (finalKey.startsWith('check:')) finalKey = `check:${suffix}`;
+        manualSelected.add(finalKey);
         customInput.value = '';
         setFeedback('');
         renderState();
@@ -206,7 +288,7 @@ function projectRequiredChecksCard(editable) {
       customInput.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); addCustom(); } });
       const addBtn = button('添加检查', addCustom, 'quiet');
       addBtn.dataset.testid = 'required-checks-add-btn';
-      addRow.append(customInput, addBtn);
+      addRow.append(kindSelect, customInput, addBtn);
       manualBox.append(addRow);
     }
 
@@ -289,6 +371,7 @@ function projectRequiredChecksCard(editable) {
           });
           if (current !== target) return;
           applyPayload(saved);
+          bridge?.notifyUpdated({ repositoryId: id, baseBranch: saved.base_branch, items: saved.items || [] });
           setFeedback(`已保存 ${manualSelected.size} 项手动必需检查。`, 'success');
         } catch (err) {
           if (current !== target) return;
@@ -312,6 +395,7 @@ function projectRequiredChecksCard(editable) {
           });
           if (current !== target) return;
           applyPayload(res);
+          bridge?.notifyUpdated({ repositoryId: id, baseBranch: res.base_branch, items: res.items || [] });
           setFeedback(res.sync?.message || '已完成 GitHub 同步。', res.sync?.synced ? 'success' : '');
         } catch (err) {
           if (current !== target) return;
@@ -336,17 +420,19 @@ function projectRequiredChecksCard(editable) {
     renderState();
   };
 
-  api(`/api/repositories/${encodeURIComponent(id)}/required-checks`)
-    .then(data => {
+  if (bridge) {
+    bridge.focusBranch = branch => {
       if (current !== target) return;
-      applyPayload(data);
-    })
-    .catch(err => {
-      if (current !== target) return;
-      statusLine.classList.add('view-error');
-      statusLine.setAttribute('role', 'alert');
-      statusLine.textContent = `无法读取必需检查配置：${readErrorText(err)}`;
-    });
+      if (branch && state?.base_branch !== branch) {
+        setFeedback('');
+        void loadBranch(branch);
+      }
+      box.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      box.querySelector('[data-testid="required-checks-custom-input"]')?.focus?.();
+    };
+  }
+
+  void loadBranch();
 
   return box;
 }

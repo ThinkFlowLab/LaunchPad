@@ -94,4 +94,177 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-save-btn]')"), false, 'read-only user must not see save button');
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-resume-btn]')"), false, 'read-only user must not see resume button');
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-remove-88]')"), false, 'read-only user must not see remove button');
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-edit-required-checks-btn]').textContent"), '查看上方必需检查 ↑');
+});
+
+test('saving projectRequiredChecksCard and then saving projectMergeQueueCard in sequence preserves required checks and syncs live without overwriting', async () => {
+  const requests = [];
+  let syncedChecks = [{ repository_id: REPO, base_branch: 'main', check_key: 'unit', display_name: 'unit', source: 'github_ruleset' }];
+  let manualChecks = [];
+  let mqConfig = {
+    repository_id: REPO,
+    base_branch: 'main',
+    enabled: false,
+    validation_mode: 'pr_checks_reverify',
+    merge_method: 'squash',
+    timeout_minutes: 60,
+    reverify_workflow: '',
+    reverify_workflow_inputs: {},
+    paused: false,
+    paused_reason: null,
+  };
+  const allChecks = () => [...syncedChecks, ...manualChecks];
+
+  const page = loadConsole(
+    ['static/i18n.js', 'static/app.js', 'static/project/catalog.js', 'static/project/basic.js', 'static/project/merge-queue.js'],
+    (method, path, body) => {
+      requests.push({ method, path, body });
+      if (method === 'GET' && path.startsWith(`/api/repositories/${REPO}/required-checks`)) {
+        return [200, {
+          repository_id: REPO,
+          base_branch: 'main',
+          default_branch: 'main',
+          configured: allChecks().length > 0,
+          source: syncedChecks.length ? 'github_ruleset' : manualChecks.length ? 'manual' : 'unconfigured',
+          items: allChecks(),
+          candidates: [
+            { check_key: 'status:Gate / Merge', name: 'Gate / Merge', kind: 'status', seen_count: 5 },
+            { check_key: 'check:security', name: 'security', kind: 'check', seen_count: 3 },
+          ],
+          can_configure: true,
+        }];
+      }
+      if (method === 'PUT' && path === `/api/repositories/${REPO}/required-checks`) {
+        manualChecks = (body.checks || []).map(c => ({
+          repository_id: REPO,
+          base_branch: body.base_branch || 'main',
+          check_key: c.check_key,
+          display_name: c.check_key.replace(/^(?:status|check):/, ''),
+          source: 'manual',
+        }));
+        return [200, {
+          repository_id: REPO,
+          base_branch: body.base_branch || 'main',
+          default_branch: 'main',
+          configured: allChecks().length > 0,
+          source: syncedChecks.length ? 'github_ruleset' : 'manual',
+          items: allChecks(),
+          candidates: [
+            { check_key: 'status:Gate / Merge', name: 'Gate / Merge', kind: 'status', seen_count: 5 },
+            { check_key: 'check:security', name: 'security', kind: 'check', seen_count: 3 },
+          ],
+          can_configure: true,
+        }];
+      }
+      if (method === 'GET' && path.startsWith(`/api/repositories/${REPO}/merge-queue`)) {
+        return [200, {
+          repository_id: REPO,
+          base_branch: 'main',
+          configs: [],
+          config: mqConfig,
+          required_checks: allChecks(),
+          check_candidates: [],
+          active_entries: [],
+          recent_entries: [],
+        }];
+      }
+      if (method === 'PUT' && path === `/api/repositories/${REPO}/merge-queue/config`) {
+        mqConfig = { ...mqConfig, ...body };
+        return [200, {
+          repository_id: REPO,
+          base_branch: 'main',
+          configs: [],
+          config: mqConfig,
+          required_checks: allChecks(),
+          check_candidates: [],
+          active_entries: [],
+          recent_entries: [],
+        }];
+      }
+      return [200, {}];
+    },
+  );
+
+  page.run(`
+    me = { id: 'u1', role: 'admin', csrf_token: 'c' };
+    renderToken = 1;
+    current = { id: '${REPO}', section: 'basic', canConfigure: true, policy: { base_branch: 'main' } };
+    card = title => { const s = element('section', '', 'card'); s.append(element('h2', title)); return s; };
+    badge = (caption, tone) => element('span', caption, 'status' + (tone ? ' status-' + tone : ''));
+    button = (caption, onClick, className = 'quiet') => { const b = element('button', caption, className); b.type = 'button'; b.addEventListener('click', onClick); return b; };
+    note = text => element('p', text, 'muted');
+    field = (labelText, control) => { const l = element('label', labelText); l.append(control); return l; };
+    input = (name, value) => { const i = document.createElement('input'); i.name = name; i.value = value || ''; return i; };
+    checkbox = (name, checked, labelText) => { const l = element('label', labelText); const i = document.createElement('input'); i.type = 'checkbox'; i.name = name; i.checked = !!checked; l.prepend(i); return l; };
+    link = (href, text, cls) => { const a = element('a', text, cls || ''); a.href = href; return a; };
+    Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { for (let n = this; n; n = n.parentElement) if (n === document.body) return true; return false; } });
+    const listeners = new Set();
+    var bridge = {
+      onUpdated(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+      notifyUpdated(detail) { for (const fn of [...listeners]) fn(detail); },
+      focusBranch: null,
+    };
+    var reqCard = projectRequiredChecksCard(true, bridge);
+    var mqCard = projectMergeQueueCard(bridge);
+    document.body.append(reqCard, mqCard);
+  `);
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  // Initial state: both cards show GitHub-synced `unit`.
+  assert.deepEqual(
+    page.run("mqCard.querySelectorAll('[data-testid=mq-selected-checks] li').map(li => li.dataset.checkKey)"),
+    ['unit'],
+  );
+
+  // User starts editing timeout in the queue card (unsaved draft = 45), then adds `check:security` in the required-checks card and saves.
+  page.run(`
+    const tInput = mqCard.querySelector('[data-testid=mq-timeout-minutes]');
+    tInput.value = '45';
+    for (const fn of tInput.listeners.input || []) fn({ target: tInput });
+    const cInput = reqCard.querySelector('[data-testid=required-checks-custom-input]');
+    cInput.value = 'check:security';
+    reqCard.querySelector('[data-testid=required-checks-add-btn]').click();
+    reqCard.querySelector('[data-testid=required-checks-save-btn]').click();
+  `);
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  // Queue card immediately mirrors BOTH `unit` and `check:security`, and preserves the unsaved timeout draft (45).
+  assert.deepEqual(
+    page.run("mqCard.querySelectorAll('[data-testid=mq-selected-checks] li').map(li => li.dataset.checkKey)"),
+    ['unit', 'check:security'],
+  );
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-timeout-minutes]').value"), '45');
+
+  // Now submit the queue card form (saving only the timeout change) -> MUST NOT send `required_checks` or remove `check:security`!
+  page.run(`
+    const form = mqCard.querySelector('[data-testid=mq-config-form]');
+    form.elements = {
+      base_branch: mqCard.querySelector('[data-testid=mq-base-branch-input]'),
+      mq_enabled: mqCard.querySelector('[data-testid=mq-enabled-checkbox]'),
+      validation_mode: { value: 'pr_checks_reverify' },
+      merge_method: mqCard.querySelector('[data-testid=mq-merge-method]'),
+      timeout_minutes: mqCard.querySelector('[data-testid=mq-timeout-minutes]'),
+      reverify_workflow: mqCard.querySelector('[data-testid=mq-reverify-workflow]'),
+      reverify_pr_input_key: mqCard.querySelector('[data-testid=mq-reverify-input-key]'),
+    };
+    for (const fn of form.listeners.submit || []) fn({ preventDefault() {} });
+  `);
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  const mqPut = requests.find(r => r.method === 'PUT' && r.path.endsWith('/merge-queue/config'));
+  assert.ok(mqPut, 'merge-queue config PUT issued');
+  assert.equal(Object.prototype.hasOwnProperty.call(mqPut.body, 'required_checks'), false, 'queue card must never send required_checks');
+  assert.equal(mqPut.body.timeout_minutes, 45);
+  assert.deepEqual(
+    page.run("mqCard.querySelectorAll('[data-testid=mq-selected-checks] li').map(li => li.dataset.checkKey)"),
+    ['unit', 'check:security'],
+  );
+
+  // Client-side guard in required-checks card rejects `workflow:` prefix before saving.
+  page.run(`
+    const wfInput = reqCard.querySelector('[data-testid=required-checks-custom-input]');
+    wfInput.value = 'workflow:CI';
+    reqCard.querySelector('[data-testid=required-checks-add-btn]').click();
+  `);
+  assert.match(page.run("reqCard.querySelector('.required-checks-feedback').textContent"), /不支持 workflow:/);
 });

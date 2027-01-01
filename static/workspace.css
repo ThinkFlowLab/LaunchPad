@@ -1074,7 +1074,9 @@ a.dm-check-name:hover { text-decoration: underline; }
 
 /* Project Basic: Required Checks Card */
 .project-settings-layout > .project-required-checks-card { grid-column: 1 / -1; scroll-margin-top: 120px; }
-.required-checks-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
+.required-checks-status { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin: 4px 0 10px; }
+.required-checks-branch-field { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; margin: 0; color: var(--color-text); font-weight: 500; }
+.required-checks-branch-input { width: 150px; max-width: 100%; min-width: 0; }
 .required-checks-editor { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .required-checks-synced, .required-checks-manual, .required-checks-candidates { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .required-checks-subhead { font-size: var(--font-size-label); color: var(--color-text); }
@@ -1082,7 +1084,7 @@ a.dm-check-name:hover { text-decoration: underline; }
 .required-check-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   padding: 3px 10px;
   border: 1px solid var(--color-info-border);
   border-radius: 999px;
@@ -1090,6 +1092,8 @@ a.dm-check-name:hover { text-decoration: underline; }
   color: var(--color-brand);
   font-size: var(--font-size-1);
   font-weight: 600;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .console-ready .required-check-chip button.required-check-remove, button.required-check-remove {
   min-height: 22px;
@@ -1102,7 +1106,8 @@ a.dm-check-name:hover { text-decoration: underline; }
   line-height: 1;
 }
 .required-checks-add-row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
-.required-checks-add-row input { flex: 1 1 260px; max-width: 440px; min-width: 0; }
+.required-checks-add-kind { width: 148px; max-width: 100%; flex: 0 0 auto; }
+.required-checks-add-row input { flex: 1 1 240px; max-width: 440px; min-width: 0; }
 .required-checks-cand-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); }
 .required-checks-cand-filter { width: 220px; max-width: 100%; }
 .required-checks-cand-grid {

@@ -813,9 +813,19 @@ export class PlatformMergeQueueService {
     expectedBaseSha: string,
   ): Promise<Set<number>> {
     const verified = new Set<number>();
-    const requiredStatusContexts = new Set(
-      requiredChecks.filter(c => c.check_key.startsWith('status:')).map(c => c.check_key.slice('status:'.length)),
-    );
+    const requiredStatusContexts = new Set<string>();
+    const requiredUnprefixedLower = new Set<string>();
+    for (const c of requiredChecks) {
+      const key = typeof c.check_key === 'string' ? c.check_key.trim() : '';
+      if (!key || key.startsWith('check:') || /^workflow:/i.test(key)) continue;
+      if (key.startsWith('status:')) {
+        const ctx = key.slice('status:'.length).trim();
+        if (ctx) requiredStatusContexts.add(ctx);
+      } else {
+        requiredStatusContexts.add(key);
+        requiredUnprefixedLower.add(key.toLowerCase());
+      }
+    }
     if (!requiredStatusContexts.size) return verified;
 
     // Pick newest status per required context (matching evaluateRequiredChecks selection).
@@ -823,7 +833,7 @@ export class PlatformMergeQueueService {
     for (const st of commitStatuses) {
       if (!st || typeof st !== 'object') continue;
       const ctx = typeof st.context === 'string' ? st.context.trim() : '';
-      if (!ctx || !requiredStatusContexts.has(ctx)) continue;
+      if (!ctx || (!requiredStatusContexts.has(ctx) && !requiredUnprefixedLower.has(ctx.toLowerCase()))) continue;
       const prev = latestByContext.get(ctx);
       const curMs = Date.parse(String(st.updated_at || st.created_at || ''));
       const prevMs = prev ? Date.parse(String(prev.updated_at || prev.created_at || '')) : -Infinity;

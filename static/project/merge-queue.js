@@ -46,7 +46,7 @@ function mqErrorMessage(err) {
       ? err.field.trim()
       : '';
   const map = {
-    required_checks_empty: '开启平台合并队列前，请至少选择 1 个必需检查（支持 Commit Status 与 Check Run）。',
+    required_checks_empty: '开启平台合并队列前，请先在上方「必需检查（门禁配置）」卡片中至少选择 1 个必需检查（支持 Commit Status、Check Run 与 GitHub 同步检查）。',
     merge_method_not_allowed: detail || '当前 GitHub 仓库未允许所选的合入方式，请改选仓库允许的方式。',
     temp_branch_workflow_trigger_missing: detail || '未检测到监听 launchpad-queue/** 的 push 工作流，请先补充工作流触发或改用「PR 门禁复验模式」。',
     reverify_workflow_not_found: detail || '目标分支上找不到指定的复验工作流文件。',
@@ -68,7 +68,7 @@ function mqErrorMessage(err) {
   return detail || readErrorText(err);
 }
 
-function projectMergeQueueCard() {
+function projectMergeQueueCard(requiredChecksBridge) {
   const target = current, id = target.id, token = renderToken;
   const editable = target.canConfigure !== false;
   const host = element('section', '', 'card mq-card');
@@ -78,7 +78,6 @@ function projectMergeQueueCard() {
   let selectedBranch = (target.policy?.base_branch || '').trim() || 'main';
   let state = null;
   let draft = null;
-  let selectedChecks = [];
   let flashMsg = '';
   let errorMsg = '';
   let busy = false;
@@ -94,12 +93,25 @@ function projectMergeQueueCard() {
       reverify_workflow: cfg.reverify_workflow || '',
       reverify_pr_input_key: prInputKey,
     };
-    selectedChecks = (data?.required_checks || []).map(item => ({
-      check_key: String(item.check_key),
-      display_name: String(item.display_name || item.check_key),
-      source: item.source || 'manual',
-    }));
   };
+
+  let unsubscribeRequiredChecks = null;
+  if (requiredChecksBridge?.onUpdated) {
+    unsubscribeRequiredChecks = requiredChecksBridge.onUpdated(detail => {
+      if (!live()) {
+        unsubscribeRequiredChecks?.();
+        unsubscribeRequiredChecks = null;
+        return;
+      }
+      if (String(detail?.repositoryId || '') !== String(id)) return;
+      if (String(detail?.baseBranch || '') !== selectedBranch) return;
+      state = {
+        ...(state || { base_branch: selectedBranch }),
+        required_checks: Array.isArray(detail.items) ? detail.items : [],
+      };
+      draw();
+    });
+  }
 
   const load = async (branch = selectedBranch, probe = false) => {
     busy = true;
@@ -120,21 +132,6 @@ function projectMergeQueueCard() {
       busy = false;
       if (live()) draw();
     }
-  };
-
-  const addCheck = (kind, rawName) => {
-    const clean = String(rawName || '').trim();
-    if (!clean) return;
-    const prefix = kind === 'status' ? 'status:' : 'check:';
-    const key = prefix + clean;
-    if (selectedChecks.some(c => c.check_key === key)) return;
-    selectedChecks.push({ check_key: key, display_name: clean, source: 'manual' });
-  };
-
-  const toggleCheck = candidate => {
-    const idx = selectedChecks.findIndex(c => c.check_key === candidate.check_key);
-    if (idx >= 0) selectedChecks.splice(idx, 1);
-    else selectedChecks.push({ check_key: candidate.check_key, display_name: candidate.display_name, source: 'manual' });
   };
 
   const draw = () => {
@@ -405,104 +402,63 @@ function projectMergeQueueCard() {
       tempBranchHint.hidden = val !== 'temp_branch';
     });
 
-    // Required checks box (supports both status: Commit Status and check: Check Run)
+    // Required checks box (read-only mirror of the unified Required Checks card above; never sent on queue config saves)
+    const activeChecks = Array.isArray(state?.required_checks) ? state.required_checks : [];
     const checksBox = element('div', '', 'mq-checks-box');
     checksBox.dataset.testid = 'mq-required-checks-box';
     const checksHead = element('div', '', 'mq-checks-head');
-    checksHead.append(
-      element('h3', `必需检查清单（已选 ${selectedChecks.length} 项）`),
-      element('span', '同时支持 Commit Status（status:）与 Check Run（check:）；未上报项超时按失败移出', 'muted'),
+    const checksHeadCopy = element('div', '', 'mq-checks-head-copy');
+    checksHeadCopy.append(
+      element('h3', `必需检查清单（已生效 ${activeChecks.length} 项）`),
+      element('span', '与上方「必需检查（门禁配置）」共用同一份配置（仅此处只读引用，保存队列参数不会覆盖必需检查）', 'muted'),
     );
+    const editChecksBtn = button(
+      editable ? '前往上方配置必需检查 ↑' : '查看上方必需检查 ↑',
+      () => {
+        if (requiredChecksBridge?.focusBranch) {
+          requiredChecksBridge.focusBranch(selectedBranch);
+        } else {
+          document.querySelector('[data-testid="project-required-checks-card"]')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        }
+      },
+      'btn-secondary',
+    );
+    editChecksBtn.dataset.testid = 'mq-edit-required-checks-btn';
+    checksHead.append(checksHeadCopy, editChecksBtn);
     checksBox.append(checksHead);
 
     const renderSelectedChips = () => {
       const list = element('ul', '', 'mq-chip-list');
       list.dataset.testid = 'mq-selected-checks';
-      if (!selectedChecks.length) {
-        const empty = element('li', '尚未选择必需检查（开启队列前至少选择 1 项）', 'muted');
+      if (!activeChecks.length) {
+        const empty = element('li', `分支 ${selectedBranch} 尚未配置必需检查（开启队列前请先在上方「必需检查（门禁配置）」卡片中同步或勾选至少 1 项）。`, 'muted');
         list.append(empty);
         return list;
       }
-      for (const item of selectedChecks) {
-        const isStatus = item.check_key.startsWith('status:');
+      for (const item of activeChecks) {
+        const key = String(item.check_key || '');
+        const isStatus = key.startsWith('status:');
+        const isCheck = key.startsWith('check:');
+        const isGitHubSynced = item.source === 'github_ruleset' || item.source === 'github_protection';
+        const kindLabel = isStatus
+          ? 'Commit Status'
+          : isCheck
+            ? 'Check Run'
+            : isGitHubSynced
+              ? 'GitHub 同步'
+              : '通用检查';
+        const kindClass = isStatus || isGitHubSynced ? 'mq-chip-kind-status' : 'mq-chip-kind-check';
         const li = element('li', '', 'mq-chip');
+        li.dataset.checkKey = key;
         li.append(
-          element('span', isStatus ? 'Commit Status' : 'Check Run', 'mq-chip-kind ' + (isStatus ? 'mq-chip-kind-status' : 'mq-chip-kind-check')),
-          element('span', item.display_name, 'mq-chip-name'),
+          element('span', kindLabel, 'mq-chip-kind ' + kindClass),
+          element('span', item.display_name || key, 'mq-chip-name'),
         );
-        if (editable) {
-          const rm = element('button', '×', 'quiet mq-chip-remove');
-          rm.type = 'button';
-          rm.setAttribute('aria-label', `移除必需检查 ${item.display_name}`);
-          rm.disabled = busy;
-          rm.addEventListener('click', () => {
-            selectedChecks = selectedChecks.filter(c => c.check_key !== item.check_key);
-            draw();
-          });
-          li.append(rm);
-        }
         list.append(li);
       }
       return list;
     };
     checksBox.append(renderSelectedChips());
-
-    // Recent commit_checks candidates
-    const candidates = Array.isArray(state?.check_candidates) ? state.check_candidates : [];
-    if (candidates.length) {
-      checksBox.append(element('span', '从近期 PR 检查中一键勾选：', 'muted'));
-      const candGrid = element('div', '', 'mq-candidates-grid');
-      candGrid.dataset.testid = 'mq-check-candidates';
-      for (const cand of candidates.slice(0, 30)) {
-        const picked = selectedChecks.some(c => c.check_key === cand.check_key);
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'quiet mq-candidate-btn';
-        btn.setAttribute('aria-pressed', picked ? 'true' : 'false');
-        btn.disabled = !editable || busy;
-        btn.append(
-          element('span', cand.kind === 'status' ? 'Status' : 'Check', 'mq-chip-kind ' + (cand.kind === 'status' ? 'mq-chip-kind-status' : 'mq-chip-kind-check')),
-          element('span', cand.display_name),
-        );
-        btn.addEventListener('click', () => {
-          toggleCheck(cand);
-          draw();
-        });
-        candGrid.append(btn);
-      }
-      checksBox.append(candGrid);
-    }
-
-    if (editable) {
-      const addRow = element('div', '', 'mq-add-check-row');
-      const kindSel = document.createElement('select');
-      kindSel.setAttribute('aria-label', '检查类型');
-      kindSel.dataset.testid = 'mq-add-check-kind';
-      kindSel.disabled = busy;
-      for (const [val, label] of [['status', 'Commit Status'], ['check', 'Check Run']]) {
-        const opt = document.createElement('option');
-        opt.value = val;
-        opt.textContent = label;
-        kindSel.append(opt);
-      }
-      const nameInput = document.createElement('input');
-      nameInput.type = 'text';
-      nameInput.placeholder = '输入检查名，如 Gate / Merge 或 unit';
-      nameInput.maxLength = 160;
-      nameInput.setAttribute('aria-label', '必需检查名称');
-      nameInput.dataset.testid = 'mq-add-check-name';
-      nameInput.disabled = busy;
-      const addBtn = button('添加检查', () => {
-        if (!nameInput.value.trim()) return;
-        addCheck(kindSel.value, nameInput.value);
-        nameInput.value = '';
-        draw();
-      }, 'btn-secondary');
-      addBtn.dataset.testid = 'mq-add-check-btn';
-      addBtn.disabled = busy;
-      addRow.append(kindSel, nameInput, addBtn);
-      checksBox.append(addRow);
-    }
     form.append(checksBox);
 
     // Save / pause actions
@@ -563,7 +519,6 @@ function projectMergeQueueCard() {
           timeout_minutes: nextTimeout,
           reverify_workflow: nextReverifyWf,
           reverify_workflow_inputs: nextInputs,
-          required_checks: selectedChecks,
         });
         if (!live()) return;
         state = res;

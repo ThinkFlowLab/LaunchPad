@@ -75,20 +75,165 @@ export function extractActionsRunId(targetUrl: unknown, repoFullName?: string | 
   return Number.isSafeInteger(id) && id >= 1 ? id : null;
 }
 
+const EVAL_STATE_RANK: Record<CheckEvaluationItem['state'], number> = {
+  failed: 0,
+  pending: 1,
+  missing: 2,
+  passed: 3,
+};
+
+function evaluateSingleCommitStatus(
+  key: string,
+  displayName: string,
+  st: any,
+  opts: {
+    minUpdatedAtMs: number | null;
+    expectedBaseSha: string | null;
+    verifiedActionRunIds?: ReadonlySet<number>;
+    repoFullName?: string | null;
+  },
+): CheckEvaluationItem {
+  const updatedIso = typeof st.updated_at === 'string' ? st.updated_at : typeof st.created_at === 'string' ? st.created_at : null;
+  const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
+  const stateRaw = String(st.state || 'pending').toLowerCase();
+  const detailsUrl = typeof st.target_url === 'string' && /^https?:\/\//i.test(st.target_url) ? st.target_url : null;
+  const hasBaseToken = Boolean(opts.expectedBaseSha && statusContainsBaseSha(st, opts.expectedBaseSha));
+  const linkedRunId = opts.expectedBaseSha ? extractActionsRunId(st.target_url, opts.repoFullName) : null;
+  const linkedRunVerified = linkedRunId !== null && Boolean(opts.verifiedActionRunIds?.has(linkedRunId));
+  // GitHub Commit Status timestamps are truncated to whole seconds. When provenance already proves the status
+  // belongs to `expectedBaseSha` (base SHA token or verified base-bound Actions run), compare against the
+  // dispatch timestamp floored to whole seconds so a genuine same-second status is never falsely rejected.
+  const statusMinMs = opts.minUpdatedAtMs === null
+    ? null
+    : (opts.expectedBaseSha && (hasBaseToken || linkedRunVerified))
+      ? Math.floor(opts.minUpdatedAtMs / 1000) * 1000
+      : opts.minUpdatedAtMs;
+  if (statusMinMs !== null && (!Number.isFinite(updatedMs) || updatedMs < statusMinMs)) {
+    return {
+      check_key: key,
+      display_name: displayName,
+      state: 'pending',
+      raw_status: 'stale',
+      raw_conclusion: stateRaw,
+      details_url: detailsUrl,
+      updated_at: updatedIso,
+    };
+  }
+  if (opts.minUpdatedAtMs !== null && opts.expectedBaseSha) {
+    // If the status explicitly links to an Actions run that failed freshness/base verification, ignore it as stale
+    // (even if it posted success or failure after our dispatch, because it ran on an older base).
+    if (!hasBaseToken && linkedRunId !== null && !linkedRunVerified) {
+      return {
+        check_key: key,
+        display_name: displayName,
+        state: 'pending',
+        raw_status: 'stale',
+        raw_conclusion: stateRaw,
+        details_url: detailsUrl,
+        updated_at: updatedIso,
+      };
+    }
+    // A passing status without base-SHA binding or a verified Actions run link cannot be attributed to the
+    // dispatched base and MUST fail closed instead of merging on a potentially stale run.
+    if (stateRaw === 'success' && !hasBaseToken && !linkedRunVerified) {
+      return {
+        check_key: key,
+        display_name: displayName,
+        state: 'pending',
+        raw_status: 'unverified_origin',
+        raw_conclusion: stateRaw,
+        details_url: detailsUrl,
+        updated_at: updatedIso,
+      };
+    }
+  }
+  const state: CheckEvaluationItem['state'] = stateRaw === 'success'
+    ? 'passed'
+    : stateRaw === 'pending'
+      ? 'pending'
+      : 'failed';
+  return {
+    check_key: key,
+    display_name: displayName,
+    state,
+    raw_status: stateRaw === 'pending' ? 'in_progress' : 'completed',
+    raw_conclusion: stateRaw,
+    details_url: detailsUrl,
+    updated_at: updatedIso,
+  };
+}
+
+function evaluateSingleCheckRun(
+  key: string,
+  displayName: string,
+  run: any,
+  minUpdatedAtMs: number | null,
+): CheckEvaluationItem {
+  const statusRaw = String(run.status || 'in_progress').toLowerCase();
+  const conclusionRaw = run.conclusion == null ? null : String(run.conclusion).toLowerCase();
+  const startedIso = typeof run.started_at === 'string' ? run.started_at : null;
+  const startedMs = startedIso ? Date.parse(startedIso) : NaN;
+  const updatedIso = typeof run.completed_at === 'string'
+    ? run.completed_at
+    : startedIso;
+  const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
+  const detailsUrl = typeof run.html_url === 'string' && /^https?:\/\//i.test(run.html_url)
+    ? run.html_url
+    : typeof run.details_url === 'string' && /^https?:\/\//i.test(run.details_url)
+      ? run.details_url
+      : null;
+  // When minUpdatedAtMs is enforced (Mode B after base advance / reverify dispatch), a Check Run must have
+  // STARTED at or after minUpdatedAtMs — otherwise a run that started on the old base and finished after
+  // dispatch would falsely pass as fresh re-verification.
+  const runFresh = minUpdatedAtMs === null
+    ? true
+    : Number.isFinite(startedMs) && startedMs >= minUpdatedAtMs && Number.isFinite(updatedMs) && updatedMs >= minUpdatedAtMs;
+  if (!runFresh) {
+    return {
+      check_key: key,
+      display_name: displayName,
+      state: 'pending',
+      raw_status: 'stale',
+      raw_conclusion: conclusionRaw,
+      details_url: detailsUrl,
+      updated_at: updatedIso,
+    };
+  }
+  let state: CheckEvaluationItem['state'];
+  if (statusRaw !== 'completed') {
+    state = 'pending';
+  } else if (conclusionRaw && PASSING_CHECK_CONCLUSIONS.has(conclusionRaw)) {
+    state = 'passed';
+  } else {
+    state = 'failed';
+  }
+  return {
+    check_key: key,
+    display_name: displayName,
+    state,
+    raw_status: statusRaw,
+    raw_conclusion: conclusionRaw,
+    details_url: detailsUrl,
+    updated_at: updatedIso,
+  };
+}
+
 /**
- * Evaluates configured required checks (`status:<context>` and `check:<name>`) against GitHub check-runs
- * and commit statuses for a commit SHA.
+ * Evaluates configured required checks (`status:<context>`, `check:<name>`, or unprefixed GitHub contexts from
+ * rulesets / branch protection) against GitHub check-runs and commit statuses for a commit SHA.
  *
  * Security / consistency invariants:
- * - A missing required check is NEVER treated as passing; it stays `missing` (causing overall `pending` until
- *   it appears or the queue timeout removes the PR).
+ * - Every configured required check MUST be evaluated and fail closed: a missing or unsupported check key (such as
+ *   a legacy `workflow:` entry) is NEVER skipped and NEVER treated as passing; it stays `missing` (causing overall
+ *   `pending` until it appears or the queue timeout removes the PR).
+ * - Unprefixed GitHub contexts match either a Commit Status (`context`) or a Check Run (`name`); when both exist on
+ *   the same commit, the stricter outcome wins (`failed` > `pending` > `missing` > `passed`).
  * - When `minUpdatedAtMs` is provided (mode B after base branch advance / reverify dispatch):
- *   - Check Runs (`check:`) must have BOTH `started_at >= minUpdatedAtMs` and `completed_at >= minUpdatedAtMs`.
- *   - Commit Statuses (`status:`) must have `updated_at >= minUpdatedAtMs` AND, when `expectedBaseSha` is set,
- *     provable provenance for the dispatched base (either carrying `expectedBaseSha` in `description`/`target_url`
- *     or linking `target_url` to a verified GitHub Actions run in `verifiedActionRunIds`). Statuses lacking
- *     provenance fail closed (`pending` / `unverified_origin`) so an older base's run finishing after dispatch
- *     can never pass verification for the newer base.
+ *   - Check Runs must have BOTH `started_at >= minUpdatedAtMs` and `completed_at >= minUpdatedAtMs`.
+ *   - Commit Statuses must have `updated_at >= minUpdatedAtMs` AND, when `expectedBaseSha` is set, provable
+ *     provenance for the dispatched base (either carrying `expectedBaseSha` in `description`/`target_url` or linking
+ *     `target_url` to a verified GitHub Actions run in `verifiedActionRunIds`). Statuses lacking provenance fail
+ *     closed (`pending` / `unverified_origin`) so an older base's run finishing after dispatch can never pass.
  */
 export function evaluateRequiredChecks(
   requiredChecks: readonly Pick<RequiredCheckRow, 'check_key' | 'display_name'>[],
@@ -108,8 +253,9 @@ export function evaluateRequiredChecks(
     ? options.expectedBaseSha.trim().toLowerCase()
     : null;
 
-  // Pick the newest check run per exact name.
+  // Pick the newest check run per exact name (and lowercased fallback for unprefixed GitHub contexts).
   const latestRunByName = new Map<string, any>();
+  const latestRunByNameLower = new Map<string, any>();
   for (const run of checkRuns) {
     if (!run || typeof run !== 'object') continue;
     const name = typeof run.name === 'string' ? run.name.trim() : '';
@@ -118,174 +264,91 @@ export function evaluateRequiredChecks(
     if (!prev || Number(run.id ?? 0) >= Number(prev.id ?? 0)) {
       latestRunByName.set(name, run);
     }
+    const lower = name.toLowerCase();
+    const prevLower = latestRunByNameLower.get(lower);
+    if (!prevLower || Number(run.id ?? 0) >= Number(prevLower.id ?? 0)) {
+      latestRunByNameLower.set(lower, run);
+    }
   }
 
-  // Pick the newest commit status per exact context.
+  // Pick the newest commit status per exact context (and lowercased fallback for unprefixed GitHub contexts).
   const latestStatusByContext = new Map<string, any>();
+  const latestStatusByContextLower = new Map<string, any>();
   for (const st of commitStatuses) {
     if (!st || typeof st !== 'object') continue;
     const ctx = typeof st.context === 'string' ? st.context.trim() : '';
     if (!ctx) continue;
-    const prev = latestStatusByContext.get(ctx);
     const curMs = Date.parse(String(st.updated_at || st.created_at || ''));
+    const prev = latestStatusByContext.get(ctx);
     const prevMs = prev ? Date.parse(String(prev.updated_at || prev.created_at || '')) : -Infinity;
     if (!prev || (Number.isFinite(curMs) && (!Number.isFinite(prevMs) || curMs >= prevMs))) {
       latestStatusByContext.set(ctx, st);
     }
+    const lower = ctx.toLowerCase();
+    const prevLower = latestStatusByContextLower.get(lower);
+    const prevLowerMs = prevLower ? Date.parse(String(prevLower.updated_at || prevLower.created_at || '')) : -Infinity;
+    if (!prevLower || (Number.isFinite(curMs) && (!Number.isFinite(prevLowerMs) || curMs >= prevLowerMs))) {
+      latestStatusByContextLower.set(lower, st);
+    }
   }
+
+  const statusOpts = {
+    minUpdatedAtMs,
+    expectedBaseSha,
+    verifiedActionRunIds: options.verifiedActionRunIds,
+    repoFullName: options.repoFullName,
+  };
+
+  const missingItem = (checkKey: string, displayName: string, rawStatus: string | null = null): CheckEvaluationItem => ({
+    check_key: checkKey,
+    display_name: displayName,
+    state: 'missing',
+    raw_status: rawStatus,
+    raw_conclusion: null,
+    details_url: null,
+    updated_at: null,
+  });
 
   const items: CheckEvaluationItem[] = [];
   for (const req of requiredChecks) {
-    const key = req.check_key;
-    if (key.startsWith('status:')) {
-      const ctxName = key.slice('status:'.length);
+    const rawKey = typeof req.check_key === 'string' ? req.check_key.trim() : '';
+    const displayName = req.display_name || rawKey;
+    if (!rawKey || /^workflow:/i.test(rawKey)) {
+      items.push(missingItem(req.check_key, displayName, 'unsupported_key'));
+      continue;
+    }
+    if (rawKey.startsWith('status:')) {
+      const ctxName = rawKey.slice('status:'.length).trim();
+      if (!ctxName) {
+        items.push(missingItem(rawKey, displayName, 'unsupported_key'));
+        continue;
+      }
       const st = latestStatusByContext.get(ctxName);
-      if (!st) {
-        items.push({
-          check_key: key,
-          display_name: req.display_name,
-          state: 'missing',
-          raw_status: null,
-          raw_conclusion: null,
-          details_url: null,
-          updated_at: null,
-        });
+      items.push(st ? evaluateSingleCommitStatus(rawKey, displayName, st, statusOpts) : missingItem(rawKey, displayName));
+    } else if (rawKey.startsWith('check:')) {
+      const runName = rawKey.slice('check:'.length).trim();
+      if (!runName) {
+        items.push(missingItem(rawKey, displayName, 'unsupported_key'));
         continue;
       }
-      const updatedIso = typeof st.updated_at === 'string' ? st.updated_at : typeof st.created_at === 'string' ? st.created_at : null;
-      const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
-      const stateRaw = String(st.state || 'pending').toLowerCase();
-      const detailsUrl = typeof st.target_url === 'string' && /^https?:\/\//i.test(st.target_url) ? st.target_url : null;
-      const hasBaseToken = Boolean(expectedBaseSha && statusContainsBaseSha(st, expectedBaseSha));
-      const linkedRunId = expectedBaseSha ? extractActionsRunId(st.target_url, options.repoFullName) : null;
-      const linkedRunVerified = linkedRunId !== null && Boolean(options.verifiedActionRunIds?.has(linkedRunId));
-      // GitHub Commit Status timestamps are truncated to whole seconds. When provenance already proves the status
-      // belongs to `expectedBaseSha` (base SHA token or verified base-bound Actions run), compare against the
-      // dispatch timestamp floored to whole seconds so a genuine same-second status is never falsely rejected.
-      const statusMinMs = minUpdatedAtMs === null
-        ? null
-        : (expectedBaseSha && (hasBaseToken || linkedRunVerified))
-          ? Math.floor(minUpdatedAtMs / 1000) * 1000
-          : minUpdatedAtMs;
-      if (statusMinMs !== null && (!Number.isFinite(updatedMs) || updatedMs < statusMinMs)) {
-        items.push({
-          check_key: key,
-          display_name: req.display_name,
-          state: 'pending',
-          raw_status: 'stale',
-          raw_conclusion: stateRaw,
-          details_url: detailsUrl,
-          updated_at: updatedIso,
-        });
-        continue;
-      }
-      if (minUpdatedAtMs !== null && expectedBaseSha) {
-        // If the status explicitly links to an Actions run that failed freshness/base verification, ignore it as stale
-        // (even if it posted success or failure after our dispatch, because it ran on an older base).
-        if (!hasBaseToken && linkedRunId !== null && !linkedRunVerified) {
-          items.push({
-            check_key: key,
-            display_name: req.display_name,
-            state: 'pending',
-            raw_status: 'stale',
-            raw_conclusion: stateRaw,
-            details_url: detailsUrl,
-            updated_at: updatedIso,
-          });
-          continue;
-        }
-        // A passing status without base-SHA binding or a verified Actions run link cannot be attributed to the
-        // dispatched base and MUST fail closed instead of merging on a potentially stale run.
-        if (stateRaw === 'success' && !hasBaseToken && !linkedRunVerified) {
-          items.push({
-            check_key: key,
-            display_name: req.display_name,
-            state: 'pending',
-            raw_status: 'unverified_origin',
-            raw_conclusion: stateRaw,
-            details_url: detailsUrl,
-            updated_at: updatedIso,
-          });
-          continue;
-        }
-      }
-      const state: CheckEvaluationItem['state'] = stateRaw === 'success'
-        ? 'passed'
-        : stateRaw === 'pending'
-          ? 'pending'
-          : 'failed';
-      items.push({
-        check_key: key,
-        display_name: req.display_name,
-        state,
-        raw_status: stateRaw === 'pending' ? 'in_progress' : 'completed',
-        raw_conclusion: stateRaw,
-        details_url: detailsUrl,
-        updated_at: updatedIso,
-      });
-    } else if (key.startsWith('check:')) {
-      const runName = key.slice('check:'.length);
       const run = latestRunByName.get(runName);
-      if (!run) {
-        items.push({
-          check_key: key,
-          display_name: req.display_name,
-          state: 'missing',
-          raw_status: null,
-          raw_conclusion: null,
-          details_url: null,
-          updated_at: null,
-        });
-        continue;
-      }
-      const statusRaw = String(run.status || 'in_progress').toLowerCase();
-      const conclusionRaw = run.conclusion == null ? null : String(run.conclusion).toLowerCase();
-      const startedIso = typeof run.started_at === 'string' ? run.started_at : null;
-      const startedMs = startedIso ? Date.parse(startedIso) : NaN;
-      const updatedIso = typeof run.completed_at === 'string'
-        ? run.completed_at
-        : startedIso;
-      const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
-      const detailsUrl = typeof run.html_url === 'string' && /^https?:\/\//i.test(run.html_url)
-        ? run.html_url
-        : typeof run.details_url === 'string' && /^https?:\/\//i.test(run.details_url)
-          ? run.details_url
-          : null;
-      // When minUpdatedAtMs is enforced (Mode B after base advance / reverify dispatch), a Check Run must have
-      // STARTED at or after minUpdatedAtMs — otherwise a run that started on the old base and finished after
-      // dispatch would falsely pass as fresh re-verification.
-      const runFresh = minUpdatedAtMs === null
-        ? true
-        : Number.isFinite(startedMs) && startedMs >= minUpdatedAtMs && Number.isFinite(updatedMs) && updatedMs >= minUpdatedAtMs;
-      if (!runFresh) {
-        items.push({
-          check_key: key,
-          display_name: req.display_name,
-          state: 'pending',
-          raw_status: 'stale',
-          raw_conclusion: conclusionRaw,
-          details_url: detailsUrl,
-          updated_at: updatedIso,
-        });
-        continue;
-      }
-      let state: CheckEvaluationItem['state'];
-      if (statusRaw !== 'completed') {
-        state = 'pending';
-      } else if (conclusionRaw && PASSING_CHECK_CONCLUSIONS.has(conclusionRaw)) {
-        state = 'passed';
+      items.push(run ? evaluateSingleCheckRun(rawKey, displayName, run, minUpdatedAtMs) : missingItem(rawKey, displayName));
+    } else {
+      // Unprefixed GitHub context (from ruleset / classic branch protection sync or bare manual entry):
+      // match Commit Status or Check Run; when both exist on the commit, the stricter outcome wins.
+      const st = latestStatusByContext.get(rawKey) ?? latestStatusByContextLower.get(rawKey.toLowerCase());
+      const run = latestRunByName.get(rawKey) ?? latestRunByNameLower.get(rawKey.toLowerCase());
+      if (!st && !run) {
+        items.push(missingItem(rawKey, displayName));
+      } else if (st && !run) {
+        items.push(evaluateSingleCommitStatus(rawKey, displayName, st, statusOpts));
+      } else if (!st && run) {
+        items.push(evaluateSingleCheckRun(rawKey, displayName, run, minUpdatedAtMs));
       } else {
-        state = 'failed';
+        const stEval = evaluateSingleCommitStatus(rawKey, displayName, st, statusOpts);
+        const runEval = evaluateSingleCheckRun(rawKey, displayName, run, minUpdatedAtMs);
+        items.push(EVAL_STATE_RANK[runEval.state] < EVAL_STATE_RANK[stEval.state] ? runEval : stEval);
       }
-      items.push({
-        check_key: key,
-        display_name: req.display_name,
-        state,
-        raw_status: statusRaw,
-        raw_conclusion: conclusionRaw,
-        details_url: detailsUrl,
-        updated_at: updatedIso,
-      });
     }
   }
 

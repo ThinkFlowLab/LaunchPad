@@ -271,9 +271,22 @@ export async function mergeQueueApi(
     }
     const reverifyWorkflow = parseReverifyWorkflow(input.reverify_workflow);
     const reverifyWorkflowInputs = parseWorkflowInputs(input.reverify_workflow_inputs);
-    const requiredChecks = input.required_checks !== undefined
-      ? parseRequiredChecks(input.required_checks)
-      : await listRequiredChecks(store, repoId, baseBranch);
+    const existingChecks = await listRequiredChecks(store, repoId, baseBranch);
+    const parsedManualChecks = input.required_checks !== undefined
+      ? parseRequiredChecks(input.required_checks).map(item => ({ ...item, source: 'manual' as const }))
+      : null;
+    const effectiveRequiredChecks = parsedManualChecks !== null
+      ? (() => {
+          const synced = existingChecks.filter(c => c.source !== 'manual');
+          const seen = new Set(synced.map(c => c.check_key));
+          return [
+            ...synced.map(c => ({ check_key: c.check_key, display_name: c.display_name || c.check_key })),
+            ...parsedManualChecks
+              .filter(c => !seen.has(c.check_key))
+              .map(c => ({ check_key: c.check_key, display_name: c.display_name || c.check_key })),
+          ];
+        })()
+      : existingChecks.map(c => ({ check_key: c.check_key, display_name: c.display_name || c.check_key }));
 
     let validationMeta: Json | null = null;
     if (input.enabled) {
@@ -282,7 +295,7 @@ export async function mergeQueueApi(
           baseBranch,
           validationMode,
           mergeMethod,
-          requiredChecks: requiredChecks.map(c => ({ check_key: c.check_key, display_name: c.display_name || c.check_key })),
+          requiredChecks: effectiveRequiredChecks,
           reverifyWorkflow,
         }),
       );
@@ -309,8 +322,8 @@ export async function mergeQueueApi(
         reverifyWorkflowInputs,
         updatedBy: actorId,
       }, sql);
-      if (input.required_checks !== undefined) {
-        await saveRequiredChecks(store, repoId, baseBranch, requiredChecks, actorId, sql);
+      if (parsedManualChecks !== null) {
+        await saveRequiredChecks(store, repoId, baseBranch, parsedManualChecks, actorId, sql);
       }
     });
 
