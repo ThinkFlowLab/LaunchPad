@@ -88,7 +88,11 @@ export interface PlatformMergeQueueOptions {
   now?: () => number;
   log?: (entry: Record<string, unknown>) => void;
   /** Optional GitHub client factory for deterministic unit/system tests. */
-  githubFactory?: (repository: Row, permissions: Record<string, string>) => Promise<{ github: GitHub; close: () => Promise<void> }>;
+  githubFactory?: (
+    repository: Row,
+    permissions: Record<string, string>,
+    optionalPermissions?: Record<string, string>,
+  ) => Promise<{ github: GitHub; close: () => Promise<void> }>;
 }
 
 function encodeRef(branch: string): string {
@@ -463,8 +467,14 @@ export class PlatformMergeQueueService {
       markHandled();
       await github.request('POST', github.path(`/issues/${prNumber}/comments`), {
         body: `${text}\n\n${marker}`,
-      }).catch(() => {});
+      }).catch(error => {
+        this.log({ event: 'comment_reply_failed', repository_id: repositoryId, pr_number: prNumber, error: String(error) });
+      });
     };
+
+    // GitHub App installation tokens require BOTH `issues: write` and `pull_requests: write` to post comments on a PR
+    // via `POST /issues/{prNumber}/comments`; keep both in optionalPermissions so read-only/minimal installs still work.
+    const prCommentOptionalPermissions = { issues: 'write', pull_requests: 'write' };
 
     if (cmd.action === 'dequeue') {
       await this.withGithub(repo, { metadata: 'read' }, async github => {
@@ -493,7 +503,7 @@ export class PlatformMergeQueueService {
           return;
         }
         await postReply(github, `已由 @${commenterLogin} 将 PR #${prNumber} 移出 \`${existingActive.base_branch}\` 平台合并队列并清理临时分支。`);
-      }, { issues: 'write' });
+      }, prCommentOptionalPermissions);
       return;
     }
 
@@ -609,7 +619,7 @@ export class PlatformMergeQueueService {
         : `已由 @${commenterLogin} 将 PR #${prNumber}（提交 \`${headSha.slice(0, 12)}\`）加入 \`${baseBranch}\` 平台合并队列（当前排位 #${rank}）。平台将按序自动运行门禁，验证通过且主干与 PR 未变动后自动合入。`;
       this.store.audit('system', 'merge_queue.comment_enqueued', `${repositoryId}#${prNumber}@${headSha.slice(0, 12)}:by=${commenterLogin}`, repositoryId);
       await postReply(github, msg);
-    }, { issues: 'write' });
+    }, prCommentOptionalPermissions);
   }
 
   /**
@@ -1416,12 +1426,14 @@ export class PlatformMergeQueueService {
     await this.syncMergedTaskAndBotPr(entry, mergeCommitSha);
 
     if (treeMismatch && mismatchReason) {
-      // Best-effort maintainer alert comment on the PR using optional issues:write scope so normal merges never require issues:write.
-      await this.withGithub(repo, { issues: 'write', metadata: 'read' }, commentGh =>
+      // Best-effort maintainer alert comment on the PR; GitHub App PR comments require both issues:write and pull_requests:write.
+      await this.withGithub(repo, { metadata: 'read' }, commentGh =>
         commentGh.request('POST', commentGh.path(`/issues/${entry.pr_number}/comments`), {
           body: `⚠️ **LaunchPad 合并队列一致性告警**：${mismatchReason}`,
         }),
-      ).catch(() => {});
+      { issues: 'write', pull_requests: 'write' }).catch(error => {
+        this.log({ event: 'tree_mismatch_comment_failed', repository_id: entry.repository_id, pr_number: entry.pr_number, error: String(error) });
+      });
     }
   }
 
@@ -1572,6 +1584,18 @@ export class PlatformMergeQueueService {
     if (entry.temp_branch) {
       if (github) await this.deleteTempBranch(github, entry.temp_branch);
       else await this.cleanupTempBranchSafe(entry.repository_id, entry.temp_branch);
+    }
+    if (entry.merge_request_ref?.startsWith('github_comment:')) {
+      const evictedMarker = `<!-- dept-bot:merge-queue-evicted:${entry.id} -->`;
+      await this.withGithub(repo, { metadata: 'read' }, async commentGh => {
+        const existing = await commentGh.pages(commentGh.path(`/issues/${entry.pr_number}/comments`)).catch(() => []);
+        if (Array.isArray(existing) && existing.some(c => typeof c?.body === 'string' && c.body.includes(evictedMarker))) return;
+        await commentGh.request('POST', commentGh.path(`/issues/${entry.pr_number}/comments`), {
+          body: `⚠️ **LaunchPad 平台合并队列移出通知**：${reason}\n\n${evictedMarker}`,
+        });
+      }, { issues: 'write', pull_requests: 'write' }).catch(error => {
+        this.log({ event: 'eviction_comment_failed', repository_id: entry.repository_id, pr_number: entry.pr_number, code, error: String(error) });
+      });
     }
   }
 
@@ -1774,7 +1798,7 @@ export class PlatformMergeQueueService {
     optionalPermissions?: Record<string, string>,
   ): Promise<T> {
     if (this.githubFactory) {
-      const { github, close } = await this.githubFactory(repo, permissions);
+      const { github, close } = await this.githubFactory(repo, permissions, optionalPermissions);
       try {
         return await fn(github);
       } finally {
