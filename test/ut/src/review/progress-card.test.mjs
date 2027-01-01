@@ -111,7 +111,23 @@ test('review summary comments render handed-off progress cards alongside existin
   assert.match(body, /Reviewed commit: abc/);
 });
 
-test('progress card and snapshot render canonical 5-stage delivery mainline, headline, redaction, and fixed mainline URL (#608)', () => {
+test('progress card and snapshot render canonical 5-stage delivery mainline, pure English without CJK, redaction, and fixed mainline URL (#608)', () => {
+  const samplePr = {
+    number: 88,
+    draft: false,
+    merged: false,
+    github_state: 'open',
+    gate: {
+      configured: true,
+      required: { total: 2, passed: 1, failed: 1, running: 0, pending: 0, missing: 0, skipped: 0, items: [] },
+      other: { total: 0, passed: 0, failed: 0, running: 0, skipped: 0, items: [] },
+    },
+    review: {
+      ai: { state: 'done', stale: false },
+      human: { state: 'waiting', policy_enforced: false, evaluation_outcome: null, human_approvals_count: 0, missing_approvals: null },
+    },
+    merge_queue: null,
+  };
   const sampleMainline = {
     object_type: 'issue',
     repository_id: '101',
@@ -119,6 +135,13 @@ test('progress card and snapshot render canonical 5-stage delivery mainline, hea
     number: 42,
     detail_url: '#/projects/101/delivery/issue/42',
     bucket: 'needs_human',
+    merged: false,
+    github_state: 'open',
+    has_conflict: false,
+    workflows_touched: false,
+    pull_requests: [samplePr],
+    linked_issues: [{ number: 42, title: 'Fix', url: null, linked_by: 'closing_keyword' }],
+    delivery: null,
     stages: [
       { key: 'issue', title: 'Issue', state: 'done', label: '已启动开发', detail: null, stale: false, updated_at: null },
       { key: 'pr', title: 'PR', state: 'done', label: 'PR #88 已提交', detail: null, stale: false, updated_at: null },
@@ -134,18 +157,27 @@ test('progress card and snapshot render canonical 5-stage delivery mainline, hea
     },
   };
 
-  const enIssueCard = renderProgressCard({ ...base, repositoryId: '101', issueNumber: 42, prNumber: 88, mainline: sampleMainline });
-  assert.match(enIssueCard, /\*\*Delivery mainline\*\*: ✓ Issue \(已启动开发\) → ✓ PR \(PR #88 已提交\) → ✕ Gate \(必需检查 1 项失败\) → ◷ Review \(待人工检视\) → ◷ Merge \(等待前置卡点解除\)/);
-  assert.match(enIssueCard, /\*\*Mainline status\*\*: PR #88 必需检查失败 · \*\*Blocker\*\*: Gate \/ Merge 未通过（\[REDACTED\]） · \*\*Waiting on\*\*: 等你处理失败检查/);
-  assert.ok(!enIssueCard.includes('SECRET-LEAK99'), 'mainline strings on progress card must pass redactor');
+  // English PR card: structured English rendering with ZERO CJK characters!
+  const enPrMainline = { ...sampleMainline, object_type: 'pr', number: 88, detail_url: '#/projects/101/delivery/pr/88' };
+  const enPrCard = renderProgressCard({ ...base, repositoryId: '101', issueNumber: 42, prNumber: 88, mainline: enPrMainline });
+  assert.doesNotMatch(enPrCard, /[\u4e00-\u9fff]/, 'English progress card must never contain CJK characters');
+  assert.match(enPrCard, /\*\*Delivery mainline\*\*: ✓ Issue \(linked #42\) → ✓ PR \(PR #88 opened\) → ✕ Gate \(1 required failed\) → ◷ Review \(awaiting human review\) → ◷ Merge \(pending merge\)/);
+  assert.match(enPrCard, /\*\*Mainline status\*\*: Required checks failed · \*\*Waiting on\*\*: Human \/ maintainer/);
+  assert.ok(!enPrCard.includes('SECRET-LEAK99'), 'mainline strings on progress card must pass redactor');
   assert.match(
-    enIssueCard,
-    /\*\*Console\*\*: \[Open task progress\]\(https:\/\/console\.example\/#\/tasks\/task-1\) · \[Delivery mainline\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/issue\/42\)/,
+    enPrCard,
+    /\*\*Console\*\*: \[Open task progress\]\(https:\/\/console\.example\/#\/tasks\/task-1\) · \[Delivery mainline\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/pr\/88\)/,
   );
 
-  const zhPrCard = renderProgressCard({ ...base, language: 'zh', repositoryId: '101', issueNumber: null, prNumber: 88, mainline: { ...sampleMainline, object_type: 'pr', number: 88, detail_url: '#/projects/101/delivery/pr/88' } });
+  // English fallback URL when mainline is omitted on a PR card still prefers PR over Issue
+  const enFallbackPrCard = renderProgressCard({ ...base, repositoryId: '101', issueNumber: 42, prNumber: 88, mainline: null });
+  assert.match(enFallbackPrCard, /\[Delivery mainline\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/pr\/88\)/);
+
+  // Chinese PR card preserves canonical Chinese labels, headline, blocker, and redaction
+  const zhPrCard = renderProgressCard({ ...base, language: 'zh', repositoryId: '101', issueNumber: null, prNumber: 88, mainline: enPrMainline });
   assert.match(zhPrCard, /\*\*交付主线\*\*：✓ Issue（已启动开发） → ✓ PR（PR #88 已提交） → ✕ 门禁（必需检查 1 项失败） → ◷ 检视（待人工检视） → ◷ 合入（等待前置卡点解除）/);
   assert.match(zhPrCard, /\*\*主线状态\*\*：PR #88 必需检查失败 · \*\*卡点\*\*：Gate \/ Merge 未通过（\[REDACTED\]） · \*\*轮候\*\*：等你处理失败检查/);
+  assert.ok(!zhPrCard.includes('SECRET-LEAK99'), 'Chinese mainline strings on progress card must pass redactor');
   assert.match(
     zhPrCard,
     /\*\*控制台过程\*\*：\[查看任务过程\]\(https:\/\/console\.example\/#\/tasks\/task-1\) · \[查看交付主线\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/pr\/88\)/,
@@ -169,4 +201,17 @@ test('progress card and snapshot render canonical 5-stage delivery mainline, hea
     snapLines[1],
     '**控制台过程**：[查看任务过程](https://console.example/#/tasks/task-1) · [查看交付主线](https://console.example/#/projects/101/delivery/issue/42)',
   );
+
+  const enSnapLines = renderProgressSnapshot({
+    language: 'en',
+    taskId: 'task-1',
+    progress: null,
+    origin: 'https://console.example/',
+    repositoryId: '101',
+    issueNumber: 42,
+    prNumber: 88,
+    mainline: sampleMainline,
+    redactor: base.redactor,
+  });
+  assert.doesNotMatch(enSnapLines.join('\n'), /[\u4e00-\u9fff]/, 'English Issue progress snapshot must never contain CJK characters');
 });

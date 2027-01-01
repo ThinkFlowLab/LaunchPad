@@ -15,7 +15,7 @@ import {
   type GateChecksSummary,
   type RawCommitCheck,
 } from './projection-reads.js';
-import { deriveIssueWithMaps, loadContextMaps } from './issues.js';
+import { deriveIssueWithMaps, getIssueDeliveryContext, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { loadMergeQueueStates, type PrMergeQueueStateRow } from './merge-queue-state.js';
 import { loadRequiredChecksByRepo, resolveRequiredChecksForBranch, type RequiredCheckEntry } from './required-checks.js';
@@ -26,6 +26,7 @@ import {
   groupHistoryByStage,
   standalonePrAsMainline,
   type ApprovalEvaluationSnapshot,
+  type CompletingReviewOverride,
   type DeliveryBucket,
   type DeliveryMainline,
   type DeliveryPrMainline,
@@ -685,6 +686,7 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
       fullName,
       issueRow,
       linkedPrs,
+      ...getIssueDeliveryContext(issueRow),
     }));
   }
 
@@ -814,6 +816,7 @@ async function loadSingleDeliveryObject(
   repoId: string,
   type: 'issue' | 'pr',
   objectNumber: number,
+  options: { completingReview?: CompletingReviewOverride | null } = {},
 ): Promise<{ item: DeliveryMainline; linkedPrs: DeliveryPrMainline[]; botPr: any } | null> {
   if (!repoId || !Number.isSafeInteger(objectNumber) || objectNumber < 1) return null;
   const sql = store.pg.sql;
@@ -878,7 +881,36 @@ async function loadSingleDeliveryObject(
     ) as Record<string, any>;
     const derivedMap = new Map<string, Record<string, any>>([[key, rawPr]]);
     const ctx = await loadPrMainlineContext(store, [obj], derivedMap);
-    const enriched = enrichPrRowWithMetrics(rawPr, ctx.metricByPr.get(key), nowMs);
+    const enrichedBase = enrichPrRowWithMetrics(rawPr, ctx.metricByPr.get(key), nowMs);
+    const completing = options.completingReview;
+    const enriched = completing && (!enrichedBase.review || String(enrichedBase.review.task_id) === completing.taskId)
+      ? (() => {
+          const headSha = enrichedBase.head_sha ? String(enrichedBase.head_sha) : null;
+          const reviewedSha = completing.reviewedSha ?? headSha ?? enrichedBase.review?.head_sha ?? null;
+          const stale = Boolean(reviewedSha && headSha && reviewedSha !== headSha);
+          return {
+            ...enrichedBase,
+            status: enrichedBase.status === 'reviewing'
+              ? (completing.humanAction ? 'needs_attention' : 'reviewed')
+              : enrichedBase.status,
+            review: {
+              ...(enrichedBase.review ?? {}),
+              task_id: completing.taskId,
+              status: 'succeeded',
+              head_sha: reviewedSha,
+              current_head_sha: headSha,
+              stale,
+              stale_reason: stale ? 'head_moved' : null,
+              conclusion: completing.conclusion ?? enrichedBase.review?.conclusion ?? null,
+              recommendation: completing.recommendation ?? enrichedBase.review?.recommendation ?? null,
+              human_action: completing.humanAction ?? enrichedBase.review?.human_action ?? null,
+              findings_count: completing.findingsCount,
+              actionable_findings_count: completing.actionableFindingsCount,
+              updated_at: new Date(nowMs).toISOString(),
+            },
+          };
+        })()
+      : enrichedBase;
     derivedMap.set(key, enriched);
 
     const linkedIssueNums = edges.filter(e => e.prNumber === objectNumber);
@@ -986,6 +1018,7 @@ async function loadSingleDeliveryObject(
     fullName,
     issueRow,
     linkedPrs,
+    ...getIssueDeliveryContext(issueRow),
   });
 
   return { item, linkedPrs, botPr: null };
@@ -993,16 +1026,17 @@ async function loadSingleDeliveryObject(
 
 /**
  * Loads the canonical `DeliveryMainline` for a single Issue or PR without loading task/dispatch history.
- * Shared by Task Detail (`GET /api/tasks/:id`) and Personal AI Decisions (`work=decisions`) so every surface
- * renders the exact same 5-stage state as Delivery Progress without duplicating derivation logic.
+ * Shared by Task Detail (`GET /api/tasks/:id`), Personal AI Decisions (`work=decisions`), and GitHub progress
+ * cards so every surface renders the exact same 5-stage state as Delivery Progress without duplicating logic.
  */
 export async function loadDeliveryMainlineForObject(
   store: Store,
   repoId: string,
   type: 'issue' | 'pr',
   objectNumber: number,
+  options: { completingReview?: CompletingReviewOverride | null } = {},
 ): Promise<DeliveryMainline | null> {
-  const loaded = await loadSingleDeliveryObject(store, repoId, type, objectNumber);
+  const loaded = await loadSingleDeliveryObject(store, repoId, type, objectNumber, options);
   return loaded?.item ?? null;
 }
 
@@ -1281,6 +1315,7 @@ export async function attachMainlineToIssueRows(
       fullName,
       issueRow: row,
       linkedPrs,
+      ...getIssueDeliveryContext(row),
     }) as unknown as Json;
   }
 }

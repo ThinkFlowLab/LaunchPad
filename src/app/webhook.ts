@@ -19,6 +19,7 @@ import { extensionTriggersMatchWebhook } from '../public-board/extension-trigger
 import { matchesTaskWaitEventAndAction, normalizeTaskWaitEventName } from '../events/matcher.js';
 import { recordWorkflowRunMetadata } from '../triggers/storage.js';
 import { recordCheckWebhook } from '../tasks/external-links.js';
+import { schedulePrProgressCardRefreshForWebhook } from '../review/progress-refresh.js';
 import { pruneRejectedArchive, rejectionHeaders, rejectionSummary } from './delivery-audit.js';
 import { deliverySummary, inlineDeliveryBytes, removeDeliveryBody, writeDeliveryBody, type StoredBody } from '../storage/webhook-bodies.js';
 import {
@@ -546,8 +547,10 @@ export async function acceptWebhook(
         if (event === 'workflow_run') {
           await recordWorkflowRunMetadata(store, projectId, event, payload, nowMs, { skipPrune: true, sql });
           await recordCheckWebhook(store, projectId, event, payload, { skipPrune: true, nowMs, sql });
+          await schedulePrProgressCardRefreshForWebhook(store, projectId, event, payload as Record<string, any>, { now: nowMs, sql });
         } else if (event === 'check_run') {
           await recordCheckWebhook(store, projectId, event, payload, { skipPrune: true, nowMs, sql });
+          await schedulePrProgressCardRefreshForWebhook(store, projectId, event, payload as Record<string, any>, { now: nowMs, sql });
         }
       }
       const sync = accepted && !!payload && (appControl ? archived === 'archived' : recorded);

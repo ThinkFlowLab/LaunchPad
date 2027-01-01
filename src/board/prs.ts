@@ -9,6 +9,7 @@ import { pullRequestLinkedIssuesForDetail } from './pull-request-links.js';
 import { DEFAULT_HIGH_RISK_SLA_HOURS } from '../pr-metrics/types.js';
 import { safeJsonArray } from '../pr-metrics/storage.js';
 import { oldRows } from '../tasks/repo/shape.js';
+import { blockedStatusCaption } from './delivery-timeline.js';
 
 export type PrProgressStatus =
   | 'needs_attention'
@@ -45,21 +46,6 @@ const attentionStates = new Set([
   'failed', 'paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission',
   'waiting_publication', 'needs_replan', 'needs_help',
 ]);
-const BLOCKED_STATUS_LABELS: Record<string, string> = {
-  needs_help: '等待人工介入',
-  needs_replan: '需要人工重新规划',
-  paused: '任务已暂停',
-  failed: '任务执行失败',
-  waiting_configuration: '缺少项目配置',
-  waiting_environment: '等待项目电脑就绪',
-  waiting_permission: '等待权限确认',
-  waiting_publication: '等待发布确认',
-  retry_wait: '等待重试',
-};
-
-function blockedStatusCaption(status: string): string {
-  return BLOCKED_STATUS_LABELS[status] || '';
-}
 
 const doneStates = new Set(['succeeded', 'completed', 'pr_opened']);
 const autoStopCodes = new Set(['object_closed_or_draft', 'obsolete_closed', 'obsolete_superseded', 'obsolete_expired', 'user_cancel', 'manager_cancel', 'bot_pr_closed']);

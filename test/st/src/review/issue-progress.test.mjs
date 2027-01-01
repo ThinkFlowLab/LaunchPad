@@ -8,7 +8,8 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { GitHub } from '../../../../dist/github/client.js';
 import { Redactor, sha, TaskError } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { clearProgressSettleMetricsForTest, dueProgress, progressGithubPermissions, progressSettleMetrics, renderProgress, reportMilestone, settleProgress, settleStuckMultiRoundProgress, startProgress } from '../../../../dist/review/progress.js';
+import { clearProgressSettleMetricsForTest, dueProgress, progressGithubPermissions, progressSettleMetrics, renderProgress, reportMilestone, schedulePrProgressCardRefreshForWebhook, settleProgress, settleStuckMultiRoundProgress, startProgress } from '../../../../dist/review/progress.js';
+import { Publisher } from '../../../../dist/github/publisher.js';
 import { publishReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { recordBasis } from '../../../../dist/dispatch/basis.js';
 import { insertTaskLog } from '../../../../dist/storage/payloads.js';
@@ -1504,4 +1505,88 @@ test('multi-PR partial deliveries show the PR chain, and reaching max_partial_pr
   await f.set(human.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
   assert.equal(await settleProgress(store, human.id, f.github, { now: Date.now() + 122_000 }), true);
   assert.equal(Number((await f.row(human.id)).budget_escalated), 0, 'human label basis resets the consecutive partial streak');
+});
+
+test('handed-off PR progress card updates live across review publish -> check failure (throttled) -> PR merge (immediate) with zero CJK on en cards (#608)', async t => {
+  const f = await fixture(t), store = f.h.store;
+  const headSha = 'a'.repeat(40);
+  const t0 = Date.now();
+
+  // Seed Issue #5 + PR #12 in board_objects, pr_lifecycle_metrics, and bot_pull_requests
+  await seed(store,
+    `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen) VALUES
+      ('101','issue',5,'parsePairs','open',0,'2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T08:00:00Z'),
+      ('101','pr',12,'fix: parsePairs','open',0,'2026-12-10T08:10:00Z','2026-12-10T08:10:00Z','2026-12-10T08:10:00Z','2026-12-10T08:10:00Z')`);
+  await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,updated_at)
+    VALUES('101',12,'fix: parsePairs','open',0,1,'fixture-bot','main','bot/issue-5',${headSha},'clean','2026-12-10T08:10:00Z','2026-12-10T08:10:00Z')`;
+
+  const devTask = await f.task();
+  await startProgress(store, devTask, f.issue);
+  await settleProgress(store, devTask.id, f.github, { now: t0 });
+  await reportMilestone(store, devTask.id, { milestone: 'completed', delivery_status: 'complete', changes: ['Fixed parsePairs'], tests: ['npm test: passed'] });
+  f.setPrBody(12, 'Closes #5');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',12,'pr-12','999','101','bot/issue-5',?,?,0)`, headSha, devTask.id);
+  await f.set(devTask.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12', summary: 'Fixed parsePairs.' }) });
+  assert.equal(await settleProgress(store, devTask.id, f.github, { now: t0 + 1000 }), true);
+
+  let row = await f.row(devTask.id);
+  assert.deepEqual([Number(row.handoff_pr), Number(row.pending), Number(row.final)], [12, 0, 1]);
+  const prComment = () => f.state.comments.find(c => c.issue === 12);
+  assert.ok(prComment(), 'PR #12 summary comment exists');
+  assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/, 'initial en PR card must contain no CJK');
+  assert.match(prComment().body, /PR #12 opened/);
+  assert.match(prComment().body, /Merge \(pending merge\)/);
+
+  // 1) Review publishes while review task is still `running`: embedded card MUST reflect completed review (NEVER "AI reviewing" / "Bot reviewing")!
+  const revTask = await f.task('running', {
+    kind: 'review.pr',
+    object_number: 12,
+    head_sha: headSha,
+    input: JSON.stringify({ target: { type: 'pr', number: 12 }, language: 'en' }),
+  });
+  const pub = new Publisher(store, f.github, { ...revTask, repository_id: '101', object_number: 12, kind: 'review.pr' }, async () => {});
+  await pub.review({
+    summary: 'Looks clean after checking edge cases.',
+    findings: [],
+    coverage: ['src/pairs.ts'],
+    reviewed_sha: headSha,
+  }, [], { language: 'en', target: { type: 'pr', number: 12 } });
+  assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/, 'published review PR card must contain no CJK');
+  assert.doesNotMatch(prComment().body, /AI reviewing|Bot reviewing/, 'completing review comment must not claim this review is still running');
+  assert.match(prComment().body, /Review \(awaiting human review\)/);
+  // Mark review task finished; pr_card_sha was already synced by Publisher, so settling with unchanged state is a 0-HTTP noop!
+  await f.set(revTask.id, { status: 'succeeded', result: JSON.stringify({ conclusion: 'approve', findings: [] }) });
+
+  // 2) Live check failure within 60 s throttle: re-armed by webhook, throttled inside 60 s, updated on GitHub once throttle window passes!
+  await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101',?,'check:unit','unit','completed','failure','https://ci.invalid/unit','2026-12-10T08:15:00Z')`, headSha);
+  const armed = await schedulePrProgressCardRefreshForWebhook(store, '101', 'check_run', { check_run: { head_sha: headSha, pull_requests: [{ number: 12 }] } }, { now: t0 + 10_000 });
+  assert.equal(armed, 1);
+  row = await f.row(devTask.id);
+  assert.deepEqual([Number(row.pending), Number(row.final)], [1, 0]);
+  // Still inside 60 s throttle window -> settleProgress defers without patching GitHub
+  const reqsBeforeThrottle = f.state.requests.length;
+  assert.equal(await settleProgress(store, devTask.id, f.github, { now: t0 + 15_000 }), true);
+  assert.equal(f.state.requests.length, reqsBeforeThrottle, 'non-terminal refresh within 60 s must not patch GitHub');
+  assert.equal((await f.row(devTask.id)).pending, 1);
+  // Past 60 s throttle window -> dueProgress picks it up and patches PR comment in place
+  const afterThrottle = Number((await f.row(devTask.id)).next_at) + 1;
+  assert.deepEqual((await dueProgress(store, afterThrottle)).map(r => r.task_id), [devTask.id]);
+  assert.equal(await settleProgress(store, devTask.id, f.github, { now: afterThrottle }), true);
+  assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/);
+  assert.match(prComment().body, /Gate \(1 check failed\)/);
+  assert.deepEqual([Number((await f.row(devTask.id)).pending), Number((await f.row(devTask.id)).final)], [0, 1]);
+
+  // 3) PR merges immediately after last write -> immediate refresh bypasses 60 s throttle and writes merged state to the GitHub comment!
+  await store.pg.sql`UPDATE pr_lifecycle_metrics SET state='merged', merged_at='2026-12-10T08:20:00Z', closed_at='2026-12-10T08:20:00Z', updated_at='2026-12-10T08:20:00Z' WHERE repository_id='101' AND pr_number=12`;
+  await store.pg.sql`UPDATE board_objects SET github_state='closed' WHERE repository_id='101' AND object_type='pr' AND object_number=12`;
+  await store.pg.sql`UPDATE bot_pr_states SET state='closed', merged=1 WHERE repository_id='101' AND number=12`;
+  const mergeNow = afterThrottle + 5_000;
+  assert.equal(await schedulePrProgressCardRefreshForWebhook(store, '101', 'pull_request', { action: 'closed', pull_request: { number: 12, merged: true, head: { sha: headSha } } }, { now: mergeNow }), 1);
+  assert.deepEqual((await dueProgress(store, mergeNow)).map(r => r.task_id), [devTask.id], 'merged PR refresh must be immediately due without waiting 60 s');
+  assert.equal(await settleProgress(store, devTask.id, f.github, { now: mergeNow }), true);
+  assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/, 'merged en PR card must contain no CJK');
+  assert.match(prComment().body, /✓ Merge \(merged\)/);
+  assert.match(prComment().body, /\*\*Mainline status\*\*: PR #12 merged/);
+  assert.deepEqual([Number((await f.row(devTask.id)).pending), Number((await f.row(devTask.id)).final)], [0, 1]);
+  assert.equal((await dueProgress(store, mergeNow + 1000)).length, 0);
 });

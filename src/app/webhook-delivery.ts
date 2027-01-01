@@ -15,6 +15,7 @@ import { scheduleGuardWebhook } from '../actions/schedule-guard-storage.js';
 import { recordCheckWebhook } from '../tasks/external-links.js';
 import { recordPullRequestLinks } from '../board/pull-request-links.js';
 import { recordMergeQueueWebhook } from '../board/merge-queue-state.js';
+import { schedulePrProgressCardRefreshForWebhook } from '../review/progress-refresh.js';
 import { collectPrMetricsWebhook } from '../pr-metrics/collector.js';
 import { approvalGateWebhook } from '../approval/gate/trigger.js';
 import { platformMergeQueueWebhook } from '../merge-queue/worker.js';
@@ -313,6 +314,7 @@ export async function processWebhookDelivery(
   ] as const);
   if (freshOwner) {
     await platformMergeQueueWebhook(store, String(freshOwner.id), item.event, payload);
+    await schedulePrProgressCardRefreshForWebhook(store, String(freshOwner.id), item.event, payload as Record<string, any>, { now: nowMs }).catch(() => 0);
   }
   return store.pg.transaction(async sql => {
     if (unclaimed(await inboxState(sql, true))) return notProcessed;

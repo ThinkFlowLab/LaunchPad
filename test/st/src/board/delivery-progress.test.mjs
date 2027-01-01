@@ -6,7 +6,7 @@ import { harness, setup, account, repository, testPassword } from '../../../fixt
 import { seed } from '../../../fixtures/store.mjs';
 import { replaceGitHubRequiredChecksSnapshot } from '../../../../dist/board/required-checks.js';
 import { recordMergeQueueWebhook } from '../../../../dist/board/merge-queue-state.js';
-import { readProgressCardSection } from '../../../../dist/review/pr-progress-card.js';
+import { readPrProgressCards, readProgressCardSection } from '../../../../dist/review/pr-progress-card.js';
 import { evaluateRequiredChecks, listRequiredChecks, saveRequiredChecks } from '../../../../dist/merge-queue/index.js';
 
 test('required-checks API supports RBAC, candidate discovery (status: first), manual save without clobbering GitHub snapshot, and audit logs', async () => {
@@ -537,6 +537,7 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
     const multiPrOkSha = '7777777777777777777777777777777777777777';
     const multiPrFailSha = '6666666666666666666666666666666666666666';
     const kwPrSha = '5555555555555555555555555555555555555555';
+    const partialMergedSha = '4444444444444444444444444444444444444444';
 
     // Configure manual required check status:Gate / Merge & shadow approval policy
     const putReq = await admin('/api/repositories/101/required-checks', 'PUT', {
@@ -562,7 +563,9 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
         ('101','pr',9458,'feat: complete delivery without closes','open',0,'2026-12-10T08:50:00Z','2026-12-10T08:50:00Z','2026-12-10T08:50:00Z','2026-12-10T09:08:00Z'),
         ('101','issue',9410,'Multi-PR issue target resolution','open',0,'2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T09:10:00Z'),
         ('101','pr',9460,'feat: part 1 passing PR','open',0,'2026-12-10T08:45:00Z','2026-12-10T08:45:00Z','2026-12-10T08:45:00Z','2026-12-10T09:09:00Z'),
-        ('101','pr',9461,'feat: part 2 failing PR','open',0,'2026-12-10T08:55:00Z','2026-12-10T08:55:00Z','2026-12-10T08:55:00Z','2026-12-10T09:10:00Z')`,
+        ('101','pr',9461,'feat: part 2 failing PR','open',0,'2026-12-10T08:55:00Z','2026-12-10T08:55:00Z','2026-12-10T08:55:00Z','2026-12-10T09:10:00Z'),
+        ('101','issue',9412,'Partial PR merged with active continuation dev','open',0,'2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T08:00:00Z','2026-12-10T09:14:00Z'),
+        ('101','pr',9462,'feat: stage 1 partial PR (merged)','closed',0,'2026-12-10T08:20:00Z','2026-12-10T09:00:00Z','2026-12-10T08:20:00Z','2026-12-10T09:00:00Z')`,
     );
     await seed(store,
       `INSERT INTO tasks(id,repository_id,kind,object_number,status,priority,summary,input,result,head_sha,created_at,updated_at) VALUES
@@ -573,7 +576,10 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
         ('t-s3-dev-9410a','101','development.issue',9410,'pr_opened','P2','Deliver part 1','{}','{}','','2026-12-10T08:40:00Z','2026-12-10T08:45:00Z'),
         ('t-s3-dev-9410b','101','development.issue',9410,'pr_opened','P2','Deliver part 2','{}','{}','','2026-12-10T08:50:00Z','2026-12-10T08:55:00Z'),
         ('t-s3-rev-9460','101','task.request',9460,'running','P2','Review PR #9460',?,'{}',?,'2026-12-10T09:09:00Z','2026-12-10T09:10:00Z'),
-        ('t-s3-rev-9410-iss','101','task.request',9410,'succeeded','P2','Triage Issue #9410',?,'{}','','2026-12-10T08:05:00Z','2026-12-10T08:06:00Z')`,
+        ('t-s3-rev-9410-iss','101','task.request',9410,'succeeded','P2','Triage Issue #9410',?,'{}','','2026-12-10T08:05:00Z','2026-12-10T08:06:00Z'),
+        ('t-s3-rev-writes-only','101','task.request',9460,'running','P2','Generic review via writes grant only',?,'{}',?,'2026-12-10T09:08:00Z','2026-12-10T09:08:30Z'),
+        ('t-s3-dev-9412-p1','101','development.issue',9412,'pr_opened','P2','Deliver stage 1 partial PR #9462','{}',?,'','2026-12-10T08:15:00Z','2026-12-10T08:25:00Z'),
+        ('t-s3-dev-9412-cont','101','development.issue',9412,'running','P2','Continue stage 2 for #9412','{}','{}','','2026-12-10T09:05:00Z','2026-12-10T09:14:00Z')`,
       JSON.stringify({ human_action: 'Choose LRU or LFU eviction policy' }),
       JSON.stringify({ conclusion: 'approve', recommendation: 'Looks solid', findings: [] }),
       humanPrSha,
@@ -582,28 +588,38 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
       JSON.stringify({ target: { type: 'pr', number: 9460 }, contract: { endpoint: 'review' } }),
       multiPrOkSha,
       JSON.stringify({ target: { type: 'issue', number: 9410 }, contract: { endpoint: 'review' } }),
+      JSON.stringify({ target: { type: 'pr', number: 9460 }, contract: { endpoint: 'report' } }),
+      multiPrOkSha,
+      JSON.stringify({ pr_number: 9462 }),
     );
+    await store.pg.sql`INSERT INTO task_write_grants(task_id, writes, revision, updated_at)
+      VALUES('t-s3-rev-writes-only', '["review"]'::jsonb, 1, '2026-12-10T09:08:00Z')`;
     await store.pg.sql`INSERT INTO issue_development_progress(task_id,repository_id,number,language,milestones,handoff_pr,closing_keyword_pr,closing_keyword_ok,closing_keyword_checked_at,created_at,updated_at) VALUES
       ('t-s3-9400','101',9400,'zh',${JSON.stringify({ plan: { conclusion: '实现统一交付主线', changes: ['src/board/workbench.ts'] }, completed: { delivery_status: 'partial', remaining_items: ['补齐收口测试'] } })},9450,9450,0,'2026-12-10T09:05:00Z','2026-12-10T08:30:00Z','2026-12-10T09:06:00Z'),
-      ('t-s3-dev-9408','101',9408,'zh',${JSON.stringify({ completed: { changes: ['complete fix'], tests: ['npm test'], delivery_status: 'complete' } })},9458,9458,0,'2026-12-10T09:07:00Z','2026-12-10T08:30:00Z','2026-12-10T09:07:00Z')`;
+      ('t-s3-dev-9408','101',9408,'zh',${JSON.stringify({ completed: { changes: ['complete fix'], tests: ['npm test'], delivery_status: 'complete' } })},9458,9458,0,'2026-12-10T09:07:00Z','2026-12-10T08:30:00Z','2026-12-10T09:07:00Z'),
+      ('t-s3-dev-9410a','101',9410,'en',${JSON.stringify({ completed: { changes: ['part 1'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['part 2'] } })},9460,NULL,0,NULL,'2026-12-10T08:40:00Z','2026-12-10T08:45:00Z'),
+      ('t-s3-dev-9412-p1','101',9412,'zh',${JSON.stringify({ completed: { changes: ['stage 1'], tests: ['npm test'], delivery_status: 'partial', remaining_items: ['Finish stage 2'] } })},9462,NULL,0,NULL,'2026-12-10T08:15:00Z','2026-12-10T08:25:00Z')`;
     await seed(store,
       `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES
         ('101',9450,'pr-9450','999','101','bot/issue-9400',?,'t-s3-9400',1),
         ('101',9458,'pr-9458','999','101','bot/issue-9408',?,'t-s3-dev-9408',0),
         ('101',9460,'pr-9460','999','101','bot/issue-9410-a',?,'t-s3-dev-9410a',0),
-        ('101',9461,'pr-9461','999','101','bot/issue-9410-b',?,'t-s3-dev-9410b',0)`,
-      prSha, kwPrSha, multiPrOkSha, multiPrFailSha,
+        ('101',9461,'pr-9461','999','101','bot/issue-9410-b',?,'t-s3-dev-9410b',0),
+        ('101',9462,'pr-9462','999','101','bot/issue-9412-p1',?,'t-s3-dev-9412-p1',0)`,
+      prSha, kwPrSha, multiPrOkSha, multiPrFailSha, partialMergedSha,
     );
     await store.pg.sql`INSERT INTO pull_request_links(repository_id,issue_number,pr_number,title,state,first_seen_at,last_seen_at) VALUES
       ('101',9400,9450,'feat: unify mainline (#9400)','open','2026-12-10T08:40:00Z','2026-12-10T09:05:00Z'),
       ('101',9410,9460,'feat: part 1 passing PR','open','2026-12-10T08:45:00Z','2026-12-10T09:09:00Z'),
-      ('101',9410,9461,'feat: part 2 failing PR','open','2026-12-10T08:55:00Z','2026-12-10T09:10:00Z')`;
-    await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,is_high_risk,high_risk_reasons,ready_for_review_at,created_at,updated_at) VALUES
-      ('101',9450,'feat: unify mainline (#9400)','open',0,1,'bot','main','bot/issue-9400',${prSha},'clean',0,'[]','2026-12-10T08:40:00Z','2026-12-10T08:40:00Z','2026-12-10T09:05:00Z'),
-      ('101',9451,'fix: human pr ready for merge','open',0,0,'carol','main','carol/fix',${humanPrSha},'dirty',1,${JSON.stringify(['sensitive_path'])},'2026-12-08T08:00:00Z','2026-12-08T08:00:00Z','2026-12-10T09:12:00Z'),
-      ('101',9458,'feat: complete delivery without closes','open',0,1,'bot','main','bot/issue-9408',${kwPrSha},'clean',0,'[]','2026-12-10T08:50:00Z','2026-12-10T08:50:00Z','2026-12-10T09:08:00Z'),
-      ('101',9460,'feat: part 1 passing PR','open',0,1,'bot','main','bot/issue-9410-a',${multiPrOkSha},'clean',0,'[]','2026-12-10T08:45:00Z','2026-12-10T08:45:00Z','2026-12-10T09:09:00Z'),
-      ('101',9461,'feat: part 2 failing PR','open',0,1,'bot','main','bot/issue-9410-b',${multiPrFailSha},'clean',0,'[]','2026-12-10T08:55:00Z','2026-12-10T08:55:00Z','2026-12-10T09:10:00Z')`;
+      ('101',9410,9461,'feat: part 2 failing PR','open','2026-12-10T08:55:00Z','2026-12-10T09:10:00Z'),
+      ('101',9412,9462,'feat: stage 1 partial PR (merged)','merged','2026-12-10T08:20:00Z','2026-12-10T09:00:00Z')`;
+    await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,is_high_risk,high_risk_reasons,ready_for_review_at,created_at,merged_at,closed_at,updated_at) VALUES
+      ('101',9450,'feat: unify mainline (#9400)','open',0,1,'bot','main','bot/issue-9400',${prSha},'clean',0,'[]','2026-12-10T08:40:00Z','2026-12-10T08:40:00Z',NULL,NULL,'2026-12-10T09:05:00Z'),
+      ('101',9451,'fix: human pr ready for merge','open',0,0,'carol','main','carol/fix',${humanPrSha},'dirty',1,${JSON.stringify(['sensitive_path'])},'2026-12-08T08:00:00Z','2026-12-08T08:00:00Z',NULL,NULL,'2026-12-10T09:12:00Z'),
+      ('101',9458,'feat: complete delivery without closes','open',0,1,'bot','main','bot/issue-9408',${kwPrSha},'clean',0,'[]','2026-12-10T08:50:00Z','2026-12-10T08:50:00Z',NULL,NULL,'2026-12-10T09:08:00Z'),
+      ('101',9460,'feat: part 1 passing PR','open',0,1,'bot','main','bot/issue-9410-a',${multiPrOkSha},'clean',0,'[]','2026-12-10T08:45:00Z','2026-12-10T08:45:00Z',NULL,NULL,'2026-12-10T09:09:00Z'),
+      ('101',9461,'feat: part 2 failing PR','open',0,1,'bot','main','bot/issue-9410-b',${multiPrFailSha},'clean',0,'[]','2026-12-10T08:55:00Z','2026-12-10T08:55:00Z',NULL,NULL,'2026-12-10T09:10:00Z'),
+      ('101',9462,'feat: stage 1 partial PR (merged)','merged',0,1,'bot','main','bot/issue-9412-p1',${partialMergedSha},'clean',0,'[]','2026-12-10T08:20:00Z','2026-12-10T08:20:00Z','2026-12-10T09:00:00Z','2026-12-10T09:00:00Z','2026-12-10T09:00:00Z')`;
     await store.pg.sql`INSERT INTO approval_gate_evaluations(repository_id, head_sha, pr_number, policy_revision, policy_definitions_version, mode, trigger_source, outcome, conclusion, required_approvals, qualifying_approvals, missing_approvals, evaluated_at)
       VALUES('101', ${prSha}, 9450, 1, 'v1', 'shadow', 'pr_synchronize', 'pending', 'neutral', 2, 0, 2, '2026-12-10T09:05:30Z')`;
     await seed(store,
@@ -624,15 +640,18 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
 
     // Query ALL 5 surfaces (Delivery Progress, Fixed Detail, Workbench, Global Inbox, Task Detail + GitHub Progress Card)
     const [
-      dpList, dpIssue9400, dpIssue9408, dpPr9451, dpPr9460,
+      dpList, dpIssue9400, dpIssue9408, dpIssue9412, dpPr9450, dpPr9451, dpPr9458, dpPr9460,
       repoWb, globalInbox,
-      task9400, taskRev9460, taskRev9410Iss, taskRev9408,
-      ghProgressCard9400, ghProgressCard9408,
+      task9400, taskRev9460, taskRev9410Iss, taskRev9408, taskRevWritesOnly, taskCont9412,
+      ghProgressCard9450, ghProgressCard9458, ghPrCards9460,
     ] = await Promise.all([
       admin('/api/board/delivery-progress?repository_id=101'),
       admin('/api/board/delivery-progress/101/issue/9400'),
       admin('/api/board/delivery-progress/101/issue/9408'),
+      admin('/api/board/delivery-progress/101/issue/9412'),
+      admin('/api/board/delivery-progress/101/pr/9450'),
       admin('/api/board/delivery-progress/101/pr/9451'),
+      admin('/api/board/delivery-progress/101/pr/9458'),
       admin('/api/board/delivery-progress/101/pr/9460'),
       admin('/api/repositories/101/workbench'),
       admin('/api/workbench?repository_id=101'),
@@ -640,11 +659,14 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
       admin('/api/tasks/t-s3-rev-9460'),
       admin('/api/tasks/t-s3-rev-9410-iss'),
       admin('/api/tasks/t-s3-rev-9408'),
+      admin('/api/tasks/t-s3-rev-writes-only'),
+      admin('/api/tasks/t-s3-dev-9412-cont'),
       readProgressCardSection(store, 't-s3-9400', { prNumber: 9450 }),
       readProgressCardSection(store, 't-s3-dev-9408', { prNumber: 9458 }),
+      readPrProgressCards(store, '101', 9460),
     ]);
 
-    for (const res of [dpList, dpIssue9400, dpIssue9408, dpPr9451, dpPr9460, repoWb, globalInbox, task9400, taskRev9460, taskRev9410Iss, taskRev9408]) {
+    for (const res of [dpList, dpIssue9400, dpIssue9408, dpIssue9412, dpPr9450, dpPr9451, dpPr9458, dpPr9460, repoWb, globalInbox, task9400, taskRev9460, taskRev9410Iss, taskRev9408, taskRevWritesOnly, taskCont9412]) {
       assert.equal(res.status, 200);
     }
 
@@ -655,7 +677,7 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
     const fromInboxDecision = globalInbox.value.decisions.find(d => d.source_type === 'issue' && d.object_number === 9400);
     const fromTask = task9400.value.delivery_mainline;
 
-    assert.ok(fromList && fromDetail && fromWbDecision?.mainline && fromInboxDecision?.mainline && fromTask && ghProgressCard9400);
+    assert.ok(fromList && fromDetail && fromWbDecision?.mainline && fromInboxDecision?.mainline && fromTask && ghProgressCard9450);
     assert.equal(task9400.value.delivery_task_stage, 'pr');
     assert.doesNotMatch(JSON.stringify(fromList.headline), /needs_help/, 'user-facing headline must never leak raw needs_help');
     assert.doesNotMatch(JSON.stringify(fromList.stages), /needs_help/, 'user-facing stage labels/details must never leak raw needs_help');
@@ -674,40 +696,67 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
       assert.equal(ml.pull_requests[0].merge_queue.state, 'queued', `${label} merge queue projection`);
       assert.equal(ml.pull_requests[0].review.human.approval_policy_mode, 'shadow', `${label} shadow approval mode`);
     }
-    // GitHub progress card renders exact same 5-stage labels + headline + zero raw needs_help
-    for (const st of fromList.stages) {
-      assert.ok(ghProgressCard9400.includes(st.label), `GitHub progress card must include canonical stage label "${st.label}"`);
+    // PR progress card on PR #9450 renders PR #9450's OWN canonical 5-stage mainline + headline + zero raw needs_help
+    const pr9450Mainline = dpPr9450.value.item;
+    for (const st of pr9450Mainline.stages) {
+      assert.ok(ghProgressCard9450.includes(st.label), `GitHub PR #9450 progress card must include canonical PR stage label "${st.label}"`);
     }
-    assert.ok(ghProgressCard9400.includes(fromList.headline.now), 'GitHub progress card must include canonical headline.now');
-    if (fromList.headline.blocked_on) {
-      assert.ok(ghProgressCard9400.includes(fromList.headline.blocked_on), 'GitHub progress card must include canonical headline.blocked_on');
-    }
-    assert.doesNotMatch(ghProgressCard9400, /needs_help/);
+    assert.ok(ghProgressCard9450.includes(pr9450Mainline.headline.now), 'GitHub PR #9450 progress card must include canonical headline.now');
+    assert.doesNotMatch(ghProgressCard9450, /needs_help/);
 
-    // 2. Issue #9408: missing `Closes #9408` blocker MUST match identically on Delivery Progress, Fixed Detail, Workbench, Inbox, AND GitHub Progress Card!
+    // 2. Issue #9408: missing `Closes #9408` blocker MUST match identically on Delivery Progress, Fixed Detail, Workbench, Inbox, AND PR card delivery block!
     const kwList = dpList.value.items.find(i => i.object_type === 'issue' && i.number === 9408);
     const kwDetail = dpIssue9408.value.item;
     const kwWb = repoWb.value.decisions.find(d => d.source_type === 'issue' && d.object_number === 9408);
     const kwInbox = globalInbox.value.decisions.find(d => d.source_type === 'issue' && d.object_number === 9408);
-    assert.ok(kwList && kwDetail && kwWb?.mainline && kwInbox?.mainline && ghProgressCard9408);
+    assert.ok(kwList && kwDetail && kwWb?.mainline && kwInbox?.mainline && ghProgressCard9458);
     assert.match(kwDetail.headline.blocked_on || '', /Closes #9408/);
     assert.deepEqual(kwList.headline, kwDetail.headline);
     assert.deepEqual(kwWb.mainline.headline, kwDetail.headline, 'Workbench decision card must preserve missing Closes #N blocker');
     assert.deepEqual(kwInbox.mainline.headline, kwDetail.headline, 'Inbox decision card must preserve missing Closes #N blocker');
-    assert.ok(ghProgressCard9408.includes(kwDetail.headline.blocked_on), 'GitHub progress card must include missing Closes #N blocker');
+    for (const st of dpPr9458.value.item.stages) {
+      assert.ok(ghProgressCard9458.includes(st.label), `PR #9458 progress card must render PR #9458 stage "${st.label}"`);
+    }
+    assert.match(ghProgressCard9458, /Closes #9408/, 'PR #9458 progress card must keep missing Closes #9408 notice');
 
     // 3. Multi-PR Issue #9410 -> PR #9460 (passing) vs PR #9461 (failing):
-    //    PR review task on #9460 MUST resolve PR #9460's own mainline (NOT Issue #9410 / PR #9461), with stage 'review'!
+    //    PR review task AND PR progress card on #9460 MUST resolve PR #9460's own mainline (NOT Issue #9410 / PR #9461)!
     assert.equal(taskRev9460.value.delivery_mainline.object_type, 'pr');
     assert.equal(taskRev9460.value.delivery_mainline.number, 9460);
     assert.deepEqual(taskRev9460.value.delivery_mainline.stages, dpPr9460.value.item.stages);
     assert.deepEqual(taskRev9460.value.delivery_mainline.headline, dpPr9460.value.item.headline);
     assert.equal(taskRev9460.value.delivery_task_stage, 'review');
+    // Generic task.request with contract.endpoint='report' and ONLY `writes: ['review']` MUST classify as 'review' (F8)
+    assert.equal(taskRevWritesOnly.value.delivery_task_stage, 'review', 'writes-only review grant task must classify as review stage');
+    // PR #9460's English GitHub progress card must render PR #9460's own passing gate (never sibling PR #9461's failure) and ZERO CJK!
+    assert.equal(ghPrCards9460.length, 1);
+    assert.doesNotMatch(ghPrCards9460[0], /[\u4e00-\u9fff]/, 'English PR progress card must contain no CJK characters');
+    assert.match(ghPrCards9460[0], /PR #9460 opened/);
+    assert.match(ghPrCards9460[0], /1\/1 passed/);
+    assert.doesNotMatch(ghPrCards9460[0], /9461|failed/i, 'PR #9460 card must never display sibling PR #9461 failure');
     // Issue review tasks (both task.request with contract.endpoint='review' AND legacy review.issue) resolve to stage 'issue'!
     assert.equal(taskRev9410Iss.value.delivery_mainline.object_type, 'issue');
     assert.equal(taskRev9410Iss.value.delivery_mainline.number, 9410);
     assert.equal(taskRev9410Iss.value.delivery_task_stage, 'issue');
     assert.equal(taskRev9408.value.delivery_task_stage, 'issue');
+
+    // 4. Open Issue #9412 with already-merged partial PR #9462 + active continuation dev task (F7):
+    //    MUST stay `bot_working` (NEVER `done`!) with partial delivery stages across Delivery Progress, Fixed Detail, and Task Detail!
+    const partList = dpList.value.items.find(i => i.object_type === 'issue' && i.number === 9412);
+    const partDetail = dpIssue9412.value.item;
+    const partTaskMl = taskCont9412.value.delivery_mainline;
+    assert.ok(partList && partDetail && partTaskMl);
+    for (const [label, ml] of [
+      ['list', partList],
+      ['fixed-detail', partDetail],
+      ['task-detail', partTaskMl],
+    ]) {
+      assert.equal(ml.bucket, 'bot_working', `${label}: merged partial PR + active continuation dev must NEVER be done`);
+      assert.equal(ml.stages[0].label, '分步交付中', `${label}: Issue stage reflects partial delivery`);
+      assert.equal(ml.stages[1].state, 'active', `${label}: PR stage reflects active continuation dev`);
+      assert.equal(ml.stages[4].state, 'waiting', `${label}: Merge stage must NOT claim done while continuation dev is active`);
+      assert.match(ml.stages[4].label, /部分 PR 已合入/);
+    }
 
     // 4. Verify human PR #9451 across Fixed Detail, Collaboration Workbench, and Global Inbox
     const prFromDetail = dpPr9451.value.item;

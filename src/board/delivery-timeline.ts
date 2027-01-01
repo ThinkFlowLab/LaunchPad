@@ -185,6 +185,33 @@ export interface PrMainlineInput {
   baseBranch?: string | null;
 }
 
+export interface CompletingReviewOverride {
+  taskId: string;
+  reviewedSha?: string | null;
+  conclusion?: string | null;
+  recommendation?: string | null;
+  humanAction?: string | null;
+  findingsCount: number;
+  actionableFindingsCount: number;
+}
+
+/** Canonical Chinese captions for blocked/paused task states, shared by Issue and PR board derivations. */
+export const BLOCKED_STATUS_LABELS: Record<string, string> = {
+  needs_help: '等待人工介入',
+  needs_replan: '需要人工重新规划',
+  paused: '任务已暂停',
+  failed: '任务执行失败',
+  waiting_configuration: '缺少项目配置',
+  waiting_environment: '等待项目电脑就绪',
+  waiting_permission: '等待权限确认',
+  waiting_publication: '等待发布确认',
+  retry_wait: '等待重试',
+};
+
+export function blockedStatusCaption(status: string): string {
+  return BLOCKED_STATUS_LABELS[status] || '';
+}
+
 export interface IssueMainlineInput {
   repositoryId: string;
   fullName: string;
@@ -1152,7 +1179,7 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
       key: 'issue',
       title: 'Issue',
       state: 'done',
-      label: isPartialDelivery ? '分步交付中' : '已进入开发交付',
+      label: (isPartialDelivery || (devActive && mergedPrs.length > 0)) ? '分步交付中' : '已进入开发交付',
       detail: partialNote,
       stale: false,
       updated_at: dev?.updated_at || rev?.updated_at || issue.last_activity || null,
@@ -1215,8 +1242,8 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     gateStage = { ...governingPr.stages[2]! };
     reviewStage = { ...governingPr.stages[3]! };
     mergeStage = { ...governingPr.stages[4]! };
-    if (isPartialDelivery && !issueClosed && openPrs.length === 0 && mergedPrs.length > 0) {
-      // Partial PR already merged, but Issue still has remaining acceptance items!
+    if ((isPartialDelivery || devActive) && !issueClosed && openPrs.length === 0 && mergedPrs.length > 0) {
+      // Partial PR already merged, but Issue still has remaining acceptance items or active continuation development!
       mergeStage = {
         key: 'merge',
         title: '合入',
@@ -1277,7 +1304,12 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
 
   const allPrsClosedAndMerged = linkedPrs.length > 0 && openPrs.length === 0 && mergedPrs.length > 0;
   const completeClosedIssue = issueClosed && openPrs.length === 0;
-  const completeMergedWithoutPartial = allPrsClosedAndMerged && !isPartialDelivery && !missingClosingKeyword;
+  const completeMergedWithoutPartial = allPrsClosedAndMerged
+    && !devActive
+    && !revActive
+    && !devBlocked
+    && !isPartialDelivery
+    && !missingClosingKeyword;
 
   if (completeClosedIssue) {
     bucket = 'done';

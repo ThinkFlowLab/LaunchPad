@@ -1,6 +1,7 @@
 import type { Queryable } from '../db/database.js';
 import type { Store } from '../storage/database.js';
 import { randomId } from '../core/security.js';
+import { schedulePrProgressCardRefreshSql } from '../review/progress-refresh.js';
 import {
   type CommitCheckCandidate,
   type MergeQueueConfigRow,
@@ -429,6 +430,9 @@ export async function upsertPrMergeQueueState(
       reason = excluded.reason,
       updated_at = now()
   `;
+  await schedulePrProgressCardRefreshSql(sql, input.repositoryId, input.prNumber, {
+    immediate: input.state === 'merged',
+  });
 }
 
 export async function readPrMergeQueueState(

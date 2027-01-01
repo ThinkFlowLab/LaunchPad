@@ -286,18 +286,18 @@ test('task detail renders #task-mainline-bar from delivery_mainline, hides when 
   assert.equal(mlLink.href, '#/projects/101/delivery/issue/1237');
   assert.equal(mlBar.querySelectorAll('.dm-stage-pill').length, 5);
 
-  // Verify all 4 review/task stage shapes without explicit delivery_task_stage fallback (contract.endpoint + target.type)
-  const taskReqPrReview = { ...task, id: 't-ml-rev-pr', kind: 'task.request', target: { type: 'pr', number: 1325 }, structured: { contract: { endpoint: 'review' } } };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqPrReview)}, ${JSON.stringify({ delivery_mainline: { ...mainline, object_type: 'pr', number: 1325 } })})`);
+  // Verify stage scope wording directly reflects backend `delivery_task_stage` across review / issue / gate / merge stages
+  const taskReqPrReview = { ...task, id: 't-ml-rev-pr', kind: 'task.request', target: { type: 'pr', number: 1325 } };
+  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqPrReview)}, ${JSON.stringify({ delivery_mainline: { ...mainline, object_type: 'pr', number: 1325 }, delivery_task_stage: 'review' })})`);
   assert.match(collectText(mlBar), /「检视」阶段的一轮内部执行步骤/);
 
-  const taskReqIssueReview = { ...task, id: 't-ml-rev-iss', kind: 'task.request', target: { type: 'issue', number: 1237 }, structured: { contract: { endpoint: 'review' } } };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqIssueReview)}, ${JSON.stringify({ delivery_mainline: mainline })})`);
+  const taskReqIssueReview = { ...task, id: 't-ml-rev-iss', kind: 'task.request', target: { type: 'issue', number: 1237 } };
+  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqIssueReview)}, ${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: 'issue' })})`);
   assert.match(collectText(mlBar), /「Issue」阶段的一轮内部执行步骤/);
 
-  const legacyIssueReview = { ...task, id: 't-ml-leg-iss', kind: 'review.issue', target: { type: 'issue', number: 1237 }, structured: {} };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(legacyIssueReview)}, ${JSON.stringify({ delivery_mainline: mainline })})`);
-  assert.match(collectText(mlBar), /「Issue」阶段的一轮内部执行步骤/);
+  const gateTask = { ...task, id: 't-ml-gate', kind: 'actions.run_failed', target: { type: 'pr', number: 1325 } };
+  page.run(`renderTaskSummaryBody(${JSON.stringify(gateTask)}, ${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: 'gate' })})`);
+  assert.match(collectText(mlBar), /「门禁」阶段的一轮内部执行步骤/);
 
   // needs_help status maps to user-facing Chinese caption (zero raw `needs_help` leak in badge or next-step line)
   const needsHelpBadgeText = page.run(`state('needs_help').textContent`);
