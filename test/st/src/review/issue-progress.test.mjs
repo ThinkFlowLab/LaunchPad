@@ -21,7 +21,7 @@ import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // #1047: what an Issue development shows on its Issue. A fake GitHub for Issue #5: labels by name, the Issue's labels and
 // comments, comment edits. `lose` drops the answer of the next comment POST after GitHub stored it; `fail` answers 500.
 async function fixture(t) {
-  const state = { requests: [], comments: [], labels: [], repositoryLabels: [], created: [], pullBodies: {}, pullStates: {}, next: 100, lose: false, fail: false };
+  const state = { requests: [], comments: [], labels: [], repositoryLabels: [], created: [], pullBodies: {}, pullStates: {}, next: 100, lose: false, fail: false, onPatch: null };
   const repo = '/repos/fixture/project-101';
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -56,7 +56,13 @@ async function fixture(t) {
     }
     const comment = /^\/repos\/fixture\/project-101\/issues\/comments\/(\d+)$/.exec(path);
     if (comment && req.method === 'GET') { const found = state.comments.find(c => String(c.id) === comment[1]); return found ? send(found) : send({ message: 'Not Found' }, 404); }
-    if (comment && req.method === 'PATCH') { const found = state.comments.find(c => String(c.id) === comment[1]); if (!found) return send({ message: 'Not Found' }, 404); found.body = body.body; return send(found); }
+    if (comment && req.method === 'PATCH') {
+      const found = state.comments.find(c => String(c.id) === comment[1]);
+      if (!found) return send({ message: 'Not Found' }, 404);
+      found.body = body.body;
+      if (typeof state.onPatch === 'function') await state.onPatch(found);
+      return send(found);
+    }
     send({ message: 'Not Found' }, 404);
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
@@ -1531,6 +1537,11 @@ test('handed-off PR progress card updates live across review publish -> check fa
 
   let row = await f.row(devTask.id);
   assert.deepEqual([Number(row.handoff_pr), Number(row.pending), Number(row.final)], [12, 0, 1]);
+  // Frozen Issue comment must NOT freeze a stale live Delivery Mainline block while keeping handoff link intact
+  const frozenIssueComment = f.state.comments.find(c => c.issue === 5);
+  assert.ok(frozenIssueComment, 'frozen Issue #5 comment exists');
+  assert.match(frozenIssueComment.body, /This card is frozen and handed off/);
+  assert.doesNotMatch(frozenIssueComment.body, /\*\*Delivery mainline\*\*|\*\*Mainline status\*\*|\*\*交付主线\*\*|\*\*主线状态\*\*/, 'frozen Issue card must omit stale live mainline state');
   const prComment = () => f.state.comments.find(c => c.issue === 12);
   assert.ok(prComment(), 'PR #12 summary comment exists');
   assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/, 'initial en PR card must contain no CJK');
@@ -1557,7 +1568,8 @@ test('handed-off PR progress card updates live across review publish -> check fa
   // Mark review task finished; pr_card_sha was already synced by Publisher, so settling with unchanged state is a 0-HTTP noop!
   await f.set(revTask.id, { status: 'succeeded', result: JSON.stringify({ conclusion: 'approve', findings: [] }) });
 
-  // 2) Live check failure within 60 s throttle: re-armed by webhook, throttled inside 60 s, updated on GitHub once throttle window passes!
+  // 2) Live check failure within 60 s throttle: re-armed by webhook, throttled inside 60 s, then updated once throttle passes!
+  //    AND while that check-failure PATCH is in flight, a PR merge webhook arrives concurrently -> MUST NOT be lost!
   await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101',?,'check:unit','unit','completed','failure','https://ci.invalid/unit','2026-12-10T08:15:00Z')`, headSha);
   const armed = await schedulePrProgressCardRefreshForWebhook(store, '101', 'check_run', { check_run: { head_sha: headSha, pull_requests: [{ number: 12 }] } }, { now: t0 + 10_000 });
   assert.equal(armed, 1);
@@ -1568,21 +1580,30 @@ test('handed-off PR progress card updates live across review publish -> check fa
   assert.equal(await settleProgress(store, devTask.id, f.github, { now: t0 + 15_000 }), true);
   assert.equal(f.state.requests.length, reqsBeforeThrottle, 'non-terminal refresh within 60 s must not patch GitHub');
   assert.equal((await f.row(devTask.id)).pending, 1);
-  // Past 60 s throttle window -> dueProgress picks it up and patches PR comment in place
+  // Past 60 s throttle window -> dueProgress picks it up; inject concurrent PR merge MID-PATCH!
   const afterThrottle = Number((await f.row(devTask.id)).next_at) + 1;
+  const mergeNow = afterThrottle + 500;
+  let injectedMerge = false;
+  f.state.onPatch = async () => {
+    if (injectedMerge) return;
+    injectedMerge = true;
+    await store.pg.sql`UPDATE pr_lifecycle_metrics SET state='merged', merged_at='2026-12-10T08:20:00Z', closed_at='2026-12-10T08:20:00Z', updated_at='2026-12-10T08:20:00Z' WHERE repository_id='101' AND pr_number=12`;
+    await store.pg.sql`UPDATE board_objects SET github_state='closed' WHERE repository_id='101' AND object_type='pr' AND object_number=12`;
+    await store.pg.sql`UPDATE bot_pr_states SET state='closed', merged=1 WHERE repository_id='101' AND number=12`;
+    const mergedArmed = await schedulePrProgressCardRefreshForWebhook(store, '101', 'pull_request', { action: 'closed', pull_request: { number: 12, merged: true, head: { sha: headSha } } }, { now: mergeNow });
+    assert.equal(mergedArmed, 1);
+  };
   assert.deepEqual((await dueProgress(store, afterThrottle)).map(r => r.task_id), [devTask.id]);
   assert.equal(await settleProgress(store, devTask.id, f.github, { now: afterThrottle }), true);
+  f.state.onPatch = null;
+  assert.equal(injectedMerge, true, 'concurrent merge was delivered during in-flight PATCH');
   assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/);
   assert.match(prComment().body, /Gate \(1 check failed\)/);
-  assert.deepEqual([Number((await f.row(devTask.id)).pending), Number((await f.row(devTask.id)).final)], [0, 1]);
 
-  // 3) PR merges immediately after last write -> immediate refresh bypasses 60 s throttle and writes merged state to the GitHub comment!
-  await store.pg.sql`UPDATE pr_lifecycle_metrics SET state='merged', merged_at='2026-12-10T08:20:00Z', closed_at='2026-12-10T08:20:00Z', updated_at='2026-12-10T08:20:00Z' WHERE repository_id='101' AND pr_number=12`;
-  await store.pg.sql`UPDATE board_objects SET github_state='closed' WHERE repository_id='101' AND object_type='pr' AND object_number=12`;
-  await store.pg.sql`UPDATE bot_pr_states SET state='closed', merged=1 WHERE repository_id='101' AND number=12`;
-  const mergeNow = afterThrottle + 5_000;
-  assert.equal(await schedulePrProgressCardRefreshForWebhook(store, '101', 'pull_request', { action: 'closed', pull_request: { number: 12, merged: true, head: { sha: headSha } } }, { now: mergeNow }), 1);
-  assert.deepEqual((await dueProgress(store, mergeNow)).map(r => r.task_id), [devTask.id], 'merged PR refresh must be immediately due without waiting 60 s');
+  // 3) Because refresh_seq advanced during the PATCH, settledFromRow MUST NOT clear pending/final; the follow-up merge refresh stays immediately due!
+  const midRow = await f.row(devTask.id);
+  assert.deepEqual([Number(midRow.pending), Number(midRow.final), Number(midRow.next_at)], [1, 0, 0], 'concurrent merge refresh arriving during PATCH must not be cleared');
+  assert.deepEqual((await dueProgress(store, mergeNow)).map(r => r.task_id), [devTask.id], 'merged PR refresh must remain immediately due after concurrent PATCH');
   assert.equal(await settleProgress(store, devTask.id, f.github, { now: mergeNow }), true);
   assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/, 'merged en PR card must contain no CJK');
   assert.match(prComment().body, /✓ Merge \(merged\)/);

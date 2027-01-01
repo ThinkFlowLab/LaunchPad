@@ -256,10 +256,10 @@ export async function reportMilestone(store: Store, taskId: string, args: any): 
     if (roundUpdate) {
       // A later round corrects only the completed delivery declaration without touching start/plan/stopped, and reopens
       // settlement so the Issue/PR cards and bot-developed label follow the corrected declaration.
-      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=1,final=0,settled_status=NULL,next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
+      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=1,final=0,refresh_seq=refresh_seq+1,settled_status=NULL,next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
     } else {
       const nextPending = Number(row.final) === 1 ? 0 : 1;
-      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=${nextPending},next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
+      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=${nextPending},refresh_seq=refresh_seq+1,next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
     }
     return { recorded: true, milestone: kind };
   });
@@ -288,7 +288,7 @@ export async function startProgress(store: Store, task: Row, issue: any, options
       delete milestones.stopped;
       if (nonDefaultBase) milestones.start = { ...(milestones.start ?? {}), base_branch: nonDefaultBase };
       else if (resolvedBaseBranch && resolvedDefaultBranch && resolvedBaseBranch === resolvedDefaultBranch && milestones.start?.base_branch) delete milestones.start.base_branch;
-      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},final=0,pending=1,next_at=0,card_written_at=0,settled_status=NULL,closing_keyword_polls=0,updated_at=${now} WHERE task_id=${id}`;
+      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},final=0,pending=1,refresh_seq=refresh_seq+1,next_at=0,card_written_at=0,settled_status=NULL,closing_keyword_polls=0,updated_at=${now} WHERE task_id=${id}`;
       return;
     }
     const manager = parsedInput.manager;
@@ -447,7 +447,9 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
   if (m.plan) parts.push([`#### ${w.plan}`, field(w.conclusion, m.plan.conclusion), ...(m.plan.decisions?.length ? [`**${w.decisions}**\n${bullets(m.plan.decisions.map((d: any) => d.reason ? `${d.decision}${colon}${d.reason}` : d.decision))}`] : []),
     `**${w.changes}**\n${bullets(m.plan.changes)}`, ...(m.plan.acceptance?.length ? [`**${w.acceptance}**\n${bullets(m.plan.acceptance)}`] : [])].join('\n\n'));
   if (options.frozen) parts.push(`> ${language === 'zh' ? `本卡已冻结并交接至 [PR #${options.frozen.prNumber} 进度卡]` : `This card is frozen and handed off to the [pull request #${options.frozen.prNumber} progress card]`}(${options.frozen.url})`);
-  if (options.progress || options.origin || options.mainline) {
+  // A frozen Issue card hands live status over to the PR progress card; omit the live mainline block so it never
+  // freezes stale gate/review/merge states on the Issue comment while keeping console/mainline links intact.
+  if (options.progress || options.origin || (options.mainline && !options.frozen)) {
     const snap = renderProgressSnapshot({
       language: language as CardLanguage,
       taskId: String(row.task_id),
@@ -456,7 +458,7 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
       repositoryId: String(row.repository_id),
       issueNumber,
       prNumber: now.pr?.number ?? null,
-      mainline: options.mainline ?? null,
+      mainline: options.frozen ? null : (options.mainline ?? null),
       redactor,
     });
     if (snap.length) parts.push(snap.join('\n\n'));
@@ -630,6 +632,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const [row] = await sql<Row[]>`SELECT * FROM issue_development_progress WHERE task_id=${taskId}`;
   const [saved] = await sql`SELECT * FROM tasks WHERE id=${taskId}`;
   if (!row || !saved) return true;
+  const seenRefreshSeq = String(row.refresh_seq ?? '0');
   const task = oldRow(saved);
   const update = async (fields: Record<string, unknown>) => {
     await renew();
@@ -718,7 +721,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     await renew();
     const rows = await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
       failures=0,next_at=0,error=NULL,closing_keyword_polls=0,updated_at=${new Date().toISOString()}
-      WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
+      WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND refresh_seq=${seenRefreshSeq} AND ${holdsProgressClaim(sql, claim)}
         AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status}) RETURNING task_id`;
     if (rows.length > 0) markProgressed?.();
   };
@@ -752,8 +755,12 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       const lastWrite = Number(row.card_written_at || 0);
       const prTerminal = Boolean(prMainline && (prMainline.merged || prMainline.github_state === 'closed'));
       if (!prTerminal && !!lastWrite && nowMs - lastWrite < PROGRESS_CARD_MIN_INTERVAL_MS) {
-        await update({ pending: 1, next_at: lastWrite + PROGRESS_CARD_MIN_INTERVAL_MS });
-        markProgressed?.();
+        await renew();
+        const deferred = await sql`UPDATE issue_development_progress
+          SET pending=1, next_at=${lastWrite + PROGRESS_CARD_MIN_INTERVAL_MS}, updated_at=${new Date().toISOString()}
+          WHERE task_id=${taskId} AND refresh_seq=${seenRefreshSeq} AND ${holdsProgressClaim(sql, claim)}
+          RETURNING task_id`;
+        if (deferred.length > 0) markProgressed?.();
         return true;
       }
       const github = typeof client === 'function' ? (connectedGithub = await client()) : client;
@@ -847,13 +854,20 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       const closingPr = now.pr ? (completeDelivery ? now.pr.number : null) : row.closing_keyword_pr;
       const closingOk = now.pr ? (completeDelivery && closingKeywordOk ? 1 : 0) : Number(row.closing_keyword_ok ?? 0);
       const checkedAt = now.pr ? new Date(nowMs).toISOString() : row.closing_keyword_checked_at;
-      // A milestone reported while this worker was writing still needs a later pass.
+      // A milestone or PR state refresh recorded while this worker was writing still needs a later pass.
       const rows = await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
         failures=0,next_at=0,error=NULL,closing_keyword_polls=0,closing_keyword_pr=${closingPr ?? null},closing_keyword_ok=${closingOk},closing_keyword_checked_at=${checkedAt ?? null},updated_at=${new Date().toISOString()}
-        WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
+        WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND refresh_seq=${seenRefreshSeq} AND ${holdsProgressClaim(sql, claim)}
           AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})
         RETURNING task_id`;
-      if (rows.length > 0) markProgressed?.();
+      if (rows.length > 0) {
+        markProgressed?.();
+      } else {
+        await sql`UPDATE issue_development_progress SET settled_status=${now.status},
+          failures=0,error=NULL,closing_keyword_polls=0,closing_keyword_pr=${closingPr ?? null},closing_keyword_ok=${closingOk},closing_keyword_checked_at=${checkedAt ?? null},updated_at=${new Date().toISOString()}
+          WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
+            AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})`;
+      }
     };
     const holdKeyword = async () => {
       await renew();
