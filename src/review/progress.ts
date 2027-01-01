@@ -438,7 +438,30 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
   if (m.plan) parts.push([`#### ${w.plan}`, field(w.conclusion, m.plan.conclusion), ...(m.plan.decisions?.length ? [`**${w.decisions}**\n${bullets(m.plan.decisions.map((d: any) => d.reason ? `${d.decision}${colon}${d.reason}` : d.decision))}`] : []),
     `**${w.changes}**\n${bullets(m.plan.changes)}`, ...(m.plan.acceptance?.length ? [`**${w.acceptance}**\n${bullets(m.plan.acceptance)}`] : [])].join('\n\n'));
   if (options.frozen) parts.push(`> ${language === 'zh' ? `本卡已冻结并交接至 [PR #${options.frozen.prNumber} 进度卡]` : `This card is frozen and handed off to the [pull request #${options.frozen.prNumber} progress card]`}(${options.frozen.url})`);
-  if (options.progress) parts.push(renderProgressSnapshot({ language: language as CardLanguage, taskId: String(row.task_id), progress: options.progress, origin: options.origin, redactor }).join('\n\n'));
+  if (options.progress) {
+    parts.push(renderProgressSnapshot({
+      language: language as CardLanguage,
+      taskId: String(row.task_id),
+      progress: options.progress,
+      origin: options.origin,
+      repositoryId: String(row.repository_id),
+      issueNumber,
+      prNumber: now.pr?.number ?? null,
+      redactor,
+    }).join('\n\n'));
+  } else if (options.origin) {
+    const snap = renderProgressSnapshot({
+      language: language as CardLanguage,
+      taskId: String(row.task_id),
+      progress: null,
+      origin: options.origin,
+      repositoryId: String(row.repository_id),
+      issueNumber,
+      prNumber: now.pr?.number ?? null,
+      redactor,
+    });
+    if (snap.length) parts.push(snap.join('\n\n'));
+  }
   if (now.pr) {
     // The agent's own account of the change, or else what it said when it published (the pull request summary and tests).
     const highlights = m.completed?.changes ?? [safe(publicText(String(now.pr.result.summary ?? ''), redactor).split(/\n\s*\n/)[0]!, 600)].filter(Boolean);
@@ -656,7 +679,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const makeIssueBody = (redactor: PublicationValues, frozen?: { prNumber: number; url: string } | null, closingKeywordOk: boolean | null = null) =>
     renderProgress(row, task, redactor, now, deliverySummary, { progress, origin, frozen, delivery, closingKeywordOk, deliveries, budgetEscalated, budgetCount, budgetMax });
   const makePrSection = (redactor: PublicationValues, prNumber: number, closingKeywordOk: boolean | null = null) =>
-    renderProgressCard({ language, taskId, task: task as any, milestones, progress, origin, prNumber, issueNumber: number,
+    renderProgressCard({ language, taskId, task: task as any, milestones, progress, origin, repositoryId: String(row.repository_id), prNumber, issueNumber: number,
       pr: now.pr ? { number: now.pr.number, updated: now.pr.updated } : null, closingKeywordOk, redactor,
       deliveries, budgetEscalated, budgetCount, budgetMax });
   const supersededByNewer = await hasNewerIssueProgress(store, row);

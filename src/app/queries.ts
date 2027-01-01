@@ -27,6 +27,7 @@ import { taskRoleTrace, taskRunSteps } from '../roles/flow.js';
 import { readTaskProgress } from '../tasks/progress.js';
 import { readTaskDeliverySummary } from '../tasks/delivery-summary.js';
 import { taskEventSubscriptionsDetail } from '../tasks/event-subscriptions.js';
+import { loadDeliveryMainlineForObject } from '../board/delivery-progress.js';
 import {
   faultDetails,
   publicTask,
@@ -256,10 +257,35 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
     const baseTask = {...base,origin:(await taskOriginsForDisplay(store, [row.id], true)).get(row.id) ?? null,structured:state,error_detail:row.error_detail||null,
       ...(blocked?{error_cause:{...(base.error_cause||{}),cause:blocked.cause??base.error_cause?.cause??null,label:blocked.label,action:''}}:{})};
     const taskWithLinks = (await attachExternalLinks(store, [baseTask], await externalLinkFacts(store, [String(row.id)])))[0]!;
-    const roleTrace = await taskRoleTrace(store, taskWithLinks, user.context ? { actor: user.context } : undefined);
+    const mainlineTargets: Array<{ type: 'issue' | 'pr'; number: number }> = [];
+    const pushTarget = (type: 'issue' | 'pr', raw: unknown) => {
+      const n = Number(raw);
+      if (!Number.isSafeInteger(n) || n < 1) return;
+      if (mainlineTargets.some(t => t.type === type && t.number === n)) return;
+      mainlineTargets.push({ type, number: n });
+    };
+    const ext = (taskWithLinks as any).external;
+    if (ext?.issue?.number) pushTarget('issue', ext.issue.number);
+    if (ext?.pull_request?.number) pushTarget('pr', ext.pull_request.number);
+    const targetObj = (taskWithLinks as any).target;
+    const fallbackNum = targetObj?.number ?? row.object_number;
+    if (fallbackNum != null) {
+      const isPr = targetObj?.type === 'pr' || String(row.kind || '').endsWith('.pr');
+      pushTarget(isPr ? 'pr' : 'issue', fallbackNum);
+    }
+    const [roleTrace, deliveryMainline] = await Promise.all([
+      taskRoleTrace(store, taskWithLinks, user.context ? { actor: user.context } : undefined),
+      (async () => {
+        for (const t of mainlineTargets) {
+          const ml = await loadDeliveryMainlineForObject(store, String(row.repository_id), t.type, t.number).catch(() => null);
+          if (ml) return ml;
+        }
+        return null;
+      })(),
+    ]);
     const canManage = (() => { try { if (user.context) authorize(user.context, 'tasks.write', { project_id: row.repository_id }); return true; } catch { return false; } })();
     const publications=(await store.pg.sql`SELECT kind,state,response FROM github_effects WHERE task_id=${String(row.id)}`).map(p=>({...p,response:p.response?JSON.parse(p.response):null}));
-    return { task: taskWithLinks, can_manage: canManage, ...roleTrace, ...await detailHistory(store,row.id),publications,
+    return { task: taskWithLinks, delivery_mainline: deliveryMainline as unknown as Json, can_manage: canManage, ...roleTrace, ...await detailHistory(store,row.id),publications,
       // Why the Manager created or continued this task, with the events behind it.
       dispatch:await taskDispatch(store,row.id),
       // Active and recent webhook event subscriptions registered by this task (#1168).

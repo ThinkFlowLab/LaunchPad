@@ -13,12 +13,13 @@ import { attributeCapacityWaitingRole, attributeControllerQueuedRole } from '../
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
 import { deriveIssueRow, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
+import { attachMainlineToIssueRows, attachMainlineToPrRows, loadDeliveryMainlineForObject } from './delivery-progress.js';
+import type { DeliveryMainline } from './delivery-timeline.js';
+import type { GateChecksSummary } from './projection-reads.js';
 import { clipDecisionText, synthesizeHumanDecision, type HumanDecisionCard } from './decision.js';
 import { getRepositoryDeliveryGuardrails } from '../pr-metrics/snapshot.js';
-import { DEFAULT_HIGH_RISK_SLA_HOURS } from '../pr-metrics/types.js';
 import { boardStatus } from '../public-board/state.js';
 import { oldRows } from '../tasks/repo/shape.js';
-import { safeJsonArray } from '../pr-metrics/storage.js';
 
 const QUEUED_WAITING = ['queued', 'retry_wait', 'waiting_coordination', 'waiting_event', 'waiting_pr_head'] as const;
 const WORK_BLOCKED = ['paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication'] as const;
@@ -280,14 +281,35 @@ function decisionBadgeLabel(card: HumanDecisionCard): string {
   return '待拍板';
 }
 
-function prReviewTier(checks: { total: number; passed: number; failed: number; running: number } | null): {
+function prReviewTierFromGate(
+  gate: GateChecksSummary | null | undefined,
+  fallbackChecks: { total: number; passed: number; failed: number; running: number } | null,
+): {
   tier: 'ci_passed' | 'ci_running' | 'ci_failed' | 'ci_unknown';
   rank: number;
 } {
-  if (!checks || checks.total === 0) return { tier: 'ci_unknown', rank: 1 };
-  if (checks.failed > 0) return { tier: 'ci_failed', rank: 3 };
-  if (checks.running > 0) return { tier: 'ci_running', rank: 2 };
+  if (gate) {
+    if (gate.configured) {
+      if (gate.required.failed > 0) return { tier: 'ci_failed', rank: 3 };
+      if (gate.required.running > 0 || gate.required.missing > 0) return { tier: 'ci_running', rank: 2 };
+      if (gate.required.skipped > 0) return { tier: 'ci_unknown', rank: 1 };
+      if (gate.required.total > 0 && gate.required.passed === gate.required.total) return { tier: 'ci_passed', rank: 0 };
+      return { tier: 'ci_unknown', rank: 1 };
+    }
+    if (gate.all_failed > 0) return { tier: 'ci_failed', rank: 3 };
+    if (gate.all_running > 0) return { tier: 'ci_running', rank: 2 };
+    if (gate.all_passed > 0) return { tier: 'ci_passed', rank: 0 };
+    return { tier: 'ci_unknown', rank: 1 };
+  }
+  if (!fallbackChecks || fallbackChecks.total === 0) return { tier: 'ci_unknown', rank: 1 };
+  if (fallbackChecks.failed > 0) return { tier: 'ci_failed', rank: 3 };
+  if (fallbackChecks.running > 0) return { tier: 'ci_running', rank: 2 };
   return { tier: 'ci_passed', rank: 0 };
+}
+
+function deliveryDetailUrl(repoId: string, objectType: 'issue' | 'pr' | null, objectNumber: number | null): string | null {
+  if (!repoId || !objectType || !Number.isSafeInteger(objectNumber) || (objectNumber ?? 0) < 1) return null;
+  return `#/projects/${encodeURIComponent(repoId)}/delivery/${objectType}/${objectNumber}`;
 }
 
 async function loadDecisionTaskEnrichment(store: Store, taskIds: string[]) {
@@ -418,6 +440,8 @@ async function collectDecisionsAndReviews(
 
   const decisions: Record<string, any>[] = [];
   const consumedTaskIds = new Set<string>();
+  const issueSourceRowByDecisionId = new Map<string, Record<string, any>>();
+  const prSourceRowByKey = new Map<string, Record<string, any>>();
 
   // 1. Issue-based decisions
   for (const obj of issueObjects) {
@@ -473,14 +497,17 @@ async function collectDecisionsAndReviews(
         || derived.last_activity
         || obj.last_seen,
     );
+    const decisionId = `issue:${obj.repository_id}:${obj.object_number}`;
+    issueSourceRowByDecisionId.set(decisionId, derived);
     decisions.push({
-      id: `issue:${obj.repository_id}:${obj.object_number}`,
+      id: decisionId,
       repository_id: String(obj.repository_id),
       full_name: String(obj.full_name || ''),
       source_type: 'issue',
       object_number: Number(obj.object_number),
       title: derived.title || `Issue #${obj.object_number}`,
       url: derived.url,
+      detail_url: deliveryDetailUrl(String(obj.repository_id), 'issue', Number(obj.object_number)),
       task_id: helpTaskId,
       task_status: linkedHelpTask ? String(linkedHelpTask.status) : (isDecisionStatus ? (rev?.status ? String(rev.status) : null) : (devStatus || null)),
       can_respond_directly: Boolean(linkedHelpTask && ['needs_help', 'needs_replan'].includes(String(linkedHelpTask.status))),
@@ -539,6 +566,7 @@ async function collectDecisionsAndReviews(
       });
       if (card) {
         const waitingSince = String(linkedHelpTask?.updated_at || rev?.updated_at || dev?.updated_at || derived.last_activity || obj.last_seen);
+        prSourceRowByKey.set(key, derived);
         decisions.push({
           id: `pr:${obj.repository_id}:${obj.object_number}`,
           repository_id: String(obj.repository_id),
@@ -547,6 +575,7 @@ async function collectDecisionsAndReviews(
           object_number: Number(obj.object_number),
           title: derived.title || `PR #${obj.object_number}`,
           url: derived.url,
+          detail_url: deliveryDetailUrl(String(obj.repository_id), 'pr', Number(obj.object_number)),
           task_id: linkedHelpTask ? String(linkedHelpTask.id) : (rev?.task_id ? String(rev.task_id) : dev?.task_id ? String(dev.task_id) : null),
           task_status: linkedHelpTask ? String(linkedHelpTask.status) : (rev?.status ? String(rev.status) : null),
           can_respond_directly: Boolean(linkedHelpTask && ['needs_help', 'needs_replan'].includes(String(linkedHelpTask.status))),
@@ -571,8 +600,9 @@ async function collectDecisionsAndReviews(
       && checks !== null
       && checks.failed > 0;
     if (derived.is_bot_pr === true && (derived.status === 'ready_for_human_review' || isBotPrCiFailedNoAutoFix)) {
-      const { tier, rank } = prReviewTier(checks);
+      const { tier, rank } = prReviewTierFromGate(null, checks);
       const waitingSince = String(derived.delivered_at || derived.last_activity || obj.last_seen);
+      prSourceRowByKey.set(key, derived);
       botPrReviews.push({
         id: `pr:${obj.repository_id}:${obj.object_number}`,
         repository_id: String(obj.repository_id),
@@ -580,6 +610,7 @@ async function collectDecisionsAndReviews(
         number: Number(obj.object_number),
         title: derived.title || `PR #${obj.object_number}`,
         url: derived.url,
+        detail_url: deliveryDetailUrl(String(obj.repository_id), 'pr', Number(obj.object_number)),
         is_bot_pr: true,
         status: derived.status,
         review_tier: tier,
@@ -602,6 +633,7 @@ async function collectDecisionsAndReviews(
     // Human Review Sub-group B: Non-bot (human) PR where AI finished review cleanly
     if (derived.is_bot_pr === false && derived.status === 'reviewed') {
       const waitingSince = String(derived.review?.updated_at || derived.last_activity || obj.last_seen);
+      prSourceRowByKey.set(key, derived);
       humanPrReviews.push({
         id: `pr:${obj.repository_id}:${obj.object_number}`,
         repository_id: String(obj.repository_id),
@@ -609,6 +641,7 @@ async function collectDecisionsAndReviews(
         number: Number(obj.object_number),
         title: derived.title || `PR #${obj.object_number}`,
         url: derived.url,
+        detail_url: deliveryDetailUrl(String(obj.repository_id), 'pr', Number(obj.object_number)),
         is_bot_pr: false,
         status: derived.status,
         review_tier: 'human_reviewed',
@@ -636,6 +669,32 @@ async function collectDecisionsAndReviews(
     if (entry) decisions.push(entry);
   }
 
+  // Batch-attach canonical 5-stage DeliveryMainline projections (single backend source of truth shared with Delivery Progress).
+  const issueSourceRows = [...issueSourceRowByDecisionId.values()];
+  const prSourceRows = [...prSourceRowByKey.values()];
+  await Promise.all([
+    issueSourceRows.length ? attachMainlineToIssueRows(store, issueSourceRows) : Promise.resolve(),
+    prSourceRows.length ? attachMainlineToPrRows(store, prSourceRows) : Promise.resolve(),
+  ]);
+
+  for (const d of decisions) {
+    if (d.source_type === 'issue') {
+      const src = issueSourceRowByDecisionId.get(String(d.id));
+      const ml = src?.mainline as DeliveryMainline | undefined;
+      if (ml) {
+        d.mainline = ml;
+        d.detail_url = ml.detail_url;
+      }
+    } else if (d.source_type === 'pr' && d.object_number) {
+      const src = prSourceRowByKey.get(`${d.repository_id}:${d.object_number}`);
+      const ml = src?.mainline as DeliveryMainline | undefined;
+      if (ml) {
+        d.mainline = ml;
+        d.detail_url = ml.detail_url;
+      }
+    }
+  }
+
   // Attach plain-language task origin metadata (#699) to task-backed decisions.
   const decisionOriginTaskIds = [...new Set(decisions.map(d => d.task_id).filter((tid): tid is string => Boolean(tid)))];
   if (decisionOriginTaskIds.length) {
@@ -653,44 +712,36 @@ async function collectDecisionsAndReviews(
     return String(a.waiting_since || '').localeCompare(String(b.waiting_since || ''));
   });
 
-  // Enrich pending human-review PRs with delivery risk/conflict guardrails so high-risk stale & conflicted PRs surface at the top.
-  const cards = [...botPrReviews, ...humanPrReviews];
-  if (cards.length) {
-    const nowMs = Date.now();
-    const sql = store.pg.sql;
-    const rows = oldRows(await sql`SELECT m.repository_id, m.pr_number, m.state, m.is_draft, m.is_high_risk,
-      m.high_risk_reasons, m.mergeable_state, m.created_at, m.ready_for_review_at, h.high_risk_sla_hours
-      FROM unnest(${cards.map(c => String(c.repository_id))}::text[], ${cards.map(c => Number(c.number))}::integer[]) AS k(repository_id,pr_number)
-      JOIN pr_lifecycle_metrics m USING (repository_id,pr_number)
-      LEFT JOIN repository_delivery_health h USING (repository_id)`);
-    const byKey = new Map(rows.map(row => [`${row.repository_id}:${row.pr_number}`, row]));
-    for (const card of cards) {
-      const metric = byKey.get(`${card.repository_id}:${card.number}`);
-      if (!metric) {
-        card.is_high_risk = false;
-        card.high_risk_stale = false;
-        card.high_risk_reasons = [];
-        card.mergeable_state = 'unknown';
-        card.has_conflict = false;
-        card.age_hours = null;
-        continue;
+  // Hydrate pending human-review PR cards directly from canonical DeliveryPrMainline (zero duplicated metrics queries).
+  for (const card of [...botPrReviews, ...humanPrReviews]) {
+    const src = prSourceRowByKey.get(`${card.repository_id}:${card.number}`);
+    const ml = src?.mainline as DeliveryMainline | undefined;
+    const prMl = ml?.pull_requests?.[0] ?? null;
+    if (ml && prMl) {
+      card.mainline = ml;
+      card.detail_url = ml.detail_url;
+      card.gate = prMl.gate;
+      card.merge_queue = prMl.merge_queue;
+      card.review_summary = prMl.review;
+      card.is_high_risk = prMl.is_high_risk;
+      card.high_risk_stale = prMl.high_risk_stale;
+      if (prMl.high_risk_sla_hours != null) card.high_risk_sla_hours = prMl.high_risk_sla_hours;
+      card.high_risk_reasons = prMl.high_risk_reasons;
+      card.mergeable_state = prMl.mergeable_state;
+      card.has_conflict = prMl.has_conflict;
+      card.age_hours = prMl.age_hours;
+      if (card.is_bot_pr) {
+        const { tier, rank } = prReviewTierFromGate(prMl.gate, card.checks);
+        card.review_tier = tier;
+        card.tier_rank = rank;
       }
-      const slaHours = Number(metric.high_risk_sla_hours ?? DEFAULT_HIGH_RISK_SLA_HOURS);
-      const readyIso = (typeof metric.ready_for_review_at === 'string' && metric.ready_for_review_at)
-        ? metric.ready_for_review_at
-        : String(metric.created_at || '');
-      const readyMs = Date.parse(readyIso);
-      const ageHours = Number.isFinite(readyMs) ? Number(Math.max(0, (nowMs - readyMs) / 3_600_000).toFixed(1)) : 0;
-      const isOpenNonDraft = String(metric.state) === 'open' && Number(metric.is_draft) === 0;
-      const isHighRisk = Number(metric.is_high_risk) === 1;
-      const mergeableState = String(metric.mergeable_state || 'unknown');
-      card.is_high_risk = isHighRisk;
-      card.high_risk_stale = isOpenNonDraft && isHighRisk && ageHours > slaHours;
-      card.high_risk_sla_hours = slaHours;
-      card.high_risk_reasons = safeJsonArray(metric.high_risk_reasons);
-      card.mergeable_state = mergeableState;
-      card.has_conflict = isOpenNonDraft && mergeableState === 'dirty';
-      card.age_hours = ageHours;
+    } else {
+      card.is_high_risk = false;
+      card.high_risk_stale = false;
+      card.high_risk_reasons = [];
+      card.mergeable_state = 'unknown';
+      card.has_conflict = false;
+      card.age_hours = null;
     }
   }
 
@@ -897,6 +948,7 @@ async function buildRecentActivity(
       object_type: objectType,
       object_number: objectNumber,
       object_url: githubUrl(objectType, objectNumber),
+      detail_url: deliveryDetailUrl(repoId, objectType, objectNumber),
       pr_number: prNumber,
       pr_url: prUrl,
       diff_files_count: diffFiles !== null ? Number(diffFiles) : null,
@@ -933,6 +985,7 @@ async function buildRecentActivity(
         object_type: oType,
         object_number: oNum,
         object_url: githubUrl(oType, oNum),
+        detail_url: deliveryDetailUrl(repoId, oType, oNum),
         pr_number: null,
         pr_url: null,
         diff_files_count: null,
@@ -997,6 +1050,8 @@ async function computeRepoStatusData(store: Store, repoId: string) {
   const latestObj = ((await oldSql(store.pg).get('SELECT max(last_seen) AS latest FROM board_objects WHERE repository_id=?', repoId))?.latest ?? '');
   const latestIgnore = ((await oldSql(store.pg).get("SELECT max(created_at) AS latest FROM dispatch_events WHERE repository_id=? AND decision='ignore'", repoId))?.latest ?? '');
   const latestCheck = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM commit_checks WHERE repository_id=?', repoId))?.latest ?? '');
+  const latestQueue = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM pr_merge_queue_states WHERE repository_id=?', repoId))?.latest ?? '');
+  const latestReq = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM repository_required_checks WHERE repository_id=?', repoId))?.latest ?? '');
   const runningIds = running > 0
     ? (await oldSql(store.pg).all(`SELECT id FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL} ORDER BY id ASC LIMIT 50`, repoId)).map(r => String(r.id))
     : [];
@@ -1018,6 +1073,8 @@ async function computeRepoStatusData(store: Store, repoId: string) {
       `obj:${latestObj}`,
       `ign:${latestIgnore}`,
       `chk:${latestCheck}`,
+      `mq:${latestQueue}`,
+      `req:${latestReq}`,
       `slots:${slots}`,
       guardSig,
     ],
@@ -1056,12 +1113,29 @@ async function projectAiSummary(store: Store, user: Actor, repoId: string, inclu
       return { personal: Number(row?.personal), total, decisions: [] };
     }
     const mine = oldRows(await sql`
-      SELECT t.id, t.repository_id, t.status, t.summary, t.priority, t.object_number, t.created_at, t.updated_at,
+      SELECT t.id, t.repository_id, t.kind, t.status, t.summary, t.priority, t.object_number, t.created_at, t.updated_at,
         (SELECT full_name FROM repositories WHERE id=t.repository_id) AS full_name
       ${mineFilter} ORDER BY t.updated_at, t.id`);
     if (!mine.length) return { personal: 0, total, decisions: [] };
-    const { dispositionByTask, acceptanceByTask } = await loadDecisionTaskEnrichment(store, mine.map(t => String(t.id)));
-    const decisions = mine.map(t => standaloneDecision(t, dispositionByTask.get(String(t.id)), acceptanceByTask.get(String(t.id)))).filter(Boolean);
+    const { dispositionByTask, acceptanceByTask, boardRefByTask } = await loadDecisionTaskEnrichment(store, mine.map(t => String(t.id)));
+    const decisions = (await Promise.all(mine.map(async t => {
+      const entry = standaloneDecision(t, dispositionByTask.get(String(t.id)), acceptanceByTask.get(String(t.id))) as Record<string, any> | null;
+      if (!entry) return null;
+      const mapped = boardRefByTask.get(String(t.id));
+      const oType: 'issue' | 'pr' | null = mapped?.object_type
+        ?? (t.object_number ? (String(t.kind || '').endsWith('.pr') ? 'pr' : 'issue') : null);
+      const oNum = mapped?.object_number ?? (t.object_number ? Number(t.object_number) : null);
+      if (oType && oNum) {
+        const ml = await loadDeliveryMainlineForObject(store, repoId, oType, oNum).catch(() => null);
+        if (ml) {
+          entry.mainline = ml;
+          entry.detail_url = ml.detail_url;
+        } else {
+          entry.detail_url = deliveryDetailUrl(repoId, oType, oNum);
+        }
+      }
+      return entry;
+    }))).filter(Boolean);
     return { personal: decisions.length, total, decisions };
   }, { isolation: 'repeatable read', readOnly: true });
 }
@@ -1186,6 +1260,7 @@ export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery
         object_type: objectType,
         object_number: objNum,
         object_url: objectUrl,
+        detail_url: deliveryDetailUrl(input.repoId, objectType, objNum),
         active_role: activeRole,
         active_role_name: roleDef?.name || activeRole || 'AI',
         active_harness: harnessId,
@@ -1224,6 +1299,7 @@ export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery
         summary: String(t.summary || t.id),
         object_type: objNum ? (isPr ? 'pr' : 'issue') : null,
         object_number: objNum,
+        detail_url: deliveryDetailUrl(input.repoId, objNum ? (isPr ? 'pr' : 'issue') : null, objNum),
         wait_reason_code: wait.code,
         wait_reason: wait.label,
         queued_at: String(t.created_at),

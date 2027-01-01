@@ -1,5 +1,6 @@
 /** @console-modules
  * views/status-text.js
+ * views/delivery-mainline-strip.js
  * views/widgets.js
  * views/automation-ladder.js
  * views/role-flow.js

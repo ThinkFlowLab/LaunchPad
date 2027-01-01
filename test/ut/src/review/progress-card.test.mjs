@@ -1,7 +1,7 @@
 // Unit tests for #49 S2: the single structured in-place progress card (whitelist fields, redaction, markers).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractProgressCardSection, renderProgressCard, upsertProgressCardSection } from '../../../../dist/review/pr-progress-card.js';
+import { extractProgressCardSection, renderProgressCard, renderProgressSnapshot, upsertProgressCardSection } from '../../../../dist/review/pr-progress-card.js';
 import { summaryComment } from '../../../../dist/github/text.js';
 
 const base = {
@@ -109,4 +109,33 @@ test('review summary comments render handed-off progress cards alongside existin
   assert.ok(body.startsWith(card));
   assert.match(body, /No findings\./);
   assert.match(body, /Reviewed commit: abc/);
+});
+
+test('progress card and snapshot append direct fixed delivery mainline URL alongside task progress link (#608)', () => {
+  const enIssueCard = renderProgressCard({ ...base, repositoryId: '101', issueNumber: 42, prNumber: 88 });
+  assert.match(
+    enIssueCard,
+    /\*\*Console\*\*: \[Open task progress\]\(https:\/\/console\.example\/#\/tasks\/task-1\) · \[Delivery mainline\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/issue\/42\)/,
+  );
+
+  const zhPrCard = renderProgressCard({ ...base, language: 'zh', repositoryId: '101', issueNumber: null, prNumber: 88 });
+  assert.match(
+    zhPrCard,
+    /\*\*控制台过程\*\*：\[查看任务过程\]\(https:\/\/console\.example\/#\/tasks\/task-1\) · \[查看交付主线\]\(https:\/\/console\.example\/#\/projects\/101\/delivery\/pr\/88\)/,
+  );
+
+  const snapLines = renderProgressSnapshot({
+    language: 'zh',
+    taskId: 'task-1',
+    progress: null,
+    origin: 'https://console.example/',
+    repositoryId: '101',
+    issueNumber: 42,
+    prNumber: 88,
+  });
+  assert.equal(snapLines.length, 1);
+  assert.equal(
+    snapLines[0],
+    '**控制台过程**：[查看任务过程](https://console.example/#/tasks/task-1) · [查看交付主线](https://console.example/#/projects/101/delivery/issue/42)',
+  );
 });

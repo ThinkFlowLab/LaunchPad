@@ -36,7 +36,7 @@ const words = {
     chain: '已开出 / 已合入 PR 链', chainState: { open: '开放中', merged: '已合入', closed: '已关闭' }, chainPartial: '部分交付', chainComplete: '完整交付', chainUndeclared: '未声明交付完整度',
     escalation: '需要人工继续', escalationReason: (c: number, b: number) => `已连续开出 ${c} 个部分交付 PR，达到上限 ${b}；自动续接已停止并转 bot-needs-human。`, escalationAction: '请人工决定如何拆分或继续剩余验收项；确认后可重新开始开发。', nextBudget: (c: number, b: number) => `已达到连续部分交付上限（${c}/${b}），转 bot-needs-human 等待人工决定`,
     nextComplete: (i: number) => `PR 合入后自动关闭 Issue #${i}`, nextPartial: (i: number) => `继续开发剩余验收项，直至带 Closes #${i} 的收口 PR`, nextBlocked: '等待前置依赖合入后再继续剩余开发', nextFixKeyword: (i: number) => `请在 PR 正文补充 Closes #${i}（已提醒）`, nextUndeclared: (i: number) => `请确认该 PR 是否完整解决 Issue #${i}（完整交付需在 PR 正文写 Closes #${i}，部分交付请说明剩余事项）`,
-    console: '控制台过程', openConsole: '查看任务过程', footer: 'bot 只在这一条卡片里节流更新这次开发的进展。', frozen: (n: number) => `本卡已冻结并交接至 [PR #${n} 进度卡]` },
+    console: '控制台过程', openConsole: '查看任务过程', openMainline: '查看交付主线', footer: 'bot 只在这一条卡片里节流更新这次开发的进展。', frozen: (n: number) => `本卡已冻结并交接至 [PR #${n} 进度卡]` },
   en: { title: 'Development progress card', status: 'Status', working: 'In development', opened: (n: number) => `Pull request #${n} opened`, updated: (n: number) => `Pull request #${n} updated`,
     partialOpened: (n: number) => `Partial pull request #${n} opened`, partialUpdated: (n: number) => `Partial pull request #${n} updated`,
     openedMissing: (n: number, i: number) => `Pull request #${n} opened (missing Closes #${i})`, updatedMissing: (n: number, i: number) => `Pull request #${n} updated (missing Closes #${i})`,
@@ -48,7 +48,7 @@ const words = {
     chain: 'Opened / merged pull requests', chainState: { open: 'open', merged: 'merged', closed: 'closed' }, chainPartial: 'partial', chainComplete: 'complete', chainUndeclared: 'undeclared',
     escalation: 'Needs a person to continue', escalationReason: (c: number, b: number) => `${c} consecutive partial delivery pull requests reached the limit of ${b}; automatic continuation stopped and handed off to bot-needs-human.`, escalationAction: 'A person must decide how to split or continue the remaining acceptance items; development can restart after that.', nextBudget: (c: number, b: number) => `Consecutive partial delivery limit reached (${c}/${b}); waiting for a person (bot-needs-human)`,
     nextComplete: (i: number) => `Merging this pull request closes Issue #${i}`, nextPartial: (i: number) => `Continue the remaining acceptance items until a closing pull request with Closes #${i}`, nextBlocked: 'Wait for the blocking dependency to merge, then continue the remaining work', nextFixKeyword: (i: number) => `Add Closes #${i} to the pull request body (reminder posted)`, nextUndeclared: (i: number) => `Confirm whether this pull request completes Issue #${i} (include Closes #${i} in the PR body for complete delivery, or list the remaining items for a partial delivery)`,
-    console: 'Console', openConsole: 'Open task progress', footer: 'The bot updates this development only in this single throttled card.', frozen: (n: number) => `This card is frozen and handed off to the [pull request #${n} progress card]` },
+    console: 'Console', openConsole: 'Open task progress', openMainline: 'Delivery mainline', footer: 'The bot updates this development only in this single throttled card.', frozen: (n: number) => `This card is frozen and handed off to the [pull request #${n} progress card]` },
 } as const;
 
 const oneLine = (value: unknown, limit: number, redactor: PublicationValues): string => {
@@ -110,6 +110,7 @@ export interface ProgressCardInput {
   milestones: Record<string, any>;
   progress: TaskProgress | null;
   origin?: string | null;
+  repositoryId?: string | null;
   prNumber?: number | null;
   issueNumber?: number | null;
   closingKeywordOk?: boolean | null;
@@ -120,6 +121,25 @@ export interface ProgressCardInput {
   budgetCount?: number;
   budgetMax?: number;
   redactor?: PublicationValues;
+}
+
+/** Builds the fixed console delivery mainline URL (`#/projects/:repoId/delivery/:type/:number`) when object identity is known. */
+export function consoleMainlineUrl(
+  origin: string | null | undefined,
+  repositoryId: string | null | undefined,
+  issueNumber?: number | null,
+  prNumber?: number | null,
+): string | null {
+  const cleanOrigin = typeof origin === 'string' ? origin.replace(/\/+$/, '') : '';
+  const cleanRepo = typeof repositoryId === 'string' ? repositoryId.trim() : '';
+  if (!cleanOrigin || !cleanRepo) return null;
+  if (Number.isSafeInteger(Number(issueNumber)) && Number(issueNumber) > 0) {
+    return `${cleanOrigin}/#/projects/${encodeURIComponent(cleanRepo)}/delivery/issue/${Number(issueNumber)}`;
+  }
+  if (Number.isSafeInteger(Number(prNumber)) && Number(prNumber) > 0) {
+    return `${cleanOrigin}/#/projects/${encodeURIComponent(cleanRepo)}/delivery/pr/${Number(prNumber)}`;
+  }
+  return null;
 }
 
 /** Renders only structured milestones, stage, plan points, changed scope, verification state and the console task link. */
@@ -240,7 +260,12 @@ export function renderProgressCard(input: ProgressCardInput): string {
   }
 
   const origin = typeof input.origin === 'string' ? input.origin.replace(/\/+$/, '') : '';
-  if (origin) parts.push(`**${w.console}**${colon}[${w.openConsole}](${origin}/#/tasks/${encodeURIComponent(input.taskId)})`);
+  if (origin) {
+    const repoId = input.repositoryId ?? (typeof input.task?.repository_id === 'string' ? input.task.repository_id : null);
+    const mainlineLink = consoleMainlineUrl(origin, repoId, input.issueNumber, input.prNumber ?? input.pr?.number);
+    const taskLink = `[${w.openConsole}](${origin}/#/tasks/${encodeURIComponent(input.taskId)})`;
+    parts.push(`**${w.console}**${colon}${mainlineLink ? `${taskLink} · [${w.openMainline}](${mainlineLink})` : taskLink}`);
+  }
   parts.push(`<sub>${w.footer}</sub>`);
   return parts.join('\n\n');
 }
@@ -278,7 +303,7 @@ export async function readProgressCardSection(store: Store, taskId: string, opti
   const budgetState = deliveries.length || budgetEscalated
     ? await partialDeliveryBudgetState(store, String(task.repository_id), issueNumber!).catch(() => null)
     : null;
-  return renderProgressCard({ language, taskId, task, milestones, progress, origin: consoleTaskOrigin(store), prNumber,
+  return renderProgressCard({ language, taskId, task, milestones, progress, origin: consoleTaskOrigin(store), repositoryId: String(task.repository_id), prNumber,
     issueNumber, closingKeywordOk, pr, redactor, deliveries, budgetEscalated,
     budgetCount: budgetState?.count ?? deliveries.filter(item => item.delivery_status === 'partial').length,
     budgetMax: budgetState?.budget ?? 3 });
@@ -302,7 +327,7 @@ export async function readPrProgressCards(store: Store, repositoryId: string, pr
 }
 
 /** Compact stage/scope/verification/console block appended to the Issue milestone card (same whitelisted facts). */
-export function renderProgressSnapshot(input: { language: CardLanguage; taskId: string; progress: TaskProgress | null; origin?: string | null; redactor?: PublicationValues }): string[] {
+export function renderProgressSnapshot(input: { language: CardLanguage; taskId: string; progress: TaskProgress | null; origin?: string | null; repositoryId?: string | null; issueNumber?: number | null; prNumber?: number | null; redactor?: PublicationValues }): string[] {
   const language: CardLanguage = input.language === 'zh' ? 'zh' : 'en', w = words[language], colon = language === 'zh' ? '：' : ': ';
   const redactor = input.redactor ?? { publicationPattern: undefined }, progress = input.progress, parts: string[] = [];
   if (progress) {
@@ -316,6 +341,10 @@ export function renderProgressSnapshot(input: { language: CardLanguage; taskId: 
     parts.push(`**${w.verification}**${colon}${[`${w.passed} ${v.passed} / ${w.failed} ${v.failed} / ${w.running} ${v.running}`, ...latest].join(language === 'zh' ? '；' : '; ')}`);
   }
   const origin = typeof input.origin === 'string' ? input.origin.replace(/\/+$/, '') : '';
-  if (origin) parts.push(`**${w.console}**${colon}[${w.openConsole}](${origin}/#/tasks/${encodeURIComponent(input.taskId)})`);
+  if (origin) {
+    const mainlineLink = consoleMainlineUrl(origin, input.repositoryId, input.issueNumber, input.prNumber);
+    const taskLink = `[${w.openConsole}](${origin}/#/tasks/${encodeURIComponent(input.taskId)})`;
+    parts.push(`**${w.console}**${colon}${mainlineLink ? `${taskLink} · [${w.openMainline}](${mainlineLink})` : taskLink}`);
+  }
   return parts;
 }
