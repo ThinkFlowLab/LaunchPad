@@ -25,6 +25,8 @@ async function mockGitHubForMerge(t) {
     prState: 'open',
     draft: false,
     nativeQueueEnabled: false,
+    tokenSeq: 0,
+    tokenPerms: new Map(),
   };
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -59,23 +61,40 @@ async function mockGitHubForMerge(t) {
       return send({
         id: 900,
         account: { id: 10, login: 'fixture', type: 'Organization' },
-        permissions: { pull_requests: 'read', metadata: 'read' },
+        permissions: { contents: 'read', pull_requests: 'read', metadata: 'read' },
       });
     }
     if (req.method === 'POST' && url.pathname === '/app/installations/900/access_tokens') {
+      const token = `ghs_installation_900_${++state.tokenSeq}`;
+      const perms = body?.permissions && typeof body.permissions === 'object'
+        ? body.permissions
+        : { pull_requests: 'read', metadata: 'read' };
+      state.tokenPerms.set(`Bearer ${token}`, perms);
       return send({
-        token: 'ghs_installation_900',
+        token,
         expires_at: new Date(Date.now() + 3600_000).toISOString(),
-        permissions: { pull_requests: 'read', metadata: 'read' },
+        permissions: perms,
       });
+    }
+    if (req.method === 'DELETE' && url.pathname === '/installation/token') {
+      res.writeHead(204);
+      return res.end();
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/pulls/22/files') {
       return send([{ filename: 'src/digest.ts', status: 'modified' }]);
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/rules/branches/main') {
+      const auth = String(req.headers.authorization || '');
+      if (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read') {
+        return send({ message: 'Resource not accessible by integration' }, 403);
+      }
       return send(state.nativeQueueEnabled ? [{ type: 'merge_queue', ruleset_id: 42 }] : []);
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/branches/main') {
+      const auth = String(req.headers.authorization || '');
+      if (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read') {
+        return send({ message: 'Resource not accessible by integration' }, 403);
+      }
       return send({ name: 'main', protected: false });
     }
     if (req.method === 'GET' && url.pathname === '/repos/fixture/project-102/pulls/22') {
@@ -99,6 +118,10 @@ async function mockGitHubForMerge(t) {
     if (req.method === 'POST' && url.pathname === '/graphql') {
       const q = String(body?.query || '');
       if (q.includes('mergeQueue(branch')) {
+        const auth = String(req.headers.authorization || '');
+        if (auth.startsWith('Bearer ghs_installation_') && state.tokenPerms.get(auth)?.contents !== 'read') {
+          return send({ errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
+        }
         return send({ data: { repository: { mergeQueue: state.nativeQueueEnabled ? { id: 'MQ_NATIVE' } : null } } });
       }
       return send({ data: { enqueuePullRequest: { mergeQueueEntry: { state: 'QUEUED', position: 1 } } } });
