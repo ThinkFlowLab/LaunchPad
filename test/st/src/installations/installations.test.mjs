@@ -224,57 +224,6 @@ test('a repository that leaves the installation drops its cached integration sta
   assert.deepEqual((await admin('/api/integrations')).value.integrations, []);
 });
 
-test('a background check of stale integration chips updates them in place and never reloads the project list', async () => {
-  const integration = (gate_state, stale, checked_at = '') => ({ repository_id: '101', gate_state, gate_detail: '', dashboard_state: 'none', dashboard_detail: '', checked_at, stale });
-  let check = () => [200, { integrations: [integration('live', true)] }];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path === '/api/integrations') return [200, { integrations: [integration('configured', true, '2026-01-01T00:00:00.000Z')] }];
-    if (path === '/api/installations?offset=0&limit=51') return [200, { syncs: [], repositories: [{ id: '101', full_name: 'fixture/project-101', owner_id: '10', installed: true,
-      registered: true, enabled: true, review_enabled: true, development_enabled: false, model_id: 'm', running_tasks: 0, queued_tasks: 0 }] }];
-    if (method === 'POST' && path === '/api/integrations/check') return check();
-    return [404, { error: 'not_found' }];
-  });
-  page.run("var startCalls = 0, projectRoute = () => null; start = async () => { startCalls++; }; me = { role: 'super_admin', csrf_token: 'csrf' }; tab = 'projects';");
-  const settle = () => new Promise(r => setTimeout(r, 50)), gate = line => line.querySelectorAll('[data-integration]').map(chip => chip.textContent);
-  const once = ['GET /api/integrations', 'GET /api/installations?offset=0&limit=51', 'POST /api/integrations/check'];
-  await page.run('render()'); const [line] = page.$('rows').querySelectorAll('.row');
-  const globalLine = page.run("var globalLine = element('article', '', 'global-project-row'); globalLine.dataset.repositoryId = '101'; globalLine.append(...installedIntegration({ gate_state: 'configured' }, { board_enabled: false })); document.getElementById('global-project-test').append(globalLine); globalLine;");
-  assert.deepEqual(gate(line), ['门禁已配置']);
-  assert.deepEqual(gate(globalLine), ['门禁已配置']);
-  const boardChip = line.querySelector('[data-board-status]'); assert.equal(boardChip.textContent, '看板已关闭');
-  await settle();
-  // The check ran once and only the chips changed, although the answer is still stale: the same row stays on the list.
-  assert.equal(page.run('startCalls'), 0); assert.deepEqual(page.requests, once);
-  assert.equal(page.$('rows').querySelector('.row'), line); assert.deepEqual(gate(line), ['门禁已生效']);
-  assert.deepEqual(gate(globalLine), ['门禁已生效']);
-  assert.equal(line.querySelector('[data-board-status]'), boardChip);
-  // A failed check leaves the chips as they are and is not retried either.
-  check = () => [502, { error: 'github_unavailable' }]; page.requests.length = 0;
-  await page.run('render()'); const [next] = page.$('rows').querySelectorAll('.row'); await settle();
-  assert.equal(page.run('startCalls'), 0); assert.deepEqual(page.requests, once);
-  assert.equal(page.$('rows').querySelector('.row'), next); assert.deepEqual(gate(next), ['门禁已配置']);
-  // #869: the failure is said in words above the rows, with the reading the badges still show and one manual read — and
-  // the failure itself scheduled nothing (the request set is still the same three).
-  const status = page.$('rows').querySelector('[data-testid=project-check-status]');
-  assert.ok(status, 'the failed gate check is stated on the list');
-  assert.equal(status.getAttribute('role'), 'status');
-  assert.equal(status.dataset.check, 'integrations');
-  assert.match(status.textContent, /门禁与看板接入检查读取失败（502 · github_unavailable）/);
-  assert.match(status.textContent, /上次读到的结果/);
-  assert.match(status.querySelector('span').textContent, /^上次成功读取：2026-01-01 \d{2}:00:00$/);
-  assert.equal(status.querySelector('button').textContent, '重新检查门禁');
-  // The single manual read replaces the line and the badge together.
-  check = () => [200, { integrations: [integration('live', false, '2026-01-02T00:00:00.000Z')] }];
-  status.querySelector('button').listeners.click[0](); await settle();
-  assert.equal(page.$('rows').querySelector('[data-testid=project-check-status]'), null);
-  assert.deepEqual(gate(next), ['门禁已生效']);
-  assert.equal(page.requests.at(-1), 'POST /api/integrations/check');
-  // Refresh still reloads the page; the manual integration-check control has been removed.
-  page.$('refresh').listeners.click[0]();
-  assert.equal(page.run('startCalls'), 1);
-  assert.equal(page.$('check').listeners.click, undefined);
-});
-
 test('the console reads the output of the command a running task is executing', async t => {
   // The project computer answers the command only when it ends; until then the task is executing it.
   const calls = [];let finish;
@@ -450,7 +399,7 @@ test('sync conclusions count installations and retain gaps, account failures and
     { kind: 'permission', name: 'actions', required: 'write', current: 'read', features: ['release', 'actions_failures', 'actions_dispatch'] },
     { kind: 'event', name: 'workflow_run', features: ['actions_failures'] }];
   missing.results[0].app.missing_events = ['issue_comment'];
-  assert.match(message(missing), /并非全部正常。fixture（安装 7）：Actions 需要「Read and write」，现在「Read-only」（影响发版本、Actions 失败分析、触发 Actions 工作流）；未订阅事件 Workflow run（影响 Actions 失败分析）。点仓库行上的提示查看处理方法。/);
+  assert.match(message(missing), /并非全部正常。fixture（安装 7）：Actions 需要「Read and write」，现在「Read-only」（影响发版本、Actions 失败分析、触发 Actions 工作流）；未订阅事件 Workflow run（影响 Actions 失败分析）。处理方法见列表上方和仓库行上的提示。/);
   assert.equal(conclusion(missing).tone, '');
   assert.match(message(missing), /App 定义仍有缺口，请到「系统设置 → GitHub 接入」查看/);
   missing.results.push({ account_id: 'broken', error: 'github_http_503' });
@@ -461,7 +410,7 @@ test('sync conclusions count installations and retain gaps, account failures and
   // Bot accounts have no installation snapshot; their repositories carry the gaps, and an App-only feature gap counts.
   const bot = structuredClone(good); bot.repositories[0] = { id: '303', full_name: 'fixture/project-303', installation_id: null,
     access_gaps: [{ kind: 'account', name: 'github_app', features: ['release', 'ci_changes', 'actions_failures'] }] };
-  assert.equal(message(bot), '安装列表已同步，权限和事件订阅并非全部正常。fixture/project-303：项目挂在机器人账号上，不是 GitHub App 安装（影响发版本、CI 工作流改动、Actions 失败分析）。点仓库行上的提示查看处理方法。');
+  assert.equal(message(bot), '安装列表已同步，权限和事件订阅并非全部正常。fixture/project-303：项目挂在机器人账号上，不是 GitHub App 安装（影响发版本、CI 工作流改动、Actions 失败分析）。处理方法见列表上方和仓库行上的提示。');
   assert.equal(conclusion(bot).tone, '');
   const appFeatures = structuredClone(good); appFeatures.results[0].app.feature_gaps = [{ kind: 'event', name: 'workflow_run', features: ['actions_failures'] }];
   assert.match(message(appFeatures), /App 定义仍有缺口/);
@@ -522,39 +471,22 @@ test('an installed but never started repository is hidden from the list, survive
   assert.deepEqual(requests, []);
 });
 
-test('global project actions offer deletion and an installed but never started project hides through its endpoint', async () => {
-  const row = (id, extra) => ({ id, full_name: 'fixture/project-' + id, owner_id: '10', installed: true, registered: false, enabled: false,
-    review_enabled: false, development_enabled: false, model_id: null, running_tasks: 0, queued_tasks: 0, permission_missing: [], permissions_stale: false, ...extra });
-  const listing = [row('101'), row('202', { installed: false, registered: true }), row('303', { registered: true, enabled: true, review_enabled: true, model_id: 'm' })];
-  const hiddenRow = { ...row('404'), hidden: true, installed: false };
+test('an installed but never started project hides through its endpoint and comes back through another', async () => {
   const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path === '/api/integrations') return [200, { integrations: [] }];
-    if (path === '/api/installations?offset=0&limit=51') return [200, { syncs: [], repositories: listing }];
-    if (path === '/api/installations/hidden?offset=0&limit=51') return [200, { repositories: [hiddenRow] }];
     if (method === 'DELETE' && path === '/api/installations/101') return [200, { hidden: true }];
     if (method === 'POST' && path === '/api/installations/404/restore') return [200, { hidden: false }];
     return [404, { error: 'not_found' }];
   });
-  page.run("var startCalls = 0; start = async () => { startCalls++; }; var projectRoute = () => null; me = { role: 'super_admin', csrf_token: 'csrf' }; tab = 'projects';");
-  await page.run('render()');
-  assert.ok(page.$('rows').querySelectorAll('.row').every(line => !line.querySelectorAll('button').some(button => button.textContent === '删除')));
-  page.run(`tab = 'settings'; $('rows').replaceChildren(...${JSON.stringify(listing)}.map(project => { const line = element('div', '', 'row'); line.append(installedActions(project, () => start())); return line; }));`);
-  const rows = page.$('rows').querySelectorAll('.row'), actions = line => line.querySelectorAll('button').map(button => button.textContent);
-  assert.deepEqual(rows.map(actions).map(names => names.includes('删除')), [true, true, true]);
+  page.run("var done = 0; me = { role: 'super_admin', csrf_token: 'csrf' }; hideInstalled({ id: '101', full_name: 'fixture/project-101' }, () => { done++; });");
   const view = page.run('confirmView'), settle = () => new Promise(r => setTimeout(r, 20));
-  const texts = selector => view.querySelectorAll(selector).map(node => node.textContent);
-  rows[0].querySelectorAll('button').find(button => button.textContent === '删除').listeners.click[0]();
   assert.equal(view.open, true);
-  assert.ok(texts('p').some(line => line.includes('只从列表里隐藏这一行')));
+  assert.ok(view.querySelectorAll('p').some(line => line.textContent.includes('只从列表里隐藏这一行')));
   view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
   await settle();
   assert.equal(view.open, false);
-  assert.ok(page.requests.includes('DELETE /api/installations/101'));
-  assert.equal(page.run('startCalls'), 1);
-  // The global hidden-project page uses the same authenticated restore handler.
-  page.requests.length = 0; await page.run(`restoreInstalled(${JSON.stringify(hiddenRow)}, () => start())`);
-  assert.deepEqual(page.requests, ['POST /api/installations/404/restore']);
-  assert.equal(page.run('startCalls'), 2);
+  assert.deepEqual([page.requests.splice(0), page.run('done')], [['DELETE /api/installations/101'], 1]);
+  await page.run("restoreInstalled({ id: '404', full_name: 'fixture/project-404' }, () => { done++; })");
+  assert.deepEqual([page.requests, page.run('done')], [['POST /api/installations/404/restore'], 2]);
 });
 
 test('a damaged events grant is unknown for its row instead of failing the whole list', async t => {

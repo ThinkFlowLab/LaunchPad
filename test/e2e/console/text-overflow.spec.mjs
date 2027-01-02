@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { seed } from '../../fixtures/store.mjs';
+import { projectRow } from '../helpers/project-list.mjs';
 
 // #561: long titles and notes ellipsize; 390 keeps 设置 visible and 退出登录 reachable in the #481 account menu; 1440 does not over-truncate medium names.
 
@@ -27,34 +28,17 @@ async function readyIdentity(page, url) {
 
 const longName = 'fixture/an-extraordinarily-long-repository-name-used-to-verify-ellipsis-truncation-on-narrow-screens';
 
-/** #1002: the 操作 ::before caption and the first control (设置, 项目设置, 启动, 恢复…) must not share pixels. */
-async function assertOperationSeparated(page, expected, minCol = 44) {
-  const actionHit = await page.evaluate((title) => {
-    const row = [...document.querySelectorAll('.project-list-row')].find(r => r.querySelector('.row-title')?.textContent === title);
-    const cell = row.querySelector('.project-cell[data-label="actions"]');
-    const controls = [...(cell?.querySelectorAll('button, a') || [])].filter(el => el.getClientRects().length);
-    const setting = controls.find(el => el.textContent.trim() === '设置');
-    const control = setting || controls.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0];
-    const sb = control.getBoundingClientRect();
-    const cb = cell.getBoundingClientRect();
-    const cs = getComputedStyle(cell);
-    const firstCol = parseFloat(cs.gridTemplateColumns);
-    const gap = parseFloat(cs.columnGap || cs.gap) || 0;
-    return {
-      display: cs.display,
-      firstCol,
-      separated: sb.left + 0.5 >= cb.left + firstCol + gap,
-      before: getComputedStyle(cell, '::before').content,
-      controlHeight: sb.height,
-    };
-  }, expected);
-  expect(actionHit.display).toBe('grid');
-  expect(actionHit.firstCol).toBeGreaterThanOrEqual(minCol);
-  expect(actionHit.separated).toBe(true);
-  expect(actionHit.before).toMatch(/操作/);
-  expect(actionHit.controlHeight).toBeGreaterThan(0);
+/** The name of a project, its marks and the commands at the end of its line never share pixels. */
+async function assertNameSeparated(page, id) {
+  const list = await page.evaluate(id => {
+    const row = document.querySelector(`.project-list-row[data-repository-id="${id}"]`), title = row.querySelector('.project-title'), actions = row.querySelector('.project-actions'), style = getComputedStyle(title);
+    const controls = [...actions.querySelectorAll('button, summary, a')].filter(node => node.getClientRects().length).map(node => node.getBoundingClientRect()), name = title.getBoundingClientRect();
+    return { title: title.title, ellipsis: style.textOverflow, nowrap: style.whiteSpace, truncated: title.scrollWidth > title.clientWidth + 1, controls: controls.length,
+      covered: controls.some(box => box.left < name.right && name.left < box.right && box.top < name.bottom && name.top < box.bottom), outside: controls.some(box => box.right > innerWidth), overflow: document.documentElement.scrollWidth };
+  }, id);
+  expect(list).toMatchObject({ covered: false, outside: false }); expect(list.controls).toBeGreaterThan(0);
+  return list;
 }
-
 
 test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名称', async ({ page }) => {
   test.setTimeout(90000);
@@ -84,7 +68,7 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
     await expect(accountMenu).toBeHidden();
     await page.goto(h.admin + '/#/projects');
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
-    await expect(page.locator('.project-list-row .row-title').filter({ hasText: longName })).toBeVisible();
+    await expect(projectRow(page, '202').locator('.project-title')).toBeVisible();
 
     const header = await page.evaluate(() => {
       const account = document.getElementById('console-account');
@@ -97,38 +81,12 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
     expect(header.accountVisible).toBe(true);
     expect(header.overflow).toBe(390);
 
-    const list = await page.evaluate((expected) => {
-      const row = [...document.querySelectorAll('.project-list-row')].find(r => r.querySelector('.row-title')?.textContent === expected);
-      const title = row.querySelector('.row-title');
-      const actions = row.querySelector('.project-cell[data-label="actions"]') || row.querySelector(':scope > .actions');
-      const chips = [...row.querySelectorAll(':scope > .project-cell')].filter(c => !['project', 'actions'].includes(c.dataset.label));
-      const setting = [...(actions?.querySelectorAll('button') || [])].find(b => b.textContent.trim() === '设置');
-      const ts = getComputedStyle(title);
-      const ab = actions.getBoundingClientRect();
-      const firstChipTop = chips.length ? Math.min(...chips.map(c => c.getBoundingClientRect().top)) : Infinity;
-      return {
-        title: title.title,
-        ellipsis: ts.textOverflow,
-        nowrap: ts.whiteSpace,
-        truncated: title.scrollWidth > title.clientWidth + 1,
-        actionsAboveChips: ab.bottom <= firstChipTop + 2,
-        settingVisible: !!setting && setting.getBoundingClientRect().height > 0,
-        overflow: document.documentElement.scrollWidth,
-      };
-    }, longName);
-    expect(list.title).toBe(longName);
-    expect(list.ellipsis).toBe('ellipsis');
-    expect(list.nowrap).toBe('nowrap');
-    expect(list.truncated).toBe(true);
-    expect(list.actionsAboveChips).toBe(true);
-    expect(list.settingVisible).toBe(true);
-    expect(list.overflow).toBe(390);
-    // #1002: the 操作 caption and 设置 button must not share the same pixels.
-    await assertOperationSeparated(page, longName, 44);
+    const list = await assertNameSeparated(page, '202');
+    expect(list).toMatchObject({ title: longName, ellipsis: 'ellipsis', nowrap: 'nowrap', truncated: true, overflow: 390 });
 
     await page.setViewportSize({ width: 320, height: 700 });
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
-    await assertOperationSeparated(page, longName, 44);
+    await assertNameSeparated(page, '202');
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 
     await page.setViewportSize({ width: 390, height: 844 });
@@ -179,44 +137,10 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.goto(h.admin + '/#/projects');
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
-    await expect(page.locator('.project-list-row .row-title').filter({ hasText: 'fixture/project-101' })).toBeVisible();
+    await expect(projectRow(page, '101')).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
-    const desktop = await page.evaluate(() => {
-      const medium = [...document.querySelectorAll('.row-title')].find(el => el.textContent.trim() === 'fixture/project-101');
-      const cell = medium.closest('.project-cell[data-label="project"]');
-      const link = cell?.querySelector(':scope > a');
-      const note = link?.querySelector('small');
-      const role = document.querySelector('.current-user-role');
-      const ts = getComputedStyle(medium);
-      const nameBox = medium.getBoundingClientRect();
-      const linkBox = link ? link.getBoundingClientRect() : { top: 0 };
-      return {
-        shown: medium.textContent,
-        truncated: medium.scrollWidth > medium.clientWidth + 1,
-        ellipsis: ts.textOverflow,
-        roleDisplay: role ? getComputedStyle(role).display : 'missing',
-        overflow: document.documentElement.scrollWidth,
-        // The project's link must sit under the name, not share its line (CI fonts used to
-        // truncate fixture/project-101 when the link and its note sat in an auto column).
-        linkBelowName: linkBox.top >= nameBox.bottom - 1,
-        linkText: link?.querySelector('span')?.textContent || '',
-        noteTitle: note?.title || '',
-        noteText: note?.textContent || '',
-      };
-    });
-    expect(desktop.shown).toBe('fixture/project-101');
-    expect(desktop.truncated).toBe(false);
-    expect(desktop.ellipsis).toBe('ellipsis');
-    expect(desktop.roleDisplay).not.toBe('none');
-    expect(desktop.overflow).toBe(1440);
-    expect(desktop.linkBelowName).toBe(true);
-    expect(desktop.linkText).toBe('任务');
-    expect(desktop.noteTitle).toBe(desktop.noteText);
-    expect(desktop.noteTitle).toBeTruthy();
-    // A clamped list subtitle always carries its full text in title (F4: the clamp is scoped to .row-content > p).
-    const subtitles = await page.evaluate(() => [...document.querySelectorAll('.console-ready .row-content > p')].map(p => ({ clamp: getComputedStyle(p).webkitLineClamp, title: p.title, text: p.textContent })));
-    expect(subtitles.length).toBeGreaterThan(0);
-    for (const line of subtitles) { expect(line.clamp).toBe('2'); expect(line.title).toBe(line.text); }
+    expect(await assertNameSeparated(page, '101')).toMatchObject({ title: 'fixture/project-101', truncated: false, overflow: 1440 });
+    await expect(page.locator('.current-user-role').first()).toBeVisible();
 
     await readyIdentity(page, h.admin + '/#/identity');
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(1440);

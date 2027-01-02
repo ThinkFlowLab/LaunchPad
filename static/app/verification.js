@@ -121,16 +121,25 @@ async function finishGithubVerification(next) {
 async function applyGithubRepositories(next, listed) {
   // Signed out or switched accounts while the list was read: the new session's own start() draws its pages.
   if (!me || me.id !== next.id) return;
-  // A read that listed the whole thing — this one and the notice's own button are the only two — is the recovery.
-  clearGithubRepositoriesUnread();
-  repositories = listed;
-  if (typeof scopePickerRepositoriesOwner !== 'undefined') scopePickerRepositoriesOwner = me.id;
-  if (typeof renderCurrentUser === 'function') renderCurrentUser();
+  takeGithubRepositories(listed);
   const settingsAppRoute = tab === 'settings' && /^#\/settings\/(?:feishu|github)(?:[?/]|$)/.test(location.hash);
   const editing = (tab === 'identity' || settingsAppRoute) && identityFormBeingEdited();
   if (!editing && !projectRoute() && (['projects', 'identity'].includes(tab) || settingsAppRoute)) { await route(); return true; }
   if (typeof syncConsoleShell === 'function') syncConsoleShell(projectRoute());
   return false;
+}
+// A read that listed every project is the recovery: the one after the check, the notice's own button, or 项目 itself.
+function takeGithubRepositories(listed) {
+  clearGithubRepositoriesUnread();
+  repositories = listed;
+  if (typeof scopePickerRepositoriesOwner !== 'undefined') scopePickerRepositoriesOwner = me.id;
+  if (typeof renderCurrentUser === 'function') renderCurrentUser();
+}
+/** 项目 read the whole list on its own (workspace/projects.js): a notice that waits for that read goes, and the project picker follows. */
+function recoverGithubRepositories(listed) {
+  if (!githubRepositoriesUnreadShowing()) return;
+  takeGithubRepositories(listed);
+  if (typeof syncConsoleShell === 'function') syncConsoleShell(projectRoute());
 }
 // The views the check feeds, drawn into the state they are in now: the check finished, the list not read. The identity
 // root is redrawn from its own reads; the project list shows the failed read where the list itself lives and carries no
@@ -141,13 +150,7 @@ async function showRepositoriesUnread(next, err) {
   if (!editing && (tab === 'identity' || settingsAppRoute)) await route().catch(error);
   // #945: only the page that reads this very list shows the failed read. A super administrator's list page reads
   // /api/installations, so its rows stay whatever that read answered.
-  else if (!projectRoute() && tab === 'projects' && $('rows') && me && me.role !== 'super_admin') {
-    $('rows').removeAttribute('aria-busy');
-    $('count').textContent = '读取失败';
-    $('rows').replaceChildren(consoleState('项目列表未能读取',
-      `${err && err.message ? err.message : '请求失败'}。权限核验已完成；页面上方的「${t('verification.repositories_retry')}」会重新读取这份列表，并更新项目切换器。`,
-      { tone: 'error' }));
-  }
+  else if (!projectRoute() && tab === 'projects' && me && me.role !== 'super_admin' && typeof showProjectsUnread === 'function') showProjectsUnread(err);
   if (typeof syncConsoleShell === 'function') syncConsoleShell(projectRoute());
   showGithubRepositoriesUnread(next);
 }
@@ -167,8 +170,7 @@ function drawGithubRepositoriesUnread() {
     button(t('verification.repositories_retry'), () => readGithubRepositoriesAgain(next), 'btn-secondary'));
 }
 // The notice, its owner and the failed state on the line go together: only a read of the whole project list clears them
-// (applyGithubRepositories), so a page read — which asks for one offset, one limit and maybe a filter — cannot shrink the
-// project picker to the fifty rows it happened to see, and a filtered read cannot take the notice away either.
+// (takeGithubRepositories).
 function clearGithubRepositoriesUnread() {
   if (repositoriesUnreadOwner == null) return;
   repositoriesUnreadOwner = null;
@@ -185,7 +187,7 @@ async function readGithubRepositoriesAgain(next) {
   catch (err) { if (me && me.id === next.id) showGithubRepositoriesUnread(next); return; }
   // Another account signed in while the list was read: its own start() draws its pages and its own line.
   if (!me || me.id !== next.id) return;
-  // The read that just succeeded is the recovery — it listed the whole list, so applyGithubRepositories clears the notice;
+  // The read that just succeeded listed every project, so applyGithubRepositories clears the notice;
   // a render failure after it still goes through the console's error path.
   await applyGithubRepositories(next, listed).catch(error);
 }

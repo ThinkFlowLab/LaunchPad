@@ -30,13 +30,13 @@ test('GitHub 登录不等权限核验：先进控制台并显示核验进度，�
     // The project list does not claim there is nothing to manage while the answer is still coming.
     await consoleNavigate(page, '项目');
     await expect(page).toHaveURL(/#\/projects$/);
-    await expect(page.locator('#rows').getByRole('heading', { name: '正在核验 GitHub 权限' })).toBeVisible();
-    await expect(page.getByText('已登录，尚无可管理的项目')).toHaveCount(0);
+    await expect(page.locator('.project-rows').getByRole('heading', { name: '正在核验 GitHub 权限' })).toBeVisible();
+    await expect(page.getByText('已登录，还没有你能管理的项目')).toHaveCount(0);
     await shots('projects-verifying');
     // The check ends: the line goes, and the project and the project picker entry appear without reloading the page.
     release();
     await expect(line).toBeHidden();
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
     await expect(page.locator('#console-scope-projects [role=option][title="fixture/project-101"]')).toHaveCount(1);
     await shots('projects-verified');
     expect(errors).toEqual([]);

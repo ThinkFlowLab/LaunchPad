@@ -91,7 +91,7 @@ for (const [width, height] of viewports) {
       await page.getByRole('button', { name: '登录', exact: true }).click();
       await expect(page.locator('#workspace')).toBeVisible();
       await page.goto(h.admin + '/#/projects');
-      await expect(page.locator('#page-title')).toHaveText('项目');
+      await expect(page.getByRole('heading', { level: 1, name: '项目', exact: true })).toBeVisible();
       const problems = [], checked = [], detail = [];
 
       // 任务 and 项目体检 (also by their old overview addresses) keep one visible h1 and an unbroken heading order.

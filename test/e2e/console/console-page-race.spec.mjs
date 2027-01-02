@@ -105,7 +105,7 @@ test('列表读还在进行时切到控制台页，六轮都不按 tab 名请求
   } finally { await h.stop(); }
 });
 
-test('关闭 store 时交付健康快照的在途聚合读取不会产生 unhandledRejection', async ({ page }) => {
+test('关闭 store 时项目页健康数字的在途聚合读取不会产生 unhandledRejection', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness();
   const unhandled = [];
@@ -116,7 +116,7 @@ test('关闭 store 时交付健康快照的在途聚合读取不会产生 unhand
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
     await repository(admin, a.id, '102');
-    await signIn(page, h, password, '#/projects');
+    await signIn(page, h, password, '#/settings');
     await expect(page.locator('#workspace')).toBeVisible();
 
     // Hold the PR aggregate table locked so the eager cross-repo snapshot/observability reads are
@@ -135,7 +135,7 @@ test('关闭 store 时交付健康快照的在途聚合读取不会产生 unhand
       return originalUnsafe.call(this, text, ...rest);
     };
     const requested = page.waitForRequest(r => r.url().includes('/api/pr-metrics/cross-repo-snapshot'));
-    await page.getByTestId('projects-view-switch').getByRole('button', { name: '交付健康快照' }).click();
+    await page.evaluate(() => { location.hash = '#/projects'; });
     await requested;
     await Promise.race([
       readsInFlight,

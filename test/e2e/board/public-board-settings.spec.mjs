@@ -4,6 +4,7 @@ import { testPassword } from '../../fixtures/helpers.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
 import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { openProjectMenu, projectRow } from '../helpers/project-list.mjs';
 
 test('repository list switches replace legacy board execution and control public visibility before activation', async ({ page }) => {
   const cleanup = [], f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
@@ -16,55 +17,38 @@ test('repository list switches replace legacy board execution and control public
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    const row = id => page.locator(`#rows .project-list-row[data-repository-id="${id}"]`);
-    const privateSwitch = row('101').getByRole('switch', { name: 'octo/hello 看板', exact: true });
-    const publicSwitch = row('202').getByRole('switch', { name: 'octo/public-project 看板', exact: true });
-    await expect(privateSwitch).toHaveAttribute('aria-checked', 'false');
-    await expect(privateSwitch).toBeEnabled();
-    await expect(publicSwitch).toHaveAttribute('aria-checked', 'true');
+    const row = id => projectRow(page, id), message = page.locator('#message'), dialog = page.getByRole('dialog');
+    const command = async (id, name) => (await openProjectMenu(page, id)).getByRole('button', { name, exact: true });
+    const offered = async (id, name) => { await expect(await command(id, name)).toBeEnabled(); await page.keyboard.press('Escape'); };
+    // The private one is closed and the public one open, before either project was started.
+    await expect(row('101')).toContainText('未启动');
+    await offered('101', '开启公开看板…'); await offered('202', '关闭公开看板…');
     let writes = 0;
     page.on('request', request => { if (request.method() === 'PATCH' && /\/api\/installations\/\d+\/board$/.test(request.url())) writes++; });
-    await privateSwitch.click();
-    const dialog = page.getByRole('dialog');
+    await (await command('101', '开启公开看板…')).click();
     await expect(dialog).toContainText('项目：octo/hello'); await expect(dialog).toContainText('允许无需登录访问');
     for (const width of [320, 390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), String(width)).toBe(true);
       await expect(dialog.getByRole('button', {name: '取消', exact: true})).toBeInViewport();
     }
-    await expect(privateSwitch).toHaveAttribute('aria-checked', 'false'); expect(writes).toBe(0);
-    await dialog.getByRole('button', {name: '取消', exact: true}).click();
-    await expect(row('101').getByRole('status')).toHaveText('已取消公开看板变更'); expect(writes).toBe(0);
-    await expect(row('101')).toContainText('未启动');
-    // Gate onboarding is gone (#931): the row offers no CI entry of its own.
-    await expect(row('101').getByRole('button', { name: '接入门禁', exact: true })).toHaveCount(0);
-    for (const width of [1440, 390]) {
-      await page.setViewportSize({ width, height: 900 }); await row('101').scrollIntoViewIfNeeded();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), String(width)).toBe(true);
-    }
-    await page.setViewportSize({ width: 1920, height: 900 });
+    await dialog.getByRole('button', {name: '取消', exact: true}).click(); await offered('101', '开启公开看板…'); expect(writes).toBe(0);
     await page.route('**/api/installations/101/board', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"temporary_unavailable"}' }));
-    await privateSwitch.click();
-    await dialog.getByRole('button', {name: '开启公开看板', exact: true}).click();
-    await expect(row('101').getByRole('status')).toContainText('看板保存失败');
-    await expect(privateSwitch).toHaveAttribute('aria-checked', 'false');
+    await (await command('101', '开启公开看板…')).click(); await dialog.getByRole('button', {name: '开启公开看板', exact: true}).click();
+    await expect(message).toContainText('公开看板没有保存'); await offered('101', '开启公开看板…');
     await page.unroute('**/api/installations/101/board');
-    await publicSwitch.click(); await dialog.getByRole('button', {name: '关闭公开看板', exact: true}).click(); await expect(publicSwitch).toHaveAttribute('aria-checked', 'false');
-    await privateSwitch.click(); await dialog.getByRole('button', {name: '开启公开看板', exact: true}).click(); await expect(privateSwitch).toHaveAttribute('aria-checked', 'true');
-    await expect(row('101').getByRole('status')).toHaveText('看板已开启；数据公开可访问');
+    await (await command('202', '关闭公开看板…')).click(); await dialog.getByRole('button', {name: '关闭公开看板', exact: true}).click(); await expect(message).toContainText('octo/public-project 的公开看板已关闭。');
+    await (await command('101', '开启公开看板…')).click(); await dialog.getByRole('button', {name: '开启公开看板', exact: true}).click(); await expect(message).toContainText('octo/hello 的公开看板已开启，无需登录即可访问。');
     await f.boards.drain(); await page.reload();
-    await expect(row('101').getByRole('link', { name: '查看看板', exact: true })).toBeVisible({ timeout: 10000 });
+    await expect((await openProjectMenu(page, '101')).getByRole('link', { name: '打开公开看板' })).toHaveAttribute('href', /\/boards\/octo\/hello\/$/); await page.keyboard.press('Escape');
     expect((await f.get('/boards/octo/hello/data/snapshot.json')).status).toBe(200);
-    await page.reload(); await expect(privateSwitch).toHaveAttribute('aria-checked', 'true'); await expect(publicSwitch).toHaveAttribute('aria-checked', 'false');
-    await page.setViewportSize({ width: 1440, height: 900 });
+    await offered('101', '关闭公开看板…'); await offered('202', '开启公开看板…');
+    // On a phone the menu stays inside the screen.
     await page.setViewportSize({ width: 390, height: 844 });
+    const box = await (await openProjectMenu(page, '101')).boundingBox(); expect(box.x).toBeGreaterThanOrEqual(0); expect(box.x + box.width).toBeLessThanOrEqual(390);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await expect(privateSwitch).toBeVisible();
-    const previousWrites = writes;
-    await privateSwitch.click(); await expect(dialog).toContainText('保存后停止对外提供本项目看板');
-    await dialog.getByRole('button', {name: '取消', exact: true}).click();
-    await expect(privateSwitch).toHaveAttribute('aria-checked', 'true'); expect(writes).toBe(previousWrites);
-    await privateSwitch.click(); await dialog.getByRole('button', {name: '关闭公开看板', exact: true}).click(); await expect(privateSwitch).toHaveAttribute('aria-checked', 'false');
+    await (await command('101', '关闭公开看板…')).click(); await expect(dialog).toContainText('保存后停止对外提供本项目看板');
+    await dialog.getByRole('button', {name: '关闭公开看板', exact: true}).click(); await expect(message).toContainText('octo/hello 的公开看板已关闭。');
     expect((await f.get('/boards/octo/hello/data/snapshot.json')).status).toBe(404);
     expect((await f.get('/dashboard/data/index.json')).data.repos).toEqual([]);
     expect(copyGet(f.h.store, 'SELECT count(*) n FROM repositories').n).toBe(0);
@@ -80,7 +64,7 @@ test('a public-board choice cannot write after leaving the page that opened it',
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     let writes = 0; page.on('request', request => { if (request.method() === 'PATCH' && request.url().endsWith('/api/installations/101/board')) writes++; });
-    await page.getByRole('switch', { name: 'octo/hello 看板', exact: true }).click();
+    await (await openProjectMenu(page, '101')).getByRole('button', { name: '开启公开看板…', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '开启公开看板？', exact: true }); await expect(dialog).toBeVisible();
     await page.evaluate(() => { location.hash = '#/costs'; }); await expect(page).toHaveURL(/#\/costs$/);
     await dialog.getByRole('button', { name: '开启公开看板', exact: true }).click(); await expect(dialog).toHaveCount(0);

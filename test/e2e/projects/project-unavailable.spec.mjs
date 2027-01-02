@@ -9,7 +9,7 @@ async function signIn(browser, h, width, username, password) {
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(h.admin + '/#/projects'); await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
-  await expect(page.locator('#rows')).toContainText('fixture/project-101');
+  await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
   return { context, page, errors };
 }
 
@@ -41,7 +41,7 @@ test('#614 无权限的项目地址：人话说明、面包屑「无法打开项
       await page.locator('#project-page summary', { hasText: '详细信息' }).click();
       await expect(page.locator('#project-page .console-state-details code')).toHaveText('403 · repository_forbidden');
       await page.locator('#project-page').getByRole('link', { name: '返回项目列表', exact: true }).click();
-      await expect(page).toHaveURL(/#\/projects$/); await expect(page.locator('#rows')).toContainText('fixture/project-101');
+      await expect(page).toHaveURL(/#\/projects$/); await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
       expect(errors).toEqual([]); await context.close();
     }
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
@@ -67,7 +67,7 @@ test('#614 超级管理员打开不存在的项目：「找不到这个项目」
       await expect(back).toBeVisible(); await expect(back).toHaveAttribute('href', '#/projects');
       const box = await back.boundingBox(); expect(box.x).toBeGreaterThanOrEqual(0); expect(box.x + box.width).toBeLessThanOrEqual(width);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await back.click(); await expect(page).toHaveURL(/#\/projects$/); await expect(page.locator('#rows')).toContainText('fixture/project-101');
+      await back.click(); await expect(page).toHaveURL(/#\/projects$/); await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
       expect(errors).toEqual([]); await context.close();
     }
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

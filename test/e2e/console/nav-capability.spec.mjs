@@ -112,7 +112,7 @@ test('a background permission check reaches the scope bar without a fresh projec
     // Open the list so the check answers, then come back: the bar has to show what the check returned, not the row it
     // cached before that answer. A fresh project read would bring the old gap back, so no read may be needed here.
     await page.evaluate(() => { location.hash = '#/projects'; });
-    await expect(page.locator('#rows .project-list-row')).toHaveCount(1);
+    await expect(page.locator('.project-list-row')).toHaveCount(1);
     await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(page.locator('#console-project')).toContainText('project-101');
     await expect(badge).toHaveCount(0);
@@ -161,7 +161,7 @@ test.describe('admin-area', () => {
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.locator('#workspace')).toBeVisible();
-    await expect(page.locator('#rows .row')).toHaveCount(1);
+    await expect(page.locator('.project-list-row')).toHaveCount(1);
   }
 
   // System Settings is unified across all roles and filtered by capability; Personal Settings holds pure personal items only.

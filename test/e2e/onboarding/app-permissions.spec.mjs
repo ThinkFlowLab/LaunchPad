@@ -5,6 +5,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { selectLocale } from '../helpers/console-navigation.mjs';
 import { InstallationSync } from '../../../dist/app/installations.js';
+import { openProjectSettings } from '../helpers/project-list.mjs';
 
 // #527: an English console must leave no Chinese word in the permission report, so the case counts the CJK words that
 // survive the language switch instead of trusting one or two labels.
@@ -85,25 +86,23 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await expect(result).toContainText('App 权限和事件订阅齐全，覆盖全部功能。'); await expect(result).not.toContainText('安装'); await expect(settingsLink).toBeVisible();
     await page.setViewportSize({ width: 1365, height: 900 }); await page.goto(h.admin + '/#/projects');
     await expect(page.getByRole('button', { name: '检查接入', exact: true })).toHaveCount(0);
-    const row = id => page.locator(`#rows .project-list-row[data-repository-id="${id}"]`), message = page.locator('#message'), chip = id => row(id).locator('[data-permission]');
+    // What one App lacks is said once, above the list, for every repository it works in; the lines stay unmarked.
+    const message = page.locator('#message'), gap = page.locator('[data-notice^="app-"]'), marks = page.locator('.project-list-row [data-part="gap"]');
     const syncButton = page.getByRole('button', { name: '同步安装列表', exact: true });
     async function sync() {
       await syncButton.click();
-      // The click handler re-enables the button only after refreshing rows and writing the notice.
-      await page.waitForFunction(() => document.querySelector('#sync:enabled') !== null, undefined, { timeout: 5000 });
+      // The conclusion is written after the list was read again; while the sync runs the message says so.
+      await expect(message).toContainText(/安装列表已同步|同步失败/, { timeout: 15000 });
     }
     await sync(); await expect(message).toContainText('权限和事件订阅并非全部正常。');
     await expect(message).toContainText('fixture（安装 7）：Actions 需要「Read and write」，现在「Read-only」（影响发版本、触发 Actions 工作流）');
     await expect(message).toContainText('未订阅事件 Pull request review（影响检视、开发）'); await expect(message).toContainText('未订阅事件 Check run（影响控制台检查状态展示）'); await expect(message).toContainText('未订阅事件 Workflow run（影响看板、Actions 失败分析）');
     await expect(message).not.toContainText('paused');
-    for (const id of ['101', '202']) {
-      await expect(chip(id)).toHaveText('权限不足 · 事件未订阅'); await expect(chip(id).locator('svg.status-icon')).toBeVisible();
-      await expect(chip(id)).toHaveAttribute('title', /Actions 需要.*Workflows 需要.*Pull request review comment.*Workflow run/);
-    }
+    await expect(gap).toHaveCount(1); await expect(gap).toContainText('GitHub App「Department App」缺少权限'); await expect(gap).toContainText('涉及 2 个仓库'); await expect(marks).toHaveCount(0);
     // Every gap shares one impact summary, one set of steps, and direct links instead of repeating the same prose per item.
-    await chip('101').click();
+    await gap.getByRole('button', { name: '处理方法' }).click();
     const gapsView = page.locator('dialog.access-dialog'), guidance = gapsView.getByTestId('github-gap-guidance'), items = guidance.locator('.github-gap-requirements > li');
-    await expect(gapsView.getByRole('heading', { name: '权限与事件缺口 · fixture/project-101' })).toBeVisible(); await expect(items).toHaveCount(10);
+    await expect(gapsView.getByRole('heading', { name: '权限与事件缺口 · Department App' })).toBeVisible(); await expect(items).toHaveCount(10);
     await expect(items.nth(1)).toContainText('Workflows：设为可读写（Read and write）；当前没有这项权限（No access）');
     await expect(guidance).toContainText('Review request'); await expect(guidance).toContainText('Accept new permissions');
     await expect(guidance).toContainText('CI 工作流改动（手动使用时）：推不了改动 .github/workflows 的 bot 分支，这类 PR 开不出来');
@@ -126,8 +125,8 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     app.events = ['issues', 'pull_request']; await sync();
     await expect(message).toContainText('App 定义仍有缺口，请到「系统设置 → GitHub 接入」查看。');
     app.events = allEvents; installations[0].permissions = everything; await sync();
-    await expect(chip('101')).toHaveText('事件未订阅');
-    await row('101').getByRole('button', { name: '设置', exact: true }).click();
+    await expect(gap).toContainText('没有订阅事件'); await expect(gap).not.toContainText('缺少权限');
+    await openProjectSettings(page, '101');
     await expect(page.locator('#console-permission [data-permission]')).toHaveText('事件未订阅');
     await expect(page.locator('#console-permission [data-permission]')).toHaveAttribute('title', /Pull request review comment.*Workflow run/);
     await expect(page.locator('.project-head h1')).toHaveText('基本与自动化');
@@ -150,25 +149,24 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     installations[0].events = allEvents; await sync();
     await expect(message.locator('span')).toHaveText('安装列表已同步，1 个安装的权限和事件订阅都正常。');
     await expect(message.locator('span')).toHaveClass('view-success');
-    // #977: a fresh empty reading names its state on the settings table too, instead of leaving an empty cell.
-    await expect(chip('101')).toHaveText('正常'); await expect(chip('202')).toHaveText('正常');
-    // Without workflow_run both rows are flagged; switching the feature on only raises that row from blue to amber.
+    await expect(gap).toHaveCount(0);
+    // A missing event is information until a project uses what it stops; then it is a warning.
     installations[0].events = [...events, 'check_run', 'check_suite', 'status', 'push', 'release'];
+    await sync(); await expect(gap).toHaveClass(/is-info/);
     expect((await admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: true })).status).toBe(200);
     await sync(); await expect(message).toContainText('未订阅事件 Workflow run（影响看板、Actions 失败分析）');
-    await expect(chip('101')).toHaveText('事件未订阅'); await expect(chip('101')).toHaveClass(/status-warning/);
-    await expect(chip('202')).toHaveText('事件未订阅'); await expect(chip('202')).toHaveClass(/status-info/);
-    await chip('101').click(); await expect(items).toHaveCount(1); await expect(guidance).toContainText('涉及：看板（未开启）、Actions 失败分析（已开启）');
+    await expect(gap).toHaveClass(/is-warning/); await expect(gap).toContainText('没有订阅事件 Workflow run，涉及 2 个仓库。');
+    await gap.getByRole('button', { name: '处理方法' }).click(); await expect(items).toHaveCount(1); await expect(guidance).toContainText('涉及：看板（未开启）、Actions 失败分析（已开启）');
     await expect(guidance).toContainText('只补事件时，保存后即生效，不必再接受新权限');
     await expect(guidance).not.toContainText('Review request'); await expect(guidance).not.toContainText('Accept new permissions');
     await gapsView.getByRole('button', { name: '关闭', exact: true }).click();
     for (const [width, height] of [[1365, 900], [390, 844]]) {
-      await page.setViewportSize({ width, height }); await row('101').scrollIntoViewIfNeeded();
+      await page.setViewportSize({ width, height }); await gap.scrollIntoViewIfNeeded();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.setViewportSize({ width: 1365, height: 900 });
     installations[0].events = allEvents; await sync();
-    await expect(message.locator('span')).toHaveText('安装列表已同步，1 个安装的权限和事件订阅都正常。'); await expect(chip('101')).toHaveText('正常');
+    await expect(message.locator('span')).toHaveText('安装列表已同步，1 个安装的权限和事件订阅都正常。'); await expect(gap).toHaveCount(0);
     // A failed account sync cannot turn cached grants into an all-normal conclusion.
     failInstallations = true; await sync();
     await expect(message).toContainText('部分账号同步失败：Department App（github_http_503）');

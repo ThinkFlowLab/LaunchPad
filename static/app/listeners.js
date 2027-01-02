@@ -60,19 +60,9 @@ $('logout').addEventListener('click', async () => {
   if (name === 'management') { void openManagementPage(consoleScope()).catch(error); return; }
   if (typeof confirmKnowledgeLeave === 'function' && !await confirmKnowledgeLeave()) return;
   const address = item.getAttribute('href') || (['projects', ...projectConsolePages].includes(name) ? consolePageAddress(name) : tabAddresses[name]);
-  if (location.hash !== address) history.pushState(null, '', address); offset = 0; route().catch(error);
+  if (location.hash !== address) history.pushState(null, '', address); route().catch(error);
 });
 $('refresh').addEventListener('click', () => start().catch(error));
 // The onboarding dialog calls this once a run reaches a terminal state.
 window.refreshIntegrations = () => api('/api/integrations/check', 'POST', {}).then(() => start()).catch(() => {});
-$('sync').addEventListener('click', async () => {
-  $('sync').disabled = true; notice('message', '正在从 GitHub 同步安装列表…');
-  try { const result = await api('/api/installations/sync', 'POST', {}); if (typeof forgetConsoleGaps === 'function') forgetConsoleGaps(); await start(); const conclusion = installationSyncNotice(result); notice('message', conclusion.text, conclusion.tone); }
-  catch (err) { notice('message', '安装列表同步失败：' + readErrorText(err) + '，还不能判断全部正常。', '', 'alert'); } finally { $('sync').disabled = false; }
-});
-$('filters').addEventListener('submit', event => { event.preventDefault(); offset = 0; render().catch(error); });
-if ($('role-filter')) $('role-filter').addEventListener('change', () => { offset = 0; render().catch(error); });
-$('hidden-filter').addEventListener('change', () => { offset = 0; render().catch(error); });
-for (const [id, delta] of [['previous', -50], ['next', 50]]) $(id).addEventListener('click', () => { offset += delta; render().catch(error); });
 document.addEventListener('DOMContentLoaded',()=>start().catch(error),{once:true});
-setInterval(()=>{if(me&&tab==='projects'&&!$('hidden-filter').checked&&!projectRoute()&&!document.querySelector('dialog[open]')&&projectActivityDue())refreshProjectActivity();},5000);

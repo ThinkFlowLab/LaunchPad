@@ -77,7 +77,6 @@ body.console-ready main { margin: 0 0 0 var(--console-rail); padding: var(--spac
 .console-ready .card.list-panel:has(> #identity-panel:not([hidden])) > .heading.toolbar { padding: 0 0 var(--space-4); border-bottom: 0; }
 .console-ready .toolbar { padding: var(--space-4) var(--space-6); border-bottom: 1px solid var(--color-border); }
 .console-ready .list-panel > #costs-panel { border-top: 0; }
-.console-ready #paging { padding: var(--space-3) var(--space-6); }
 .console-ready .toolbar h1 { font-size: var(--font-size-display); font-weight: 650; line-height: var(--line-height-tight); letter-spacing: -.02em; }
 .page-scope { margin: 0; font-size: var(--font-size-1); font-weight: 550; letter-spacing: .02em; color: var(--color-text-muted); }
 .page-scope[hidden] { display: none; }
@@ -89,7 +88,6 @@ body.console-ready main { margin: 0 0 0 var(--console-rail); padding: var(--spac
 .console-platform-header .title-group { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
 .console-platform-header #page-title { margin: 0; font-size: var(--font-size-display); font-weight: 650; line-height: var(--line-height-tight); letter-spacing: -.02em; }
 .console-platform-header #refresh { flex: none; min-height: 36px; padding: 6px 10px; }
-.console-ready #filters { background: var(--color-surface-alt); padding: var(--space-4) var(--space-6); }
 .console-ready .row { padding: var(--space-4) var(--space-6); min-height: 60px; }
 .console-ready .row strong { font-size: var(--font-size-row); }
 .console-ready .row p { font-size: var(--font-size-label); line-height: 1.65; }
@@ -264,8 +262,6 @@ body.console-ready .management-page { left: var(--console-rail); }
   #console-sidebar #identity #logout { padding: 0 4px; gap: 3px; }
   .console-ready .toolbar { padding: var(--space-5); }
   .console-ready .toolbar h1, .console-platform-header #page-title { font-size: var(--font-size-display); }
-  .console-ready #filters { flex-wrap: wrap; padding: var(--space-4) var(--space-5); }
-  .console-ready #filters label { flex-basis: 40%; }
 }
 @media (max-width:767px) {
   :root { --console-header: 56px; }
@@ -284,14 +280,11 @@ body.console-ready .management-page { left: var(--console-rail); }
   .console-ready input:not([type=checkbox]):not([type=radio]), .console-ready select, .console-ready textarea { font-size: var(--font-size-touch) !important; }
   .console-ready :is(button, .button-link, input:not([type=checkbox]):not([type=radio]), select, summary) { min-height: var(--control-min); }
   .console-ready .row .actions button { min-height: var(--control-min); padding: 6px 12px; }
-  .console-ready .row, .console-ready .row.has-actions, .console-ready #rows[data-view] .row.has-actions { padding: var(--space-5); min-width: 0; }
+  .console-ready .row, .console-ready .row.has-actions { padding: var(--space-5); min-width: 0; }
   .console-ready .toolbar { padding: var(--space-4) var(--space-5); align-items: flex-start; }
   .console-ready .toolbar .actions { flex-wrap: wrap; }
   .console-ready .toolbar h1, .console-platform-header #page-title { font-size: var(--font-size-title); }
   .console-platform-header { margin-bottom: var(--space-3); }
-  .console-ready #filters { padding: var(--space-4) var(--space-5); grid-template-columns: minmax(0,1fr); }
-  .console-ready #filters label { min-width: 0; white-space: normal; }
-  .console-ready #filters :is(select,input) { height: auto; }
   .console-ready .project-head { padding: 0 0 var(--space-3); }
   .console-ready .project-head h1 { font-size: var(--font-size-title); }
   .console-section-picker { display: flex; flex-basis: 100%; gap: 6px; font-size: var(--font-size-1); margin-top: 4px; }
@@ -326,7 +319,6 @@ body.console-ready .management-page { left: var(--console-rail); }
 /* #481/#1222: the bar keeps its four destinations while a field has focus instead of hiding as it did before, and the page
    reserves the bar's height through scroll-padding-bottom, so typing never puts the field under it. */
 html { scroll-padding-bottom: calc(var(--console-mobile-height,0px) + 100px); }
-@media(max-width:767px) { .console-ready #paging { padding-right:96px; } }
 
 /* #562: 390 / 768 / 1440 layout sets. The assistant is a normal page on both sidebars and the mobile bar. */
 @media (max-width: 1439px) {
@@ -381,30 +373,6 @@ button.linkish { border: 0; background: none; padding: 0; min-height: 0; color: 
   #identity #who, #identity #logout { display: none; }
   #console-account { display: inline-flex; }
 }
-/* #555: project / event list filters stay folded until needed, so they do not take the first screen. */
-.console-filters-fold {
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-surface-alt);
-}
-.console-filters-fold[hidden] { display: none; }
-.console-filters-fold > summary {
-  cursor: pointer;
-  list-style: none;
-  display: flex;
-  align-items: center;
-  min-height: var(--control-min);
-  padding: 10px 24px;
-  font-size: var(--font-size-2);
-  font-weight: 600;
-  color: var(--color-text);
-}
-.console-filters-fold > summary::-webkit-details-marker { display: none; }
-.console-filters-fold > summary::before { content: '▸'; margin-right: 8px; color: var(--color-text-muted); }
-.console-filters-fold[open] > summary::before { content: '▾'; }
-.console-filters-fold #filters { border-top: 1px solid var(--color-border); margin: 0; }
-@media (max-width: 767px) {
-  .console-filters-fold > summary { padding: 10px 16px; }
-}
 
 .locale-switch { position: relative; display: inline-flex; align-items: center; flex-shrink: 0; }
 .locale-switch .locale-trigger, .console-ready .locale-switch .locale-trigger { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; min-width: 36px; min-height: 36px; padding: 0; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); background-color: var(--color-surface); color: var(--color-nav); transition: background-color var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast); }
@@ -447,14 +415,6 @@ button.linkish { border: 0; background: none; padding: 0; min-height: 0; color: 
 .roles-page .project-table td .muted:not(.role-enable-reason), .roles-page .project-table td p:not(.role-enable-reason) {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden; overflow-wrap: anywhere;
-}
-/* #544 already turns the project list into labelled cells below 1280px. On a phone, put
-   设置 directly under the name and ahead of the status cells (the #561 390 criterion). */
-@media (max-width: 599px) {
-  :is(#rows[data-view=projects], .global-project-table) .project-list-row > .project-cell[data-label="project"] { grid-row: 1; }
-  :is(#rows[data-view=projects], .global-project-table) .project-list-row > .project-cell[data-label="actions"] {
-    grid-row: 2; grid-column: 1 / -1; justify-content: flex-start;
-  }
 }
 @media (max-width: 767px) {
   .identity-layout .muted, .identity-overview .muted, .identity-layout p.muted {
@@ -670,9 +630,6 @@ html { scroll-padding-top: calc(var(--console-header) + 12px); }
 .console-account-project-role[hidden] { display: none; }
 .console-account-project-name { color: var(--color-text); font-weight: 550; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.project-role-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-.project-role-source { font-size: var(--font-size-caption); }
-
 .settings-readonly-banner .settings-readonly-text { flex: 1 1 200px; min-width: 0; }
 .settings-readonly-banner .settings-readonly-link { margin-left: auto; font-size: var(--font-size-1); font-weight: 650; color: var(--color-brand); text-decoration: none; white-space: nowrap; }
 .settings-readonly-banner .settings-readonly-link:hover { text-decoration: underline; }
@@ -690,5 +647,6 @@ html { scroll-padding-top: calc(var(--console-header) + 12px); }
 .console-popover-toggle:has(> svg:only-child) { padding: 0; }
 .console-popover-panel { position: absolute; z-index: 30; top: calc(100% + var(--space-2)); right: 0; min-width: 176px; padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-popover); }
 .console-menu { display: grid; margin: 0; border: 0; overflow: visible; }
-.console-menu a { padding: var(--space-3) var(--space-4); border-radius: var(--radius-control); color: var(--color-text); font-size: var(--font-size-label); text-decoration: none; white-space: nowrap; }
-.console-menu a:hover { background: var(--color-hover); }
+.console-menu :is(a, button) { padding: var(--space-3) var(--space-4); border-radius: var(--radius-control); color: var(--color-text); font-size: var(--font-size-label); text-decoration: none; white-space: nowrap; }
+.console-menu :is(a, button:not(:disabled)):hover { background: var(--color-hover); filter: none; }
+.console-ready .console-menu button { min-height: 0; border: 0; background: transparent; font-weight: 400; text-align: left; }

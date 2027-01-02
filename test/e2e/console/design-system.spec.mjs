@@ -55,13 +55,11 @@ test('#224-A 列表加载中显示「正在加载列表」，加载完成后忙�
     await page.getByRole('button', { name: '登录', exact: true }).click();
     // The default home is 待处理; the project list is opened explicitly.
     await page.getByRole('link', { name: '项目', exact: true }).click();
-    const rows = page.locator('#rows');
-    await expect(rows).toHaveAttribute('aria-busy', 'true');
-    await expect(rows.locator('[data-testid=console-state-loading]')).toBeVisible();
-    await expect(rows.getByRole('heading', { name: '正在加载列表', exact: true })).toBeVisible();
+    const rows = page.locator('.project-rows');
+    await expect(rows.locator('[data-testid=console-state-loading]')).toHaveAttribute('aria-busy', 'true');
+    await expect(rows.getByRole('heading', { name: '正在读取项目', exact: true })).toBeVisible();
     await expect(rows.locator('[data-testid=console-state-empty]')).toHaveCount(0);
     release();
-    await expect(rows).not.toHaveAttribute('aria-busy', 'true');
     await expect(rows.locator('[data-testid=console-state-loading]')).toHaveCount(0);
     await expect(rows.getByRole('heading', { name: '还没有仓库', exact: true })).toBeVisible();
   } finally { await h.stop(); }
@@ -109,15 +107,12 @@ test.describe('one-primary', () => {
 
         await page.goto(h.admin + '/#/projects');
         await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
-        const filtersFold = page.getByTestId('project-filters-fold');
-        await expect(filtersFold).toBeVisible();
-        expect(await filtersFold.evaluate(el => el.open)).toBe(false);
-        await expect(page.locator('#filters')).toBeHidden();
-        await expect(page.getByRole('button', { name: '设置' }).first()).toBeVisible();
+        await expect(page.locator('.project-list-row')).toHaveCount(1);
         expect(await enabledPrimaries(page)).toEqual([]);
-        await filtersFold.locator('summary').click();
-        await expect(page.getByRole('button', { name: '筛选', exact: true })).toBeVisible();
-        await filtersFold.locator('summary').click();
+        await page.locator('.work-filter-menu summary').click();
+        await expect(page.getByRole('button', { name: '已隐藏的仓库', exact: true })).toBeVisible();
+        expect(await enabledPrimaries(page)).toEqual([]);
+        await page.keyboard.press('Escape');
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
 
         await page.goto(h.admin + '/#/identity');
@@ -360,13 +355,10 @@ test.describe('plain-copy', () => {
 
       await page.goto(h.admin + '/#/projects');
       await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
-      await expect(page.locator('.project-list-row, .row').first()).toBeVisible();
+      await expect(page.locator('.project-list-row').first()).toBeVisible();
       const projects = await visibleTerms(page);
       expect(projects).toEqual({});
-      await expect(page.locator('#count')).not.toContainText('看板公开可访问');
-      await expect(page.locator('#count')).not.toContainText('仓库 ID');
-      // The repository number left the first screen but stays on hover, even for a row without a detail line.
-      await expect(page.locator('#rows .row-content[title="编号 101"]')).toHaveCount(1);
+      await expect(page.locator('.projects-page')).not.toContainText(/仓库 ID|编号|安装 \d+/);
       await page.setViewportSize({ width: 390, height: 844 });
       expect(await visibleTerms(page)).toEqual({});
       // On a phone the account menu is the only place that names the signed-in role (F4).

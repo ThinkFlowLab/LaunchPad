@@ -17,7 +17,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await login(page,h,password);
     for(const width of [320,390,768,1024,1440,1920]) {
       await page.setViewportSize({width,height:900});await page.goto(h.admin+'/#/projects');
-      await expect(page.locator('#rows .row')).toHaveCount(1);
+      await expect(page.locator('.project-list-row')).toHaveCount(1);
       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
       if(width>=768) {
         await expect(page.locator('#console-sidebar')).toBeVisible();
@@ -151,7 +151,7 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await page.setViewportSize({width:390,height:844});await login(page,h,password,'member-shell','#/more');
     await expect(page).toHaveURL(/#\/inbox$/);await expect(page.getByRole('heading',{name:'待处理',exact:true})).toBeVisible();
     // The member still sees only their granted project on the explicit project list.
-    await page.goto(h.admin+'/#/projects');await expect(page.locator('#rows .row')).toHaveCount(1);
+    await page.goto(h.admin+'/#/projects');await expect(page.locator('.project-list-row')).toHaveCount(1);
     await expect(page.getByRole('heading',{name:'系统设置',exact:true})).toHaveCount(0);
     await expect(page.getByRole('link',{name:'飞书接入',exact:false})).toHaveCount(0);
     await page.setViewportSize({width:1440,height:900});

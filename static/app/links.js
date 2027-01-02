@@ -46,5 +46,7 @@ function consolePopover({ text = '', label = '', icon = '', className = '' }, pa
   });
   box.addEventListener('keydown', key);
   body.addEventListener('click', event => { if (event.target.closest('a')) box.open = false; });
+  // A command of a menu closes it first, so a dialog the command opens gives the focus back to the button of the menu.
+  body.addEventListener('click', event => { if (event.target.closest('.console-menu button')) { box.open = false; toggle.focus(); } }, true);
   return box;
 }

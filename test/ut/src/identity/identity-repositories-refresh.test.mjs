@@ -57,51 +57,18 @@ test('a project-list read that works shows no notice at all', async () => {
   assert.deepEqual(JSON.parse(await page.run("JSON.stringify(repositories.map(project => project.full_name))")), ['fixture/project-101']);
 });
 
-// #866 review: the project picker stands for the whole list. The list page reads one page of it — offset, limit 51 and
-// maybe a filter — so such a read is a slice and must leave the notice, its account and the picker exactly as they are.
-const sixty = Array.from({ length: 60 }, (_, index) => ({ id: String(100 + index), full_name: `fixture/project-${100 + index}` }));
-const picker = page => page.run(`JSON.stringify($('console-scope-list').querySelectorAll('[role=option]').filter(node => node.dataset.projectId).map(node => node.dataset.projectId))`);
-const setupPage = page => page.run("me = { id: 7, role: 'project_admin', github_verification: null }; repositories = []; tab = 'projects'; var projectRoute = () => null; " +
-  "$('account-filter').options = [{ value: '' }]; $('owner-filter').options = [{ value: '' }];");
-
-test('a page read of the project list does not clear the notice or put its fifty rows in the project picker', async () => {
-  const page = loadProjectScopeConsole((method, path) => {
-    if (path === '/api/repositories') return refused();
-    if (path.startsWith('/api/repositories?')) return [200, { repositories: sixty.slice(0, 51) }];
-    return [200, {}];
-  });
-  setupPage(page);
+// 项目 reads the whole list as well, so a good read there is the same recovery: the notice goes and the picker follows.
+test('a good read of the project list takes the notice away and fills the project picker', async () => {
+  const sixty = Array.from({ length: 60 }, (_, index) => ({ id: String(100 + index), full_name: `fixture/project-${100 + index}` }));
+  const picker = page => page.run("$('console-scope-list').querySelectorAll('[role=option]').filter(node => node.dataset.projectId).length");
+  const page = load(refused), recover = () => page.run(`recoverGithubRepositories(${JSON.stringify(sixty)})`);
+  page.run("me = { id: 7, role: 'project_admin', github_verification: null }; repositories = []; tab = 'projects'; showProjectsUnread = () => {};");
+  recover();
+  assert.equal(page.run('repositories.length'), 0, 'without a failed read the page leaves the list of the console alone');
   await page.run('finishGithubVerification({ id: 7 })');
-  assert.equal((await notice(page)).state, 'failed');
-  await page.run('render()');
-  const read = await notice(page);
-  assert.equal(read.state, 'failed', 'a page is not the list the notice waits for');
-  assert.equal(await page.run('repositoriesUnreadOwner'), 7, 'and it does not take the account the notice belongs to');
-  assert.deepEqual(JSON.parse(await picker(page)), [], 'the picker still holds no list rather than one page of it');
-  assert.deepEqual(JSON.parse(await page.run('JSON.stringify(repositories)')), [], 'and the list the picker draws from is untouched');
-  assert.ok(page.requests.some(request => /^GET \/api\/repositories\?offset=0&limit=51$/.test(request)), 'the page asked for one page');
-});
-
-test('a filtered read leaves the notice alone, and the notice\'s own read still recovers the whole list', async () => {
-  let failures = 1;
-  const page = loadProjectScopeConsole((method, path) => {
-    if (path === '/api/repositories') return failures-- > 0 ? refused() : [200, { repositories: sixty }];
-    if (path.startsWith('/api/repositories?')) return [200, { repositories: sixty.slice(0, 1) }];
-    return [200, {}];
-  });
-  setupPage(page);
-  await page.run('finishGithubVerification({ id: 7 })');
-  page.run("$('owner-filter').value = 'fixture'");
-  await page.run('render()');
-  assert.ok(page.requests.some(request => /^GET \/api\/repositories\?/.test(request) && request.includes('owner_id=fixture')), 'the page read one organization');
-  assert.equal((await notice(page)).state, 'failed', 'a range is not the list either: the notice stays');
-  assert.equal(await page.run('repositoriesUnreadOwner'), 7, 'and so does its account, so a later whole read can still recover');
-  assert.deepEqual(JSON.parse(await picker(page)), [], 'the picker does not follow a filtered read');
-  await page.run("$('github-verification').querySelector('button').listeners.click[0]()");
-  const read = await notice(page);
-  assert.equal(read.hidden, true, 'the whole-list read is the recovery');
-  assert.equal(await page.run('repositories.length'), 60, 'every project the read listed, not the fifty of a page');
-  assert.equal(JSON.parse(await picker(page)).length, 60, 'and the picker carries all of them');
+  assert.deepEqual([(await notice(page)).state, page.run('repositoriesUnreadOwner'), picker(page)], ['failed', 7, 0]);
+  recover();
+  assert.deepEqual([(await notice(page)).hidden, page.run('repositoriesUnreadOwner'), page.run('repositories.length'), picker(page)], [true, null, 60, 60]);
 });
 
 test('a new session does not inherit the failed read of the session before it', async () => {
@@ -114,17 +81,17 @@ test('a new session does not inherit the failed read of the session before it', 
 });
 
 // The redraw that puts the finished check on screen used to call route() on the project list, which reads the list again:
-// a transient failure drew fresh rows beside a notice that said the read failed, and an outage offered two retries for
-// one read. The notice's button now owns that read, and the list shows the failure without a second retry.
-test('the list is drawn as a failed read without reading again or offering a second retry', async () => {
+// a transient failure drew fresh rows beside a notice that said the read failed. The notice's button owns that read, and
+// the page is only told about the failure (showProjectsUnread in workspace/projects.js).
+test('the project list is told about the failed read without reading again', async () => {
   const page = load(refused);
-  page.run("me = { id: 7 }; tab = 'projects';");
+  page.run("var told = []; showProjectsUnread = err => told.push(err.message); me = { id: 7 }; tab = 'projects';");
   await page.run('finishGithubVerification({ id: 7 })');
-  assert.deepEqual(page.requests.filter(request => request === 'GET /api/repositories'), ['GET /api/repositories'],
-    'one failed read: the redraw draws the state it knows instead of reading the list again');
-  const rows = page.$('rows');
-  assert.equal(rows.querySelectorAll('.console-state-error').length, 1, 'the project list says the read failed');
-  assert.equal(rows.querySelectorAll('button').length, 0, 'the notice above the list is the only retry for this read');
-  assert.ok(rows.querySelectorAll('.console-state-error')[0].querySelectorAll('h2').some(heading => heading.textContent === '项目列表未能读取'));
+  assert.deepEqual(page.requests.filter(request => request === 'GET /api/repositories'), ['GET /api/repositories'], 'one failed read');
+  assert.equal(page.run('told.join()'), '500 · fixture_unavailable');
   assert.equal((await notice(page)).state, 'failed');
+  // The list of a super administrator is another read, so its rows stay.
+  page.run("told.length = 0;");
+  await page.run("finishGithubVerification({ id: 8, role: 'super_admin' })");
+  assert.equal(page.run('told.length'), 0);
 });

@@ -29,7 +29,7 @@ test('#737 标题随路由更新：列表、控制台页、全局设置、项目
   try {
     await page.goto(h.admin + '/#/projects');
     await signIn(page, password, zhLogin);
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
     await expect(page).toHaveTitle('项目' + zh);
     // A console page and a list page name themselves, not the page the reader came from.
     for (const [hash, title] of [['#/inbox', '待处理'], ['#/costs', '用量'], ['#/settings/models', '系统设置']]) {
@@ -68,7 +68,7 @@ test('#737 英文界面下页面名与 404 前缀都是英文', async ({ page })
     await page.addInitScript(() => localStorage.setItem('launchpad.locale', 'en'));
     await page.goto(h.admin + '/#/projects');
     await signIn(page, password, enLogin);
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
     await expect(page).toHaveTitle('Projects' + en);
     await page.evaluate(() => { location.hash = '#/costs'; });
     await expect(page).toHaveTitle('Usage' + en);
@@ -101,7 +101,7 @@ test('#737 登录页的标题是界面名，切换语言也不冒充任何控制
     await expect(page).toHaveTitle('launchpad 管理');
     // Signing out ends the page the reader was on; the sign-in screen is back to the chrome name.
     await signIn(page, password, zhLogin);
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
     await page.evaluate(() => { location.hash = '#/costs'; });
     await expect(page).toHaveTitle('用量' + zh);
     await page.locator('#logout').click();
@@ -122,7 +122,7 @@ test('#737 真实的地址变化把焦点移到新页面标题，同地址重绘
   try {
     await page.goto(h.admin + '/#/projects');
     await signIn(page, password, zhLogin);
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
     // The page a reader opens with is not announced: signing in leaves focus where the browser put it.
     expect((await active()).id).not.toBe('page-title');
     // #50 S2: usage & costs lives in the project navigation instead of the global tabs.
@@ -157,7 +157,7 @@ test('#737 390 宽度跟随手机底部导航切换页面也会把焦点交给�
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/projects');
     await signIn(page, password, zhLogin);
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
     // The phone navigates through its own list of destinations; those links carry data-page, not data-tab.
     await page.locator('#console-mobile-nav a[data-page="inbox"]').click();
     await expect(page.getByTestId('inbox')).toBeVisible();
@@ -165,7 +165,7 @@ test('#737 390 宽度跟随手机底部导航切换页面也会把焦点交给�
     await expect.poll(() => page.evaluate(() => document.activeElement?.tagName || null)).toBe('H1');
     // A list page in the same bar lands on its own heading rather than the skip-link target.
     await page.locator('#console-mobile-nav a[data-page="projects"]').click();
-    await expect(page.locator('#rows')).toBeVisible();
+    await expect(page.locator('.projects-page')).toBeVisible();
     await expect(page).toHaveTitle('项目' + zh);
     await expect.poll(() => page.evaluate(() => document.activeElement?.tagName || null)).toBe('H1');
     expect(errors).toEqual([]);

@@ -31,7 +31,7 @@ test('a background snapshot answer reaches the project header, not only the shar
     // Open the list so the check starts, then open the project again while the answer is still in flight: its own read
     // draws the gap once, and the check that lands afterwards removes that same scope marker.
     await page.evaluate(() => { location.hash = '#/projects'; });
-    await expect(page.locator('#rows .project-list-row')).toHaveCount(1);
+    await expect(page.locator('.project-list-row')).toHaveCount(1);
     await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(duplicateBadge).toHaveCount(0);
     await expect(barBadge).toHaveCount(0, { timeout: 15000 });

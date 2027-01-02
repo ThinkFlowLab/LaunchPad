@@ -30,7 +30,9 @@ function githubGapAccessText(value) {
 function githubGapEventNote(name) {
   return eventPermissionNotes[name] ? githubGapTranslation(eventPermissionNotes[name]) : '';
 }
+/** Whether a repository uses a feature. For a list of repositories it is the strongest state among them. */
 function featureState(row, feature) {
+  if (Array.isArray(row)) return ['on', 'manual'].find(state => row.some(one => featureState(one, feature) === state)) || 'off';
   const active = !!row.enabled, on = { review: row.review_enabled, review_threads: row.review_enabled, development: row.development_enabled, ci_reads: row.review_enabled || row.development_enabled,
     ci_checks: row.review_enabled || row.development_enabled, board: row.board_enabled, actions_failures: row.actions_failures_enabled }[feature];
   if (feature === 'release' || feature === 'ci_changes') return row.registered === false ? 'off' : 'manual';
@@ -113,10 +115,12 @@ function githubGapGuidance(gaps, options = {}) {
   const links = element('div', '', 'github-gap-links'); links.append(element('strong', t('github_gaps.links_title')));
   links.append(githubGapLinkOrPath(t('permissions.open_settings'), options.appPermissionsUrl, t('github_gaps.app_page_path')));
   if (permissions.length) {
-    const installationUrl = githubGapInstallationUrl(options), owner = options.targetLogin || '';
-    const label = owner ? t('github_gaps.open_installation_named', { owner }) : t('github_gaps.open_installation');
-    const pathKey = options.targetType === 'Organization' ? 'github_gaps.installation_page_path_org' : options.targetType === 'User' ? 'github_gaps.installation_page_path_user' : 'github_gaps.installation_page_path_generic';
-    links.append(githubGapLinkOrPath(label, installationUrl, t(pathKey, { owner: owner || t('github_gaps.installation_owner_unknown') })));
+    // An App can be installed by several owners; each of them has to approve what the App asks for.
+    for (const target of options.installations || [options]) {
+      const owner = target.targetLogin || '', label = owner ? t('github_gaps.open_installation_named', { owner }) : t('github_gaps.open_installation');
+      const pathKey = target.targetType === 'Organization' ? 'github_gaps.installation_page_path_org' : target.targetType === 'User' ? 'github_gaps.installation_page_path_user' : 'github_gaps.installation_page_path_generic';
+      links.append(githubGapLinkOrPath(label, githubGapInstallationUrl(target), t(pathKey, { owner: owner || t('github_gaps.installation_owner_unknown') })));
+    }
   }
   box.append(impact, steps, links); return box;
 }

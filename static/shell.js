@@ -635,6 +635,7 @@ async function renderConsolePage(request) {
   else if (tab === 'new-task') await renderNewTask(request);
   else if (tab === 'conversations') await renderChannelConsole(request);
   else if (tab === 'tasks') $('console-page').replaceChildren(...workSection(null));
+  else if (tab === 'projects') await renderProjects();
   else await renderInbox();
 }
 // Keep only position/focus metadata in memory: never persist field values, passwords or credentials.

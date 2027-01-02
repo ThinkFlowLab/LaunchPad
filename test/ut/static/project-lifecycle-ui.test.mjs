@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConsole } from '../../fixtures/console-page.mjs';
 
-// Issue #1: the workspace project list, the project overview header, the first-screen basic settings status row and the
+// Issue #1: the menu of a line on 项目, the project overview header, the first-screen basic settings status row and the
 // settings danger area all offer one super-administrator stop/start action. It must use the unified 停用/启用 wording,
 // never show a control the server would refuse to a project administrator, and keep a failed page refresh after a
 // successful write from reading as a failed stop/start.
@@ -10,50 +10,32 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 25));
 const textOf = node => [node.textContent, ...(node.children || []).flatMap(textOf)].filter(Boolean).join(' ');
 
 function listPage({ enabled = true, registered = true, post = () => [200, {}] } = {}) {
-  const row = { id: '101', full_name: 'fixture/project-101', owner_id: '10', installed: true, registered, enabled,
-    review_enabled: true, development_enabled: false, model_id: 'm', running_tasks: 0, queued_tasks: 0,
-    permission: 'admin', permission_missing: [], permissions_stale: false, access_gaps: [] };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path.startsWith('/api/integrations')) return [200, { integrations: [] }];
-    if (method === 'GET' && path.startsWith('/api/installations')) return [200, { syncs: [], repositories: [row] }];
-    if (method === 'POST' && /\/api\/installations\/101\/(disable|activate)$/.test(path)) return post(path);
-    return [404, { error: 'not_found' }];
-  });
-  page.run(`var startCalls = 0; start = async () => { startCalls++; }; var projectRoute = () => null;
-    me = { id: 'u1', role: 'super_admin', csrf_token: 'csrf' }; tab = 'projects'; offset = 0;`);
+  const row = { id: '101', full_name: 'fixture/project-101', owner_id: '10', installed: true, registered, enabled, model_id: 'm', access_gaps: [] };
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workspace.js'], (method, path) =>
+    method === 'POST' && /\/api\/installations\/101\/(disable|activate)$/.test(path) ? post(path) : [404, { error: 'not_found' }]);
+  page.run(`var startCalls = 0; start = async () => { startCalls++; }; var projectRoute = () => null, consoleIcon = () => element('svg', '');
+    me = { id: 'u1', role: 'super_admin', csrf_token: 'csrf' }; tab = 'projects'; location.hash = '#/projects';
+    var listed = ${JSON.stringify(row)}, listedMenu = projectMenu(listed, projectListView());`);
   return page;
 }
-const actionsOf = page => {
-  const line = page.$('rows').querySelectorAll('.project-list-row')[0];
-  return line.querySelectorAll('.project-cell').find(cell => cell.dataset.label === 'actions');
-};
+const actionsOf = page => page.run('listedMenu').querySelectorAll('button').filter(button => button.dataset.projectLifecycle);
+const press = page => actionsOf(page)[0].listeners.click[0]();
 const buttonNamed = (root, name) => root.querySelectorAll('button').find(button => button.textContent === name);
 
-test('workspace project rows offer 停用 for an enabled project and 启用 for a stopped one, only to super administrators', async () => {
-  const enabledPage = listPage({ enabled: true });
-  await enabledPage.run('render()');
-  const enabledActions = actionsOf(enabledPage);
-  assert.deepEqual(enabledActions.querySelectorAll('button').map(button => button.textContent), ['设置', '停用']);
-  assert.equal(buttonNamed(enabledActions, '停用').dataset.projectLifecycle, 'disable');
-  assert.equal(buttonNamed(enabledActions, '禁用'), undefined, 'the old term is gone from the row');
-
-  const stoppedPage = listPage({ enabled: false });
-  await stoppedPage.run('render()');
-  const stoppedActions = actionsOf(stoppedPage);
-  assert.deepEqual(stoppedActions.querySelectorAll('button').map(button => button.textContent), ['设置', '启用']);
-  assert.equal(buttonNamed(stoppedActions, '启用').dataset.projectLifecycle, 'activate');
-
+test('the menu of a project offers 停用 for an enabled project and 启用 for a stopped one, only to super administrators', () => {
+  const offered = page => actionsOf(page).map(button => [button.textContent, button.dataset.projectLifecycle]);
+  assert.deepEqual(offered(listPage({ enabled: true })), [['停用…', 'disable']]);
+  assert.deepEqual(offered(listPage({ enabled: false })), [['启用…', 'activate']]);
+  assert.deepEqual(offered(listPage({ registered: false, enabled: false })), [], 'a repository that was not started is started, not enabled');
   // A project administrator never receives the action: the disable/activate API is super-admin only.
-  const memberPage = listPage({ enabled: true });
-  memberPage.run("me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf' };");
-  assert.equal(memberPage.run(`projectLifecycleControl(${JSON.stringify({ id: '101', full_name: 'fixture/project-101', registered: true, enabled: true })}, () => {})`), null);
+  const member = listPage();
+  member.run("me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf' }; listedMenu = projectMenu(listed, projectListView());");
+  assert.deepEqual(offered(member), []);
 });
 
 test('the lifecycle action confirms the shared copy, posts the matching endpoint and refreshes its own page', async () => {
   const page = listPage();
-  await page.run('render()');
-  const disable = buttonNamed(actionsOf(page), '停用');
-  disable.listeners.click[0]();
+  press(page);
   const view = page.run('confirmView');
   assert.equal(view.open, true);
   assert.deepEqual(view.querySelectorAll('h2').map(node => node.textContent), ['停用 fixture/project-101？']);
@@ -68,8 +50,7 @@ test('the lifecycle action confirms the shared copy, posts the matching endpoint
 
 test('a failed lifecycle write is reported with readErrorText and leaves the page in place', async () => {
   const page = listPage({ post: () => [503, { error: 'disable_unavailable' }] });
-  await page.run('render()');
-  buttonNamed(actionsOf(page), '停用').listeners.click[0]();
+  press(page);
   const view = page.run('confirmView');
   view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
   await settle();
@@ -82,12 +63,11 @@ test('a failed lifecycle write is reported with readErrorText and leaves the pag
 test('an older shared-strip error cannot swallow a lifecycle failure, and a successful retry clears it', async () => {
   let attempts = 0;
   const page = listPage({ post: () => (++attempts === 1 ? [503, { error: 'disable_unavailable' }] : [200, {}]) });
-  await page.run('render()');
   page.run("notice('message', '旧错误：项目读取失败', '', 'alert')");
   const message = page.$('message');
   assert.match(textOf(message), /旧错误/);
   const open = () => {
-    buttonNamed(actionsOf(page), '停用').listeners.click[0]();
+    press(page);
     page.run("confirmView.querySelector('form').listeners.submit[0]({ preventDefault() {} })");
   };
   open(); await settle();
@@ -102,8 +82,7 @@ test('an older shared-strip error cannot swallow a lifecycle failure, and a succ
 test('a lifecycle answer that arrives after navigation refreshes neither the new page nor the old list', async () => {
   let release; const held = new Promise(resolve => { release = resolve; });
   const page = listPage({ post: () => held.then(() => [200, {}]) });
-  await page.run('render()');
-  buttonNamed(actionsOf(page), '停用').listeners.click[0]();
+  press(page);
   const view = page.run('confirmView');
   view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
   await settle();
@@ -119,8 +98,7 @@ test('a rebuilt session object for the same user does not orphan the refresh', a
   // rebuilds `me` on background refreshes, and a fresh object for the same user is still the reader who confirmed.
   let release; const held = new Promise(resolve => { release = resolve; });
   const page = listPage({ post: () => held.then(() => [200, {}]) });
-  await page.run('render()');
-  buttonNamed(actionsOf(page), '停用').listeners.click[0]();
+  press(page);
   const view = page.run('confirmView');
   view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
   await settle();
@@ -132,9 +110,8 @@ test('a rebuilt session object for the same user does not orphan the refresh', a
 
 test('a failed refresh after a successful write reads as a refresh failure, not a failed stop/start', async () => {
   const page = listPage();
-  await page.run("start = async () => { startCalls++; throw new Error('refresh_broke'); }");
-  await page.run('render()');
-  buttonNamed(actionsOf(page), '停用').listeners.click[0]();
+  page.run("start = async () => { startCalls++; throw new Error('refresh_broke'); }");
+  press(page);
   const view = page.run('confirmView');
   view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
   await settle();
@@ -142,7 +119,7 @@ test('a failed refresh after a successful write reads as a refresh failure, not 
   assert.match(message, /项目已停用，但页面刷新失败/, 'the write is reported as done');
   assert.match(message, /refresh_broke/);
   assert.equal(page.run('startCalls'), 1, 'the refresh was attempted');
-  assert.equal(buttonNamed(actionsOf(page), '停用').disabled, false, 'the control does not stay stuck');
+  assert.equal(actionsOf(page)[0].disabled, false, 'the control does not stay stuck');
 });
 
 test('基本与自动化 says 已停用 in 项目概况 and keeps the 启用项目 action in the danger card', () => {
@@ -199,17 +176,11 @@ test('基本与自动化 says 已停用 in 项目概况 and keeps the 启用项�
 
 test('project lifecycle wording is 停用 across the console dictionaries and archived delivery outcomes', () => {
   const page = loadConsole(['static/app.js', 'static/views.js'], async () => [200, {}]);
-  assert.equal(page.run("t('projects.list.state_disabled')"), '已停用');
-  assert.equal(page.run("t('projects.list.disable')"), '停用');
-  assert.equal(page.run("t('projects.list.enable')"), '启用');
-  assert.equal(page.run("t('scope.disabled')"), '已停用');
-  assert.match(page.run("t('projects.list.project_disabled')"), /^项目已停用/);
-  assert.match(page.run("t('projects.list.still_disabled')"), /项目仍已停用/);
+  const words = () => ['projects.tag_disabled', 'projects.disable', 'projects.enable', 'projects.list.disable', 'projects.list.enable', 'scope.disabled'].map(key => page.run(`t('${key}')`));
+  assert.deepEqual(words(), ['已停用', '停用…', '启用…', '停用', '启用', '已停用']);
   assert.match(page.run("t('taskCreate.error.project_disabled')"), /^项目已停用/);
   assert.equal(page.run("deliveryCaption({ processing_result: 'project_disabled' })"), '项目已停用，仅归档');
   assert.deepEqual([...page.run("deliveryOutcome({ processing_result: 'project_disabled' })")], ['项目已停用，仅归档', '']);
   page.run("setLocale('en')");
-  assert.equal(page.run("t('projects.list.disable')"), 'Disable');
-  assert.equal(page.run("t('projects.list.enable')"), 'Enable');
-  assert.equal(page.run("t('projects.list.state_disabled')"), 'Disabled');
+  assert.deepEqual(words().slice(0, 5), ['Disabled', 'Disable…', 'Enable…', 'Disable', 'Enable']);
 });

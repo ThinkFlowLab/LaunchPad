@@ -12,7 +12,6 @@
  * app/verification.js
  * app/page-title.js
  * app/route.js
- * app/list.js
  * app/render.js
  * app/project-rows.js
  * app/records.js
