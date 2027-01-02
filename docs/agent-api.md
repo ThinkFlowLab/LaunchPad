@@ -5,7 +5,7 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 - **不是全量裸露内部控制台 API**：只开放整理后的语义化工具集，围绕项目日常协作（查询项目/任务/知识/概览、创建与控制任务、上传可贴入 Issue/PR 的个人图床图片、定制并发布公开看板、维护知识与 Skill、登记密钥占位、管理定时计划），并显式排除账号/会话/自签 Token、读取或覆写密钥明文、删除仓库及平台级敏感运维接口。
 - **双协议同源**：同一套工具目录、JSON Schema 与权限边界，同时支持 **MCP Streamable HTTP（`/api/agent/v1/mcp`）** 和 **标准 Web API（`/api/agent/v1/*`）**。
 - **用户自助令牌（Personal Agent API Token）**：任意已登录用户点击桌面左侧导航栏底部常驻入口「**Agent API 与 Skill**」（全部项目与单项目视图均始终可见；移动端位于右上角 `⋯` 账号菜单内，或经「个人设置 → Agent API 与令牌」进入，`#/identity/agent-tokens`）即可创建并管理个人令牌：创建时默认勾选全部受控 Agent API 权限并覆盖全部已授权仓库，也可按需收窄权限与仓库范围；列表随时展示每个令牌的权限与仓库范围，并支持在线修改权限/仓库、延期、反复查看/复制、填入接入提示词或一键撤销。
-- **一段话直连任意 Agent（免本地安装）**：页面中部提供「**一键复制给 Agent（粘贴即可工作）**」（支持中文 / English），新建令牌或点选上方任意已有有效令牌即可自动填入对应 `bpat_...` 令牌；粘贴给任意具备网页/HTTP 能力的 Agent 后，Agent 会直接通过免鉴权 URL `/docs/agent-bootstrap.md`（以及 `/docs/agent-api.md`、`/docs/agent-skill/references/tools.md`、`/api/agent/v1`）自行获取文档并开始工作。
+- **一段话直连任意 Agent（免本地安装）**：页面中部提供「**一键复制给 Agent（粘贴即可工作）**」（支持中文 / English），新建令牌或点选上方任意已有有效令牌即可选用对应的 `bpat_...` 令牌，预览中遮住，点击复制时才写入完整令牌；粘贴给任意具备网页/HTTP 能力的 Agent 后，Agent 会直接通过免鉴权 URL `/docs/agent-bootstrap.md`（以及 `/docs/agent-api.md`、`/docs/agent-skill/references/tools.md`、`/api/agent/v1`）自行获取文档并开始工作。
 - **配套可安装 Agent Skill**：也可从当前实例下载安装标准 Skill 包（`/docs/agent-skill/SKILL.md` 及配套参考文档、零依赖 Python CLI）。
 
 ---
@@ -38,7 +38,7 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 
 ### 零安装：一段话直接发给任意 Agent
 
-创建完令牌后，可以直接在控制台 **Agent API 与 Skill**（`#/identity/agent-tokens`）点击 **「一段话接入任意 Agent」→「一键复制给 Agent」**（或创建成功横幅上的 **「一键复制给 Agent（含此令牌）」**），将整段话直接粘贴给任意具备网页/HTTP 能力的 Agent（支持中文 / English 切换）。
+创建完令牌后，可以直接在控制台 **Agent API 与 Skill**（`#/identity/agent-tokens`）点击 **「一键复制给 Agent」**，将整段话（复制出来的内容含完整令牌，页面预览只显示前缀）直接粘贴给任意具备网页/HTTP 能力的 Agent（支持中文 / English 切换）。
 
 Agent 会直接通过免鉴权 URL 读取按当前实例动态生成的单入口引导文档与配套参考：
 

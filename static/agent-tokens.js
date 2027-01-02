@@ -54,7 +54,8 @@ function agentTokenErrorMessage(err) {
 }
 
 function agentTokenCopyText(text, trigger, onFailure) {
-  const original = trigger.textContent;
+  // Kept on the button: a second click may come while the first one's notice is still showing.
+  const original = trigger.dataset.copyLabel ||= trigger.textContent;
   const finish = label => {
     trigger.textContent = label;
     setTimeout(() => { trigger.textContent = original; }, 1600);
@@ -83,6 +84,9 @@ function agentTokenCopyText(text, trigger, onFailure) {
   catch { finish('复制失败'); }
   finally { area.remove(); }
 }
+
+/** How a token is written wherever its full value was not asked for. */
+const maskedAgentToken = record => `${record.token_prefix}.••••••••`;
 
 function agentTokenCodeBox(title, code, copyLabel = '复制') {
   const box = element('div', '', 'agent-token-snippet');
@@ -527,7 +531,6 @@ async function renderAgentTokensPage(panel, current) {
   let stateData;
   let selectedTokenId = null;
   let editingTokenId = null;
-  let loadingSecretId = null;
   let promptLang = typeof currentLocale === 'function' && currentLocale() === 'en' ? 'en' : 'zh';
   let includeTokenInPrompt = true;
   let statusNotice = '';
@@ -543,12 +546,11 @@ async function renderAgentTokensPage(panel, current) {
     stateData = await api('/api/identity/tokens');
   };
 
+  // A full token is read only when its owner copies it or reveals it, never to draw the page.
   const ensureTokenSecret = async tokenId => {
     if (!tokenId) return null;
     if (secretCache.has(tokenId)) return secretCache.get(tokenId);
-    loadingSecretId = tokenId;
     const res = await api('/api/identity/tokens/' + encodeURIComponent(tokenId) + '/secret');
-    if (loadingSecretId === tokenId) loadingSecretId = null;
     if (res && typeof res.token === 'string') {
       secretCache.set(tokenId, res.token);
       return res.token;
@@ -575,14 +577,6 @@ async function renderAgentTokensPage(panel, current) {
   if (!current()) return;
 
   selectedTokenId = pickDefaultSelectable(stateData.tokens);
-  if (selectedTokenId) {
-    try {
-      await ensureTokenSecret(selectedTokenId);
-    } catch {
-      loadingSecretId = null;
-    }
-  }
-  if (!current()) return;
 
   const paint = () => {
     if (!current()) return;
@@ -598,38 +592,20 @@ async function renderAgentTokensPage(panel, current) {
 
     const selectedRecord = tokens.find(t => t.id === selectedTokenId && t.status === 'active' && t.viewable !== false) || null;
     if (!selectedRecord && selectedTokenId) selectedTokenId = null;
-    const selectedSecret = selectedRecord ? (secretCache.get(selectedRecord.id) || null) : null;
-
-    const getPastePromptText = () => buildAgentPastePrompt(endpoints, {
+    const promptText = token => buildAgentPastePrompt(endpoints, {
       lang: promptLang,
-      selectedToken: includeTokenInPrompt && selectedRecord && selectedSecret
-        ? { token: selectedSecret, record: selectedRecord }
-        : null,
+      selectedToken: includeTokenInPrompt && selectedRecord ? { token, record: selectedRecord } : null,
       projectNames,
     });
+    const promptPreviewText = () => promptText(selectedRecord && maskedAgentToken(selectedRecord));
 
-    const selectTokenForPrompt = async tok => {
+    const selectTokenForPrompt = tok => {
       if (!tok || tok.status !== 'active' || tok.viewable === false) return;
       actionError = '';
       selectedTokenId = tok.id;
       includeTokenInPrompt = true;
-      if (secretCache.has(tok.id)) {
-        statusNotice = `已选入令牌「${tok.name}」并填入下方「一键复制给 Agent」提示词。`;
-        paint();
-        return;
-      }
-      loadingSecretId = tok.id;
+      statusNotice = `已选入令牌「${tok.name}」，复制下方「一键复制给 Agent」提示词时会带上它。`;
       paint();
-      try {
-        await ensureTokenSecret(tok.id);
-        if (!current()) return;
-        statusNotice = `已选入令牌「${tok.name}」并填入下方「一键复制给 Agent」提示词。`;
-      } catch (err) {
-        if (!current()) return;
-        loadingSecretId = null;
-        actionError = agentTokenErrorMessage(err);
-      }
-      if (current()) paint();
     };
 
     const layout = element('div', '', 'agent-tokens-layout');
@@ -734,9 +710,8 @@ async function renderAgentTokensPage(panel, current) {
         if (created?.record?.id && typeof created.token === 'string') {
           secretCache.set(created.record.id, created.token);
           selectedTokenId = created.record.id;
-          revealedTokenIds.add(created.record.id);
           includeTokenInPrompt = true;
-          statusNotice = `已新建令牌「${created.record.name}」并自动填入下方提示词，可直接一键复制给 Agent。`;
+          statusNotice = `已新建令牌「${created.record.name}」并选入下方提示词，可直接一键复制给 Agent。需要完整令牌时点「查看」或「复制令牌」。`;
         }
         await loadData();
         if (current()) paint();
@@ -790,7 +765,7 @@ async function renderAgentTokensPage(panel, current) {
           body.append(element('code', cachedSecret, 'agent-token-secret-inline'));
         } else {
           const maskedRow = element('div', '', 'agent-token-row-head');
-          maskedRow.append(element('code', `${tok.token_prefix}.••••••••`, 'agent-token-prefix'));
+          maskedRow.append(element('code', maskedAgentToken(tok), 'agent-token-prefix'));
           if (isActive && !isViewable) {
             maskedRow.append(element('span', '旧版令牌无法再次查看明文，建议新建一个可重复查看的令牌', 'muted'));
           }
@@ -864,7 +839,7 @@ async function renderAgentTokensPage(panel, current) {
 
         if (isViewable && !isEditing) {
           body.addEventListener('click', () => {
-            if (selectedTokenId !== tok.id) void selectTokenForPrompt(tok);
+            if (selectedTokenId !== tok.id) selectTokenForPrompt(tok);
           });
         }
         rowTop.append(body);
@@ -877,7 +852,7 @@ async function renderAgentTokensPage(panel, current) {
           pickBtn.dataset.tokenAction = 'select';
           pickBtn.addEventListener('click', event => {
             event?.stopPropagation?.();
-            void selectTokenForPrompt(tok);
+            selectTokenForPrompt(tok);
           });
 
           const toggleBtn = element('button', isRevealed ? '隐藏' : '查看', 'btn-secondary');
@@ -965,9 +940,6 @@ async function renderAgentTokensPage(panel, current) {
             if (!current()) return;
             if (selectedTokenId === tok.id) {
               selectedTokenId = pickDefaultSelectable(stateData.tokens);
-              if (selectedTokenId) {
-                try { await ensureTokenSecret(selectedTokenId); } catch { loadingSecretId = null; }
-              }
             }
             statusNotice = `已删除令牌「${tok.name}」。`;
             if (current()) paint();
@@ -1136,7 +1108,6 @@ async function renderAgentTokensPage(panel, current) {
               if (!current()) return;
               if (!selectedTokenId && updated?.record?.status === 'active' && updated?.record?.viewable !== false) {
                 selectedTokenId = tok.id;
-                try { await ensureTokenSecret(tok.id); } catch { loadingSecretId = null; }
               }
               const updatedName = updated?.record?.name || nextName;
               statusNotice = `已更新令牌「${updatedName}」。`;
@@ -1167,7 +1138,7 @@ async function renderAgentTokensPage(panel, current) {
       element('p', '直接复制下面这段话粘贴给 Claude Code、Codex、Cursor、Antigravity 或任意支持网页/HTTP 请求的 Agent，它会自动通过 URL 读取最新文档、校验身份权限并开始帮你操作 Launchpad。', 'muted agent-prompt-lead'),
     );
 
-    const promptPreview = element('pre', getPastePromptText(), 'agent-token-code agent-prompt-preview');
+    const promptPreview = element('pre', promptPreviewText(), 'agent-token-code agent-prompt-preview');
     promptPreview.dataset.testid = 'agent-paste-prompt-text';
 
     const promptBar = element('div', '', 'agent-prompt-bar');
@@ -1185,7 +1156,7 @@ async function renderAgentTokensPage(panel, current) {
     const syncPromptPreview = () => {
       zhBtn.setAttribute('aria-pressed', promptLang === 'zh' ? 'true' : 'false');
       enBtn.setAttribute('aria-pressed', promptLang === 'en' ? 'true' : 'false');
-      promptPreview.textContent = getPastePromptText();
+      promptPreview.textContent = promptPreviewText();
     };
     zhBtn.addEventListener('click', () => { promptLang = 'zh'; syncPromptPreview(); });
     enBtn.addEventListener('click', () => { promptLang = 'en'; syncPromptPreview(); });
@@ -1194,14 +1165,32 @@ async function renderAgentTokensPage(panel, current) {
     const copyPromptBtn = element('button', '一键复制给 Agent', 'btn-primary');
     copyPromptBtn.type = 'button';
     copyPromptBtn.dataset.testid = 'agent-copy-prompt';
-    copyPromptBtn.addEventListener('click', () => agentTokenCopyText(getPastePromptText(), copyPromptBtn));
+    copyPromptBtn.addEventListener('click', async () => {
+      if (!includeTokenInPrompt || !selectedRecord) {
+        agentTokenCopyText(promptText(), copyPromptBtn);
+        return;
+      }
+      actionError = '';
+      copyPromptBtn.disabled = true;
+      try {
+        const secret = await ensureTokenSecret(selectedRecord.id);
+        if (!current()) return;
+        copyPromptBtn.disabled = false;
+        // A browser may refuse the clipboard after the wait for the token. It is in hand now, so a second click copies at once.
+        if (secret) agentTokenCopyText(promptText(secret), copyPromptBtn, finish => finish('已取到令牌，请再点一次'));
+      } catch (err) {
+        if (!current()) return;
+        actionError = agentTokenErrorMessage(err);
+        paint();
+      }
+    });
     promptBar.append(langGroup, copyPromptBtn);
 
     const promptStatus = element('div', '', 'agent-prompt-status');
-    if (selectedRecord && selectedSecret) {
+    if (selectedRecord) {
       const selectedInfo = element('div', '', 'agent-prompt-selected');
       selectedInfo.append(
-        element('span', '当前已填入令牌：'),
+        element('span', '当前选用令牌：'),
         element('strong', selectedRecord.name),
         element('code', `${selectedRecord.token_prefix}…`, 'agent-token-prefix'),
       );
@@ -1214,12 +1203,10 @@ async function renderAgentTokensPage(panel, current) {
         includeTokenInPrompt = toggleCb.checked;
         syncPromptPreview();
       });
-      toggleLabel.append(toggleCb, element('span', '包含完整令牌（取消勾选可复制通用模板）'));
+      toggleLabel.append(toggleCb, element('span', '复制时带上完整令牌（预览始终遮住；取消勾选则复制通用模板）'));
       promptStatus.append(selectedInfo, toggleLabel);
-    } else if (selectedRecord && loadingSecretId === selectedRecord.id) {
-      promptStatus.append(element('span', `正在读取已选令牌「${selectedRecord.name}」…`, 'muted'));
     } else {
-      promptStatus.append(element('span', '尚未选中可用令牌：在上方新建一个令牌或点选已有有效令牌，即可自动填入此处（当前为占位符模板）。', 'muted'));
+      promptStatus.append(element('span', '尚未选中可用令牌：在上方新建一个令牌或点选已有有效令牌，复制时就会带上它（当前为占位符模板）。', 'muted'));
     }
     promptCard.append(promptBar, promptStatus, promptPreview);
 
