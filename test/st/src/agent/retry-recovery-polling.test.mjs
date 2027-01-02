@@ -4,7 +4,7 @@ import { sha, TaskError } from '../../../../dist/agent/common.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
-import { loadConsole } from '../../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../../fixtures/console-shell.mjs';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
@@ -92,7 +92,7 @@ const waits = [
   ['model_authentication_failed', 'waiting_configuration', 30000, 1800000],
 ];
 let cachedStatusPage;
-const statusPage = () => cachedStatusPage ??= loadConsole(['static/app.js', 'static/views.js'], () => [404, {}]);
+const statusPage = () => cachedStatusPage ??= loadConsoleShell(() => [404, {}]);
 for (const [code, state, base, cap] of waits) for (const inCycle of [false, true]) {
   test(`${code} keeps capped condition polling after five waits, with ${inCycle ? 'an existing' : 'no'} eight-hour cycle`, async t => {
     const h = await emptyRepositoryFixture(t); if (code !== 'repository_has_no_commit') h.setBranch('ready');
@@ -115,10 +115,10 @@ for (const [code, state, base, cap] of waits) for (const inCycle of [false, true
     }
     const detail = (await h.admin('/api/tasks/' + h.taskId)).value.task;
     assert.equal(detail.retry_cycle_started_at, entered); assert.ok(!detail.error_cause.retry_cycle); assert.doesNotMatch(detail.error_cause.action, /8 小时/);
-    const shown = statusPage().run(`liveText(${JSON.stringify(detail)})`);
-    assert.doesNotMatch(shown, /8 小时|满 5 次|下次重试/); assert.equal(detail.error_cause.attempt_retry, false);
-    if (code === 'repository_has_no_commit') assert.equal(shown, '仓库还没有提交；默认分支出现提交后会自动继续。');
-    if (code === 'pr_head_pending') assert.equal(shown, 'PR 尚未指向刚推送的提交 （读取中）；正在自动重读 PR head，匹配后继续更新 PR 描述。不会重复推送或增加修订轮数。');
+    const shown = JSON.parse(statusPage().run(`JSON.stringify((({ title, lines }) => [title, ...lines])(taskNow({ task: ${JSON.stringify(detail)} })))`));
+    assert.doesNotMatch(shown.join('\n'), /8 小时|已重试|下次重试/); assert.equal(detail.error_cause.attempt_retry, false);
+    if (code === 'repository_has_no_commit') assert.deepEqual(shown, ['仓库还没有提交，推送第一个提交后自动继续']);
+    if (code === 'pr_head_pending') assert.deepEqual(shown, ['等 GitHub 更新 PR', '提交 — 已推送，PR 指向它后自动继续。']);
     const logs = (await h.admin('/api/tasks/' + h.taskId + '/logs')).value.logs.filter(log => log.cause);
     assert.equal(logs.length, 1, 'unchanged conditions are logged once even while a cycle is retained');
     assert.doesNotMatch(logs[0].cause.action, /8 小时/);

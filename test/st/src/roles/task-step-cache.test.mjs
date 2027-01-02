@@ -42,7 +42,8 @@ test('#296: task detail builds compact summaries for many completed runs without
   const perRunHistoryQueries = seen.filter(statement => /FROM\s+task_history\s+WHERE\s+task_id=\$\d+\s+AND\s+run_id=\$\d+/i.test(statement));
   assert.equal(perRunHistoryQueries.length, 0, 'detail summary does not run per-run task_history queries');
   const historyQueries = seen.filter(statement => /\bFROM\s+task_history\b/i.test(statement));
-  assert.ok(historyQueries.length <= 9, `detail summary keeps history queries constant, saw ${historyQueries.length}`);
+  // One of them reads what people and events did to the task; like the others it runs once, whatever the number of runs.
+  assert.ok(historyQueries.length <= 10, `detail summary keeps history queries constant, saw ${historyQueries.length}`);
 });
 
 test('#296: repeated task detail polls reuse legacy header decoding and log scanning until new rows arrive', async t => {

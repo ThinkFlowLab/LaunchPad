@@ -86,7 +86,7 @@ function dialog(id, markup) {
   const view = document.createElement('dialog'); view.id = id; view.className = 'wide'; view.innerHTML = markup; document.body.append(view); return view;
 }
 // The console's own confirmation, in place of the browser's confirm() and prompt(). `body` items are paragraphs; an array
-// item is a bulleted list. With `input` the dialog asks for one value and resolves to it. With `run` the dialog stays open
+// item is a bulleted list, and a node is put in as it is. With `input` the dialog asks for one value and resolves to it. With `run` the dialog stays open
 // while the action runs, shows `progress`, and shows the action's error in place so it can be tried again. Resolves the
 // confirmed value (true without input) or null when cancelled, closed with Esc, or replaced by a newer request.
 const confirmView = document.createElement('dialog'); confirmView.className = 'confirm-dialog'; confirmView.setAttribute('aria-labelledby', 'confirm-title');
@@ -104,6 +104,7 @@ function confirmDialog({ title, body = [], action = '确认', cancelLabel = '取
     const heading = element('h2', title); heading.id = 'confirm-title';
     head.append(element('span', danger ? '!' : '?', 'confirm-icon' + (danger ? ' danger' : '')), heading);
     for (const item of body) {
+      if (item instanceof Node) { text.append(item); continue; }
       if (!Array.isArray(item)) { text.append(element('p', item)); continue; }
       const list = element('ul', ''); item.forEach(line => list.append(element('li', line))); text.append(list);
     }
@@ -164,150 +165,74 @@ const taskPickerDialog = (() => {
   return view;
 })();
 
+/**
+ * The page of one task. On the left are three panes, one shown at a time: what happened (the time line with a box for
+ * more instructions), what changed, and the records. On the right, and below on a phone, are the task's own facts.
+ * The parts stay mounted while the task is polled; each is filled by the function named like it in task-detail.js,
+ * task-timeline.js and task-cards.js.
+ */
 function ensureTaskDetailView() {
   const host = document.getElementById('console-page');
   let node = document.getElementById('task-view');
-  if (!node || !node.classList?.contains('task-detail-page')) {
+  if (!node || !node.classList?.contains('task-detail-page') || node.dataset.locale !== currentLocale()) {
     node = slot('article', 'task-view', 'task-detail-page');
-    node.replaceChildren();
+    node.replaceChildren(); node.dataset.locale = currentLocale();
     node.setAttribute('aria-labelledby', 'task-title');
+    const part = (tag, id, className = id, ...children) => { const made = slot(tag, id, className); made.append(...children); return made; };
+    const say = (made, text, role) => { made.textContent = text; if (role) made.setAttribute('role', role); return made; };
 
-    const backbar = element('div', '', 'task-detail-backbar');
-    const backLink = slot('a', 'task-back-link', 'back-link task-back-link');
-    backLink.href = '#/projects';
-    backLink.textContent = '← 返回工作区';
-    backbar.append(backLink);
+    const back = slot('a', 'task-back-link', 'task-back-link');
+    back.href = '#/projects'; back.textContent = '← ' + t('task.return_tasks');
+    const head = element('div', '', 'task-head'), titles = element('div', '', 'task-head-main');
+    titles.append(part('div', 'task-ident'), slot('h1', 'task-title', 'task-detail-title'), part('div', 'task-badges'));
+    head.append(titles, part('div', 'task-actions', 'task-head-actions'));
 
-    const summaryCard = element('section', '', 'task-summary-card');
-    summaryCard.setAttribute('aria-labelledby', 'task-title');
-    const topRow = element('div', '', 'task-summary-top');
-    topRow.append(slot('div', 'task-badges', 'actions task-summary-badges'), slot('div', 'task-actions', 'actions task-summary-actions'));
-    const err = slot('p', 'task-error', 'view-error');
-    err.setAttribute('role', 'alert');
-    const title = slot('h1', 'task-title', 'task-detail-title');
-    const goalBox = slot('div', 'task-goal-box', 'task-goal-box');
-    const mainlineBar = slot('section', 'task-mainline-bar', 'task-mainline-bar');
-    mainlineBar.hidden = true;
-    mainlineBar.dataset.testid = 'task-delivery-mainline';
-    mainlineBar.setAttribute('aria-label', '所属交付主线');
-    const nextSec = slot('section', 'task-next', 'task-next');
-    nextSec.hidden = true;
-    nextSec.setAttribute('aria-labelledby', 'task-next-heading');
-    const nextHeading = slot('h3', 'task-next-heading', 'sr-only');
-    nextHeading.textContent = '当前进展';
-    nextSec.append(nextHeading, slot('p', 'task-next-text', 'task-next-text'));
-    const faultBox = slot('div', 'task-fault-box', 'task-fault-box');
-    faultBox.hidden = true;
-    const extBar = slot('div', 'task-external-bar', 'task-external-bar');
-    extBar.setAttribute('aria-label', '外部关联信息');
-    const flowBar = slot('div', 'task-flow-bar', 'task-flow-bar');
-    const progressBox = slot('section', 'task-progress', 'task-progress');
-    progressBox.hidden = true;
-    progressBox.setAttribute('aria-label', '任务过程进度');
-    const deliveryBox = slot('section', 'task-delivery-summary', 'task-delivery-summary');
-    deliveryBox.hidden = true;
-    deliveryBox.setAttribute('aria-label', '交付信任摘要');
-    const evidenceHost = slot('div', 'task-browser-evidence', 'task-browser-evidence');
-    summaryCard.append(topRow, err, title, goalBox, mainlineBar, nextSec, faultBox, extBar, flowBar, evidenceHost);
+    const heading = say(slot('h2', 'timeline-heading', 'sr-only'), t('task.tab_process'));
+    const mainline = part('section', 'task-mainline-bar'); mainline.hidden = true; mainline.dataset.testid = 'task-delivery-mainline'; mainline.setAttribute('aria-label', t('task.mainline'));
+    const folds = part('div', 'task-fold-buttons');
+    for (const [id, text] of [['task-expand-all', t('task.expand_all')], ['task-collapse-all', t('task.collapse_all')]]) { const fold = say(slot('button', id, 'btn-text'), text); fold.type = 'button'; folds.append(fold); }
+    const tools = element('div', '', 'task-line-tools'); tools.append(part('div', 'task-log-controls'), folds);
+    const command = part('div', 'timeline-command', 'step step-running'); command.setAttribute('aria-live', 'off'); command.hidden = true;
+    const logs = part('ol', 'timeline'); logs.hidden = true;
+    const process = part('section', 'task-layout', 'task-pane', heading, mainline, tools, part('div', 'role-runs-list'), logs, command, taskComposer(part, say));
+    process.setAttribute('aria-labelledby', 'timeline-heading');
 
-    // #50 S3: the daily collaboration view puts the readable process timeline and delivery evidence first, with a
-    // steering panel beside them on desktop and below them on narrow screens. Raw tool traces, run IDs and retry
-    // details live in the collapsed diagnostics drawer and the archived audit drawer below.
-    const collab = slot('section', 'task-collab', 'task-collab');
-    collab.setAttribute('aria-labelledby', 'task-collab-heading');
-    const collabMain = slot('div', 'task-collab-main', 'task-collab-main');
-    const collabHead = element('div', '', 'task-collab-head');
-    const collabH2 = slot('h2', 'task-collab-heading');
-    collabH2.textContent = '协作进展';
-    const collabSub = slot('span', 'task-collab-subtitle', 'muted');
-    collabSub.textContent = '过程时间线、改动范围与验证证据；原始工具轨迹收在下方诊断详情中。';
-    collabHead.append(collabH2, collabSub);
-    const timelineSec = slot('section', 'task-collab-timeline-section', 'task-collab-timeline-section');
-    timelineSec.setAttribute('aria-labelledby', 'task-collab-timeline-heading');
-    const timelineHeading = slot('h3', 'task-collab-timeline-heading');
-    timelineHeading.textContent = '过程时间线';
-    const collabTimeline = slot('ol', 'task-collab-timeline', 'task-collab-timeline');
-    timelineSec.append(timelineHeading, collabTimeline);
-    collabMain.append(collabHead, timelineSec, progressBox, deliveryBox);
+    const changes = part('section', 'task-changes', 'task-pane task-changes', part('div', 'task-result'), part('div', 'task-progress'), part('div', 'task-delivery-summary'), part('div', 'task-browser-evidence'));
+    changes.setAttribute('aria-label', t('task.tab_changes')); changes.hidden = true;
+    const records = part('section', 'task-records', 'task-pane task-records', say(slot('h2', 'task-records-heading', 'sr-only'), t('task.tab_records')), part('div', 'task-side'));
+    records.setAttribute('aria-labelledby', 'task-records-heading'); records.hidden = true;
 
-    const guidance = slot('aside', 'task-guidance', 'task-guidance');
-    guidance.setAttribute('aria-labelledby', 'task-guidance-heading');
-    const guidanceHead = slot('div', '', 'task-guidance-head');
-    const guidanceH2 = slot('h2', 'task-guidance-heading');
-    guidanceH2.textContent = '随时指导';
-    const guidanceHint = slot('p', 'task-guidance-hint', 'muted');
-    guidanceHint.textContent = '指导只用于过程纠偏，不会修改任务契约、权限上限或验收标准；将在下一个安全工具回合投递。';
-    const guidanceForm = slot('form', 'task-guidance-form', 'task-guidance-form');
-    const guidanceLabel = slot('label', 'task-guidance-label', 'sr-only');
-    guidanceLabel.setAttribute('for', 'task-guidance-input');
-    guidanceLabel.textContent = '运行中指导内容';
-    const guidanceInput = slot('textarea', 'task-guidance-input', 'task-guidance-input');
-    guidanceInput.setAttribute('aria-label', '运行中指导内容');
-    guidanceInput.name = 'instruction';
-    guidanceInput.rows = 3;
-    guidanceInput.placeholder = '告诉 Bot 需要调整的方向…';
-    guidanceInput.setAttribute('maxlength', '16000');
-    const guidanceSubmit = slot('button', 'task-guidance-submit', 'task-guidance-submit');
-    guidanceSubmit.type = 'submit';
-    guidanceSubmit.textContent = '发送指导';
-    const guidanceStatus = slot('p', 'task-guidance-status', 'task-guidance-status');
-    guidanceStatus.setAttribute('role', 'status');
-    guidanceStatus.setAttribute('aria-live', 'polite');
-    guidanceForm.append(guidanceLabel, guidanceInput, guidanceSubmit, guidanceStatus);
-    const guidanceReadonly = slot('p', 'task-guidance-readonly', 'muted task-guidance-readonly');
-    guidanceReadonly.hidden = true;
-    const guidanceList = slot('div', 'task-guidance-list', 'task-guidance-list');
-    guidance.append(guidanceHead, guidanceHint, guidanceForm, guidanceReadonly, guidanceList);
-    collab.append(collabMain, guidance);
-
-    const traceSec = slot('section', 'task-layout', 'task-trace-section');
-    traceSec.setAttribute('aria-labelledby', 'timeline-heading');
-    const traceHead = element('div', '', 'task-trace-head');
-    const traceTitles = element('div', '', 'task-trace-title-group');
-    const traceH2 = slot('h2', 'timeline-heading');
-    traceH2.textContent = '任务执行过程（按角色流转历史）';
-    const traceSub = slot('span', 'task-trace-subtitle', 'muted');
-    traceSub.textContent = '每一棒默认显示本棒输入与本棒输出；中间过程默认折叠，展开可查看执行记录，运行中角色自动刷新。';
-    traceTitles.append(traceH2, traceSub);
-    const foldBtns = slot('div', 'task-fold-buttons', 'actions task-fold-buttons');
-    const expandAll = slot('button', 'task-expand-all', 'quiet');
-    expandAll.type = 'button'; expandAll.textContent = '全部展开';
-    const collapseAll = slot('button', 'task-collapse-all', 'quiet');
-    collapseAll.type = 'button'; collapseAll.textContent = '全部折叠';
-    foldBtns.replaceChildren(expandAll, collapseAll);
-    traceHead.append(traceTitles, foldBtns);
-
-    const logControls = slot('div', 'task-log-controls', 'task-log-controls');
-    const roleRunsList = slot('div', 'role-runs-list', 'role-runs-list');
-    roleRunsList.hidden = true;
-    const timeline = slot('ol', 'timeline', 'timeline');
-    const liveCmd = slot('div', 'timeline-command', 'step step-running');
-    liveCmd.setAttribute('aria-live', 'off');
-    liveCmd.hidden = true;
-    const liveStatus = slot('p', 'timeline-live', 'live');
-    liveStatus.setAttribute('role', 'status');
-    liveStatus.hidden = true;
-    traceSec.append(traceHead, logControls, roleRunsList, timeline, liveCmd, liveStatus);
-
-    const archiveFold = slot('details', 'task-archive-fold', 'task-archive-fold');
-    const archiveSummary = slot('summary', 'task-archive-summary');
-    archiveSummary.textContent = '任务契约、优先级调整与完整审计记录';
-    const side = slot('aside', 'task-side', 'task-side task-archive-body');
-    side.setAttribute('aria-label', '任务信息');
-    archiveFold.replaceChildren(archiveSummary, side);
-
-    const diagnostics = slot('details', 'task-diagnostics', 'task-diagnostics');
-    const diagnosticsSummary = slot('summary', 'task-diagnostics-summary');
-    diagnosticsSummary.textContent = '诊断详情：原始工具轨迹、运行 ID 与技术重试记录';
-    diagnostics.append(diagnosticsSummary, traceSec);
-    node.append(backbar, summaryCard, collab, diagnostics, archiveFold);
-    if (typeof bindTaskDetailControls === 'function') bindTaskDetailControls(node);
+    const tabs = part('div', 'task-tabs', 'dm-segment-group task-tabs'); tabs.setAttribute('role', 'group'); tabs.setAttribute('aria-label', t('task.tabs'));
+    for (const key of TASK_TABS) {
+      const tab = button(t('task.tab_' + (key || 'process')), () => showTaskTab(key, true), 'quiet dm-segment-btn');
+      tab.dataset.taskTab = key; tabs.append(tab);
+    }
+    const main = element('div', '', 'task-main'), columns = part('div', 'task-columns');
+    main.append(tabs, process, changes, records);
+    const aside = part('aside', 'task-aside', 'task-aside', part('div', 'task-goal-box'), part('div', 'task-external-bar'), part('div', 'task-flow-bar'));
+    aside.setAttribute('aria-label', t('task.about'));
+    columns.append(main, aside);
+    node.append(back, head, say(slot('p', 'task-error', 'view-error'), '', 'alert'), columns);
+    bindTaskDetailControls(node);
   }
   if (host && node.parentElement !== host) {
     host.replaceChildren(node);
     host.hidden = false;
   }
   return node;
+}
+// The only place to tell a running task something. It stays in reach at the foot of the time line.
+function taskComposer(part, say) {
+  const box = part('section', 'task-guidance'), card = element('div', '', 'task-guidance-card'), form = slot('form', 'task-guidance-form', 'task-guidance-form'), input = slot('textarea', 'task-guidance-input', 'task-guidance-input'), send = say(slot('button', 'task-guidance-submit', ''), t('task.composer_send'));
+  box.hidden = true; box.setAttribute('aria-label', t('task.composer'));
+  Object.assign(input, { name: 'instruction', rows: 1, placeholder: t('task.composer_placeholder') });
+  input.setAttribute('maxlength', '16000'); input.setAttribute('aria-label', t('task.composer')); input.setAttribute('aria-describedby', 'task-guidance-hint');
+  send.type = 'submit';
+  const status = say(slot('p', 'task-guidance-status', 'task-guidance-status'), '', 'status'); status.setAttribute('aria-live', 'polite');
+  form.append(input, send);
+  card.append(form, say(slot('p', 'task-guidance-hint', 'task-guidance-hint muted'), t('task.composer_hint')), status);
+  box.append(card);
+  return box;
 }
 
 const taskView = {

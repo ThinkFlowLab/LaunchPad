@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskNow, taskTab } from '../helpers/task-page.mjs';
 import { rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -205,59 +206,46 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     expect(await detail.evaluate(el => el.tagName)).toBe('ARTICLE');
     expect(await page.evaluate(() => [...document.querySelectorAll('dialog')].some(d => d.open))).toBe(false);
 
-    // Top Summary Card: Goal, External Links, Check Runs, Flow Diagram
+    // The facts on the right: goal, Issue, PR and checks
     await expect(detail.locator('#task-goal-box')).toContainText('将项目总览重构为角色视图与任务视图');
     await expect(detail.locator('#task-external-bar')).toContainText('#952 · 项目角色队列视图与极简任务详情页');
-    await expect(detail.locator('#task-external-bar')).toContainText('PR #958 (feat/task-view-952)');
+    await expect(detail.locator('#task-external-bar')).toContainText('#958');
+    await expect(detail.locator('#task-external-bar')).toContainText('feat/task-view-952');
     await expect(detail.locator('#task-external-bar')).toContainText('unit ✓');
-    await expect(detail.locator('#task-external-bar')).toContainText('e2e ● 运行中');
+    await expect(detail.locator('#task-external-bar')).toContainText('e2e 运行中');
     await expect(detail.locator('#task-external-bar')).toContainText('build ✓');
 
     // Live check sync button: surfaces error without cooldown when GitHub fails, then updates check pills on immediate retry
-    await detail.getByRole('button', { name: '同步检查', exact: true }).click();
+    await detail.locator('#task-external-bar').getByRole('button', { name: '重新读取', exact: true }).click();
     await expect(page.locator('#task-error')).toContainText('github_');
     f.ghState.failSync = false;
-    await detail.getByRole('button', { name: '同步检查', exact: true }).click();
+    await detail.locator('#task-external-bar').getByRole('button', { name: '重新读取', exact: true }).click();
     await expect(detail.locator('#task-external-bar')).toContainText('lint ✓');
     await expect(page.locator('#task-error')).toBeEmpty();
 
-    // #296 phase 2: every role card shows readable input/output by default; the middle process is folded.
-    await detail.locator('#task-diagnostics-summary').click();
+    // A finished run is one line, the run at work is open. An open run shows its input and output with the steps folded.
     const outerFolds = detail.locator('#role-runs-list > details.role-run-fold');
     await expect(outerFolds).toHaveCount(5);
-    for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).evaluate(el => el.open)).toBe(true);
-    for (let i = 0; i < 5; i++) await expect(outerFolds.nth(i).locator('.role-run-input')).toBeVisible();
+    expect(await outerFolds.evaluateAll(list => list.map(el => el.open))).toEqual([false, false, false, false, true]);
+    await expect(outerFolds.nth(4).locator('.role-run-input')).toBeVisible();
     const dev2Middle = outerFolds.nth(4).locator('details.role-middle-fold');
     await expect(dev2Middle).toHaveCount(1);
     expect(await dev2Middle.evaluate(el => el.open)).toBe(false);
     await expect(dev2Middle.locator(':scope > summary')).toContainText('中间过程');
     await expect(dev2Middle.locator(':scope > summary')).toContainText('2 步');
 
-    // #49 S1 read-only progress panel: stages, readable action, planned/changed files and verification summary.
-    const progress = detail.locator('#task-progress');
-    await expect(progress).toBeVisible();
-    await expect(progress).toContainText('过程进度');
-    await expect(progress.locator('[data-stage="code"]')).toHaveAttribute('data-state', 'done');
-    await expect(progress.locator('[data-stage="verify"]')).toHaveAttribute('data-state', 'done');
-    // The fixture task already carries a PR result, so delivery is the active stage while the task runs.
-    await expect(progress.locator('[data-stage="publish"]')).toHaveAttribute('data-state', 'active');
-    await expect(progress.locator('[data-testid="task-progress-action"]')).toContainText('npm run check');
-    await expect(progress.locator('[data-testid="task-progress-files"]')).toContainText('static/views/timeline.js');
-    await expect(progress.locator('[data-testid="task-progress-files"]')).toContainText('static/workspace.js');
-    await expect(progress.locator('[data-testid="task-progress-verification"]')).toContainText('通过 1');
+    // What the role is doing now is the last entry; the steps, the files and the checks are a pane of their own.
+    await expect(taskNow(page)).toContainText('npm run check');
+    await expect(detail.locator('#role-runs-list')).toContainText('方案已定');
+    await taskTab(page, '改动与验证');
+    const progress = detail.locator('#task-progress'), checks = detail.getByTestId('delivery-summary-verification');
+    for (const [stage, state] of [['code', 'done'], ['verify', 'done'], ['publish', 'active']]) await expect(progress.locator(`[data-stage="${stage}"]`)).toHaveAttribute('data-state', state);
+    await expect(progress).toContainText('static/views/timeline.js'); await expect(progress).toContainText('static/workspace.js');
+    await expect(checks).toContainText('npm run check'); await expect(checks).toContainText('通过 1');
+    // Nothing was recorded for these two, so the pane does not show them empty.
+    for (const part of ['walkthrough', 'risks']) await expect(detail.getByTestId('delivery-summary-' + part)).toHaveCount(0);
 
-    // #49 S5 read-only trust-delivery summary: same structure as the summary comment, additive below progress.
-    const trust = detail.locator('#task-delivery-summary');
-    await expect(trust).toBeVisible();
-    await expect(trust).toContainText('交付信任摘要');
-    await expect(trust).toContainText('改动意图');
-    await expect(trust).toContainText('将项目总览重构为角色视图与任务视图');
-    await expect(trust.locator('[data-testid="delivery-summary-walkthrough"]')).toContainText('暂无分层改动导读记录。');
-    await expect(trust.locator('[data-testid="delivery-summary-milestones"]')).toContainText('方案');
-    await expect(trust.locator('[data-testid="delivery-summary-verification"]')).toContainText('npm run check');
-    await expect(trust.locator('[data-testid="delivery-summary-risks"]')).toContainText('暂无已知风险与假设记录。');
-
-    // Click flow node `3a. Reviewer` in top diagram -> scrolls to and keeps `3a. Reviewer` visible!
+    // A role on the right opens its run in the time line, also from another pane.
     await detail.locator('#task-flow-bar [data-flow-run-id="run-rev-1"]').click();
     expect(await outerFolds.nth(2).evaluate(el => el.open)).toBe(true);
     await expect(outerFolds.nth(2)).toContainText('轮询刷新不应重置步骤折叠状态');
@@ -286,8 +274,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     });
     // t-952 is running, so its 2s poll replaces the middle body without any click scrolling the page back to the top.
     await expect(dev2Middle).toContainText('All tests green', { timeout: 10000 });
-    await expect(progress.locator('[data-testid="task-progress-action"]')).toContainText('npm test');
-    await expect(progress.locator('[data-testid="task-progress-verification"]')).toContainText('通过 2');
+    await expect(taskNow(page)).toContainText('npm test'); await expect(checks).toContainText('通过 2');
     expect(Math.abs((await page.evaluate(() => window.scrollY)) - scrollBefore.y)).toBeLessThanOrEqual(1);
     expect(Math.abs((await page.evaluate(() => document.scrollingElement.scrollTop)) - scrollBefore.y)).toBeLessThanOrEqual(1);
     // Manual open state on `npm run check` / the middle process MUST remain open!
@@ -306,11 +293,10 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).evaluate(el => el.open)).toBe(false);
     for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).locator('details.role-middle-fold').evaluate(el => el.open)).toBe(false);
 
-    // Operator top actions: Append Instruction -> Pause -> Retry
-    await detail.getByRole('button', { name: '追加指令', exact: true }).click();
-    await page.getByLabel('补充指令内容', { exact: true }).fill('请同时补充 390px 窄屏下的无横向溢出断言');
-    await page.getByRole('button', { name: '发送指令', exact: true }).click();
-    await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int AS n FROM task_history WHERE task_id='t-952' AND type='supplemental_instruction'`)[0].n).toBe(1);
+    // More instructions, a pause and its end
+    await detail.locator('#task-guidance-input').fill('请同时补充 390px 窄屏下的无横向溢出断言');
+    await detail.getByRole('button', { name: '发送', exact: true }).click();
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int AS n FROM task_history WHERE task_id='t-952' AND type='live_steering'`)[0].n).toBe(1);
 
     // Continuing a paused task is a queue position, not a badge: the task leaves `paused` and keeps the
     // `queue_seq` it held before the pause (#1318). The badge is transient here — the engine may claim the
@@ -319,7 +305,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     const queueSeq = copyGet(f.h.store, "SELECT queue_seq FROM tasks WHERE id='t-952'").queue_seq;
     await detail.getByRole('button', { name: '暂停', exact: true }).click();
     await expect(detail.locator('#task-badges')).toContainText('已暂停');
-    await detail.getByRole('button', { name: '重试', exact: true }).click();
+    await detail.getByRole('button', { name: '继续执行', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT status FROM tasks WHERE id='t-952'`)[0].status).not.toBe('paused');
     const resumed = copyGet(f.h.store, "SELECT status,queue_seq FROM tasks WHERE id='t-952'");
     expect(['queued', 'running', 'waiting_permission']).toContain(resumed.status);
@@ -327,10 +313,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
 
     // Narrow 390px responsive check across Task Detail, Task View, and Role View + zero inline style CSP check
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(progress).toBeVisible();
-    await expect(progress.locator('[data-testid="task-progress-action"]')).toBeVisible();
-    await expect(trust).toBeVisible();
-    await expect(trust).toContainText('交付信任摘要');
+    await taskTab(page, '改动与验证'); await expect(progress).toBeVisible(); await expect(checks).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true); // the page may still be resizing
     expect(await detail.evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
 
@@ -363,10 +346,9 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await page.setViewportSize({ width: 1440, height: 920 });
     await page.goto(f.h.admin + '/#/tasks/t-952');
     await expect(detail.locator('#task-flow-bar')).toContainText('Reviewer');
-    await expect(detail.getByRole('button', { name: '追加指令', exact: true })).toHaveCount(0);
-    await expect(detail.getByRole('button', { name: '暂停', exact: true })).toHaveCount(0);
-    await expect(detail.getByRole('button', { name: '重试', exact: true })).toHaveCount(0);
-    await expect(detail.getByRole('button', { name: '取消任务', exact: true })).toHaveCount(0);
+    await expect(detail.locator('#task-guidance')).toBeHidden();
+    for (const name of ['暂停', '继续执行', '重试', '修改']) await expect(detail.getByRole('button', { name, exact: true })).toHaveCount(0);
+    await detail.locator('.task-menu > summary').click(); await expect(detail.locator('.task-menu button')).toHaveText(['刷新']);
 
     expect(errors).toEqual([]);
     expect(cspViolations).toEqual([]);

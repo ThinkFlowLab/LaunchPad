@@ -10,6 +10,7 @@
  * views/task-detail.js
  * views/timeline.js
  * views/timeline-log-steps.js
+ * views/task-timeline.js
  * views/task-records.js
  * views/task-cards.js
  * views/github-gap-guidance.js

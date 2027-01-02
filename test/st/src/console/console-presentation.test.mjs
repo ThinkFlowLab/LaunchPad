@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../../fixtures/console-shell.mjs';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
@@ -15,13 +16,17 @@ import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // The console's three layers: the Manager page says what each work type may write and who executes it; the roles say how
 // the controller delegates and on which executor each role runs; a task shows its own facts and who is doing what now.
 const text = node => [node.textContent, ...node.children.map(text)].filter(Boolean).join('\n');
+// How the open task stands: the title and the lines of the last entry of its time line.
+const standing = page => page.$('role-runs-list').children.find(node => node.dataset.entry === 'now').querySelectorAll('.task-entry-title, .task-entry-text').map(node => node.textContent);
+// The same, read from a task and its role records without opening the page.
+const standingOf = (page, detail, roles = 'null', purposes = {}) => JSON.parse(page.run(`JSON.stringify((({ title, lines }) => [title, ...lines])(taskNow(${JSON.stringify(detail)}, { roles: ${roles}, purposes: ${JSON.stringify(purposes)} })))`));
 const record = (overrides = {}) => ({ contract: { goal: 'Keep the query string on the login redirect', scope: [], criteria: ['The redirect keeps ?next='], endpoint: null },
   revision: 2, progress: { next_action: 'Run the auth tests', completed: [] }, selections: [], candidate: null, acceptance: null, pending: null, followups: [], ...overrides });
 const candidate = { id: 'cand1234567890abcdef', revision: 2, created_at: '2026-11-09T01:00:00Z', claims: {}, artifacts: [{ kind: 'code', reference: 'task:t:candidate', version: 'tree9876543210fedcba' }],
   evidence: [{ source: 'policy_validation', version: 'tree9876543210fedcba', verified: true }, { source: 'task_history:41', version: 'abc', verified: false }] };
 
 async function taskPage(t, task, roles, handoffs = []) {
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.endsWith('/logs')) return [200, { logs: [] }];
     if (path.includes('/roles?')) return roles ? [200, roles] : [404, { error: 'not_found' }];
     if (path.includes('/events?type=role_handoff')) return [200, { events: handoffs }];
@@ -31,14 +36,14 @@ async function taskPage(t, task, roles, handoffs = []) {
   await page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
   t.after(() => page.run('taskView.close(); clearTimeout(taskTimer);'));
   return { page, open: async () => { await page.run(`openTask(${JSON.stringify(task.id)})`); await page.run('clearTimeout(taskTimer)'); },
-    next: () => page.$('task-next-text').textContent, side: () => text(page.$('task-side')),
+    next: () => standing(page), side: () => text(page.$('task-side')),
     facts: () => page.$('task-side').querySelectorAll('.task-fact').map(part => part.dataset.fact) };
 }
 
 test('missing role records do not invent an executor, and independent QA remains a separate fact', async t => {
   const task = { id: 't1', repository_id: '101', kind: 'development.issue', object_number: 7, status: 'running', phase: 'model', attempt: 1, structured: record() };
   const view = await taskPage(t, task, { instances: [], assignments: [], runs: [], snapshots: {} }); await view.open();
-  assert.equal(view.next(), '执行器正在处理：Run the auth tests');
+  assert.deepEqual(view.next(), ['正在执行', '下一步：Run the auth tests']);
   // Goal, candidate, evidence, acceptance and publication, in that order, each from the task's own record.
   assert.deepEqual(view.facts(), ['目标', '候选', '证据', '验收', '发布']);
   const side = view.side();
@@ -49,7 +54,7 @@ test('missing role records do not invent an executor, and independent QA remains
   assert.equal(await view.page.run("[...document.querySelectorAll('#task-side .side-card h3')].some(h => h.textContent === '任务契约与交付验收')"), false);
 });
 
-test('under the controller the next step names the role at work, its executor and the purpose it was handed', async t => {
+test('under the controller the page names the role at work and the purpose it was handed', async t => {
   const task = { id: 't2', repository_id: '101', kind: 'development.issue', object_number: 8, status: 'running', phase: 'model', attempt: 2,
     structured: record({ candidate, acceptance: { outcome: 'return', reason: 'The redirect drops the fragment', gaps: ['Keep #fragment as well'], residuals: [], candidate_id: candidate.id, revision: 2 } }) };
   const roles = { instances: [{ id: 'i-m', role: 'manager', harness: 'pi', snapshot_id: 's-m' }, { id: 'i-d', role: 'dev', harness: 'native' }, { id: 'i-r', role: 'reviewer', harness: 'codex', snapshot_id: 's-later' }, { id: 'i-q', role: 'qa', harness: 'native' }],
@@ -59,7 +64,7 @@ test('under the controller the next step names the role at work, its executor an
     snapshots: { 's-m': { name: 'Delivery lead', legacy: false }, 's-r': { name: 'Release reviewer' }, 's-later': { name: 'Renamed after the run' } } };
   const handoffs = [{ data: { assignment_id: 'a1', purpose: 'Implement the redirect fix' } }, { data: { assignment_id: 'a2', purpose: 'Check the redirect against the criteria' } }];
   const view = await taskPage(t, task, roles, handoffs); await view.open();
-  assert.equal(view.next(), 'Release reviewer（Codex）正在做主控交给它的工作：Check the redirect against the criteria');
+  assert.deepEqual(view.next(), ['Release reviewer 正在处理', 'Check the redirect against the criteria']);
   const side = view.side();
   assert.match(side, /团队协作：主控 Delivery lead（Pi）按需委派工作（简单任务也可直接完成）/); assert.match(side, /独立 QA\n运行过 1 次，每次都是新的上下文/);
   assert.match(side, /委派记录\ndev\nNative\n已交回\nImplement the redirect fix/); assert.match(side, /Release reviewer\nCodex\n进行中\nCheck the redirect against the criteria\n看的是候选版本 tree98765432/);
@@ -77,7 +82,7 @@ test('when a page cursor stops moving the records are marked unread, and the con
   const instances = [{ id: 'i-m', role: 'manager', harness: 'pi' }, { id: 'i-t', role: 'test', harness: 'process' }];
   const done = Array.from({ length: 100 }, (_, n) => ({ sequence: n + 1, id: 'old-' + n, instance_id: 'i-t', status: 'completed' }));
   // A server answering every page with the same cursor: reading stops instead of looping, and says so.
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.endsWith('/logs')) return [200, { logs: [] }];
     if (path.includes('/roles?')) return [200, { instances, runs: [], snapshots: {}, assignments: /after=0$/.test(path) ? done : [], next_after: 100 }];
     if (path.includes('type=role_handoff')) return [200, { events: [], next_after: null }];
@@ -86,7 +91,7 @@ test('when a page cursor stops moving the records are marked unread, and the con
   });
   await page.run("scroller = node => node; taskMetricsCard = () => element('section','');"); t.after(() => page.run('taskView.close(); clearTimeout(taskTimer);'));
   await page.run('openTask("t4")'); await page.run('clearTimeout(taskTimer)');
-  assert.equal(page.$('task-next-text').textContent, '委派记录没有读完（已读 100 条），现在说不清是谁在处理。');
+  assert.deepEqual(standing(page), ['正在执行', '角色记录只读到 100 条，还不知道现在由谁处理。']);
   assert.match(text(page.$('task-side')), /委派记录没有读完：服务端的分页游标没有前进，下面只列出已读到的 100 条，看不出现在是谁在处理。/);
   assert.doesNotMatch(text(page.$('task-side')), /主控还没有委派工作/);
   assert.equal(page.requests.filter(request => request.includes('/roles?')).length, 2);
@@ -95,33 +100,33 @@ test('when a page cursor stops moving the records are marked unread, and the con
 test('a controller from an old configuration is shown as the old configuration still in use', async t => {
   const task = { id: 't3', repository_id: '101', kind: 'task.request', object_number: null, summary: 'Weekly report', status: 'running', phase: 'model', attempt: 1, structured: record() };
   const view = await taskPage(t, task, { instances: [{ id: 'i-m', role: 'manager', harness: 'native', snapshot_id: 's-m' }], assignments: [], runs: [], snapshots: { 's-m': { legacy: true } } }); await view.open();
-  assert.match(view.next(), /^主控 manager 正在读任务记录，决定下一步委派谁；它记下的下一步：Run the auth tests$/);
+  assert.deepEqual(view.next(), ['manager 正在决定下一步', '下一步：Run the auth tests']);
   assert.match(view.side(), /主控 manager（Native，旧配置沿用）/); assert.match(view.side(), /主控还没有委派工作/);
 });
 
-test('the next step is one sentence for waiting, accepting, finished and unreadable cases', async () => {
-  const page = loadConsole(['static/app.js', 'static/views.js'], () => [404, {}]);
-  const next = (task, value = record(), roles = null) => page.run(`taskNextStep(${JSON.stringify(task)}, ${JSON.stringify(value)}, ${JSON.stringify(roles)})`);
-  assert.equal(next({ status: 'queued', phase: 'prepare' }), '排队中：等这个仓库的项目电脑空闲后开始。');
-  assert.equal(next({ status: 'queued', phase: 'model', error_code: 'maintenance_paused' }), '因维护暂停：系统更新前已停在安全点并保存，新版本启动后自动从暂停处继续。');
-  assert.equal(next({ status: 'waiting_configuration', error_code: 'model_unavailable', error_cause: { label: '模型配置', action: '在「模型」页选一个可用模型。' } }), '已暂停（配置待补）：模型配置。在「模型」页选一个可用模型。');
+test('how a task stands is one title and recorded facts for waiting, accepting, finished and unreadable cases', async () => {
+  const page = loadConsoleShell(() => [404, {}]);
+  const next = (task, value = record(), roles) => standingOf(page, { task: { ...task, structured: value } }, roles && `roleRecords(${JSON.stringify(roles)})`);
+  assert.deepEqual(next({ status: 'queued', phase: 'prepare' }), ['排队中，轮到后自动开始']);
+  assert.deepEqual(next({ status: 'queued', phase: 'model', error_code: 'maintenance_paused' }), ['系统更新，任务暂时停下', '进度已保存，更新完成后自动继续。']);
+  assert.deepEqual(next({ status: 'waiting_configuration', error_code: 'model_unavailable', error_cause: { cause: 'model', label: '模型配置', action: '在「模型」页选一个可用模型。' } }), ['任务停下：模型配置（model_unavailable）', '在「模型」页选一个可用模型。']);
   // The acceptance phase alone is not a running QA run: without role records nobody is named.
-  assert.equal(next({ status: 'running', phase: 'acceptance' }, record({ candidate })), '正在执行（独立验收）；读不到角色记录，说不清现在是谁在处理。');
-  const none = { instances: [], assignments: [], runs: [{ role: 'qa', kind: 'acceptance', harness: 'native', status: 'succeeded' }], snapshots: {} };
-  assert.equal(await page.run(`taskNextStep(${JSON.stringify({ status: 'running', phase: 'acceptance' })}, ${JSON.stringify(record({ candidate }))}, roleRecords(${JSON.stringify(none)}))`),
-    '任务处在独立验收阶段，但现在没有正在运行的 QA：控制面还没开始这次验收，或者正在处理验收结论。');
-  assert.equal(next({ status: 'pr_opened', phase: 'done' }), '已创建 PR：没有读取到当前候选的有效独立 QA 通过记录，请核对任务事实。PR 已创建，合入与 GitHub CI 状态需分别核对。');
+  assert.deepEqual(next({ status: 'running', phase: 'acceptance' }, record({ candidate })), ['正在执行', '读不到角色记录，还不知道现在由谁处理。']);
+  assert.deepEqual(next({ status: 'running', phase: 'acceptance' }, record({ candidate }), { instances: [], assignments: [], runs: [{ role: 'qa', kind: 'acceptance', harness: 'native', status: 'succeeded' }], snapshots: {} }), ['等独立 QA 检查']);
+  assert.deepEqual(next({ status: 'pr_opened', phase: 'done' }, record({ candidate })), ['已创建 PR', '这一版结果没有独立 QA 的通过记录。', 'PR 已创建，能不能合入看它的检查和检视。']);
   const accepted = record({ candidate, acceptance: { outcome: 'pass', candidate_id: candidate.id, revision: candidate.revision } });
-  assert.match(next({ status: 'completed', phase: 'done' }, accepted), /独立 QA 对当前候选的验收已通过/);
+  assert.deepEqual(next({ status: 'completed', phase: 'done' }, accepted).slice(1), ['独立 QA 已通过这一版结果。']);
   accepted.acceptance.candidate_id = 'stale-candidate';
-  assert.doesNotMatch(next({ status: 'completed', phase: 'done' }, accepted), /验收已通过/);
-  assert.equal(next({ status: 'running', phase: 'validate' }), '控制面正在项目电脑里运行仓库测试。');
-  // Without role records the page cannot tell the original executor from the controller, and says so.
-  assert.equal(next({ status: 'running', phase: 'model' }, record({ progress: { next_action: null } })), '正在执行（模型执行）；读不到角色记录，说不清现在是谁在处理。');
-  // A running QA run decides the sentence whatever the phase, also when a controller and a running delegation exist.
+  assert.deepEqual(next({ status: 'completed', phase: 'done' }, accepted).slice(1), ['这一版结果没有独立 QA 的通过记录。']);
+  // A task that handed in no candidate had nothing for QA to check, so the page does not miss a check.
+  assert.deepEqual(next({ status: 'completed', phase: 'done' }).slice(1), []);
+  assert.deepEqual(next({ status: 'running', phase: 'validate' }), ['正在运行仓库的测试']);
+  // Without role records the page cannot tell who works on the task, and says so.
+  assert.deepEqual(next({ status: 'running', phase: 'model' }, record({ progress: { next_action: null } })), ['正在执行', '读不到角色记录，还不知道现在由谁处理。']);
+  // A running QA run decides the title whatever the phase, also when a controller and a running delegation exist.
   const qa = { instances: [{ id: 'm', role: 'manager', harness: 'pi' }, { id: 'd', role: 'dev', harness: 'pi' }], assignments: [{ id: 'a', instance_id: 'd', status: 'running' }],
     runs: [{ role: 'dev', assignment_id: 'a', harness: 'pi', status: 'running' }, { role: 'qa', kind: 'acceptance', harness: 'native', status: 'running' }], snapshots: {} };
-  assert.equal(await page.run(`taskNextStep(${JSON.stringify({ status: 'running', phase: 'model' })}, ${JSON.stringify(record({ candidate }))}, roleRecords(${JSON.stringify(qa)}))`), '独立 QA 正在新的上下文里验收候选 cand12345678。');
+  assert.deepEqual(next({ status: 'running', phase: 'model' }, record({ candidate }), qa), ['独立 QA 正在检查结果']);
   // Role ids are the project's: a custom role called constructor never reads Object.prototype.
   assert.equal(await page.run("roleLabel('constructor')"), 'constructor'); assert.equal(await page.run("roleLabel('constructor', 'Constructor checker')"), 'Constructor checker');
   assert.equal(await page.run("harnessName('constructor')"), 'constructor');
@@ -266,16 +271,17 @@ test('role form shows the backends the server sends; a project on the defaults s
 
 // A project with an idle task engine (it serves the role and task routes but never runs tasks) and a console page whose
 // requests go to that server with the administrator's session.
-async function realProject(t, files = ['static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js'], rewrite = null) {
+async function realProject(t, files = null, rewrite = null) {
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
   const h = await harness(t, manager, store => ({ engine: new TaskEngine(store, manager) })), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  const page = loadConsole(files, async (method, path, body) => { const response = await admin(path, method, body); return rewrite?.(path, response) || [response.status, response.value]; });
+  const respond = async (method, path, body) => { const response = await admin(path, method, body); return rewrite?.(path, response) || [response.status, response.value]; };
+  const page = files ? loadConsole(files, respond) : loadConsoleShell(respond);
   await page.run("scroller = node => node; taskMetricsCard = () => element('section','');"); t.after(() => page.run('taskView.close(); clearTimeout(taskTimer);'));
   const now = new Date().toISOString();
   const task = async (id, kind, phase = 'model') => await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,attempt,created_at,updated_at) VALUES(?,'101',?,'running','Fixture task',7,?,1,?,?)", id, kind, phase, now, now);
   const instance = async (id, owner, role, harness, snapshot = null) => await seed(h.store, 'INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,snapshot_id) VALUES(?,?,?,?,?,?,?)', id, owner, role, '{}', harness, now, snapshot);
   const open = async id => { await page.run(`openTask(${JSON.stringify(id)})`); await page.run('clearTimeout(taskTimer)'); };
-  return { h, admin, page, now, task, instance, open, records: new TaskRecords(h.store), next: () => page.$('task-next-text').textContent, side: () => text(page.$('task-side')) };
+  return { h, admin, page, now, task, instance, open, records: new TaskRecords(h.store), next: () => standing(page), side: () => text(page.$('task-side')) };
 }
 // A chat model that holds every request until released, so a page can look at a QA run while it is running.
 async function heldModel(t) {
@@ -293,7 +299,7 @@ async function heldModel(t) {
   return { url: `http://127.0.0.1:${server.address().port}/v1`, release, called: count => new Promise(resolve => { arrived = () => calls.length >= count && resolve(); arrived(); }) };
 }
 
-test('independent QA started by development and review delivery is named in the next step while the task phase is still model', async t => {
+test('independent QA started by development and review delivery is named while the task phase is still model', async t => {
   const p = await realProject(t), model = await heldModel(t);
   const fixture = (await p.admin('/api/models', 'POST', { repository_id: '101', model_name: 'qa-fixture', api_url: model.url, api_key: 'fixture-key' })).value.model;
   await p.admin('/api/repositories/101/policy', 'PATCH', { model_id: fixture.id });
@@ -305,7 +311,7 @@ test('independent QA started by development and review delivery is named in the 
     ['review-qa', 'review.issue', { kind: 'report', reference: 'task:review-qa:candidate', version: 'report0123456789', content: { summary: 'Review report' } }]];
   for (const [id, kind, artifact] of cases) {
     await p.task(id, kind); await p.records.contract(id, { goal: 'Fixture goal', scope: [kind], criteria: ['Deliver the result'], endpoint: null, source: kind });
-    const candidate = await p.records.submit(id, [artifact], [], {});
+    await p.records.submit(id, [artifact], [], {});
     // The same call the engine makes from inside the executor; it records acceptance_started and runs QA without
     // changing the task's phase.
     const evaluation = evaluateDelivery(p.h.store, copyGet(p.h.store, 'SELECT * FROM tasks WHERE id=?', id), { call: async () => ({ content: 'Fixture report' }) }, new Redactor(), async () => {}, false);
@@ -315,21 +321,21 @@ test('independent QA started by development and review delivery is named in the 
       assert.deepEqual([copyGet(p.h.store, 'SELECT phase FROM tasks WHERE id=?', id).phase, ...roles.runs.filter(run => run.status === 'running').map(run => run.role + ':' + run.kind)], ['model', 'qa:acceptance']);
       // The page's own reading of the server's facts, then what the open task shows.
       const detail = (await p.admin('/api/tasks/' + id)).value.task;
-      assert.equal(await p.page.run(`taskNextStep(${JSON.stringify(detail)}, ${JSON.stringify(detail.structured)}, roleRecords(${JSON.stringify(roles)}))`), `独立 QA 正在新的上下文里验收候选 ${candidate.id.slice(0, 12)}。`, kind);
-      await p.open(id); assert.equal(p.next(), `独立 QA 正在新的上下文里验收候选 ${candidate.id.slice(0, 12)}。`, kind);
-      // A controller on the task does not take the sentence over while QA runs.
-      await p.instance(id + '-manager', id, 'manager', 'pi'); await p.open(id); assert.equal(p.next(), `独立 QA 正在新的上下文里验收候选 ${candidate.id.slice(0, 12)}。`, kind + ' under the controller');
+      assert.deepEqual(standingOf(p.page, { task: detail }, `roleRecords(${JSON.stringify(roles)})`), ['独立 QA 正在检查结果'], kind);
+      await p.open(id); assert.deepEqual(p.next(), ['独立 QA 正在检查结果'], kind);
+      // A controller on the task does not take its place while QA runs.
+      await p.instance(id + '-manager', id, 'manager', 'pi'); await p.open(id); assert.deepEqual(p.next(), ['独立 QA 正在检查结果'], kind + ' under the controller');
     } finally { model.release(); await evaluation; }
     // QA has returned (its run succeeded); even with the phase moved to acceptance, as ordinary requests do, nothing
-    // says QA is still accepting.
+    // says QA is still checking.
     await seed(p.h.store, "UPDATE tasks SET phase='acceptance' WHERE id=?", id);
     const after = (await p.admin(`/api/tasks/${id}/roles?limit=100&after=0`)).value;
     assert.deepEqual(after.runs.filter(run => run.role === 'qa').map(run => run.status), ['succeeded']);
-    await p.open(id); assert.equal(p.next(), '任务处在独立验收阶段，但现在没有正在运行的 QA：控制面还没开始这次验收，或者正在处理验收结论。', kind + ' after QA');
+    await p.open(id); assert.deepEqual(p.next(), ['等独立 QA 检查'], kind + ' after QA');
   }
 });
 
-test('delegations are read to the last page: the 1001st, running, is the one the next step names with its purpose', async t => {
+test('delegations are read to the last page: the 1001st, running, is the one named with its purpose', async t => {
   const p = await realProject(t);
   await p.task('long', 'task.request'); await p.instance('long-manager', 'long', 'manager', 'pi'); await p.instance('long-test', 'long', 'test', 'process');
   const assignments = [], handoffRows = [];
@@ -344,10 +350,10 @@ test('delegations are read to the last page: the 1001st, running, is the one the
   const view = await p.page.run('taskRoleView("long")'), detail = (await p.admin('/api/tasks/long')).value.task;
   assert.equal(view.assignments.length, 1001);
   const purposes = await p.page.run(`rolePurposes('long', roleRecords(${JSON.stringify(view)}))`);
-  assert.equal(await p.page.run(`taskNextStep(${JSON.stringify(detail)}, null, roleRecords(${JSON.stringify(view)}), ${JSON.stringify(purposes)})`), 'test（Process）正在做主控交给它的工作：Purpose 1001');
+  assert.deepEqual(standingOf(p.page, { task: detail }, `roleRecords(${JSON.stringify(view)})`, purposes), ['test 正在处理', 'Purpose 1001']);
   await p.page.run('handoffPurposes = { task: null }');
   const opened = p.page.requests.length; await p.open('long');
-  assert.equal(p.next(), 'test（Process）正在做主控交给它的工作：Purpose 1001');
+  assert.deepEqual(p.next(), ['test 正在处理', 'Purpose 1001']);
   const items = p.page.$('task-side').querySelectorAll('.role-work > li');
   assert.equal(items.length, 1001); assert.match(text(items.at(-1)), /^test\nProcess\n进行中\nPurpose 1001$/);
   assert.equal(p.page.requests.slice(opened).filter(request => request.includes('/roles?')).length, 11);
@@ -356,10 +362,10 @@ test('delegations are read to the last page: the 1001st, running, is the one the
   await seed(p.h.store, "INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES('long','role_handoff',?,?,'role:manager')", JSON.stringify({ assignment_id: 'a-1002', role: 'test', purpose: 'Purpose 1002', refs: [], revision: 1 }), p.now);
   const before = p.page.requests.length; await p.page.run('(async () => { await refreshTask(); clearTimeout(taskTimer); })()');
   const handoffs = p.page.requests.slice(before).filter(request => request.includes('type=role_handoff'));
-  assert.equal(handoffs.length, 1); assert.doesNotMatch(handoffs[0], /after=0$/); assert.equal(p.next(), 'test（Process）正在做主控交给它的工作：Purpose 1002');
+  assert.equal(handoffs.length, 1); assert.doesNotMatch(handoffs[0], /after=0$/); assert.deepEqual(p.next(), ['test 正在处理', 'Purpose 1002']);
 });
 
-test('with a delegation running on the pages read and records left unread, the next step names nobody', async t => {
+test('with a delegation running on the pages read and records left unread, the page names nobody', async t => {
   // Real pages from the server; only the page after the first is replaced by a stalled cursor (empty, same cursor).
   let stall = false;
   const p = await realProject(t, undefined, (path, response) => stall && /\/roles\?limit=100&after=100$/.test(path) ? [200, { ...response.value, assignments: [], next_after: 100 }] : null);
@@ -373,11 +379,9 @@ test('with a delegation running on the pages read and records left unread, the n
   await p.h.store.pg.sql`INSERT INTO role_assignments ${p.h.store.pg.sql(assignments)}`;
   await p.h.store.pg.sql`INSERT INTO task_history ${p.h.store.pg.sql(handoffRows)}`;
   // Read to the end, the newest running delegation is the one at work.
-  await p.open('mixed'); assert.equal(p.next(), 'reviewer（Codex）正在做主控交给它的工作：Latest running review');
+  await p.open('mixed'); assert.deepEqual(p.next(), ['reviewer 正在处理', 'Latest running review']);
   await p.page.run('taskView.close()'); stall = true; await p.open('mixed');
-  const next = p.next();
-  assert.equal(next, '委派记录没有读完（已读 100 条），现在说不清是谁在处理。');
-  assert.doesNotMatch(next, /test|reviewer|主控|执行器/i);
+  assert.deepEqual(p.next(), ['正在执行', '角色记录只读到 100 条，还不知道现在由谁处理。']);
   // What was read is still listed, under the warning that says it is not all.
   const card = p.page.$('task-side').querySelector('.task-execution'), parts = card.children.map(child => child.className || child.tagName);
   assert.ok(parts.indexOf('endpoint-warning') >= 0 && parts.indexOf('endpoint-warning') < parts.indexOf('role-work'), JSON.stringify(parts));
@@ -388,10 +392,10 @@ test('with a delegation running on the pages read and records left unread, the n
   await seed(p.h.store, "UPDATE tasks SET phase='acceptance' WHERE id='mixed'");
   assert.equal((await p.admin('/api/tasks/mixed/roles?limit=100&after=0')).value.runs.filter(run => run.role === 'qa' && run.status === 'running').length, 0);
   await p.page.run('taskView.close()'); await p.open('mixed');
-  assert.equal(p.next(), '委派记录没有读完（已读 100 条），现在说不清是谁在处理。');
+  assert.deepEqual(p.next(), ['正在执行', '角色记录只读到 100 条，还不知道现在由谁处理。']);
   // Read to the end, the running delegation is named, not QA.
   await p.page.run('taskView.close()'); stall = false; await p.open('mixed');
-  assert.equal(p.next(), 'reviewer（Codex）正在做主控交给它的工作：Latest running review');
+  assert.deepEqual(p.next(), ['reviewer 正在处理', 'Latest running review']);
 });
 
 test('a past delegation shows the harness its runs used, not the one its role instance was rebound to later', async t => {
@@ -409,11 +413,11 @@ test('a past delegation shows the harness its runs used, not the one its role in
   const items = p.page.$('task-side').querySelectorAll('.role-work > li').map(text);
   assert.equal(items[0], 'reviewer\nNative\n已交回');
   assert.equal(items[1], 'reviewer\nNative → Codex\n进行中\n执行了 2 次：第 1 次 Native，中止（换到新 revision）；第 2 次 Codex，从检查点续接，进行中。');
-  assert.equal(p.next(), 'reviewer（Codex）正在做主控交给它的工作。');
+  assert.deepEqual(p.next(), ['reviewer 正在处理']);
 });
 
 test('review and Actions summaries offer only Dev on its backend in the entry; development offers every enabled worker', async t => {
-  const p = await realProject(t);
+  const p = await realProject(t, ['static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js']);
   const saved = await p.admin('/api/repositories/101/roles', 'PUT', { expected_revision: 0, enabled: true, controller: { role: 'manager', entries: { development: true, request: true, review: true, actions: true } }, roles: [{ role_id: 'ux', enabled: false }] });
   assert.equal(saved.status, 200);
   const config=saved.value.configuration;
@@ -453,7 +457,7 @@ test('a custom role called constructor shows its own name and responsibility on 
   await p.task('custom', 'task.request'); await p.instance('c-manager', 'custom', 'manager', 'pi'); await p.instance('c-constructor', 'custom', 'constructor', 'native', first.snapshot_id);
   await seed(p.h.store, "INSERT INTO role_assignments VALUES('c-1','custom','c-constructor',1,NULL,'running','c-input-1',NULL)");
   await p.open('custom');
-  assert.equal(p.next(), 'Construction inspector（Native）正在做主控交给它的工作。');
+  assert.deepEqual(p.next(), ['Construction inspector 正在处理']);
   let items = p.page.$('task-side').querySelectorAll('.role-work > li').map(text);
   assert.equal(items[0], 'Construction inspector\nNative\n进行中\n职责：Inspect construction invariants only.');
   // The definition changes later and the instance is rebound; the earlier delegation keeps what it ran with.
@@ -492,10 +496,9 @@ test('a source-owned task shows its actual role without inventing a controller o
   for(const role of ['reviewer','manager']){
     const task={id:'owned-'+role,repository_id:'101',kind:'task.request',status:'running',phase:'model',attempt:1,structured:record(),origin:{source_kind:'role',source_role:role,executor_role:role,conversation_id:'chat-a',source_message:'incoming-a'}};
     const view=await taskPage(t,task,{instances:role==='manager'?[{id:'m',role:'manager',harness:'native',snapshot_id:'s'}]:[],assignments:[],runs:[],snapshots:{}});
-    await view.page.run('function taskOriginCaption(origin) { return origin.executor_role; } function note(value) { return element("p", value); }');await view.open();
-    assert.ok(view.next().includes('角色 '+role+' 正在处理'));assert.ok(view.side().includes('任务执行角色：'+role),role+': '+text(view.page.$('task-error'))+'; side='+view.side());assert.doesNotMatch(view.side(),/原来的执行器|Pi 进程直接执行|按需委派/);
-    const active=await view.page.run(`taskNextStep(${JSON.stringify(task)},${JSON.stringify(record())},{complete:true,instances:[],runs:[],assignments:[{id:'own-run',status:'running',role:'reviewer',name:'Reviewer',harness:'native'}]})`);
-    assert.match(active,/正在处理任务/);assert.doesNotMatch(active,/主控交给/);
+    await view.open();assert.equal(view.next()[0],role+' 正在处理');
+    assert.ok(view.side().includes('任务执行角色：'+role),role+': '+text(view.page.$('task-error'))+'; side='+view.side());assert.doesNotMatch(view.side(),/原来的执行器|Pi 进程直接执行|按需委派/);
+    assert.deepEqual(standingOf(view.page,{task},"{complete:true,instances:[],runs:[],assignments:[{id:'own-run',status:'running',role:'reviewer',name:'Reviewer',harness:'native'}]}"),['Reviewer 正在处理']);
   }
 });
 

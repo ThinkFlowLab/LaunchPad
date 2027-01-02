@@ -260,12 +260,11 @@ function waitedFor(iso) {
 // #699: one plain sentence for where the work came from and who took it. The stored kinds (event / operator / role) and
 // role ids are not words a reader knows; role names come from the task's project, and the conversation id
 // is left out because the task page already links the conversation.
-const taskOriginKinds = { event: 'GitHub 事件', operator: '有人手动创建', role: '角色委派' };
+const taskOriginKinds = ['event', 'operator', 'role'];
 function taskOriginCaption(origin) {
-  const source = origin.conversation_id ? '连续会话' : Object.hasOwn(taskOriginKinds, origin.source_kind) ? taskOriginKinds[origin.source_kind] : '其他来源';
+  const source = t('task.origin_' + (origin.conversation_id ? 'conversation' : taskOriginKinds.includes(origin.source_kind) ? origin.source_kind : 'other'));
   const from = origin.source_role_name || origin.source_role || '', to = origin.executor_role_name || origin.executor_role || '';
-  const handoff = !to ? '由 Manager 团队处理' : from && origin.source_role === origin.executor_role ? `${to}自己执行` : `${from}交给${to}`;
-  return '来源：' + source + ' · ' + handoff;
+  return t('task.origin', { source, handoff: !to ? t('task.origin_team') : from && origin.source_role === origin.executor_role ? sentence('task.origin_itself', { to }) : from ? sentence('task.origin_handoff', { from, to }) : sentence('task.origin_to', { to }) });
 }
 // Personal pages: pure personal settings categories consistent across every role (Identity, My Feishu, Memory, Agent API).
 const personalTabs = ['identity', 'preferences'];

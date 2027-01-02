@@ -13,7 +13,7 @@ import {GitHub} from '../../../../dist/github/client.js';
 import {treeHash} from '../../../fixtures/agent-server.mjs';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 import {randomWorkspaceId} from '../../../fixtures/helpers.mjs';
-import {loadConsole} from '../../../fixtures/console-page.mjs';
+import {loadConsoleShell} from '../../../fixtures/console-shell.mjs';
 import {workspace as runnerWorkspace} from '../../../../runner/workspace.mjs';
 import {environment} from '../../../../runner/command.mjs';
 import {RUNNER_TRANSFER_CHUNK_BYTES} from '../../../../runner/command-policy.mjs';
@@ -226,8 +226,8 @@ test('new logs render during execution, survive terminal states and do not dupli
     {type:'phase',phase:'validate',detail:'正在运行测试：npm test'},
     {type:'phase',phase:'publish',detail:'正在发布到 GitHub：发送检视评论…'}];
   const logs=values.map((value,i)=>({id:String(i),content:JSON.stringify(value)}));
-  const page=loadConsole(['static/app.js','static/views.js'],(_method,path)=>path.endsWith('/logs')?[200,{logs}]:path==='/api/tasks/task'?[200,{task,publications:[]}]:[404,{}]);
-  page.run("scroller = node => node; taskMetricsCard = () => element('section',''); openTaskId = 'task'; taskView.showModal();");
+  const page=loadConsoleShell((_method,path)=>path.endsWith('/logs')?[200,{logs}]:path==='/api/tasks/task'?[200,{task,publications:[]}]:[404,{}]);
+  page.run("scroller = node => node; taskMetricsCard = () => element('section',''); ensureTaskDetailView(); openTaskId = 'task'; taskView.showModal();");
   try{
     for(const status of ['running','failed','succeeded']){
       task.status=status;
@@ -244,8 +244,8 @@ test('failed, waiting and retry-wait details show reasons in the timeline and si
   for(const status of ['failed','waiting_environment','waiting_configuration','waiting_permission','waiting_publication','waiting_pr_head','retry_wait']){
     const task={id:'task',repository_id:'101',kind:'review.issue',object_number:1,status,phase:'prepare',attempt:1,error_code:'repository_blob_limit_or_hash',error_detail:detail};
     const logs=[{id:'snapshot',content:JSON.stringify({type:'snapshot',sha:commit,files:1,bytes:12,skipped:1,detail:'Skipped vendor/module: mode 160000'})},{id:'fault',content:JSON.stringify({type:'fault',state:status,code:task.error_code,detail})}];
-    const page=loadConsole(['static/app.js','static/views.js'],(_method,path)=>path.endsWith('/logs')?[200,{logs}]:path==='/api/tasks/task'?[200,{task,publications:[]}]:[404,{}]);
-    page.run("scroller = node => node; taskMetricsCard = () => element('section',''); openTaskId = 'task'; taskView.showModal();");
+    const page=loadConsoleShell((_method,path)=>path.endsWith('/logs')?[200,{logs}]:path==='/api/tasks/task'?[200,{task,publications:[]}]:[404,{}]);
+    page.run("scroller = node => node; taskMetricsCard = () => element('section',''); ensureTaskDetailView(); openTaskId = 'task'; taskView.showModal();");
     await page.run('(async () => { await refreshTask(); clearTimeout(taskTimer); })()');
     const visible=node=>node.tagName==='DETAILS'?[]:[node.textContent,...node.children.flatMap(visible)];
     assert.ok(visible(page.$('timeline')).includes(detail));assert.ok(visible(page.$('task-side')).includes(detail));

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskTab } from '../helpers/task-page.mjs';
 import { openTaskFromRow } from '../helpers/project-tasks.mjs';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
@@ -34,8 +35,7 @@ test('task details show the granted writes, their changes and each run\'s delive
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h.admin + '/#/projects/101/tasks', password);
     await openTaskFromRow(page, id);
-    // The task page keeps these records in its folded archive section (#952): open it as a person would.
-    await page.locator('details.task-archive-fold > summary').click();
+    await taskTab(page, '记录');
     const card = page.locator('#task-side section').filter({ hasText: '授权写入与交付工具' });
     await expect(card).toBeVisible();
     await expect(card).toContainText('已授予开或更新 bot PR');

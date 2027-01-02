@@ -10,29 +10,26 @@ const at = '2027-01-02T02:20:00.000Z';
 
 test('a paused task names who paused it and when, without a fault, a code or a request for repair', () => {
   const page = loadConsoleShell();
-  const when = page.run(`timestamp('${at}')`), rest = '已有进度和证据都保留；需要继续时点「重试」。';
-  const sentence = task => page.run(`taskStopText(${JSON.stringify(task)})`);
+  const when = page.run(`timestamp('${at}')`);
+  const sentence = (task, locale = 'zh-CN') => page.run(`setLocale('${locale}'); taskStopText(${JSON.stringify(task)})`);
   const mine = stoppedTask('user_pause', 'paused', { by: 'self', name: 'alice', at });
-  assert.equal(sentence(mine), `你于 ${when} 暂停了这个任务。${rest}`);
-  assert.equal(sentence(stoppedTask('user_pause', 'paused', { by: 'user', name: 'alice', at })), `alice 于 ${when} 暂停了这个任务。${rest}`);
+  assert.equal(sentence(mine), `你在 ${when} 暂停了这个任务`);
+  assert.equal(sentence(stoppedTask('user_pause', 'paused', { by: 'user', name: 'alice', at })), `alice 在 ${when} 暂停了这个任务`);
   // A project administrator cannot read names, and older tasks have no record at all.
-  assert.equal(sentence(stoppedTask('user_pause', 'paused', { by: 'user', name: null, at })), `有人于 ${when} 暂停了这个任务。${rest}`);
-  assert.equal(sentence(stoppedTask('user_pause', 'paused')), `有人暂停了这个任务。${rest}`);
-  assert.equal(sentence(stoppedTask('manager_pause', 'paused', { by: 'manager', name: null, at })), `项目 Manager 于 ${when} 暂停了这个任务。${rest}`);
-  assert.equal(sentence(stoppedTask('user_cancel', 'cancelled', { by: 'self', name: null, at })), `你于 ${when} 取消了这个任务。`);
+  assert.equal(sentence(stoppedTask('user_pause', 'paused', { by: 'user', name: null, at })), `有人在 ${when} 暂停了这个任务`);
+  assert.equal(sentence(stoppedTask('user_pause', 'paused')), '有人暂停了这个任务');
+  assert.equal(sentence(stoppedTask('manager_pause', 'paused', { by: 'manager', name: null, at })), `Project controller 在 ${when} 暂停了这个任务`);
+  assert.equal(sentence(stoppedTask('user_cancel', 'cancelled', { by: 'self', name: null, at })), `你在 ${when} 取消了这个任务`);
+  assert.equal(sentence(mine, 'en'), `You paused this task at ${when}`);
   // Only the stop itself: a retried task that still carries the code, or a pause for another reason, reads as before.
   assert.equal(sentence(stoppedTask('user_pause', 'queued')), null);
   assert.equal(sentence(stoppedTask('bot_pr_author_changed', 'paused')), null);
 
-  page.run(`renderTaskSummaryBody(${JSON.stringify(mine)}, {})`);
-  // The status line says it once; the fault box stays away.
-  assert.equal(page.$('task-fault-box').hidden, true);
-  assert.equal(page.run(`liveText(${JSON.stringify(mine)})`), sentence(mine));
-  assert.equal(page.run(`taskNextStep(${JSON.stringify(mine)}, null, null)`), sentence(mine));
-  // A real fault afterwards opens the fault box.
-  page.run(`renderTaskSummaryBody(${JSON.stringify(stoppedTask('model_review_invalid', 'failed'))}, {})`);
-  assert.equal(page.$('task-fault-box').hidden, false);
-  assert.match(text(page.$('task-fault-box')), /^异常原因：/);
+  // The page of the task says it once, at the end of its time line, and never as a fault; a real fault afterwards is one.
+  const standing = task => page.run(`taskNow(${JSON.stringify({ task })})`), badges = task => { page.run(`renderTaskHeader(${JSON.stringify(task)}, {})`); return text(page.$('task-badges')); };
+  assert.deepEqual([standing(mine).title, standing(mine).tone], [sentence(mine), 'warning']);
+  assert.doesNotMatch(badges(mine), /人工操作|user_pause/);
+  assert.deepEqual([standing(stoppedTask('model_review_invalid', 'failed')).title.startsWith('任务失败：'), standing(stoppedTask('model_review_invalid', 'failed')).tone], [true, 'danger']);
 });
 
 test('an open row, the list of runs and the card of a stopped task show the same state as the task page for a paused task', () => {
