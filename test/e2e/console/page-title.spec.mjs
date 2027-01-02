@@ -134,7 +134,7 @@ test('#737 真实的地址变化把焦点移到新页面标题，同地址重绘
     expect(await active()).toEqual({ id: 'page-title', tag: 'H1', text: '用量' });
     // Navigating to inbox moves focus to its heading.
     await page.evaluate(() => { location.hash = '#/inbox'; });
-    await expect(page.locator('.console-inbox')).toBeVisible();
+    await expect(page.getByTestId('inbox')).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.activeElement?.tagName || null)).toBe('H1');
     // A redraw of the same address (a poll, a locale refresh) must not move the focus a reader already set.
     await page.locator('.console-primary-nav').getByRole('link', { name: '项目', exact: true }).focus();
@@ -159,9 +159,9 @@ test('#737 390 宽度跟随手机底部导航切换页面也会把焦点交给�
     await signIn(page, password, zhLogin);
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     // The phone navigates through its own list of destinations; those links carry data-page, not data-tab.
-    await page.locator('#console-mobile-nav a[data-page="workbench"]').click();
-    await expect(page.getByTestId('workbench-home')).toBeVisible();
-    await expect(page).toHaveTitle('工作台' + zh);
+    await page.locator('#console-mobile-nav a[data-page="inbox"]').click();
+    await expect(page.getByTestId('inbox')).toBeVisible();
+    await expect(page).toHaveTitle('待处理' + zh);
     await expect.poll(() => page.evaluate(() => document.activeElement?.tagName || null)).toBe('H1');
     // A list page in the same bar lands on its own heading rather than the skip-link target.
     await page.locator('#console-mobile-nav a[data-page="projects"]').click();

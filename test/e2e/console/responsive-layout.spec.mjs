@@ -47,8 +47,8 @@ async function login(page, h, password) {
   } finally {
     release.resolve();
   }
-  await expect(page).toHaveURL(h.admin + '/#/workbench');
-  await expect.poll(() => page.evaluate(() => announcedPage)).toBe('page:workbench');
+  await expect(page).toHaveURL(h.admin + '/#/inbox');
+  await expect.poll(() => page.evaluate(() => announcedPage)).toBe('page:inbox');
   await expect(account).toBeVisible();
   await account.click();
   const menu = page.locator('#console-account-menu');

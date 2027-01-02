@@ -34,8 +34,8 @@ async function ready(page, name, id) {
   if (name === 'costs') await expect(page.locator('#cost-body').getByRole('heading', { name: '项目占比', exact: true })).toBeVisible();
   else if (name === 'inbox' && id) await expect(page.getByTestId('project-tasks')).toBeVisible();
   else if (name === 'inbox') {
-    await expect(page.locator('.console-inbox')).toBeVisible();
-    await expect(page.locator('.console-inbox')).not.toHaveAttribute('aria-busy', 'true');
+    await expect(page.getByTestId('inbox')).toBeVisible();
+    await expect(page.getByTestId('inbox').locator('.console-state-loading')).toHaveCount(0);
   } else if (name === 'management') {
     await expect(page.locator('.management-scope-name')).toHaveText(id ? `fixture/project-${id}` : '全部项目');
     await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
@@ -94,6 +94,22 @@ test('切换器为每类工作页面生成单项目和全部项目地址', async
   } finally { await h.stop(); }
 });
 
+test('从项目里打开带参数的全部项目地址，切换器和侧栏都换成全部项目', async ({ page }) => {
+  const { h, password } = await fixture(), current = page.locator('#console-sidebar [aria-current=page]');
+  try {
+    await login(page, h, password, '#/projects/101/tasks/done'); await expect(trigger(page)).toHaveAttribute('data-project-id', '101');
+    await switchConsoleProject(page, '');
+    await expect(page).toHaveURL(h.admin + '/#/tasks?tab=done'); await expect(trigger(page)).toHaveAttribute('data-project-id', '');
+    await expect(current).toHaveAttribute('href', '#/tasks');
+
+    await switchConsoleProject(page, '101'); await expect(trigger(page)).toHaveAttribute('data-project-id', '101');
+    // The address of a hit in the command palette.
+    await page.evaluate(() => { location.hash = '#/inbox?item=task%3Agone'; });
+    await expect(page.getByTestId('inbox')).toBeVisible(); await expect(trigger(page)).toHaveAttribute('data-project-id', '');
+    await expect(current).toHaveAttribute('href', '#/inbox');
+  } finally { await h.stop(); }
+});
+
 test('旧待处理、看板和新建地址原地重定向，后退不会再进入旧地址', async ({ page }) => {
   const { h, password } = await fixture();
   try {
@@ -104,22 +120,22 @@ test('旧待处理、看板和新建地址原地重定向，后退不会再进�
       await expect(page).toHaveURL(h.admin + '/' + next);
       await page.goBack(); await expect(page).toHaveURL(h.admin + '/#/costs');
     }
-    await page.goto(h.admin + '/#/inbox/all/50'); await expect(trigger(page)).toHaveAttribute('data-project-id', '');
+    await page.goto(h.admin + '/#/inbox/all/50'); await expect(page).toHaveURL(/#\/inbox\?offset=50$/); await expect(trigger(page)).toHaveAttribute('data-project-id', '');
     await page.goto(h.admin + '/#/settings/projects/101'); await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
   } finally { await h.stop(); }
 });
 
-test('根地址进入工作台，明确深链覆盖记忆，个人设置保持当前范围', async ({ page }) => {
+test('根地址进入待处理，明确深链覆盖记忆，个人设置保持当前范围', async ({ page }) => {
   const { h, password } = await fixture();
   try {
     await login(page, h, password, '#/projects/101/tasks'); await ready(page, 'inbox', '101');
     await page.evaluate(() => { location.hash = '#/identity'; }); await expect(trigger(page)).toHaveAttribute('data-project-id', '101');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
-    await login(page, h, password, ''); await expect(page).toHaveURL(/#\/workbench$/);
+    await login(page, h, password, ''); await expect(page).toHaveURL(/#\/inbox$/);
     await expect(trigger(page)).toHaveAttribute('data-project-id', '');
     await page.goto(h.admin + '/#/inbox'); await ready(page, 'inbox', '');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
-    await login(page, h, password, '#/'); await expect(page).toHaveURL(h.admin + '/#/workbench');
+    await login(page, h, password, '#/'); await expect(page).toHaveURL(h.admin + '/#/inbox');
   } finally { await h.stop(); }
 });
 
@@ -130,14 +146,14 @@ test('失效记忆降级到全部项目，账号之间不继承范围', async ({
   try {
     await login(page, h, password, '#/projects/101/tasks'); await ready(page, 'inbox', '101');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
-    await login(page, h, memberPassword, '', 'member'); await expect(page).toHaveURL(h.admin + '/#/workbench');
+    await login(page, h, memberPassword, '', 'member'); await expect(page).toHaveURL(h.admin + '/#/inbox');
     await page.goto(h.admin + '/#/projects/202/costs'); await ready(page, 'costs', '202');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
     await admin('/api/project-admin-assignments', 'PUT', { user_id: member.id, repository_ids: ['101'] });
-    await login(page, h, memberPassword, '', 'member'); await expect(page).toHaveURL(h.admin + '/#/workbench');
+    await login(page, h, memberPassword, '', 'member'); await expect(page).toHaveURL(h.admin + '/#/inbox');
     expect(await page.evaluate(id => localStorage.getItem('console-last-scope:' + id), member.id)).toBe('all');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
-    await login(page, h, password, ''); await expect(page).toHaveURL(/#\/workbench$/);
+    await login(page, h, password, ''); await expect(page).toHaveURL(/#\/inbox$/);
   } finally { await h.stop(); }
 });
 
@@ -202,7 +218,7 @@ test('全部项目的新建任务使用搜索选择，项目草稿各自保留',
   } finally { await h.stop(); }
 });
 
-test('任务详情读取成功后使用所属项目并记住范围，根地址进入工作台', async ({ page }) => {
+test('任务详情读取成功后使用所属项目并记住范围，根地址进入待处理', async ({ page }) => {
   const { h, password } = await fixture();
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES('scope-detail','202','review.issue','failed','范围详情','model')");
   try {
@@ -212,7 +228,7 @@ test('任务详情读取成功后使用所属项目并记住范围，根地址�
     await page.evaluate(() => { location.hash = '#/identity'; });
     await expect(trigger(page)).toHaveAttribute('data-project-id', '202');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
-    await login(page, h, password, ''); await expect(page).toHaveURL(/#\/workbench$/);
+    await login(page, h, password, ''); await expect(page).toHaveURL(/#\/inbox$/);
     await expect(trigger(page)).toHaveAttribute('data-project-id', '');
   } finally { await h.stop(); }
 });

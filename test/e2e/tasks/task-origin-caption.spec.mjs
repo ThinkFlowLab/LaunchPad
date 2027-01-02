@@ -58,9 +58,10 @@ test('任务详情和待处理列表的来源用白话写明从哪来、交给�
     // The inbox receives task origin data and shows the same plain-language caption.
     await seed(h.store, "UPDATE tasks SET status='needs_help' WHERE id='developing'");
     await page.goto(h.admin + '/#/inbox/all');
-    await expect(page.locator('[data-task-id="developing"]')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
+    await page.locator('.inbox-row').filter({ hasText: '#3' }).first().click();
+    await expect(page.getByTestId('inbox-detail')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.locator('[data-task-id="developing"]')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
+    await expect(page.getByTestId('inbox-detail')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });

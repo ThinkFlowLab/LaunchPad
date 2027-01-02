@@ -21,6 +21,8 @@ class FakeElement {
   get firstChild() { return this.children[0] || null; }
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { return this.children.at(-1) || null; }
+  get previousElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) - 1] || null; }
+  get nextElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1] || null; }
   // A select lists its choices through `options`, and `add` appends to that same list.
   get options() { return this.children.filter(child => child.tagName === 'OPTION'); }
   setAttribute(name, value) { if (name.startsWith('data-')) this.dataset[camel(name)] = String(value); else this.attributes[name] = String(value); }

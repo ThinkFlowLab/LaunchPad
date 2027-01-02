@@ -111,7 +111,7 @@ async function seedCollaborationFixture(store) {
     iso(15 * 60_000), iso(15 * 60_000),
   );
 
-  // 7. System blocker (separate collapsed fold on workbench; group 3 on #/inbox)
+  // 7. System blocker (a task that stopped)
   await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,error_code,created_at,updated_at)
      VALUES('t-wb-blocker','101','review.issue','waiting_configuration','P1','项目模型配置缺失','model_not_configured',?,?)`,
@@ -268,16 +268,17 @@ test('任务 answers what waits for me: one number everywhere, the question in t
 
     expect(cspViolations).toEqual([]);
 
-    // 10. The inbox of all projects: three groups and a project filter.
+    // 10. 待处理 of all projects counts the same things: this project's number there is the one on its own page.
+    const inboxRows = page.locator('.inbox-row'), total = page.getByTestId('inbox-tab-all').locator('.project-subtab-count'), project = page.getByTestId('inbox-project-filter');
     await page.goto(h.admin + '/#/inbox');
-    await expect(page.getByTestId('inbox-group-decisions')).toBeVisible();
-    await expect(page.getByTestId('inbox-group-reviews')).toBeVisible();
-    await expect(page.getByTestId('inbox-group-blockers')).toBeVisible();
-    await page.getByTestId('inbox-project-filter').selectOption('202');
-    await expect(page.getByTestId('inbox-group-decisions')).toHaveCount(0);
-    await expect(page.getByTestId('inbox-group-blockers')).toContainText('项目 202 执行失败');
-    await page.getByTestId('inbox-project-filter').selectOption('');
-    await expect(page.getByTestId('inbox-group-decisions')).toBeVisible();
+    await expect(inboxRows).toHaveCount(5); await expect(total).toHaveText('5');
+    await expect(page.locator('#console-sidebar [data-console-nav="inbox"]')).toHaveAttribute('data-count', '5');
+    await expect(project.locator('option')).toHaveText(['全部项目', 'fixture/project-101 (4)', 'fixture/project-202 (1)']);
+    await project.selectOption('202');
+    await expect(inboxRows).toHaveCount(1); await expect(total).toHaveText('1'); await expect(page.getByTestId('inbox-detail')).toContainText('项目 202 执行失败');
+    await project.selectOption('101');
+    await expect(inboxRows).toHaveCount(4); await expect(total).toHaveText('4');
+    expect(await page.evaluate(async () => (await (await fetch('/api/board/attention')).json()).repositories.map(row => [row.id, row.total]))).toEqual([['101', 4], ['202', 1]]);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await fits(page)).toBe(true);
 

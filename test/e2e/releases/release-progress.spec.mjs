@@ -166,7 +166,7 @@ test('a failed release names the failing step and its error text, a published on
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     await page.goto(f.h.admin + '/#/projects/101/release');
     await expect(page.getByRole('heading', { name: '发布', level: 1, exact: true })).toBeVisible();
     const failed = page.locator('[data-release-failure="save_draft"]');

@@ -15,7 +15,7 @@ import { revisionFacts } from '../../../../dist/review/queue.js';
 import { roleBoard, roleCapacity } from '../../../../dist/roles/board.js';
 import { listBoardPrs, boardPrDetail } from '../../../../dist/board/prs.js';
 import { listBoardIssues, boardIssueDetail } from '../../../../dist/board/issues.js';
-import { queryRepoWorkbench, queryRepoWorkbenchStatus, queryGlobalWorkbench } from '../../../../dist/board/workbench.js';
+import { queryRepoWorkbench, queryRepoWorkbenchStatus } from '../../../../dist/board/workbench.js';
 import { beginRun, endRun, traceEvent } from '../../../../dist/tasks/trace.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { readFileSync } from 'node:fs';
@@ -590,7 +590,6 @@ test('collaboration workbench queries read tasks, commit_checks, and ignored dis
   const { seen } = await pgStatements(store, async () => {
     await queryRepoWorkbench(store, { repoId: '101', canWriteTasks: true, activityFilter: 'all', activityLimit: 20, activityOffset: 0, nowMs: Date.now() });
     await queryRepoWorkbenchStatus(store, { repoId: '101' });
-    await queryGlobalWorkbench(store, { accessSql: '1=1', accessArgs: [], repoId: null, section: 'all', limit: 50, offset: 0, includeStartRequests: false, writableRepoIds: null });
   });
   // The AI navigation total and the running-page search both need the small open-task index.
   for (const query of ['', 'Running']) {

@@ -35,8 +35,8 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       if(width<768){
         await expect(page.locator('#console-mobile-nav')).toBeVisible();
         // #1369, #408: no 更多 or 效率 on the phone either; the bar carries the sidebar's three all-projects pages.
-        await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台','项目','助手']);
-        await expect(page.locator('#console-mobile-nav a svg.console-icon')).toHaveCount(3);
+        await expect(page.locator('#console-mobile-nav a')).toHaveText(['待处理', '项目', '任务', '助手']);
+        await expect(page.locator('#console-mobile-nav a svg.console-icon')).toHaveCount(4);
         const boxes=await page.locator('#console-mobile-nav a').evaluateAll(nodes=>nodes.map(n=>({width:n.getBoundingClientRect().width,height:n.getBoundingClientRect().height})));
         expect(boxes.every(b=>b.width>=44&&b.height>=44)).toBe(true);
       }
@@ -65,7 +65,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     const picker=page.getByLabel('当前页面',{exact:true});
     for(const key of ['release','automation','costs','basic','members','audit']) await expect(picker.locator(`option[value="#/projects/101/${key}"]`)).toHaveCount(1);
     await page.locator('#console-account').click();
-    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['个人画像','Agent API 与 Skill','个人设置','系统设置', '飞书会话']);
+    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['个人画像','Agent API 与 Skill','个人设置','系统设置', '用量', '飞书会话']);
     await page.locator('#console-account-menu').getByRole('link',{name:'系统设置',exact:true}).click();
     await expect(page).toHaveURL(/#\/settings\/access$/);await expect(page.locator('#console-account-menu')).toBeHidden();
     await expect(picker.locator('option[value="#/settings/access"]')).toHaveCount(1);
@@ -126,19 +126,19 @@ test('attention uses real tasks, does not count queued work, and handles failure
     for(const [id,status,text]of [['blocked','waiting_configuration','补齐模型配置'],['queued','queued','自动排队任务']])
       await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES(?,?,?,?,?,?)',id,'101','review.issue',status,text,'model');
     await page.setViewportSize({width:390,height:844});await login(page,h,password,'administrator','#/inbox');
-    await expect(page.locator('.console-attention-row')).toHaveCount(1);await expect(page.locator('.console-attention-row')).toContainText('补齐模型配置');
-    await page.getByRole('button',{name:'查看任务',exact:true}).click();await expect(page.locator('#task-view')).toBeVisible();
+    await expect(page.locator('.inbox-row')).toHaveCount(1);await expect(page.locator('.inbox-row')).toContainText('补齐模型配置');
+    await page.locator('.inbox-row').click();await page.getByRole('button',{name:'查看任务',exact:true}).click();await expect(page.locator('#task-view')).toBeVisible();
     await page.keyboard.press('Escape');await expect(page.locator('#task-view')).not.toBeVisible();
     await expect(page.getByRole('button',{name:'查看任务',exact:true})).toBeFocused();
-    await page.route('**/api/workbench*',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'fixture_unavailable'})}));
-    await page.getByRole('button',{name:'刷新待处理',exact:true}).click();
-    await expect(page.getByRole('heading',{name:'待处理事项未能读取'})).toBeVisible();
-    await expect(page.locator('.console-state')).toContainText('尚不能判断');
-    await page.unroute('**/api/workbench*');
-    await page.getByRole('button',{name:'重新加载',exact:true}).click();await expect(page.locator('.console-attention-row')).toHaveCount(1);
+    await page.route('**/api/board/delivery-progress*',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'fixture_unavailable'})}));
+    await page.goto(h.admin+'/#/inbox');await page.reload();
+    await expect(page.getByRole('heading',{name:'待处理事项读取失败'})).toBeVisible();
+    // A failed read is no empty list.
+    await expect(page.getByTestId('inbox')).not.toContainText('没有等你处理的事');
+    await page.unroute('**/api/board/delivery-progress*');
+    await page.getByRole('button',{name:'重新加载',exact:true}).click();await expect(page.locator('.inbox-row')).toHaveCount(1);
     await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id='blocked'");
-    await page.getByRole('button',{name:'刷新待处理',exact:true}).click();
-    await expect(page.locator('.console-state')).toContainText('不代表服务、CI 或其他任务已经全部成功');
+    await page.reload();await expect(page.getByTestId('inbox')).toContainText('没有等你处理的事');
   }finally{await h.stop();}
 });
 
@@ -147,9 +147,9 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
   try {
     const {admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');await repository(admin,a.id,'202');
     const password=testPassword();await admin('/api/users','POST',{username:'member-shell',password,repository_ids:['101']});
-    // #1369, #50 S1: a saved #/more opens the global workbench home instead of the retired 更多功能 page.
+    // #1369, #50 S1: a saved #/more opens 待处理 instead of the retired 更多功能 page.
     await page.setViewportSize({width:390,height:844});await login(page,h,password,'member-shell','#/more');
-    await expect(page).toHaveURL(/#\/workbench$/);await expect(page.getByRole('heading',{name:'工作台',exact:true})).toBeVisible();
+    await expect(page).toHaveURL(/#\/inbox$/);await expect(page.getByRole('heading',{name:'待处理',exact:true})).toBeVisible();
     // The member still sees only their granted project on the explicit project list.
     await page.goto(h.admin+'/#/projects');await expect(page.locator('#rows .row')).toHaveCount(1);
     await expect(page.getByRole('heading',{name:'系统设置',exact:true})).toHaveCount(0);
@@ -162,7 +162,7 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await expect(page.locator('#identity-panel')).toBeVisible();
     await expect(prefs).toHaveAttribute('aria-current','page');
     await expect(page.locator('.console-settings-nav').getByRole('link',{name:'系统设置',exact:true})).toBeVisible();
-    await expect(page.locator('#tabs').getByRole('link',{name:'工作台',exact:true})).toBeVisible();
+    await expect(page.locator('#tabs').getByRole('link',{name:'待处理',exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('link',{name:'效率',exact:true})).toHaveCount(0);
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     await page.setViewportSize({width:390,height:844});
@@ -170,16 +170,16 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await page.goto(h.admin+'/#/settings/users');await expect(page.getByTestId('settings-forbidden')).toBeVisible();
     await page.goto(h.admin+'/#/projects/202/tasks');await expect(page.locator('.console-state')).toContainText('403');
     let release;const gate=new Promise(resolve=>{release=resolve;});
-    await page.route('**/api/workbench*',async route=>{await gate;await route.continue();});
-    await page.goto(h.admin+'/#/inbox');await expect(page.getByRole('heading',{name:'正在读取待处理事项'})).toBeVisible();
+    await page.route('**/api/board/delivery-progress*',async route=>{await gate;await route.continue();});
+    await page.goto(h.admin+'/#/inbox');await page.reload();await expect(page.getByRole('heading',{name:'正在读取待处理事项'})).toBeVisible();
     await page.locator('#console-mobile-nav').getByRole('link',{name:'项目',exact:true}).click();
     release();await expect(page.getByRole('heading',{name:'项目',exact:true})).toBeVisible();
-    await expect(page.locator('.console-attention-row')).toHaveCount(0);
+    await expect(page.locator('.inbox-row')).toHaveCount(0);
     await page.emulateMedia({reducedMotion:'reduce'});await page.setViewportSize({width:320,height:500});
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     await page.keyboard.press('Tab');
     // The account menu holds 个人画像, Agent API 与 Skill, 个人设置, 系统设置, and 飞书会话 for every logged-in role.
-    await page.locator('#console-account').click();await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['个人画像','Agent API 与 Skill','个人设置','系统设置', '飞书会话']);
+    await page.locator('#console-account').click();await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['个人画像','Agent API 与 Skill','个人设置','系统设置', '用量', '飞书会话']);
     await page.locator('#console-account-menu').getByRole('link',{name:'个人设置',exact:true}).click();await expect(page.locator('#identity-panel')).toBeVisible();
     await page.goBack();await expect(page.getByRole('heading',{name:'项目',exact:true})).toBeVisible();
     await page.locator('#console-account').click();await page.locator('#console-account-menu').getByRole('button',{name:'退出登录',exact:true}).click();await expect(page.locator('#console-mobile-nav')).toBeHidden();await expect(page.locator('#console-sidebar')).toBeHidden();
@@ -308,9 +308,9 @@ test('super-admin sees global dispatch backlog banner across console routes unti
       FROM generate_series(1, 5) n`;
     await monitor.check();
 
-    // 1. Super admin sees the banner on workbench, navigates via its link to #/settings/storage, and keeps layout clean on desktop & mobile.
+    // 1. Super admin sees the banner on 待处理, navigates via its link to #/settings/storage, and keeps layout clean on desktop & mobile.
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h, password, 'administrator', '#/workbench');
+    await login(page, h, password, 'administrator', '#/inbox');
     const banner = page.getByTestId('dispatch-backlog-banner');
     await expect(banner).toBeVisible();
     await expect(banner).toContainText('分派队列积压告警');
@@ -341,7 +341,7 @@ test('super-admin sees global dispatch backlog banner across console routes unti
     });
     await page.locator('#logout').click();
     await expect(page.locator('#access')).toBeVisible();
-    await login(page, h, memberPassword, 'member-backlog', '#/workbench');
+    await login(page, h, memberPassword, 'member-backlog', '#/inbox');
     await expect(banner).toBeHidden();
     await page.clock.runFor(65_000);
     expect(memberBacklogRequests).toBe(0);

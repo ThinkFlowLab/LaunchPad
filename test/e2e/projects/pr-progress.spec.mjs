@@ -137,7 +137,7 @@ test('任务 lists PRs with their stages, filters and history across desktop & m
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await expect(page.locator('#tabs').getByRole('link', { name: '任务看板', exact: true })).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手']);
+    await expect(page.locator('#console-mobile-nav a')).toHaveText(['待处理', '项目', '任务', '助手']);
     await page.setViewportSize({ width: 1440, height: 900 });
 
     // Legacy global routes redirect cleanly to #/projects
@@ -240,7 +240,7 @@ test('任务 lists PRs with their stages, filters and history across desktop & m
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手']);
+    await expect(page.locator('#console-mobile-nav a')).toHaveText(['待处理', '项目', '任务', '助手']);
     for (const link of await page.locator('#console-mobile-nav a').all()) {
       const box = await link.boundingBox();
       expect(box.height).toBeGreaterThanOrEqual(44);

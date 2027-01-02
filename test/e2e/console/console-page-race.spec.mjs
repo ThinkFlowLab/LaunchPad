@@ -18,7 +18,7 @@ async function signIn(page, h, password, hash) {
   await page.getByRole('button', { name: '登录', exact: true }).click();
 }
 
-test('#1369 旧地址 #/more 打开工作台首页，不请求 /api/more', async ({ page }) => {
+test('#1369 旧地址 #/more 打开待处理，不请求 /api/more', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness(), errors = [], tabs = [];
   watch(page, tabs, errors);
@@ -26,35 +26,35 @@ test('#1369 旧地址 #/more 打开工作台首页，不请求 /api/more', async
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
     await page.setViewportSize({ width: 320, height: 900 });
-    // A first visit has no remembered scope: #/more starts on the workbench home, like a bare address.
+    // A first visit has no remembered scope: #/more starts on 待处理, like a bare address.
     await signIn(page, h, password, '#/more');
-    await expect(page).toHaveURL(/#\/workbench$/);
-    await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/#\/inbox$/);
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     await expect(page.locator('#console-mobile-nav')).toBeVisible();
     await expect(page.locator('#boot-message')).toBeHidden();
     await expect(page.locator('[data-page-not-found]')).toHaveCount(0);
-    // Inside a project the same address still opens the global workbench home, and Back does not revisit the redirect.
+    // Inside a project the same address still opens 待处理, and Back does not revisit the redirect.
     await page.evaluate(() => { location.hash = '#/projects/101/knowledge'; });
     await expect(page.locator('#project-page .project-head h1')).toHaveText('知识库');
     await page.evaluate(() => { location.hash = '#/more'; });
-    await expect(page).toHaveURL(/#\/workbench$/);
-    await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/#\/inbox$/);
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     await page.goBack();
     await expect(page).toHaveURL(/#\/projects\/101\/knowledge$/);
     // Whatever a saved link appended to the address redirects the same way.
     for (const saved of ['#/more/', '#/more/old-entry', '#/more?from=bookmark']) {
       await page.evaluate(hash => { location.hash = hash; }, saved);
-      await expect(page).toHaveURL(/#\/workbench$/);
+      await expect(page).toHaveURL(/#\/inbox$/);
       await expect(page.locator('[data-page-not-found]')).toHaveCount(0);
     }
-    // A fresh load of a saved #/more still opens the global workbench. page.goto() to an address that differs only in its
+    // A fresh load of a saved #/more still opens 待处理. page.goto() to an address that differs only in its
     // fragment would stay in the same document, so a new tab of the same session (same localStorage) does the real load.
     for (const saved of ['#/more', '#/more?from=bookmark']) {
       const fresh = await page.context().newPage();
       watch(fresh, tabs, errors);
       await fresh.goto(h.admin + '/' + saved);
-      await expect(fresh).toHaveURL(/#\/workbench$/);
-      await expect(fresh.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
+      await expect(fresh).toHaveURL(/#\/inbox$/);
+      await expect(fresh.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
       await fresh.close();
     }
     expect(tabs.join('\n')).toBe('');
@@ -105,7 +105,7 @@ test('列表读还在进行时切到控制台页，六轮都不按 tab 名请求
   } finally { await h.stop(); }
 });
 
-test('关闭 store 时 #/workbench 的在途聚合读取不会产生 unhandledRejection', async ({ page }) => {
+test('关闭 store 时交付健康快照的在途聚合读取不会产生 unhandledRejection', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness();
   const unhandled = [];
@@ -119,7 +119,7 @@ test('关闭 store 时 #/workbench 的在途聚合读取不会产生 unhandledRe
     await signIn(page, h, password, '#/projects');
     await expect(page.locator('#workspace')).toBeVisible();
 
-    // Hold the PR aggregate table locked so the workbench's eager cross-repo snapshot/observability reads are
+    // Hold the PR aggregate table locked so the eager cross-repo snapshot/observability reads are
     // deterministically in flight when the store closes, reproducing the teardown `CONNECTION_ENDED` failures.
     blocker = h.store.pg.ownerSession(() => {});
     await blocker`BEGIN`;
@@ -135,11 +135,11 @@ test('关闭 store 时 #/workbench 的在途聚合读取不会产生 unhandledRe
       return originalUnsafe.call(this, text, ...rest);
     };
     const requested = page.waitForRequest(r => r.url().includes('/api/pr-metrics/cross-repo-snapshot'));
-    await page.evaluate(() => { location.hash = '#/workbench'; });
+    await page.getByTestId('projects-view-switch').getByRole('button', { name: '交付健康快照' }).click();
     await requested;
     await Promise.race([
       readsInFlight,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('workbench aggregate reads did not start')), 10000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('aggregate reads did not start')), 10000)),
     ]);
     // The issued reads must actually be waiting on the table lock before teardown kills the pool.
     await expect.poll(async () => {

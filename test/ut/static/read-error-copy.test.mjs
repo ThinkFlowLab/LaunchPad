@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readConsoleScriptSync } from '../../../dist/console/modules.js';
 import { loadConsole } from '../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 // #800: a read that fails because the network is gone showed the browser's own English text on the page
 // ("Failed to fetch" in Chrome, "NetworkError when attempting to fetch resource." in Firefox, "Load failed" in
@@ -130,34 +130,24 @@ test('an HTTP error keeps its own message', async () => {
 
 test('an inbox read that fails on the network uses the same Chinese message and recovers on retry', async () => {
   let offline = true;
-  const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path.startsWith('/api/workbench')) {
-      if (offline) throw network();
-      return [200, { decisions: [], human_reviews: [], blockers: [], counts: { total: 0 } }];
-    }
-    return [200, {}];
+  const page = loadConsoleShell(async (method, path) => {
+    if (offline && path.startsWith('/api/board/delivery-progress')) throw network();
+    return [200, { items: [], total: 0, attention: { total: 0, decide: 0, review: 0, stopped: 0, requests: 0, repositories: [] }, tasks: [], repositories: [] }];
   });
-  page.run(readConsoleScriptSync('static/shell.js').replace(/\ninitConsoleShell\(\);?\s*$/, '\n'));
-  page.run(`
-    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
-    var projectRoute = () => null;
-    me = { id: 'admin', role: 'super_admin' };
-    tab = 'inbox';
-    renderVersion = 1;
-    location.hash = '#/inbox';
-  `);
-  await page.run('renderConsoleInbox(1)');
-  const inbox = () => page.$('console-page').querySelector('.console-inbox');
+  page.run(`Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } });
+    me = { id: 'admin', role: 'super_admin' }; tab = 'inbox'; location.hash = '#/inbox'; setTimeout = () => 0;`);
+  await page.run('renderInbox()');
+  const inbox = () => page.$('console-page').querySelector('.inbox-page');
   const shown = text(inbox());
-  assert.ok(shown.includes('待处理事项未能读取'), shown);
-  assert.ok(shown.includes('网络连接失败，请稍后重试。'), shown);
+  assert.ok(shown.includes('待处理事项读取失败'), shown);
+  assert.ok(shown.includes('网络连接失败，请稍后重试'), shown);
   assert.ok(!shown.includes('Failed to fetch'), shown);
-  assert.ok(shown.includes('尚不能判断'), shown);
   const retry = inbox().querySelectorAll('button').find(node => node.textContent === '重新加载');
   assert.ok(retry, 'expected retry button on inbox error card');
   offline = false;
-  await click(retry);
-  assert.ok(!text(inbox()).includes('待处理事项未能读取'), 'retry should clear the error card');
+  await click(retry); await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!text(inbox()).includes('待处理事项读取失败'), 'retry should clear the error card');
+  assert.ok(text(inbox()).includes('没有等你处理的事'), text(inbox()));
 });
 
 describe('project-unavailable', () => {

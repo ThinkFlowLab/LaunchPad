@@ -1,24 +1,11 @@
-// Start requests (#933, #934): an administrator of a repository whose organization is not trusted confirmed its onboarding
-// plan, and a super administrator decides here, at the top of 待处理. Approving starts the project with the model and level
-// chosen (optionally trusting the organization, #848); the rest of the plan is then applied as the requester. Rejecting
-// needs a reason, which the requester is told. Only super administrators can read or decide (src/management/api.ts).
-async function renderStartRequests(holder, isCurrent = () => holder.isConnected) {
-  if (me?.role !== 'super_admin') { holder.replaceChildren(); return; }
-  let listed, models = [];
-  try {
-    [listed, models] = await Promise.all([api('/api/management/onboarding-requests'),
-      api('/api/models').then(value => value.models.filter(model => model.repository_id === null && model.key_configured)).catch(() => [])]);
-  } catch (err) {
-    if (isCurrent()) holder.replaceChildren(consoleState('启动申请未能读取', readErrorText(err) + '。', { tone: 'error', retry: () => renderStartRequests(holder, isCurrent) }));
-    return;
-  }
-  if (!isCurrent()) return;
-  const requests = listed.requests;
-  if (!requests.length) { holder.replaceChildren(); return; }
-  const section = element('section', '', 'start-requests'); section.dataset.testid = 'start-requests';
-  section.append(element('h2', `启动申请（${requests.length}）`), element('p', '这些仓库所属组织尚未受信任，仓库管理员在管理助手提交了启动申请，需要你同意才能启动。', 'muted'));
-  for (const request of requests) section.append(startRequestCard(request, models, () => renderStartRequests(holder, isCurrent)));
-  holder.replaceChildren(section);
+// A start request (#933, #934): an administrator of a repository whose organization is not trusted confirmed its onboarding
+// plan, and a super administrator decides in 待处理. Approving starts the project with the model and level chosen (optionally
+// trusting the organization, #848); the rest of the plan is then applied as the requester. Rejecting needs a reason, which
+// the requester is told. Only super administrators can read or decide (src/management/api.ts).
+async function readStartRequest(id) {
+  const [listed, models] = await Promise.all([api('/api/management/onboarding-requests'),
+    api('/api/models').then(value => value.models.filter(model => model.repository_id === null && model.key_configured)).catch(() => [])]);
+  return { request: listed.requests.find(request => String(request.id) === id), models };
 }
 
 function startRequestCeilingCaption(value) {
@@ -28,9 +15,7 @@ function startRequestCeilingCaption(value) {
 function startRequestCard(request, models, reload) {
   const card = element('article', '', 'start-request'); card.dataset.requestId = request.id;
   const summary = request.summary, name = request.repository.full_name || request.repository.id;
-  const head = element('div', '', 'start-request-head');
-  head.append(element('h3', name), element('span', '待处理', 'status status-warning'));
-  card.append(head, element('p', `${(request.requested_by.github_login ? '@' + request.requested_by.github_login : request.requested_by.name || '管理员')} 于 ${timestamp(request.requested_at)} 申请${request.plan_version != null ? ` · 第 ${request.plan_version} 版方案` : ''}`, 'muted'));
+  card.append(element('p', `${(request.requested_by.github_login ? '@' + request.requested_by.github_login : request.requested_by.name || '管理员')} 于 ${timestamp(request.requested_at)} 申请${request.plan_version != null ? ` · 第 ${request.plan_version} 版方案` : ''}`, 'muted'));
   const facts = element('dl', '', 'start-request-facts');
   const fact = (term, value) => facts.append(element('dt', term), element('dd', value));
   fact('权限上限', summary.capability_ceiling ? startRequestCeilingCaption(summary.capability_ceiling) : '未指定（默认可提 Issue）');

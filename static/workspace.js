@@ -3,5 +3,6 @@
  * workspace/ai.js
  * workspace/delivery.js
  * workspace/tasks.js
+ * workspace/inbox.js
  * workspace/health.js
  */

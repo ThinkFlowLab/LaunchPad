@@ -53,7 +53,7 @@ test('#224-A 列表加载中显示「正在加载列表」，加载完成后忙�
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    // The default home is the global workbench; the project list is opened explicitly.
+    // The default home is 待处理; the project list is opened explicitly.
     await page.getByRole('link', { name: '项目', exact: true }).click();
     const rows = page.locator('#rows');
     await expect(rows).toHaveAttribute('aria-busy', 'true');

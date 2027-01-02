@@ -167,6 +167,7 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
   }
   head.append(badges);
   card.append(head);
+  if (pr.is_high_risk && pr.high_risk_reasons?.length) card.append(element('p', `高风险范围：${pr.high_risk_reasons.map(cardText).join('；')}`, 'dm-subcard-note'));
 
   if (showMiniTrack && Array.isArray(pr.stages) && pr.stages.length) {
     const miniWrap = element('div', '', 'dm-pr-card-track');
@@ -261,6 +262,10 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
   }
   const aiDetailIsShaDup = Boolean(ai?.head_sha && ai?.detail && /^对应(?:旧)?提交\s+[0-9a-f]{7}/i.test(String(ai.detail).trim()));
   if (ai?.detail && !aiDetailIsShaDup) aiBox.append(element('p', cardText(ai.detail), 'muted dm-subcard-note'));
+  // The label names the findings to act on; the rest are said here.
+  if (ai?.findings_count > (ai?.actionable_findings_count || 0)) {
+    aiBox.append(element('p', `共 ${ai.findings_count} 条意见，其中 ${ai.actionable_findings_count || 0} 条待处理`, 'muted dm-subcard-note'));
+  }
   if (ai?.head_sha) {
     const shaInfo = ai.current_head_sha && ai.head_sha.toLowerCase() !== ai.current_head_sha.toLowerCase()
       ? `对应旧提交 ${ai.head_sha.slice(0, 7)}（当前 ${ai.current_head_sha.slice(0, 7)}）`

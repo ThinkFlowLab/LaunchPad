@@ -55,7 +55,7 @@ function renderTaskHeader(task, detail = null) {
 
   if (destination) {
     actions.append(button(destination.caption, () => {
-      if (typeof rememberInboxReturn === 'function') rememberInboxReturn(taskInboxOrigin, task.repository_id);
+      if (typeof rememberInboxReturn === 'function') rememberInboxReturn(taskReturnOrigin, task.repository_id);
       leaveTaskDetailPage();
       openProject(task.repository_id, destination.section);
     }));

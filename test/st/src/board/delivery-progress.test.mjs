@@ -706,7 +706,7 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
     // Query ALL 5 surfaces (Delivery Progress, Fixed Detail, Workbench, Global Inbox, Task Detail + GitHub Progress Card)
     const [
       dpList, dpIssue9400, dpIssue9408, dpIssue9412, dpPr9450, dpPr9451, dpPr9458, dpPr9460,
-      repoWb, globalInbox,
+      repoWb, allProjects,
       task9400, taskRev9460, taskRev9410Iss, taskRev9408, taskRevWritesOnly, taskCont9412,
       ghProgressCard9450, ghProgressCard9458, ghPrCards9460,
     ] = await Promise.all([
@@ -719,7 +719,7 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
       admin('/api/board/delivery-progress/101/pr/9458'),
       admin('/api/board/delivery-progress/101/pr/9460'),
       admin('/api/repositories/101/workbench'),
-      admin('/api/workbench?repository_id=101'),
+      admin('/api/board/delivery-progress?limit=100'),
       admin('/api/tasks/t-s3-9400'),
       admin('/api/tasks/t-s3-rev-9460'),
       admin('/api/tasks/t-s3-rev-9410-iss'),
@@ -731,7 +731,7 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
       readPrProgressCards(store, '101', 9460),
     ]);
 
-    for (const res of [dpList, dpIssue9400, dpIssue9408, dpIssue9412, dpPr9450, dpPr9451, dpPr9458, dpPr9460, repoWb, globalInbox, task9400, taskRev9460, taskRev9410Iss, taskRev9408, taskRevWritesOnly, taskCont9412]) {
+    for (const res of [dpList, dpIssue9400, dpIssue9408, dpIssue9412, dpPr9450, dpPr9451, dpPr9458, dpPr9460, repoWb, allProjects, task9400, taskRev9460, taskRev9410Iss, taskRev9408, taskRevWritesOnly, taskCont9412]) {
       assert.equal(res.status, 200);
     }
 
@@ -739,17 +739,17 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
     const fromList = dpList.value.items.find(i => i.object_type === 'issue' && i.number === 9400);
     const fromDetail = dpIssue9400.value.item;
     const fromWbDecision = repoWb.value.decisions.find(d => d.source_type === 'issue' && d.object_number === 9400);
-    const fromInboxDecision = globalInbox.value.decisions.find(d => d.source_type === 'issue' && d.object_number === 9400);
+    const fromAllProjects = allProjects.value.items.find(i => i.object_type === 'issue' && i.number === 9400);
     const fromTask = task9400.value.delivery_mainline;
 
-    assert.ok(fromList && fromDetail && fromWbDecision?.mainline && fromInboxDecision?.mainline && fromTask && ghProgressCard9450);
+    assert.ok(fromList && fromDetail && fromWbDecision?.mainline && fromAllProjects && fromTask && ghProgressCard9450);
     assert.equal(task9400.value.delivery_task_stage, 'pr');
     assert.doesNotMatch(JSON.stringify(fromList.headline), /needs_help/, 'user-facing headline must never leak raw needs_help');
     assert.doesNotMatch(JSON.stringify(fromList.stages), /needs_help/, 'user-facing stage labels/details must never leak raw needs_help');
     for (const [label, ml] of [
       ['fixed-detail', fromDetail],
       ['repo-workbench-decision', fromWbDecision.mainline],
-      ['global-inbox-decision', fromInboxDecision.mainline],
+      ['all-projects-list', fromAllProjects],
       ['task-detail', fromTask],
     ]) {
       assert.deepEqual(ml.stages, fromList.stages, `${label} stages must match Delivery Progress`);
@@ -773,12 +773,12 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
     const kwList = dpList.value.items.find(i => i.object_type === 'issue' && i.number === 9408);
     const kwDetail = dpIssue9408.value.item;
     const kwWb = repoWb.value.decisions.find(d => d.source_type === 'issue' && d.object_number === 9408);
-    const kwInbox = globalInbox.value.decisions.find(d => d.source_type === 'issue' && d.object_number === 9408);
-    assert.ok(kwList && kwDetail && kwWb?.mainline && kwInbox?.mainline && ghProgressCard9458);
+    const kwAll = allProjects.value.items.find(i => i.object_type === 'issue' && i.number === 9408);
+    assert.ok(kwList && kwDetail && kwWb?.mainline && kwAll && ghProgressCard9458);
     assert.match(kwDetail.headline.blocked_on || '', /Closes #9408/);
     assert.deepEqual(kwList.headline, kwDetail.headline);
     assert.deepEqual(kwWb.mainline.headline, kwDetail.headline, 'Workbench decision card must preserve missing Closes #N blocker');
-    assert.deepEqual(kwInbox.mainline.headline, kwDetail.headline, 'Inbox decision card must preserve missing Closes #N blocker');
+    assert.deepEqual(kwAll.headline, kwDetail.headline, 'The list of all projects must preserve missing Closes #N blocker');
     for (const st of dpPr9458.value.item.stages) {
       assert.ok(ghProgressCard9458.includes(st.label), `PR #9458 progress card must render PR #9458 stage "${st.label}"`);
     }
@@ -825,18 +825,18 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
       assert.match(ml.stages[4].label, /部分 PR 已合入/);
     }
 
-    // 4. Verify human PR #9451 across Fixed Detail, Collaboration Workbench, and Global Inbox
+    // 4. Verify human PR #9451 across Fixed Detail, Collaboration Workbench, and the list of all projects
     const prFromDetail = dpPr9451.value.item;
     const prFromWb = repoWb.value.human_reviews.human_prs.find(p => p.number === 9451);
-    const prFromInbox = globalInbox.value.human_reviews.find(p => p.number === 9451);
-    assert.ok(prFromDetail && prFromWb?.mainline && prFromInbox?.mainline);
-    for (const [label, card] of [['repo-workbench-review', prFromWb], ['global-inbox-review', prFromInbox]]) {
-      assert.deepEqual(card.mainline.stages, prFromDetail.stages, `${label} stages match fixed PR detail`);
-      assert.deepEqual(card.mainline.headline, prFromDetail.headline, `${label} full headline match fixed PR detail`);
+    const prFromAll = allProjects.value.items.find(i => i.object_type === 'pr' && i.number === 9451);
+    assert.ok(prFromDetail && prFromWb?.mainline && prFromAll);
+    for (const [label, card, mainline, pr] of [['repo-workbench-review', prFromWb, prFromWb.mainline, prFromWb], ['all-projects-list', prFromAll, prFromAll, prFromAll.pull_requests[0]]]) {
+      assert.deepEqual(mainline.stages, prFromDetail.stages, `${label} stages match fixed PR detail`);
+      assert.deepEqual(mainline.headline, prFromDetail.headline, `${label} full headline match fixed PR detail`);
       assert.equal(card.detail_url, '#/projects/101/delivery/pr/9451', `${label} detail_url`);
-      assert.equal(card.gate.required.passed, 1, `${label} required check passed`);
-      assert.equal(card.gate.all_skipped, 1, `${label} skipped check never counted as passed`);
-      assert.equal(card.merge_queue.state, 'verifying', `${label} merge queue verifying`);
+      assert.equal(pr.gate.required.passed, 1, `${label} required check passed`);
+      assert.equal(pr.gate.all_skipped, 1, `${label} skipped check never counted as passed`);
+      assert.equal(pr.merge_queue.state, 'verifying', `${label} merge queue verifying`);
       assert.equal(card.has_conflict, true, `${label} conflict hydrated from canonical mainline`);
       assert.equal(card.is_high_risk, true, `${label} high-risk hydrated from canonical mainline`);
     }

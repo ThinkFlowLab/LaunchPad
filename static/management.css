@@ -265,14 +265,9 @@ body.management-page-mode { overflow: hidden; }
 #management-receipt-page .side-card > p { margin: 6px 0 0; overflow-wrap: anywhere; }
 #management-receipt-page .rule-table td:last-child { text-align: left; white-space: normal; }
 #management-receipt-page .rule-table td:first-child { white-space: nowrap; color: var(--color-text-muted); }
-/* #934, #1133 start requests at the top of 待处理, for super administrators. */
-.start-requests { display: grid; gap: var(--space-4); margin-bottom: var(--space-7); }
-.start-requests > h2 { margin: 0; font-size: var(--font-size-3); }
-.start-requests > p { margin: 0; }
-.start-request { display: grid; gap: var(--space-3); padding: var(--space-5); border: 1px solid var(--color-warning-border); border-radius: var(--radius-card); background: var(--color-surface); min-width: 0; }
+/* #934, #1133: a start request, opened in 待处理. */
+.start-request { display: grid; gap: var(--space-4); min-width: 0; }
 .start-request > p { margin: 0; font-size: var(--font-size-1); }
-.start-request-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
-.start-request-head h3 { margin: 0; font-size: var(--font-size-row); overflow-wrap: anywhere; }
 .start-request-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-2) var(--space-4); margin: 0; font-size: var(--font-size-2); }
 .start-request-facts dt { color: var(--color-text-muted); }
 .start-request-facts dd { margin: 0; overflow-wrap: anywhere; }
@@ -285,7 +280,6 @@ body.management-page-mode { overflow: hidden; }
 .start-request-decision textarea, .start-request-decision select { width: 100%; }
 .start-request .view-error:empty { display: none; }
 @media (max-width: 767px) {
-  .start-request { padding: var(--space-4); }
   .start-request-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .start-request-facts dd { margin-bottom: var(--space-2); }
 }

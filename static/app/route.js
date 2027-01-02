@@ -2,11 +2,10 @@
 const taskKinds = { reviews: 'review', developments: 'development' }, listTabs = ['projects'];
 // Console pages are drawn by static/shell.js (renderConsolePage). They are not tabs of the generic list, and no list
 // read may ever build /api/<tab> from them: #/inbox would become GET /api/inbox, an endpoint that does not exist (#365).
-const consoleTabs = ['workbench', 'inbox', 'new-task', 'conversations', 'task', 'not-found'];
-// #1369: the retired 更多功能 page, with whatever a saved link appended to it; it opens the console home instead.
-const retiredMoreAddress = /^#\/more(?:[/?].*)?$/;
-// #408: the retired global 效率 page redirects smoothly to the daily workbench home.
-const retiredEfficiencyAddress = /^#\/efficiency(?:[/?].*)?$/;
+const consoleTabs = ['inbox', 'tasks', 'new-task', 'conversations', 'task', 'not-found'];
+// 待处理 is the first page of the console. It replaced 工作台, 更多功能 (#1369) and the global 效率 page (#408), whose saved
+// links open it, whatever was appended to them.
+const retiredHomeAddress = /^#\/(?:workbench|more|efficiency)(?:[/?].*)?$/;
 // #934, #1133: legacy #/onboarding/<id> links redirect to the management assistant and prefill its composer.
 const repositoryOnboardingAddress = /^#\/onboarding\/([1-9]\d*)$/;
 // #642: an address under #/ that names no page shows 找不到这个页面 instead of keeping (or silently loading) another page.
@@ -18,7 +17,7 @@ function unknownAddress(hash) {
   // A malformed one names no page at all, so it reads as unknown instead of becoming a project address built from garbage.
   const legacyComputerId = legacyComputerIdAddress.exec(path)?.[1];
   if (legacyComputerId && safeDecode(legacyComputerId) === null) return true;
-  if (/^#\/tasks(?:\/|$)/.test(path) && !taskRoute(path)) return true;
+  if (path.startsWith('#/tasks/') && !taskRoute(path)) return true;
   // #/projects/<anything> that is not a project address (#/projects/abc, #/projects/1/Members) is a broken project link.
   if (/^#\/projects\/./.test(path) && !projectRoute()) return true;
   return !addressTab(hash);
@@ -51,10 +50,7 @@ function addressTab(hash) {
   if (project) return projectConsoleRoute(project) ? project.section : 'projects';
   if (hash === '#/projects') return 'projects';
   if (/^#\/(?:board|reviews|developments)(?:\/.*)?$/.test(hash.split('?')[0])) return 'projects';
-  // #1369: route() sends the retired 更多功能 page to the console home of the current scope.
-  if (retiredMoreAddress.test(hash)) return 'projects';
-  // #408: route() sends the retired global 效率 page to the workbench home.
-  if (retiredEfficiencyAddress.test(hash)) return 'workbench';
+  if (retiredHomeAddress.test(hash)) return 'inbox';
   if (onboardingAddress.test(hash)) return 'settings';
   // #224-A: the component/state sample page. It has an address of its own so a deep link works, and no #tabs entry:
   // it is the reviewed evidence surface for the design tokens, not a feature users navigate to.
@@ -84,8 +80,9 @@ async function route() {
   // Replace legacy scope paths in place: Back must not revisit a redirect entry.
   const oldInbox = /^#\/inbox\/([1-9]\d*)(?:\/(\d+))?$/.exec(location.hash);
   if (oldInbox) history.replaceState(null, '', `#/projects/${oldInbox[1]}/tasks${Number(oldInbox[2]) ? '?offset=' + Number(oldInbox[2]) : ''}`);
-  // #1369, #50 S1, #408: the retired 更多功能 and global 效率 pages open the daily workbench home.
-  if (retiredMoreAddress.test(location.hash) || retiredEfficiencyAddress.test(location.hash)) history.replaceState(null, '', '#/workbench');
+  const oldInboxPage = /^#\/inbox\/all(?:\/(\d+))?$/.exec(location.hash);
+  if (oldInboxPage) history.replaceState(null, '', '#/inbox' + (Number(oldInboxPage[1]) ? '?offset=' + Number(oldInboxPage[1]) : ''));
+  if (retiredHomeAddress.test(location.hash)) history.replaceState(null, '', '#/inbox');
   const oldMenu = /^#\/projects\/([1-9]\d*)\/menu$/.exec(location.hash);
   if (oldMenu) history.replaceState(null, '', `#/projects/${oldMenu[1]}/tasks`);
   // #1222: the legacy global console Kanban board / reviews / developments addresses redirect to the Projects list.

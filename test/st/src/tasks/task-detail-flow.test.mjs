@@ -546,8 +546,8 @@ test('a paused task says who paused it and when on its page and in the lists, an
   for (const [client, by, name] of [[admin, 'self', 'administrator'], [member, 'user', null]]) {
     const listed = (await client('/api/tasks?repository_id=101')).value.tasks.find(task => task.id === 't-hold');
     const work = (await client('/api/repositories/101/workbench?work=blocked')).value.blockers.find(task => task.task_id === 't-hold');
-    const inbox = (await client('/api/workbench?section=blockers')).value.blockers.find(task => task.task_id === 't-hold');
-    for (const task of [(await client('/api/tasks/t-hold')).value.task, listed, work, inbox]) {
+    const row = (await client('/api/board/delivery-progress/101/task/t-hold')).value.attention.blockers.find(task => task.task_id === 't-hold');
+    for (const task of [(await client('/api/tasks/t-hold')).value.task, listed, work, row]) {
       assert.equal(task.status, 'paused');
       assert.deepEqual([task.stopped.by, task.stopped.name, task.stopped.at], [by, name, held.stopped.at]);
     }

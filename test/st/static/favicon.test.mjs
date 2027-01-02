@@ -23,7 +23,6 @@ test('console eyebrows are complete Chinese phrases, not English labels', () => 
   const sources = ['static/shell.js', 'static/workspace.js', 'static/task-create.js'].map(readConsoleScriptSync).join('\n');
   const dictionary = readFileSync('static/i18n.js', 'utf8');
   for (const label of ['NEEDS ATTENTION', 'PROJECT OVERVIEW', 'NEW TASK']) assert.equal(sources.includes(label), false, label);
-  assert.match(sources, /element\('p', '需要关注', 'eyebrow'\)/);
   // #527: the new-task eyebrow is a dictionary phrase now, so the page reads it through t() and the Chinese-interface
   // phrase itself has to stay a complete Chinese label in the zh-CN dictionary rather than an English one.
   assert.match(sources, /element\('p', t\('taskCreate\.eyebrow'\), 'eyebrow'\)/);

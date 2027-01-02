@@ -35,15 +35,24 @@ test('a paused task names who paused it and when, without a fault, a code or a r
   assert.match(text(page.$('task-fault-box')), /^异常原因：/);
 });
 
-test('the lists of work and the inbox show the same state as the task page for a paused task', () => {
+test('an open row, the list of runs and the card of a stopped task show the same state as the task page for a paused task', () => {
   const page = loadConsoleShell();
   const task = stoppedTask('user_pause', 'paused', { by: 'self', name: null, at });
   const sentence = page.run(`taskStopText(${JSON.stringify(task)})`);
   const item = { object_type: 'task', number: null, task, stages: [], headline: { now: '已暂停', blocked_on: null, waiting_on: { actor: 'human', label: '已暂停' } } };
   const detail = { attention: { decisions: [], blockers: [task], can_write_tasks: true } };
-  for (const render of [`renderWorkDetail(${JSON.stringify(item)}, { detail: ${JSON.stringify(detail)} }, {})`, `[renderWorkbenchTaskRow(${JSON.stringify(task)})]`, `[renderWorkbenchBlockerRow(${JSON.stringify(task)})]`, `[consoleTaskRow(${JSON.stringify(task)}, true)]`]) {
+  for (const render of [`renderWorkDetail(${JSON.stringify(item)}, { detail: ${JSON.stringify(detail)} }, {})`, `[renderWorkbenchTaskRow(${JSON.stringify(task)})]`, `[renderWorkbenchBlockerRow(${JSON.stringify(task)})]`]) {
     const shown = page.run(render).map(text).join('');
     assert.ok(shown.includes(sentence), shown);
     assert.doesNotMatch(shown, /user_pause|维护者|已阻塞/);
   }
+});
+
+test('a stopped task with its name and priority right above does not say them twice', () => {
+  const page = loadConsoleShell(), task = { ...stoppedTask('model_review_invalid', 'failed'), priority: 'P0' };
+  const card = options => text(page.run(`renderWorkbenchBlockerRow(${JSON.stringify(task)}, ${JSON.stringify(options)})`)), title = page.run(`humanTaskTitle(${JSON.stringify(task)})`);
+  assert.ok(title);
+  const alone = card({}), named = card({ named: true });
+  assert.ok(alone.includes(title) && alone.includes('P0'), alone);
+  assert.ok(!named.includes(title) && !named.includes('P0'), named);
 });
