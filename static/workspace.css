@@ -1177,6 +1177,8 @@ a.project-title:hover { color: var(--color-brand); text-decoration: underline; }
 @media (max-width: 760px) {
   /* The English names of both buttons fit beside the title only when it takes no more than it needs. */
   .projects-page .project-head:has(.work-tools) .title-group { flex-basis: auto; }
+  /* The search and the filter share the second line, however few buttons the first one has. */
+  .projects-page .work-search { flex-basis: calc(100% - 80px); }
   .project-line { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .project-list-row .project-actions { grid-area: 1 / 3 / 2 / 4; }
   .project-list-row:is(.is-unstarted, .is-hidden) .project-thing { grid-column: 1 / -1; }

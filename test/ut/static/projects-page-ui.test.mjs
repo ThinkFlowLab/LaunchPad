@@ -110,6 +110,42 @@ test('the health comes later than the list, and a failed read stays in its own c
   assert.match(textOf(root().querySelector('.project-summary')), /健康状态读取失败：503 · busy 重新读取$/);
 });
 
+test('a list filtered by the health says that the health is being read, or could not be, instead of that nothing matches', async t => {
+  let answer = Promise.withResolvers();
+  const { root, ids, settle, poll } = await open(t, { hash: '#/projects?health=breached', respond: (method, url) => url.startsWith('/api/pr-metrics/cross-repo-snapshot') ? answer.promise : null });
+  const list = () => root().querySelector('.project-rows'), box = () => list().children[0], summary = () => textOf(root().querySelector('.project-summary'));
+  assert.deepEqual([textOf(list()), summary()], ['正在计算健康状态…', '2 个项目']);
+  answer.resolve([503, { error: 'busy' }]); await settle();
+  assert.deepEqual([textOf(list()), summary()], ['健康状态读取失败 503 · busy 重新加载', '2 个项目']);
+  // It is drawn once: a new node would be read out again at every poll.
+  const shown = box(); await poll(); assert.equal(box(), shown);
+  answer = Promise.withResolvers(); box().querySelector('button').click(); assert.equal(textOf(list()), '正在计算健康状态…');
+  answer.resolve([200, { totals: totals({ breached: 1 }), repositories: [figures('1', { health_status: 'breached', breach_count: 2 }), figures('2')] }]); await settle();
+  assert.deepEqual(ids(), ['1']);
+});
+
+test('numbers whose next read fails stay, and the page says since when', async t => {
+  let status = 200;
+  const { page, state, cell, notice, poll, settle, root } = await open(t, { waiting: { 1: 2 }, health: [figures('1'), figures('2')], respond: (method, url) => status !== 200 && /attention|cross-repo/.test(url) ? [status, { error: 'busy' }] : null });
+  const columns = () => ['waiting', 'health', 'branch'].map(name => cell('1', name)), before = page.run('timestamp(new Date(projectListView().healthReadAt).toISOString())');
+  page.run('var clock = Date.now(); Date.now = () => clock; clock += 301000'); status = 503; await poll();
+  assert.deepEqual(columns(), ['2', '正常', '通过']);
+  assert.deepEqual(['waiting', 'health'].map(name => textOf(notice(name))), [`「等我处理」没有更新：503 · busy。下面是 ${before} 的数据。 重新读取`, `健康状态没有更新：503 · busy。下面是 ${before} 的数据。 重新读取`]);
+  assert.match(textOf(root().querySelector('.project-summary')), /近 7 天合入 6 个 PR/);
+  status = 200; state.waiting = { 1: 3 }; for (const name of ['waiting', 'health']) { notice(name).querySelector('button').click(); await settle(); }
+  assert.deepEqual([columns(), notice('waiting'), notice('health')], [['3', '正常', '通过'], null, null]);
+});
+
+test('a project started while the health is read gets its figures from a read that follows', async t => {
+  const answers = [], read = () => answers.length;
+  const { state, cell, draw, settle } = await open(t, { rows: [project('1'), project('2', { enabled: false })], respond: (method, url) => url.startsWith('/api/pr-metrics/cross-repo-snapshot') ? (answers.push(Promise.withResolvers()), answers.at(-1).promise) : null });
+  state.rows = [project('1'), project('2')]; await draw(); assert.equal(read(), 1, 'one read at a time');
+  answers[0].resolve([200, { totals: totals(), repositories: [figures('1')] }]); await settle();
+  assert.deepEqual([read(), cell('1', 'health'), cell('2', 'health')], [2, '正常', '…']);
+  answers[1].resolve([200, { totals: totals(), repositories: [figures('1'), figures('2')] }]); await settle();
+  assert.deepEqual([read(), cell('2', 'health')], [2, '正常']);
+});
+
 test('a stopped project keeps no figures of the time before, and starting or stopping one reads them again', async t => {
   const { page, state, cell, draw, reads } = await open(t, { health: [figures('1'), figures('2')] }), read = () => reads('GET /api/pr-metrics/cross-repo-snapshot?window=7d');
   assert.deepEqual([cell('1', 'health'), read()], ['正常', 1]);
@@ -122,7 +158,7 @@ test('a stopped project keeps no figures of the time before, and starting or sto
 
 test('an opened line lists the figures, and 30 days are read from the project itself', async t => {
   const overview = { velocity: { merged_window_count: 21, merge_time_window_p50_hours: 10, merge_time_window_p90_hours: 50 }, formal_approval: { formal_approved_window_rate_pct: 70.4, human_approved_window_rate_pct: 50, ai_approved_window_rate_pct: 20 } };
-  const { row, reads, settle, poll } = await open(t, { health: [figures('1', { merge_p90_breached: true }), figures('2')], integrations: [{ repository_id: '1', gate_state: 'live', stale: false }, { repository_id: '2', gate_state: 'none', stale: false }],
+  const { page, row, reads, settle, poll } = await open(t, { health: [figures('1', { merge_p90_breached: true }), figures('2')], integrations: [{ repository_id: '1', gate_state: 'live', stale: false }, { repository_id: '2', gate_state: 'none', stale: false }],
     respond: (method, url) => url === '/api/repositories/1/pr-metrics/overview?window=30d' ? [200, overview] : null });
   const figure = name => textOf(row('1').querySelector(`[data-figure="${name}"]`));
   row('1').querySelector('[data-part="toggle"]').click();
@@ -135,6 +171,9 @@ test('an opened line lists the figures, and 30 days are read from the project it
   assert.deepEqual([reads('/api/repositories/1/pr-metrics/overview?window=30d'), figure('merged'), figure('approval')], [1, '合入的 PR 21 一半在 10 小时内合入，九成在 2 天内', '合入前有他人批准 70% 人 50%，AI 20%']);
   // It stays open, on the same range, while the page reads again.
   await poll(); assert.match(figure('merged'), /21/);
+  // They are read again together with the health; until then the earlier ones stay.
+  overview.velocity.merged_window_count = 22; page.run('projectListView().healthAt = 0'); await poll();
+  assert.deepEqual([reads('/api/repositories/1/pr-metrics/overview?window=30d'), figure('merged').slice(0, 9)], [2, '合入的 PR 22']);
   row('1').querySelector('[data-part="range-7d"]').click(); assert.match(figure('merged'), /合入的 PR 3 /);
 });
 
