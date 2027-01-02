@@ -118,7 +118,7 @@ function aiDecisions(id, data, params, remember, reload, cards) {
   }
   const selected = entries.find(d => d.task_id === params.get('task')) || entries[0];
   const split = aiSplit('待回复的任务', entries, selected, (row, item) => {
-    row.append(aiCaption(item.title, '#' + shortId(item.task_id) + ' · ' + formatWorkbenchWaited(item.waiting_since)),
+    row.append(aiCaption(cardText(item.title), '#' + shortId(item.task_id) + ' · ' + formatWorkbenchWaited(item.waiting_since, '等待回复')),
       aiStatus(item.badge_label || '待决定', 'warning'));
   }, item => {
     if (!cards.has(item.task_id)) {
@@ -203,7 +203,7 @@ function aiRunningPage(data, params, start, reload, expanded) {
     elapsed.title = timestamp(since);
     const detail = row.live_operation || row.wait_reason || row.error_cause?.label ||
       (row.status === 'waiting_permission' ? '等待项目访问授权' : states[row.status]?.[0] || row.status);
-    toggle.append(aiCaption(row.summary, '#' + shortId(row.task_id)), bot, status, element('span', detail, 'ai-operation'), elapsed);
+    toggle.append(aiCaption(humanTaskTitle(row), '#' + shortId(row.task_id)), bot, status, element('span', cardText(detail), 'ai-operation'), elapsed);
     const extra = element('div', '', 'ai-task-extra');
     extra.hidden = expanded.id !== row.task_id;
     const steps = row.steps || [];
@@ -266,9 +266,9 @@ async function aiHistoryPage(id, params, start) {
   for (const task of data.tasks) {
     const row = element('article', '', 'ai-history-row');
     const title = element('div');
-    title.append(element('strong', task.summary || task.id));
+    title.append(element('strong', humanTaskTitle(task)));
     const result = task.result?.summary || task.error_cause?.label || task.error_cause?.action;
-    if (typeof result === 'string') title.append(element('p', result.slice(0, 160), 'muted'));
+    if (typeof result === 'string') title.append(element('p', clipText(cardText(result), 160), 'muted'));
     row.dataset.taskId = task.id;
     const bot = element('span', '', 'ai-bot');
     if (task.last_role) {
@@ -455,7 +455,7 @@ function aiRoleDetail(id, role, board, skillEditor = null) {
   const task = (entry, status) => {
     const line = element('div', '', 'ai-profile-task');
     const taskId = entry.task_id || entry.id;
-    line.append(aiTaskButton(taskId, entry.summary || taskId), status);
+    line.append(aiTaskButton(taskId, humanTaskTitle({ ...entry, task_id: taskId })), status);
     box.append(line);
   };
 
@@ -576,7 +576,7 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
     const skillSummary = Number.isFinite(role.skill_count) ? ` · ${role.skill_count} 项技能` : '';
     const caption = aiCaption(role.name || role.role, (roleDutyLabels[role.kind] || role.role) + ' · ' + roleBackendModelText(role) + skillSummary);
     const livePreview = cap.activeRuns.length > 0
-      ? `${roleTaskRefLabel(cap.activeRuns[0])} ${clipText(cap.activeRuns[0].summary || (kindLabels[cap.activeRuns[0].kind] || cap.activeRuns[0].kind), 26)}`
+      ? `${roleTaskRefLabel(cap.activeRuns[0])} ${clipText(humanTaskTitle(cap.activeRuns[0]), 26)}`
       : cap.delegatedRuns.length > 0
         ? `已委派子角色推进中（${cap.delegatedRuns.length} 项）`
         : cap.readyList.length > 0

@@ -141,7 +141,7 @@ test('collaboration workbench renders top delivery guardrails strip pointing mai
   const guardBar = findByTestId(container, 'workbench-delivery-guardrails');
   assert.ok(guardBar, 'top delivery guardrails strip should render on collaboration board');
   const guardText = textOf(guardBar);
-  assert.ok(guardText.includes('红灯 3.5h'));
+  assert.ok(guardText.includes('红灯 3 小时 30 分钟'));
   assert.ok(guardText.includes('1 个滞留告警'));
   assert.ok(guardText.includes('25%'));
 
@@ -153,7 +153,7 @@ test('collaboration workbench renders top delivery guardrails strip pointing mai
   assert.equal(findByTestId(container, 'wb-guard-conflicts').href, '#/projects/101/overview/delivery-progress?conflicted=1');
 
   const boardText = textOf(container);
-  assert.ok(boardText.includes('高风险滞留 >24h'));
+  assert.ok(boardText.includes('高风险滞留'));
   assert.ok(boardText.includes('有合并冲突'));
 
   // Unpublished repository falls back cleanly to project board settings without target=_blank.

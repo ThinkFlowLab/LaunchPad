@@ -2,8 +2,50 @@
 const terminalStates = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
 const kindLabels = { 'review.issue': '检视 Issue', 'review.pr': '检视 PR', 'development.issue': '开发 Issue', 'development.pr': '跟进 bot PR', 'release.observe': 'CI 观察', 'release.notes': '发行说明', 'actions.failures': 'Actions 失败分析',
   'workflow.issue': '通用回复 Issue', 'workflow.pr': '通用回复 PR', 'task.request': '普通任务', 'task.development': '开发任务' };
+// HTML a GitHub body can hold. Other words in angle brackets, such as `Array<string>`, are text.
+const cardTags = /<\/?(?:details|summary|br|hr|p|div|span|img|picture|source|video|a|b|i|em|strong|del|ins|sub|sup|kbd|code|pre|center|blockquote|h[1-6]|[uo]l|li|table|thead|tbody|t[rdh])(?:\s[^<>]*)?\/?>/gi;
+/**
+ * The text of a card, a row or a heading: one plain line. Questions, summaries and titles come from a model or from GitHub
+ * with Markdown in them, often cut off in the middle of a mark, so the marks go and the words stay; a task nobody named is
+ * stored as its work type, `development.issue #5`. The result is only ever set as text, never parsed as HTML; a whole
+ * document is rendered by renderManagementMarkdown instead.
+ */
+function cardText(value) {
+  const kept = [], keep = text => `\uE000${kept.push(text) - 1}\uE001`;
+  return String(value ?? '').replace(/[\uE000\uE001]/g, '')
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+    // Code is kept as it was written, stars and brackets too; so is an escaped mark. A back quote left over is half of a pair.
+    .replace(/```[\w-]*\n([\s\S]*?)```|(`+)([^`]+)\2|\\([*_`~#[\]])/g, (_, block, mark, code, escaped) => keep((block ?? code ?? escaped).trim()))
+    .replace(/`+/g, '')
+    .replace(cardTags, ' ').replace(/<(https?:[^\s<>]+)>/g, '$1')
+    .replace(/!?\[([^\][]*)\]\((?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"]*")?(?:\)|$)/g, '$1')
+    .replace(/(^|\n)[ \t]*(?:>[ \t]?)+/g, '$1')
+    .replace(/(^|\n)[ \t]*[-*+][ \t]+(?:\[[ xX]\][ \t]+)?/g, '$1· ')
+    .replace(/(^|\n)[ \t]*#{1,6}[ \t]+/g, '$1').replace(/(\s)#{2,6}[ \t]+/g, '$1')
+    .replace(/(^|\s)(?:-{3,}|\*{3,}|_{3,})(?=\s|$)/g, '$1').replace(/\|(?:\s*:?-{2,}:?\s*\|)+/g, '')
+    // `src/**/a.ts`, `2 * 3`, `snake_case` and `__init__.py` are not emphasis.
+    .replace(/~~/g, '').replace(/(^|[^/])\*\*(?!\/)/g, '$1')
+    .replace(/(^|[^\w/*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![\w/*])/g, '$1$2')
+    .replace(/(^|[^\w/])(__?)([^\s_](?:[^_\n]*[^\s_])?)\2(?![\w/(]|\.\w)/g, '$1$3')
+    .replace(/\b(review|development|workflow)\.(issue|pr)(?=\s+#\d)/g, kind => kindLabels[kind])
+    .replace(/\uE000(\d+)\uE001/g, (_, index) => kept[index]).replace(/\s+/g, ' ').trim().replace(/^· /, '');
+}
+// How long, in the words of `waitedFor`, for a length the server gives in hours such as 1369.4.
+function hoursText(hours) {
+  const minutes = Math.round(Number(hours) * 60);
+  if (!Number.isFinite(minutes) || minutes < 1) return '少于 1 分钟';
+  const days = Math.floor(minutes / 1440), rest = Math.floor(minutes % 1440 / 60), left = minutes % 60;
+  return [days && `${days} 天`, rest && `${rest} 小时`, !days && left && `${left} 分钟`].filter(Boolean).join(' ');
+}
+/** A pull request past its high-risk limit. How old it is stands in the hint: the card's own waiting time counts from the last activity. */
+function highRiskStaleBadge(pr) {
+  const mark = badge('高风险滞留', 'danger'), age = Number(pr.age_hours);
+  const since = pr.age_hours != null && Number.isFinite(age) ? `PR 已开放 ${hoursText(age)}，超过高风险 PR 的 ${pr.high_risk_sla_hours || 24} 小时处理期限` : `超过高风险 PR 的 ${pr.high_risk_sla_hours || 24} 小时处理期限`;
+  mark.title = [since, ...(Array.isArray(pr.high_risk_reasons) ? pr.high_risk_reasons : [])].join('；');
+  return mark;
+}
 function humanTaskTitle(item) {
-  const raw = String(item?.summary || '').trim();
+  const raw = cardText(item?.summary);
   const kind = String(item?.kind || '').trim();
   const bareKind = /^(review\.(?:pr|issue)|development\.(?:pr|issue)|workflow\.(?:pr|issue)|task\.(?:request|development))(?:\s+#(\d+))?$/.exec(raw);
   if (bareKind) {
@@ -12,7 +54,7 @@ function humanTaskTitle(item) {
   }
   if (raw) return raw;
   const fallbackLabel = own(kindLabels, kind);
-  return fallbackLabel ? `${fallbackLabel}${item?.object_number ? ' #' + item.object_number : ''}` : `任务 ${shortId(item?.id)}`;
+  return fallbackLabel ? `${fallbackLabel}${item?.object_number ? ' #' + item.object_number : ''}` : `任务 ${shortId(item?.id ?? item?.task_id)}`;
 }
 const modeLabels = { 'review.issue': '检视', 'review.pr': '检视', 'development.issue': '开发', 'development.pr': '跟进' };
 const phaseLabels = { prepare: '准备工作区', model: '模型执行', validate: '测试验证', acceptance: '独立验收', publish: '发布', done: '完成' };

@@ -52,7 +52,7 @@ function buildCommandPaletteGroups(raw = {}) {
     const id = String(task.id ?? '');
     const ref = task.object_number != null ? `#${task.object_number}` : `任务 #${typeof shortId === 'function' ? shortId(id) : id.slice(0, 12)}`;
     const where = task.full_name || task.repository_id || '';
-    const title = String(task.summary || ref);
+    const title = task.summary ? humanTaskTitle(task) : ref;
     return commandPaletteItem('tasks', {
       id: `task:${id}`, title,
       subtitle: `${where ? where + ' · ' : ''}${ref} · ${projectTaskLabel(task)}`,
@@ -65,7 +65,7 @@ function buildCommandPaletteGroups(raw = {}) {
   for (const item of decisions) {
     const kind = item.source_type === 'pr' ? 'PR' : item.source_type === 'issue' ? 'Issue' : '任务';
     const ref = item.object_number != null ? `${kind} #${item.object_number}` : kind;
-    const title = String(item.title || item.decision?.question || item.badge_label || '待我决定');
+    const title = cardText(item.title || item.decision?.question) || item.badge_label || '待我决定';
     const href = item.url || item.decision?.source_url
       || (item.task_id ? `#/tasks/${encodeURIComponent(String(item.task_id))}` : '#/inbox');
     actionItems.push(commandPaletteItem('actions', {
@@ -78,7 +78,7 @@ function buildCommandPaletteGroups(raw = {}) {
   }
   for (const pr of humanReviews) {
     const ref = `PR #${pr.number}`;
-    const title = String(pr.title || `Pull Request #${pr.number}`);
+    const title = cardText(pr.title) || `Pull Request #${pr.number}`;
     const href = pr.url || (pr.repository_id ? `#/projects/${encodeURIComponent(String(pr.repository_id))}/inbox` : '#/inbox');
     actionItems.push(commandPaletteItem('actions', {
       id: `review:${pr.repository_id || ''}:${pr.number}`,

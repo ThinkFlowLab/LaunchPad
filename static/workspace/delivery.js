@@ -131,7 +131,7 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
   const titleWrap = element('div', '', 'dm-pr-card-title');
   titleWrap.append(renderDeliveryKindChip('pr'));
   const prTag = element('strong', `#${pr.number}`, 'issue-num-tag');
-  const prTitle = element('span', pr.title || `PR #${pr.number}`, 'dm-pr-title-text');
+  const prTitle = element('span', cardText(pr.title) || `PR #${pr.number}`, 'dm-pr-title-text');
   titleWrap.append(prTag, prTitle);
   if (pr.url) {
     const gh = link(pr.url, 'GitHub ↗', 'issue-pr-link');
@@ -160,7 +160,7 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
   else if (pr.linked_by === 'bot_source_issue') badges.append(badge('来源 Issue', 'info'));
   if (pr.workflows_touched) badges.append(badge('含 CI 改动 · 须人工合入', 'warning'));
   if (pr.has_conflict) badges.append(badge('有合并冲突', 'danger'));
-  if (pr.high_risk_stale) badges.append(badge(`高风险滞留 >${pr.high_risk_sla_hours || 24}h`, 'danger'));
+  if (pr.high_risk_stale) badges.append(highRiskStaleBadge(pr));
   else if (pr.is_high_risk) badges.append(badge('高风险', 'warning'));
   if (Number.isSafeInteger(pr.diff_files_count)) badges.append(badge(`改 ${pr.diff_files_count} 文件`, ''));
   if (pr.head_sha) badges.append(element('span', `提交 ${String(pr.head_sha).slice(0, 7)}`, 'muted issue-chain-sha'));
@@ -259,10 +259,10 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
   }
   aiBox.append(aiTop);
   if (ai?.human_action) {
-    aiBox.append(element('p', ai.stale ? `当时指出：${ai.human_action}` : `需人工处理：${ai.human_action}`, ai.stale ? 'muted dm-subcard-note' : 'issue-chain-highlight'));
+    aiBox.append(element('p', `${ai.stale ? '当时指出' : '需人工处理'}：${cardText(ai.human_action)}`, ai.stale ? 'muted dm-subcard-note' : 'issue-chain-highlight'));
   }
   const aiDetailIsShaDup = Boolean(ai?.head_sha && ai?.detail && /^对应(?:旧)?提交\s+[0-9a-f]{7}/i.test(String(ai.detail).trim()));
-  if (ai?.detail && !aiDetailIsShaDup) aiBox.append(element('p', ai.detail, 'muted dm-subcard-note'));
+  if (ai?.detail && !aiDetailIsShaDup) aiBox.append(element('p', cardText(ai.detail), 'muted dm-subcard-note'));
   if (ai?.head_sha) {
     const shaInfo = ai.current_head_sha && ai.head_sha.toLowerCase() !== ai.current_head_sha.toLowerCase()
       ? `对应旧提交 ${ai.head_sha.slice(0, 7)}（当前 ${ai.current_head_sha.slice(0, 7)}）`
@@ -286,7 +286,7 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
     else if (human.approval_policy_mode === 'shadow') humanTop.append(badge('影子模式 · 仅供参考', ''));
   }
   humanBox.append(humanTop);
-  if (human?.detail) humanBox.append(element('p', human.detail, 'muted dm-subcard-note'));
+  if (human?.detail) humanBox.append(element('p', cardText(human.detail), 'muted dm-subcard-note'));
   revCol.append(humanBox);
 
   // Merge queue status inside the review/merge column when present
@@ -355,7 +355,7 @@ function renderDeliveryChainPanel(detail, repoId, { foldState = null } = {}) {
     const delBox = element('div', '', 'dm-chain-section dm-delivery-callout');
     delBox.append(element('h3', item.delivery.closing_keyword === false ? '待补齐关单关键词' : (item.delivery.declared ? '部分交付进展' : '交付完整度待确认'), 'issue-chain-heading'));
     if (item.delivery.remaining_items?.length) {
-      delBox.append(element('p', `剩余项：${item.delivery.remaining_items.join('；')}`, 'dm-subcard-note'));
+      delBox.append(element('p', `剩余项：${item.delivery.remaining_items.map(cardText).join('；')}`, 'dm-subcard-note'));
     }
     if (item.delivery.blocked_by?.length) {
       delBox.append(element('p', `阻塞依赖：${item.delivery.blocked_by.join('、')}`, 'dm-subcard-note'));
@@ -404,7 +404,7 @@ function renderDeliveryChainPanel(detail, repoId, { foldState = null } = {}) {
         const row = element('div', '', 'issue-chain-item linked-issue-item');
         const meta = element('div', '', 'issue-chain-meta');
         meta.append(badge(li.linked_by === 'bot_source_issue' ? '来源 Issue' : '关单关联', 'info'));
-        const label = `#${li.number}${li.title ? ' ' + li.title : ''}`;
+        const label = `#${li.number} ${cardText(li.title)}`.trim();
         meta.append(li.url ? link(li.url, label, 'issue-pr-link') : element('span', label, 'issue-pr-link'));
         const dl = element('a', '打开 Issue 主线', 'dm-inline-detail-link');
         dl.href = `#/projects/${repoId}/delivery/issue/${li.number}`;
@@ -463,11 +463,11 @@ function renderDeliveryChainPanel(detail, repoId, { foldState = null } = {}) {
         const [decLabel, decTone] = ev.state === 'filtered'
           ? ['已过滤', '']
           : (dispatchDecisionMeta[ev.decision] || [ev.state === 'pending' || ev.state === 'dispatching' ? '等待分派' : (ev.decision || ev.state), '']);
-        const evTitle = ev.summary || own(dispatchEventTypeLabels, ev.type) || ev.type;
+        const evTitle = cardText(ev.summary) || own(dispatchEventTypeLabels, ev.type) || ev.type;
         meta.append(badge(decLabel, decTone), element('span', evTitle, 'issue-chain-ev-title'));
         if (ev.decided_at || ev.created_at) meta.append(element('span', timestamp(ev.decided_at || ev.created_at) || '', 'muted issue-chain-time'));
         row.append(meta);
-        if (ev.reason) row.append(element('p', ev.reason, 'muted issue-chain-text'));
+        if (ev.reason) row.append(element('p', cardText(ev.reason), 'muted issue-chain-text'));
         body.append(row);
       }
       fold.append(body);
@@ -510,9 +510,9 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
   const kindPrefix = item.object_type === 'pr' ? 'PR' : 'Issue';
   titleLine.append(renderDeliveryKindChip(item.object_type));
   titleLine.append(element('strong', `#${item.number}`, 'issue-num-tag'));
-  const titleLink = element('a', item.title || `${kindPrefix} #${item.number}`, 'dm-title-link');
+  const titleLink = element('a', cardText(item.title) || `${kindPrefix} #${item.number}`, 'dm-title-link');
   titleLink.href = item.detail_url;
-  titleLink.title = item.title || `${kindPrefix} #${item.number}`;
+  titleLink.title = titleLink.textContent;
   titleLine.append(titleLink);
   if (item.url) {
     const gh = link(item.url, '↗', 'issue-gh-link');
@@ -576,7 +576,7 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
     chips.append(badge(item.delivery.declared ? '部分交付' : '完整度待确认', item.delivery.declared ? 'info' : 'warning'));
   }
   if (item.workflows_touched) chips.append(badge('含 CI 改动', 'warning'));
-  if (item.high_risk_stale) chips.append(badge('高风险滞留', 'danger'));
+  if (item.high_risk_stale) chips.append(highRiskStaleBadge(item));
   else if (item.is_high_risk) chips.append(badge('高风险', 'warning'));
   if (item.has_conflict) chips.append(badge('有合并冲突', 'danger'));
   if (item.merged) chips.append(badge('已合入', 'success'));
@@ -589,9 +589,9 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
 
   // Zone 3: 3-question headline (now / blocked_on / waiting_on + duration)
   const statusCol = element('div', '', 'dm-col dm-col-headline');
-  statusCol.append(element('p', item.headline?.now || '—', 'dm-now-text'));
+  statusCol.append(element('p', cardText(item.headline?.now) || '—', 'dm-now-text'));
   if (item.headline?.blocked_on) {
-    statusCol.append(element('p', `卡点：${item.headline.blocked_on}`, 'dm-blocked-text'));
+    statusCol.append(element('p', `卡点：${cardText(item.headline.blocked_on)}`, 'dm-blocked-text'));
   }
   const waitLine = element('div', '', 'dm-wait-line');
   const actor = item.headline?.waiting_on?.actor || 'none';
@@ -723,7 +723,7 @@ function deliveryDetailSection() {
       heroLeft.append(
         renderDeliveryKindChip(objType),
         ...(heroOriginChip ? [heroOriginChip] : []),
-        element('h2', `#${item.number} ${item.title || ''}`.trim(), 'dm-hero-title'),
+        element('h2', `#${item.number} ${cardText(item.title)}`.trim(), 'dm-hero-title'),
       );
       const heroActions = element('div', '', 'dm-hero-actions');
       const primary = renderDeliveryActionLink(item.headline?.primary_action, 'button-link btn-primary');
@@ -746,8 +746,8 @@ function deliveryDetailSection() {
       const waitSince = item.headline?.waiting_on?.since || '';
       const waitDuration = deliveryWaitText(waitSince);
       qGrid.append(
-        makeQ('现在在做什么', item.headline?.now || '—'),
-        makeQ('卡在哪', item.headline?.blocked_on || '当前无阻塞卡点', item.headline?.blocked_on ? 'danger' : 'ok'),
+        makeQ('现在在做什么', cardText(item.headline?.now) || '—'),
+        makeQ('卡在哪', cardText(item.headline?.blocked_on) || '当前无阻塞卡点', item.headline?.blocked_on ? 'danger' : 'ok'),
         makeQ('轮到谁', waitDuration ? `${waitActorLabel}（${waitDuration}）` : waitActorLabel, item.headline?.waiting_on?.actor === 'human' ? 'warning' : '', waitSince ? { waitActor: waitActorLabel, waitSince } : null),
       );
       hero.append(heroTitleRow, qGrid);

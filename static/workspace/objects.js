@@ -79,12 +79,12 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
     summaryBox.append(headRow);
     if (issue.review.human_action) {
       if (issue.review.stale) {
-        summaryBox.append(element('p', `当时指出：${issue.review.human_action}`, 'muted issue-chain-stale-note'));
+        summaryBox.append(element('p', `当时指出：${cardText(issue.review.human_action)}`, 'muted issue-chain-stale-note'));
       } else {
-        summaryBox.append(element('p', `需人工处理：${issue.review.human_action}`, 'issue-chain-highlight'));
+        summaryBox.append(element('p', `需人工处理：${cardText(issue.review.human_action)}`, 'issue-chain-highlight'));
       }
     }
-    if (issue.review.recommendation) summaryBox.append(element('p', issue.review.recommendation, 'muted issue-chain-text'));
+    if (issue.review.recommendation) summaryBox.append(element('p', cardText(issue.review.recommendation), 'muted issue-chain-text'));
     panel.append(summaryBox);
   }
 
@@ -107,7 +107,7 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
         const itemRow = element('div', '', 'issue-chain-item linked-issue-item');
         const meta = element('div', '', 'issue-chain-meta');
         meta.append(badge(linked.linked_by === 'bot_source_issue' ? '来源 Issue' : '关单关联', 'info'));
-        const label = `#${linked.number}${linked.title ? ' ' + linked.title : ''}`;
+        const label = `#${linked.number} ${cardText(linked.title)}`.trim();
         meta.append(linked.url ? link(linked.url, label, 'issue-pr-link') : element('span', label, 'issue-pr-link'));
         itemRow.append(meta);
         issueList.append(itemRow);
@@ -136,7 +136,7 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
             : pr.draft ? ['草稿', 'neutral'] : ['开放中', 'info'];
         prMeta.append(badge(prStateLabel, prTone));
         if (pr.linked_by === 'bot_source_issue') prMeta.append(badge('Bot PR · 来源 Issue', 'info'));
-        const prText = `#${pr.number}${pr.title ? ' ' + pr.title : ''}`;
+        const prText = `#${pr.number} ${cardText(pr.title)}`.trim();
         prMeta.append(pr.url ? link(pr.url, prText, 'issue-pr-link') : element('span', prText, 'issue-pr-link'));
         if (pr.author) prMeta.append(element('span', `@${pr.author}`, 'muted issue-chain-text'));
         prRow.append(prMeta);
@@ -217,11 +217,11 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
       const [decLabel, decTone] = ev.state === 'filtered'
         ? ['已过滤', '']
         : (dispatchDecisionMeta[ev.decision] || [ev.state === 'pending' || ev.state === 'dispatching' ? '等待分派' : (ev.decision || ev.state), '']);
-      const evTitle = ev.summary || own(dispatchEventTypeLabels, ev.type) || ev.type;
+      const evTitle = cardText(ev.summary) || own(dispatchEventTypeLabels, ev.type) || ev.type;
       meta.append(badge(decLabel, decTone), element('span', evTitle, 'issue-chain-ev-title'));
       if (ev.decided_at || ev.created_at) meta.append(element('span', timestamp(ev.decided_at || ev.created_at) || '', 'muted issue-chain-time'));
       row.append(meta);
-      if (ev.reason) row.append(element('p', ev.reason, 'muted issue-chain-text'));
+      if (ev.reason) row.append(element('p', cardText(ev.reason), 'muted issue-chain-text'));
       return row;
     };
     const initialCount = 8;
@@ -252,8 +252,8 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
   const infoCol = element('div', '', 'issue-col issue-col-info');
   const headLine = element('div', '', 'issue-title-line');
   const numSpan = element('strong', `#${item.number}`, 'issue-num-tag');
-  const titleSpan = element('span', item.title || `Issue #${item.number}`, 'issue-title-text');
-  titleSpan.title = item.title || `Issue #${item.number}`;
+  const titleSpan = element('span', cardText(item.title) || `Issue #${item.number}`, 'issue-title-text');
+  titleSpan.title = titleSpan.textContent;
   headLine.append(numSpan, titleSpan);
   if (item.url) {
     const gh = link(item.url, '↗', 'issue-gh-link');
@@ -305,10 +305,10 @@ function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggl
 
   // Col 3: Outcome or reason why not developed + next step
   const reasonCol = element('div', '', 'issue-col issue-col-reason');
-  reasonCol.append(element('p', item.reason || '—', 'issue-reason-text'));
-  if (delivery?.remaining_items?.length) reasonCol.append(element('p', `剩余项：${delivery.remaining_items.join('；')}`, 'muted issue-next-step'));
+  reasonCol.append(element('p', cardText(item.reason) || '—', 'issue-reason-text'));
+  if (delivery?.remaining_items?.length) reasonCol.append(element('p', `剩余项：${delivery.remaining_items.map(cardText).join('；')}`, 'muted issue-next-step'));
   if (delivery?.blocked_by?.length) reasonCol.append(element('p', `阻塞依赖：${delivery.blocked_by.join('、')}`, 'muted issue-next-step'));
-  if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
+  if (item.next_step) reasonCol.append(element('p', `下一步：${cardText(item.next_step)}`, 'muted issue-next-step'));
 
   // Col 4: Activity time & toggle detail chain
   const actionCol = element('div', '', 'issue-col issue-col-actions');
@@ -353,8 +353,8 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
   const infoCol = element('div', '', 'issue-col issue-col-info');
   const headLine = element('div', '', 'issue-title-line');
   const numSpan = element('strong', `#${item.number}`, 'issue-num-tag');
-  const titleSpan = element('span', item.title || `PR #${item.number}`, 'issue-title-text');
-  titleSpan.title = item.title || `PR #${item.number}`;
+  const titleSpan = element('span', cardText(item.title) || `PR #${item.number}`, 'issue-title-text');
+  titleSpan.title = titleSpan.textContent;
   headLine.append(numSpan, titleSpan);
   if (item.url) {
     const gh = link(item.url, '↗', 'issue-gh-link');
@@ -365,9 +365,7 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
   infoCol.append(headLine);
   const sub = element('div', '', 'issue-row-sub');
   if (item.high_risk_stale) {
-    const hrBadge = badge(`高风险滞留 >${item.high_risk_sla_hours || 24}h (${item.age_hours ?? ''}h)`, 'danger');
-    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
-    sub.append(hrBadge);
+    sub.append(highRiskStaleBadge(item));
   } else if (item.is_high_risk) {
     const hrBadge = badge('高风险', 'warning');
     if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
@@ -402,14 +400,14 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
 
   // Col 3: Reason + next step
   const reasonCol = element('div', '', 'issue-col issue-col-reason');
-  let reasonText = item.reason || '—';
+  let reasonText = cardText(item.reason) || '—';
   if (item.status === 'merged' && item.merged_at) {
-    reasonText = `${item.reason || 'PR 已合入'} · 合入于 ${timestamp(item.merged_at) || item.merged_at}`;
+    reasonText = `${cardText(item.reason) || 'PR 已合入'} · 合入于 ${timestamp(item.merged_at) || item.merged_at}`;
   } else if (item.status === 'closed_unmerged' && item.closed_at) {
-    reasonText = `${item.reason || 'PR 已关闭，未合入'} · 关闭于 ${timestamp(item.closed_at) || item.closed_at}`;
+    reasonText = `${cardText(item.reason) || 'PR 已关闭，未合入'} · 关闭于 ${timestamp(item.closed_at) || item.closed_at}`;
   }
   reasonCol.append(element('p', reasonText, 'issue-reason-text'));
-  if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
+  if (item.next_step) reasonCol.append(element('p', `下一步：${cardText(item.next_step)}`, 'muted issue-next-step'));
 
   // Col 4: Activity time & toggle detail chain
   const actionCol = element('div', '', 'issue-col issue-col-actions');
