@@ -271,13 +271,13 @@ const deliveryWords = {
   zh: {
     heading: '交付摘要', intent: '改动意图', criteria: '验收标准', milestones: '过程里程碑', verification: '验证证据',
     risks: '已知风险与假设', passed: '通过', failed: '失败', running: '运行中', commands: '最近验证命令',
-    reportedTests: '已汇报测试', colon: '：', join: '；', step: '、',
+    reportedTests: '已汇报测试', unverified: '没有测试、类型检查、lint 或构建命令的运行记录', colon: '：', join: '；', step: '、',
     keys: { start: '开始', plan: '方案', completed: '完成', stopped: '停止', steering: '人工指导' },
   },
   en: {
     heading: 'Delivery summary', intent: 'Change intent', criteria: 'Acceptance criteria', milestones: 'Process milestones',
     verification: 'Verification evidence', risks: 'Known risks and assumptions', passed: 'passed', failed: 'failed', running: 'running',
-    commands: 'Recent verification commands', reportedTests: 'Reported tests', colon: ': ', join: '; ', step: ', ',
+    commands: 'Recent verification commands', reportedTests: 'Reported tests', unverified: 'no test, type check, lint or build command on record', colon: ': ', join: '; ', step: ', ',
     keys: { start: 'Started', plan: 'Plan', completed: 'Completed', stopped: 'Stopped', steering: 'Steering' },
   },
 };
@@ -313,6 +313,8 @@ export function renderDeliverySummaryMarkdown(summary: DeliverySummary | null | 
   if (v.total || v.passed || v.failed || v.running) verifyBits.push(`${w.passed} ${v.passed} / ${w.failed} ${v.failed} / ${w.running} ${v.running}`);
   if (v.commands.length) verifyBits.push(`${w.commands}${colon}${v.commands.map(item => `\`${clip(item.command, 120).replace(/`/g, "'")}\` (${w[item.state]})`).join(w.step)}`);
   if (v.reported_tests.length) verifyBits.push(`${w.reportedTests}${colon}${clip(v.reported_tests.join(w.step), 400)}`);
+  // Said only beside something else the task recorded, so an empty summary stays empty.
+  if (!v.total && (lines.length || verifyBits.length)) verifyBits.unshift(w.unverified);
   if (verifyBits.length) lines.push(`- **${w.verification}**${colon}${verifyBits.join(w.join)}`);
   if (summary.risks_and_assumptions.length) lines.push(`- **${w.risks}**${colon}${clip(summary.risks_and_assumptions.join(w.join), 600)}`);
   return lines.length ? [`**${w.heading}**`, ...lines] : [];

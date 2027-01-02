@@ -38,6 +38,16 @@ test('progress card renders only structured stage/plan/scope/verification fields
   assert.match(secret, /\[REDACTED\]/);
 });
 
+test('the card and its snapshot say that no check ran instead of counting none as passed', () => {
+  const progress = { ...base.progress, verification: { total: 0, passed: 0, failed: 0, running: 0, latest: [] } };
+  for (const [language, sentence] of [['en', 'no test, type check, lint or build command on record'], ['zh', '没有测试、类型检查、lint 或构建命令的运行记录']]) {
+    const card = renderProgressCard({ ...base, language, progress }), snapshot = renderProgressSnapshot({ language, taskId: 'task-1', progress }).join('\n');
+    assert.ok(card.includes(sentence) && card.includes('npm test: 9 passed'), card);
+    assert.ok(snapshot.includes(sentence), snapshot);
+    assert.doesNotMatch(card + snapshot, /(passed|通过) 0/);
+  }
+});
+
 test('progress card shows the frozen handoff notice, disappeared stopped details and localized Chinese labels', () => {
   const frozen = renderProgressCard({ ...base, language: 'zh', frozen: { prNumber: 12, url: 'https://github.invalid/pull/12#issuecomment-9' } });
   assert.match(frozen, /### 开发进度卡/);

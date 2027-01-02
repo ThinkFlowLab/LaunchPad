@@ -66,7 +66,7 @@ test('readable actions redact commands and ignore model reasoning and raw tool o
       log('2026-12-18T09:59:03Z', { type: 'fault', code: 'x', detail: seen }),
     ],
     history: [
-      started('2026-12-18T09:59:04Z', 'r1', 'run_command', { command: 'Authorization: Bearer abcdefghijklmnop' }),
+      started('2026-12-18T09:59:04Z', 'r1', 'run_command', { command: 'curl -H "Authorization: Bearer abcdefghijklmnop" https://example.test && npm run build' }),
       observed('2026-12-18T09:59:05Z', 'r1', 'run_command', { error: 'PRIVATE_ERROR', output: seen }),
     ],
     now,
@@ -130,6 +130,30 @@ test('verification summary counts pass, fail and running commands and keeps only
   assert.equal(p.verification.latest[0].state, 'running');
   assert.ok(p.verification.latest.some(item => item.command === 'npm run lint' && item.state === 'failed' && item.exit_code === 2));
   assert.ok(!JSON.stringify(p).includes('hidden'));
+});
+
+test('reading files and unrecorded commands are actions, not verification, and do not start the verify stage', () => {
+  const history = [
+    started('2026-12-18T09:59:01Z', 'a', 'run_command', { command: 'ls && cat file' }), observed('2026-12-18T09:59:02Z', 'a', 'run_command', { exit_code: 0 }),
+    started('2026-12-18T09:59:03Z', 'b', 'bash', { command: 'git log --oneline -5' }), observed('2026-12-18T09:59:04Z', 'b', 'bash', { exit_code: 0 }),
+    started('2026-12-18T09:59:05Z', 'c', 'bash', {}), observed('2026-12-18T09:59:06Z', 'c', 'bash', { exit_code: 0 }),
+  ];
+  const logs = [log('2026-12-18T09:59:00Z', { type: 'command', command: 'cat package.json', exit_code: 0 }), log('2026-12-18T09:59:00Z', { type: 'tool', name: 'run_command', arguments: {}, result: { exit_code: 0 } })];
+  const read = deriveTaskProgress({ task: baseTask(), logs, history, now });
+  assert.deepEqual(read.verification, { total: 0, passed: 0, failed: 0, running: 0, latest: [] });
+  assert.equal(read.stages.find(stage => stage.key === 'verify').state, 'pending');
+  assert.deepEqual(read.current_action, { kind: 'command', text: '运行命令：（未记录命令）', at: '2026-12-18T09:59:05.000Z' });
+  // Still shown as what the task is doing, and one that is running is not a check in progress.
+  const reading = deriveTaskProgress({ task: baseTask(), history: [started('2026-12-18T09:59:07Z', 'd', 'bash', { command: 'rg -n "npm test" docs' })], now });
+  assert.equal(reading.current_action.text, '正在运行命令：rg -n "npm test" docs');
+  assert.equal(reading.verification.running, 0);
+
+  const checked = deriveTaskProgress({ task: baseTask(), logs, now, history: [...history,
+    started('2026-12-18T09:59:07Z', 'd', 'bash', { command: 'cd repo && npm test' }), observed('2026-12-18T09:59:08Z', 'd', 'bash', { exit_code: 0 })] });
+  assert.deepEqual(checked.verification.latest, [{ command: 'cd repo && npm test', state: 'passed', exit_code: 0, at: '2026-12-18T09:59:08.000Z' }]);
+  assert.equal(checked.verification.total, 1);
+  assert.equal(checked.stage.key, 'verify');
+  assert.equal(checked.current_action.text, '运行命令通过：cd repo && npm test');
 });
 
 test('empty state has no stages, files or verification; a running task before its first event is understanding', () => {

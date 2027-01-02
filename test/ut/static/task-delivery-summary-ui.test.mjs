@@ -47,6 +47,14 @@ test('task detail renders the read-only trust-delivery block and embeds it in a 
   assert.ok(embeddedText.includes('需要人工确认'));
 });
 
+test('a delivery without a check on record says so instead of counting none as passed', async t => {
+  const verification = { total: 0, passed: 0, failed: 0, running: 0, commands: [], reported_tests: ['手工核对'] };
+  const f = fixture(t, { ...summary, delivery_summary: { ...summary.delivery_summary, verification } }); await f.open();
+  const section = text(byTestId(f.page.$('task-delivery-summary'), 'delivery-summary-verification'));
+  assert.ok(section.includes('没有测试、类型检查、lint 或构建命令的运行记录。') && section.includes('手工核对'), section);
+  assert.ok(!section.includes('通过'), section);
+});
+
 test('task detail hides the trust-delivery block when the summary endpoint has nothing', async t => {
   const f = fixture(t, null); await f.open();
   assert.equal(f.page.$('task-delivery-summary').hidden, true);
