@@ -275,8 +275,9 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(detailReviewFold).toHaveAttribute('open', '');
     await expect(detailChecksFold).toHaveAttribute('open', '');
     await seed(h.store, "UPDATE board_objects SET title='PR 204 live refreshed' WHERE repository_id='101' AND object_type='pr' AND object_number=204");
-    await page.clock.runFor(5500);
-    await expect(page.getByTestId('delivery-mainline-detail')).toContainText('PR 204 live refreshed');
+    // The next poll is scheduled only once the previous answer is drawn, so a single move of the clock can come too early.
+    const refreshed = page.getByTestId('delivery-mainline-detail').getByText('PR 204 live refreshed');
+    await expect.poll(async () => { if (!await refreshed.count()) await page.clock.runFor(5500); return refreshed.count(); }).toBeGreaterThan(0);
     await expect(detailReviewFold).toHaveAttribute('open', '');
     await expect(detailChecksFold).toHaveAttribute('open', '');
     page.off('request', onDetailReq);
