@@ -453,6 +453,23 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
     assert.equal(badSort.status, 400);
     assert.equal(badSort.value.error, 'invalid_sort');
 
+    // 2c. Third-party bot PR (`dependabot[bot]` in pr_lifecycle_metrics with is_bot_pr=1, not in bot_pull_requests):
+    //     MUST NOT appear in `origin=human`, MUST appear in `origin=bot` with `is_external_bot: true` & `is_bot_pr: false`!
+    await store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,title,state,is_draft,is_bot_pr,author_login,base_ref,head_ref,head_sha,mergeable_state,created_at,updated_at)
+      VALUES('101',9305,'chore(deps): bump lodash','open',0,1,'dependabot[bot]','main','dependabot/npm/lodash','dddddddddddddddddddddddddddddddddddddddd','clean','2026-12-10T09:05:00Z','2026-12-10T09:05:00Z')`;
+    const humanAfterDep = await admin('/api/board/delivery-progress?repository_id=101&origin=human');
+    assert.equal(humanAfterDep.status, 200);
+    assert.ok(!humanAfterDep.value.items.some(i => i.number === 9305), 'dependabot[bot] PR must NEVER be returned by origin=human');
+    const botAfterDep = await admin('/api/board/delivery-progress?repository_id=101&origin=bot');
+    assert.equal(botAfterDep.status, 200);
+    const depItem = botAfterDep.value.items.find(i => i.number === 9305);
+    assert.ok(depItem, 'dependabot[bot] PR must be included under origin=bot');
+    assert.equal(depItem.pr_origin, 'bot');
+    assert.equal(depItem.is_bot_pr, false);
+    assert.equal(depItem.is_external_bot, true);
+    assert.equal(depItem.pull_requests[0].author_login, 'dependabot[bot]');
+    await store.pg.sql`DELETE FROM pr_lifecycle_metrics WHERE repository_id='101' AND pr_number=9305`;
+
     // 3. Deterministic non-overlapping pagination across page 1 and page 2
     const p1 = await admin('/api/board/delivery-progress?repository_id=101&limit=2&offset=0');
     const p2 = await admin('/api/board/delivery-progress?repository_id=101&limit=2&offset=2');

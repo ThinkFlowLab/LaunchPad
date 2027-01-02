@@ -31,16 +31,36 @@ function deliveryInlineIcon(name) {
   return svg;
 }
 
+const EXTERNAL_BOT_LOGINS = new Set([
+  'dependabot', 'dependabot[bot]', 'renovate', 'renovate[bot]',
+  'github-actions', 'github-actions[bot]', 'codecov', 'codecov[bot]',
+  'sonarcloud', 'sonarcloud[bot]', 'snyk-bot', 'mergify', 'mergify[bot]',
+  'pre-commit-ci', 'pre-commit-ci[bot]', 'formatting-bot', 'lint-bot',
+  'stale', 'stale[bot]',
+]);
+
+function isExternalBotLogin(login) {
+  const norm = typeof login === 'string' ? login.trim().toLowerCase() : '';
+  return Boolean(norm && (norm.endsWith('[bot]') || EXTERNAL_BOT_LOGINS.has(norm)));
+}
+
+function isExternalBotPr(pr) {
+  return Boolean(pr && !pr.is_bot_pr && (pr.is_external_bot === true || isExternalBotLogin(pr.author_login)));
+}
+
 function deriveDeliveryPrOrigin(item) {
   if (!item) return 'none';
   if (item.pr_origin === 'bot' || item.pr_origin === 'human' || item.pr_origin === 'mixed' || item.pr_origin === 'none') {
     return item.pr_origin;
   }
-  if (item.object_type === 'pr') return item.is_bot_pr ? 'bot' : 'human';
   const prs = Array.isArray(item.pull_requests) ? item.pull_requests : [];
-  if (!prs.length) return item.is_bot_pr ? 'bot' : 'none';
-  const hasBot = prs.some(p => p.is_bot_pr);
-  const hasHuman = prs.some(p => !p.is_bot_pr);
+  if (item.object_type === 'pr') {
+    const primary = prs[0];
+    return (item.is_bot_pr || item.is_external_bot || isExternalBotPr(primary)) ? 'bot' : 'human';
+  }
+  if (!prs.length) return (item.is_bot_pr || item.is_external_bot) ? 'bot' : 'none';
+  const hasBot = prs.some(p => p.is_bot_pr || isExternalBotPr(p));
+  const hasHuman = prs.some(p => !p.is_bot_pr && !isExternalBotPr(p));
   if (hasBot && hasHuman) return 'mixed';
   return hasBot ? 'bot' : 'human';
 }
@@ -56,11 +76,19 @@ function renderDeliveryKindChip(objectType, number = null) {
   return chip;
 }
 
-function renderDeliveryOriginBadge(origin, { authorLogin = null, compact = false } = {}) {
+function renderDeliveryOriginBadge(origin, { authorLogin = null, externalBot = false, compact = false } = {}) {
   if (!origin || origin === 'none') return null;
-  const chip = element('span', '', `dm-origin-badge is-${origin}`);
+  const author = typeof authorLogin === 'string' && authorLogin.trim() ? authorLogin.trim() : '';
+  const isExtBot = origin === 'bot' && externalBot;
+  const chip = element('span', '', `dm-origin-badge is-${isExtBot ? 'external-bot' : origin}`);
   chip.dataset.prOrigin = origin;
-  if (origin === 'bot') {
+  if (isExtBot) chip.dataset.externalBot = '1';
+  if (isExtBot) {
+    const icon = deliveryInlineIcon('bot');
+    if (icon) chip.append(icon);
+    chip.append(element('span', !compact && author ? `外部 Bot · @${author}` : '外部 Bot'));
+    chip.title = author ? `外部机器人账号 @${author} 提交的 PR` : '外部机器人账号提交的 PR';
+  } else if (origin === 'bot') {
     const icon = deliveryInlineIcon('bot');
     if (icon) chip.append(icon);
     chip.append(element('span', 'Bot PR'));
@@ -68,7 +96,6 @@ function renderDeliveryOriginBadge(origin, { authorLogin = null, compact = false
   } else if (origin === 'human') {
     const icon = deliveryInlineIcon('user');
     if (icon) chip.append(icon);
-    const author = typeof authorLogin === 'string' && authorLogin.trim() ? authorLogin.trim() : '';
     chip.append(element('span', !compact && author ? `人类 PR · @${author}` : '人类 PR'));
     chip.title = author ? `开发者 @${author} 提交的 PR` : '人类开发者提交的 PR';
   } else if (origin === 'mixed') {

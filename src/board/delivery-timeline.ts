@@ -2,6 +2,7 @@ import type { GateChecksSummary } from './projection-reads.js';
 import type { PrMergeQueueStateRow } from './merge-queue-state.js';
 import type { DeliveryDeclaration } from '../review/delivery-state.js';
 import type { Json } from '../core/security.js';
+import { isBotUser } from '../pr-metrics/definitions.js';
 
 /**
  * Single authoritative backend state derivation for the unified delivery mainline
@@ -109,6 +110,7 @@ export interface DeliveryPrMainline {
   closed_at: string | null;
   draft: boolean;
   is_bot_pr: boolean;
+  is_external_bot: boolean;
   author_login: string | null;
   linked_by: 'closing_keyword' | 'bot_source_issue' | null;
   shared_with_issues: number[];
@@ -162,6 +164,7 @@ export interface DeliveryMainline {
     closing_keyword: boolean | null;
   } | null;
   is_bot_pr: boolean;
+  is_external_bot: boolean;
   pr_origin: DeliveryPrOrigin;
   governing_pr_number: number | null;
   is_high_risk: boolean;
@@ -820,6 +823,8 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
   const closed = pr.status === 'closed_unmerged' || (!merged && pr.github_state === 'closed');
   const isDraft = pr.draft === true;
   const isBotPr = pr.is_bot_pr === true;
+  const authorLogin = typeof pr.author_login === 'string' && pr.author_login.trim() ? pr.author_login.trim() : null;
+  const isExternalBot = !isBotPr && (pr.metric_is_bot_pr === true || (authorLogin !== null && isBotUser({ login: authorLogin })));
   const hasConflict = pr.has_conflict === true || (!merged && !closed && !isDraft && String(pr.mergeable_state || '') === 'dirty');
   const workflowsTouched = pr.workflows_touched === true;
   const linkedIssues = input.linkedIssues ?? [];
@@ -1064,7 +1069,8 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
     closed_at: pr.closed_at ? String(pr.closed_at) : null,
     draft: isDraft,
     is_bot_pr: isBotPr,
-    author_login: typeof pr.author_login === 'string' && pr.author_login.trim() ? pr.author_login.trim() : null,
+    is_external_bot: isExternalBot,
+    author_login: authorLogin,
     linked_by: input.linkedBy ?? null,
     shared_with_issues: input.sharedWithIssues ?? [],
     base_branch: input.baseBranch || input.gate.base_branch || 'main',
@@ -1262,29 +1268,56 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
 
   if (governingPr) {
     const govPrStage = governingPr.stages[1]!;
-    const inPartialGap = !issueClosed && openPrs.length === 0 && mergedPrs.length > 0 && (devActive || isPartialDelivery);
-    if (inPartialGap) {
+    const hasPartialMergedGap = !issueClosed && openPrs.length === 0 && mergedPrs.length > 0 && (devActive || isPartialDelivery);
+    const isRedevelopingAfterClose = !issueClosed && openPrs.length === 0 && mergedPrs.length === 0 && devActive;
+    if (hasPartialMergedGap || isRedevelopingAfterClose) {
       if (devActive) {
-        prStage = { key: 'pr', title: 'PR', state: 'active', label: '正在开发下一阶段 PR', detail: issue.reason ? clip(issue.reason, 160) : `已合入 ${mergedPrs.length} 个阶段 PR，继续开发中`, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
+        prStage = {
+          key: 'pr',
+          title: 'PR',
+          state: 'active',
+          label: mergedPrs.length > 0 ? '正在开发下一阶段 PR' : '正在重新开发 PR',
+          detail: issue.reason
+            ? clip(issue.reason, 160)
+            : mergedPrs.length > 0
+              ? `已合入 ${mergedPrs.length} 个阶段 PR，继续开发中`
+              : `原关联 PR #${governingPr.number} 已关闭未合入，正在重新开发`,
+          stale: false,
+          updated_at: dev?.updated_at || issue.last_activity || null,
+        };
       } else if (devBlocked) {
         prStage = { key: 'pr', title: 'PR', state: 'blocked', label: '下一阶段开发受阻', detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
       } else {
         prStage = { key: 'pr', title: 'PR', state: 'waiting', label: '待开下一阶段 PR', detail: `已合入 ${mergedPrs.length} 个阶段 PR，仍有剩余项待续接`, stale: false, updated_at: mergedPrs[0]!.merged_at || issue.last_activity || null };
       }
-      const prevPrNote = `上一阶段 PR #${mergedPrs[0]!.number} 已合入，新一阶段 PR 尚未开出`;
+      const prevPrNote = mergedPrs.length > 0
+        ? `上一阶段 PR #${mergedPrs[0]!.number} 已合入，新一阶段 PR 尚未开出`
+        : `原关联 PR #${governingPr.number} 已关闭未合入，新 PR 尚未开出`;
       gateStage = { key: 'gate', title: '门禁', state: 'not_started', label: '待新 PR 触发', detail: prevPrNote, stale: false, updated_at: null };
       reviewStage = { key: 'review', title: '检视', state: 'not_started', label: '待新 PR 触发', detail: prevPrNote, stale: false, updated_at: null };
-      mergeStage = {
-        key: 'merge',
-        title: '合入',
-        state: 'waiting',
-        label: '部分 PR 已合入',
-        detail: rawDelivery?.remaining_items?.length
-          ? `待收口 · 剩余 ${rawDelivery.remaining_items.length} 项：${clip(rawDelivery.remaining_items.join('；'), 120)}`
-          : '仍需继续开发收口 PR 以关闭本 Issue',
-        stale: false,
-        updated_at: governingPr.merged_at || issue.last_activity || null,
-      };
+      if (mergedPrs.length > 0) {
+        mergeStage = {
+          key: 'merge',
+          title: '合入',
+          state: 'waiting',
+          label: '部分 PR 已合入',
+          detail: rawDelivery?.remaining_items?.length
+            ? `待收口 · 剩余 ${rawDelivery.remaining_items.length} 项：${clip(rawDelivery.remaining_items.join('；'), 120)}`
+            : '仍需继续开发收口 PR 以关闭本 Issue',
+          stale: false,
+          updated_at: governingPr.merged_at || issue.last_activity || null,
+        };
+      } else {
+        mergeStage = {
+          key: 'merge',
+          title: '合入',
+          state: 'not_started',
+          label: '待新 PR 触发',
+          detail: '待新 PR 开出并完成门禁与检视后合入',
+          stale: false,
+          updated_at: null,
+        };
+      }
     } else {
       if (linkedPrs.length > 1) {
         const countsText = [
@@ -1498,9 +1531,11 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     ...linkedPrs.map(p => p.last_activity),
   ].filter((v): v is string => typeof v === 'string' && !!v).sort().at(-1) || String(issue.last_activity || '');
 
-  const hasBotPr = linkedPrs.some(p => p.is_bot_pr);
-  const hasHumanPr = linkedPrs.some(p => !p.is_bot_pr);
-  const prOrigin: DeliveryPrOrigin = !linkedPrs.length ? 'none' : (hasBotPr && hasHumanPr) ? 'mixed' : hasBotPr ? 'bot' : 'human';
+  const hasPlatformBotPr = linkedPrs.some(p => p.is_bot_pr);
+  const hasExternalBotPr = linkedPrs.some(p => p.is_external_bot);
+  const hasAnyBotPr = hasPlatformBotPr || hasExternalBotPr;
+  const hasHumanPr = linkedPrs.some(p => !p.is_bot_pr && !p.is_external_bot);
+  const prOrigin: DeliveryPrOrigin = !linkedPrs.length ? 'none' : (hasAnyBotPr && hasHumanPr) ? 'mixed' : hasAnyBotPr ? 'bot' : 'human';
 
   return {
     object_type: 'issue',
@@ -1536,7 +1571,8 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
           closing_keyword: closingKeyword,
         }
       : null,
-    is_bot_pr: hasBotPr,
+    is_bot_pr: hasPlatformBotPr,
+    is_external_bot: !hasPlatformBotPr && hasExternalBotPr,
     pr_origin: prOrigin,
     governing_pr_number: governingPr?.number ?? null,
     is_high_risk: linkedPrs.some(p => p.is_high_risk),
@@ -1575,7 +1611,8 @@ export function standalonePrAsMainline(
     linked_issues: linkedIssues,
     delivery: null,
     is_bot_pr: pr.is_bot_pr,
-    pr_origin: pr.is_bot_pr ? 'bot' : 'human',
+    is_external_bot: pr.is_external_bot,
+    pr_origin: (pr.is_bot_pr || pr.is_external_bot) ? 'bot' : 'human',
     governing_pr_number: pr.number,
     is_high_risk: pr.is_high_risk,
     high_risk_stale: pr.high_risk_stale,

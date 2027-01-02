@@ -990,6 +990,11 @@ button.role-task-chip:hover {
   border-color: var(--color-info-border);
   color: var(--color-brand);
 }
+.dm-origin-badge.is-external-bot {
+  background: var(--color-info-bg);
+  border-color: var(--color-info-border);
+  color: var(--color-info);
+}
 .dm-origin-badge.is-human {
   background: var(--color-human-bg);
   border-color: var(--color-human-border);
@@ -1033,6 +1038,7 @@ button.role-task-chip:hover {
   line-height: 1.4;
 }
 .dm-pr-mini-origin.is-bot { background: var(--color-brand-weak); color: var(--color-brand); }
+.dm-pr-mini-origin.is-external-bot { background: var(--color-info-bg); color: var(--color-info); }
 .dm-pr-mini-origin.is-human { background: var(--color-human-bg); color: var(--color-human); }
 .dm-pr-card.is-governing { border-color: var(--color-pr-border); box-shadow: 0 0 0 1px var(--color-pr-bg); }
 .dm-pr-card-track { padding: 2px 0 4px; }
