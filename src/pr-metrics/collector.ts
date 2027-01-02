@@ -22,7 +22,8 @@ import {
   recordNightlyWorkflowRun,
   recordReleasePublished,
 } from './nightly-release.js';
-import { isNoiseBot } from './definitions.js';
+import { isBotUser, isNoiseBot } from './definitions.js';
+export { isBotUser };
 import { projectLabels } from '../rules/service.js';
 import { normalizeRuleId } from '../review/rule-catalog.js';
 
@@ -36,15 +37,6 @@ export function normalizeMergeableState(raw: unknown, mergeableBool?: unknown): 
   if (mergeableBool === false) return 'dirty';
   if (mergeableBool === true) return 'clean';
   return 'unknown';
-}
-
-export function isBotUser(user: unknown): boolean {
-  if (!user || typeof user !== 'object') return false;
-  const u = user as Record<string, unknown>;
-  const type = String(u.type || u.__typename || '').toLowerCase();
-  if (type === 'bot') return true;
-  const login = String(u.login || '').toLowerCase();
-  return login.endsWith('[bot]') || login === 'dependabot' || login === 'renovate';
 }
 
 export function actorGithubId(user: unknown): string | null {

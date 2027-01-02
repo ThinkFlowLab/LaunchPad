@@ -276,6 +276,36 @@ test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, re
   assert.equal(humanPrRow.dataset.prOrigin, 'human');
   assert.match(textOf(humanPrRow), /人类 PR · @alice/);
   assert.equal(findAll(humanPrRow, n => n.dataset?.stageState === 'not_started').length, 3);
+
+  // Third-party bot PR (dependabot[bot]) renders `外部 Bot · @dependabot[bot]`, NEVER `人类 PR` and NEVER platform-bot tooltip!
+  const extBotRow = page.run(`renderDeliveryProgressRow(${JSON.stringify(makeSampleMainline({
+    object_type: 'pr',
+    number: 9201,
+    detail_url: '#/projects/101/delivery/pr/9201',
+    is_bot_pr: false,
+    is_external_bot: true,
+    pr_origin: 'bot',
+    governing_pr_number: 9201,
+    pull_requests: [{ ...item.pull_requests[0], number: 9201, is_bot_pr: false, is_external_bot: true, author_login: 'dependabot[bot]' }],
+  }))}, { expanded: true, detail: ${JSON.stringify({
+    ...detail,
+    item: makeSampleMainline({
+      object_type: 'pr',
+      number: 9201,
+      detail_url: '#/projects/101/delivery/pr/9201',
+      is_bot_pr: false,
+      is_external_bot: true,
+      pr_origin: 'bot',
+      governing_pr_number: 9201,
+      pull_requests: [{ ...item.pull_requests[0], number: 9201, is_bot_pr: false, is_external_bot: true, author_login: 'dependabot[bot]' }],
+    }),
+  })}, loading: false, err: null, onToggle: () => {} })`);
+  const extText = textOf(extBotRow);
+  assert.match(extText, /外部 Bot · @dependabot\[bot\]/);
+  assert.doesNotMatch(extText, /人类 PR/);
+  const extBadge = findAll(extBotRow, n => n.dataset?.externalBot === '1')[0];
+  assert.ok(extBadge, 'renders external bot origin badge');
+  assert.doesNotMatch(extBadge.title || '', /平台 Bot/);
 });
 
 test('workspaceOverview on overview/delivery-progress collapses flow stats by default, shows required-checks hint, and paginates', async t => {

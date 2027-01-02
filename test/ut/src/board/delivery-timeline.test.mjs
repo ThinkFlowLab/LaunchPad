@@ -814,4 +814,83 @@ test('deriveIssueMainline grays out unreached stages (not_started) before PR ope
   assert.equal(draftPr.stages[2].state, 'not_started');
   assert.equal(draftPr.stages[3].state, 'not_started');
   assert.equal(draftPr.stages[4].state, 'not_started');
+
+  // 5. Open Issue whose only linked PR was closed unmerged + active redevelopment ->
+  //    PR stage MUST be `active` (`正在重新开发 PR`) and Gate/Review/Merge MUST be `not_started` (NEVER closed/skipped!).
+  const closedPr = derivePrMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    prRow: {
+      number: 801,
+      title: 'Aborted attempt',
+      url: 'https://github.com/org/repo/pull/801',
+      github_state: 'closed',
+      draft: false,
+      merged: false,
+      closed_at: '2026-12-10T09:00:00Z',
+      is_bot_pr: true,
+      status: 'closed_unmerged',
+      last_activity: '2026-12-10T09:00:00Z',
+    },
+    gate: passGate,
+    mergeQueue: null,
+    activePolicyMode: 'none',
+    approvalEvaluation: null,
+    humanReview: { formal_non_author_approved: false, human_approvals_count: 0, changes_requested: false, sync_known: true, updated_at: '2026-12-10T08:50:00Z' },
+    linkedBy: 'bot_source_issue',
+  });
+  const redevAfterClose = deriveIssueMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    issueRow: {
+      number: 800,
+      title: 'Redeveloping after closed PR',
+      url: 'https://github.com/org/repo/issues/800',
+      github_state: 'open',
+      status: 'developing',
+      development: { task_id: 't-redev-800', status: 'implementing', updated_at: '2026-12-10T10:00:00Z' },
+      last_activity: '2026-12-10T10:00:00Z',
+    },
+    linkedPrs: [closedPr],
+  });
+  assert.equal(redevAfterClose.bucket, 'bot_working');
+  assert.equal(redevAfterClose.stages[1].state, 'active');
+  assert.equal(redevAfterClose.stages[1].label, '正在重新开发 PR');
+  assert.equal(redevAfterClose.stages[2].state, 'not_started');
+  assert.equal(redevAfterClose.stages[3].state, 'not_started');
+  assert.equal(redevAfterClose.stages[4].state, 'not_started');
+  assert.doesNotMatch(redevAfterClose.stages[4].label, /部分 PR 已合入/);
+
+  // 6. Third-party bot PR (e.g. dependabot[bot] or metric_is_bot_pr=true without platform registration):
+  //    is_external_bot=true, is_bot_pr=false, pr_origin='bot' (NEVER misclassified as 'human'!).
+  const dependabotPr = derivePrMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    prRow: {
+      number: 802,
+      title: 'chore(deps): bump vitest',
+      url: 'https://github.com/org/repo/pull/802',
+      github_state: 'open',
+      draft: false,
+      merged: false,
+      is_bot_pr: false,
+      metric_is_bot_pr: true,
+      author_login: 'dependabot[bot]',
+      head_sha: 'c'.repeat(40),
+      status: 'reviewed',
+      last_activity: '2026-12-10T11:00:00Z',
+    },
+    gate: passGate,
+    mergeQueue: null,
+    activePolicyMode: 'none',
+    approvalEvaluation: null,
+    humanReview: { formal_non_author_approved: false, human_approvals_count: 0, changes_requested: false, sync_known: true, updated_at: '2026-12-10T10:50:00Z' },
+  });
+  assert.equal(dependabotPr.is_bot_pr, false);
+  assert.equal(dependabotPr.is_external_bot, true);
+  assert.equal(dependabotPr.author_login, 'dependabot[bot]');
+  const depMainline = standalonePrAsMainline('101', 'org/repo', dependabotPr, []);
+  assert.equal(depMainline.pr_origin, 'bot');
+  assert.equal(depMainline.is_bot_pr, false);
+  assert.equal(depMainline.is_external_bot, true);
 });

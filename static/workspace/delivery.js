@@ -91,7 +91,11 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
   else if (pr.github_state === 'closed') badges.append(badge('已关闭，未合入', ''));
   else if (pr.draft) badges.append(badge('草稿', ''));
   else badges.append(badge('开放中', 'info'));
-  const prOriginBadge = renderDeliveryOriginBadge(pr.is_bot_pr ? 'bot' : 'human', { authorLogin: pr.author_login });
+  const prIsExtBot = isExternalBotPr(pr);
+  const prOriginBadge = renderDeliveryOriginBadge((pr.is_bot_pr || prIsExtBot) ? 'bot' : 'human', {
+    authorLogin: pr.author_login,
+    externalBot: prIsExtBot,
+  });
   if (prOriginBadge) badges.append(prOriginBadge);
   if (isGoverning) badges.append(badge('当前主线主导', 'info'));
   if (pr.linked_by === 'closing_keyword') badges.append(badge('关单关联', ''));
@@ -451,10 +455,16 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
 
   const chips = element('div', '', 'dm-row-chips');
   const linkedPrs = Array.isArray(item.pull_requests) ? item.pull_requests : [];
-  const primaryHumanAuthor = origin === 'human'
-    ? (linkedPrs.find(p => !p.is_bot_pr && p.author_login)?.author_login || null)
-    : null;
-  const originChip = renderDeliveryOriginBadge(origin, { authorLogin: primaryHumanAuthor });
+  const rowExternalBot = origin === 'bot' && (
+    item.is_external_bot === true
+    || (!item.is_bot_pr && linkedPrs.some(p => isExternalBotPr(p)))
+  );
+  const primaryAuthor = origin === 'human'
+    ? (linkedPrs.find(p => !p.is_bot_pr && !isExternalBotPr(p) && p.author_login)?.author_login || null)
+    : rowExternalBot
+      ? (linkedPrs.find(p => isExternalBotPr(p) && p.author_login)?.author_login || null)
+      : null;
+  const originChip = renderDeliveryOriginBadge(origin, { authorLogin: primaryAuthor, externalBot: rowExternalBot });
   if (originChip) chips.append(originChip);
 
   if (item.object_type === 'issue' && linkedPrs.length) {
@@ -468,15 +478,21 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
       prChip.href = p.detail_url;
       prChip.dataset.linkedPr = String(p.number);
       const tone = prChipStatusTone(p);
+      const pExtBot = isExternalBotPr(p);
       const tipParts = [
-        p.is_bot_pr ? 'Bot PR' : (p.author_login ? `人类 PR (@${p.author_login})` : '人类 PR'),
+        p.is_bot_pr
+          ? 'Bot PR'
+          : pExtBot
+            ? (p.author_login ? `外部 Bot (@${p.author_login})` : '外部 Bot')
+            : (p.author_login ? `人类 PR (@${p.author_login})` : '人类 PR'),
         p.headline?.now || prLabel,
       ];
       if (isGov) tipParts.unshift('主线主导 PR');
       prChip.title = tipParts.join(' · ');
       const dot = element('span', '', `dm-pr-mini-dot is-${tone}`);
       dot.setAttribute('aria-hidden', 'true');
-      const miniOrigin = element('span', p.is_bot_pr ? 'Bot' : '人', `dm-pr-mini-origin is-${p.is_bot_pr ? 'bot' : 'human'}`);
+      const miniOriginClass = p.is_bot_pr ? 'is-bot' : pExtBot ? 'is-external-bot' : 'is-human';
+      const miniOrigin = element('span', (p.is_bot_pr || pExtBot) ? 'Bot' : '人', `dm-pr-mini-origin ${miniOriginClass}`);
       prChip.append(dot, miniOrigin, element('span', prLabel));
       chips.append(prChip);
       if (Array.isArray(p.shared_with_issues) && p.shared_with_issues.length) {
@@ -605,10 +621,17 @@ function deliveryDetailSection() {
       const heroTitleRow = element('div', '', 'dm-hero-head');
       const heroLeft = element('div', '', 'dm-hero-title-wrap');
       const heroOrigin = deriveDeliveryPrOrigin(item);
+      const heroPrs = Array.isArray(item.pull_requests) ? item.pull_requests : [];
+      const heroExternalBot = heroOrigin === 'bot' && (
+        item.is_external_bot === true
+        || (!item.is_bot_pr && heroPrs.some(p => isExternalBotPr(p)))
+      );
       const heroAuthor = heroOrigin === 'human'
-        ? ((item.pull_requests || []).find(p => !p.is_bot_pr && p.author_login)?.author_login || null)
-        : null;
-      const heroOriginChip = renderDeliveryOriginBadge(heroOrigin, { authorLogin: heroAuthor });
+        ? (heroPrs.find(p => !p.is_bot_pr && !isExternalBotPr(p) && p.author_login)?.author_login || null)
+        : heroExternalBot
+          ? (heroPrs.find(p => isExternalBotPr(p) && p.author_login)?.author_login || null)
+          : null;
+      const heroOriginChip = renderDeliveryOriginBadge(heroOrigin, { authorLogin: heroAuthor, externalBot: heroExternalBot });
       heroLeft.append(
         renderDeliveryKindChip(objType),
         ...(heroOriginChip ? [heroOriginChip] : []),

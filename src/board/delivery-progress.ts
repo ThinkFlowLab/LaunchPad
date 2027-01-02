@@ -257,7 +257,7 @@ export async function loadPrMainlineContext(
   }
 
   const [missingMetrics, requiredByRepo, defaultBranchByRepo, checksByRepoSha, mergeQueueByPr, policyModeByRepo, approvalEvalByPrSha] = await Promise.all([
-    missingRepos.length ? sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.author_login, m.base_ref, m.updated_at,
+    missingRepos.length ? sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.is_bot_pr AS metric_is_bot_pr, m.author_login, m.base_ref, m.updated_at,
         m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
         m.target_is_default_branch, m.formal_non_author_approved, m.human_approvals_count, m.first_approved_at,
         m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name
@@ -295,6 +295,7 @@ function enrichPrRowWithMetrics(derived: Record<string, any>, metric: Row | unde
   if (!metric) {
     return {
       author_login: null,
+      metric_is_bot_pr: false,
       is_high_risk: false,
       high_risk_stale: false,
       high_risk_sla_hours: null,
@@ -325,9 +326,11 @@ function enrichPrRowWithMetrics(derived: Record<string, any>, metric: Row | unde
   const hasConflict = isOpenNonDraft && mergeableState === 'dirty';
   const highRiskStale = isOpenNonDraft && isHighRisk && ageHours > slaHours;
   const authorLogin = typeof metric.author_login === 'string' && metric.author_login.trim() ? metric.author_login.trim() : null;
+  const metricIsBotPr = Number(metric.metric_is_bot_pr ?? metric.is_bot_pr) === 1;
   return {
     ...derived,
     author_login: authorLogin,
+    metric_is_bot_pr: metricIsBotPr,
     is_high_risk: isHighRisk,
     high_risk_stale: highRiskStale,
     high_risk_sla_hours: slaHours,
@@ -564,7 +567,7 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
   const [issueObjects, prObjectsRaw, metricRows] = await Promise.all([
     boardObjects(store, user, 'issue', { repoId, includeClosed: true, q: '' }),
     boardObjects(store, user, 'pr', { repoId, includeClosed: true, q: '' }),
-    sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.author_login, m.base_ref, m.updated_at,
+    sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.is_bot_pr AS metric_is_bot_pr, m.author_login, m.base_ref, m.updated_at,
         m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
         m.target_is_default_branch, m.formal_non_author_approved, m.human_approvals_count, m.first_approved_at,
         m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name
@@ -758,7 +761,7 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
   );
   const matchesType = (item: DeliveryMainline) => objectTypeFilter === 'all' || item.object_type === objectTypeFilter;
   const matchesOriginWithLegacy = (item: DeliveryMainline) => (
-    matchesOrigin(item, originFilter) && (!onlyBot || item.is_bot_pr)
+    matchesOrigin(item, originFilter) && (!onlyBot || matchesOrigin(item, 'bot'))
   );
 
   const scoped = searched.filter(item => matchesType(item) && matchesOriginWithLegacy(item) && matchesFocus(item));
@@ -1307,7 +1310,7 @@ export async function attachMainlineToIssueRows(
         JOIN unnest(${list.map(p => p.repoId)}::text[], ${list.map(p => p.prNumber)}::bigint[]) AS k(r, n)
           ON o.repository_id=k.r AND o.object_number=k.n
         WHERE o.object_type='pr'`,
-      sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.author_login, m.base_ref, m.updated_at,
+      sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.is_bot_pr AS metric_is_bot_pr, m.author_login, m.base_ref, m.updated_at,
           m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
           m.target_is_default_branch, m.formal_non_author_approved, m.human_approvals_count, m.first_approved_at,
           m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name

@@ -1546,7 +1546,7 @@ test('handed-off PR progress card updates live across review publish -> check fa
   assert.ok(prComment(), 'PR #12 summary comment exists');
   assert.doesNotMatch(prComment().body, /[\u4e00-\u9fff]/, 'initial en PR card must contain no CJK');
   assert.match(prComment().body, /PR #12 opened/);
-  assert.match(prComment().body, /Merge \(pending merge\)/);
+  assert.match(prComment().body, /○ Merge \(not started\)/);
 
   // 1) Review publishes while review task is still `running`: embedded card MUST reflect completed review (NEVER "AI reviewing" / "Bot reviewing")!
   const revTask = await f.task('running', {

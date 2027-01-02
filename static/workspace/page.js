@@ -356,7 +356,7 @@ function workspaceOverview() {
   const deliveryOriginCounts = new Map();
   for (const [key, label, dotClass, tip] of [
     ['all', '全部来源', '', '显示全部 Issue 与 PR（含 Bot PR、人类 PR 及未开 PR 的 Issue）'],
-    ['bot', 'Bot PR', 'is-bot', '只看 Bot 开发交付的 PR（含关联了 Bot PR 的 Issue）'],
+    ['bot', 'Bot PR', 'is-bot', '只看 Bot PR（含平台 Bot 与外部机器人账号提交的 PR）'],
     ['human', '人类 PR', 'is-human', '只看人类开发者提交的 PR（含关联了人类 PR 的 Issue）'],
     ['no_pr', '未开 PR', 'is-muted', '只看尚未关联 PR 的纯 Issue'],
   ]) {

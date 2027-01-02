@@ -43,6 +43,16 @@ export function isNoiseBot(login: string | null | undefined): boolean {
   return NOISE_BOT_LOGINS.includes(login.trim().toLowerCase());
 }
 
+/** Shared pure classifier for GitHub bot accounts (App bots, `type: Bot`, and known automation logins). */
+export function isBotUser(user: unknown): boolean {
+  if (!user || typeof user !== 'object') return false;
+  const u = user as Record<string, unknown>;
+  const type = String(u.type || u.__typename || '').toLowerCase();
+  if (type === 'bot') return true;
+  const login = String(u.login || '').trim().toLowerCase();
+  return login.endsWith('[bot]') || isNoiseBot(login);
+}
+
 export function isEffectiveAiReviewer(actorGitHubId: string | null | undefined): boolean {
   if (!actorGitHubId) return false;
   return AI_REVIEWER_IDS.includes(actorGitHubId.trim().toLowerCase());
