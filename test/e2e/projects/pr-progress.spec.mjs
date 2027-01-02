@@ -172,6 +172,14 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(chain204).toContainText('检视 PR #204');
     await chain204.locator('[data-stage-history="review"] summary').click();
     await expect(chain204.locator('[data-stage-history="review"]')).toContainText('检视已通过，无需额外修订');
+    await expect(chain204.locator('[data-stage-history="review"]')).toHaveAttribute('open', '');
+    // Expanding a sibling row and clicking 刷新总览 must keep PR #204's expanded stage-history fold open (#625)
+    await page.locator('[data-delivery-toggle="pr:205"]').click();
+    await expect(page.locator('[data-delivery-chain="pr:205"]')).toBeVisible();
+    await expect(chain204.locator('[data-stage-history="review"]')).toHaveAttribute('open', '');
+    await page.getByRole('button', { name: '刷新总览', exact: true }).click();
+    await expect(chain204.locator('[data-stage-history="review"]')).toHaveAttribute('open', '');
+    await page.locator('[data-delivery-toggle="pr:205"]').click();
 
     // Open dedicated fixed mainline detail page for PR #204
     await page.locator('.dm-row[data-pr-number="204"] .dm-title-link').click();
@@ -244,6 +252,34 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await page.locator('[data-delivery-toggle="pr:204"]').click();
     await expect(page.locator('[data-delivery-chain="pr:204"]')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // 5b. Dedicated mainline detail page preserves expanded stage-history folds across 5s background polls (#625)
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.clock.install();
+    let detailPolls = 0;
+    const onDetailReq = req => {
+      if (new URL(req.url()).pathname === '/api/board/delivery-progress/101/pr/204') detailPolls++;
+    };
+    page.on('request', onDetailReq);
+    await page.goto(h.admin + '/#/projects/101/delivery/pr/204');
+    await expect(page.getByTestId('delivery-mainline-detail')).toContainText('现在在做什么');
+    const detailReviewFold = page.locator('[data-stage-history="review"]');
+    const detailChecksFold = page.locator('[data-other-checks-fold="204"]');
+    await detailReviewFold.locator('summary').click();
+    await detailChecksFold.locator('summary').click();
+    await expect(detailReviewFold).toHaveAttribute('open', '');
+    await expect(detailChecksFold).toHaveAttribute('open', '');
+    const readsBeforePoll = detailPolls;
+    await page.clock.runFor(5500);
+    await expect.poll(() => detailPolls).toBeGreaterThan(readsBeforePoll);
+    await expect(detailReviewFold).toHaveAttribute('open', '');
+    await expect(detailChecksFold).toHaveAttribute('open', '');
+    await seed(h.store, "UPDATE board_objects SET title='PR 204 live refreshed' WHERE repository_id='101' AND object_type='pr' AND object_number=204");
+    await page.clock.runFor(5500);
+    await expect(page.getByTestId('delivery-mainline-detail')).toContainText('PR 204 live refreshed');
+    await expect(detailReviewFold).toHaveAttribute('open', '');
+    await expect(detailChecksFold).toHaveAttribute('open', '');
+    page.off('request', onDetailReq);
 
     // 6. Project admin role view & scope isolation (cannot see repo 202)
     const memberCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
