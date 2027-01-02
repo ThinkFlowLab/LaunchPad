@@ -1,3 +1,4 @@
+import { taskTab } from '../helpers/task-page.mjs';
 import { mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -37,14 +38,15 @@ test('任务详情展示浏览器截图证据，窄屏不横向溢出', async ({
     await page.goto(h.admin + '/#/projects/101/activity');
     await expect(page.getByRole('heading', { name: '自动化', level: 1, exact: true })).toBeVisible();
     await page.evaluate(() => openTask('browse-ui'));
-    const card = page.locator('section.side-card', { has: page.getByRole('heading', { name: '浏览器证据', exact: true }) });
+    await taskTab(page, '改动与验证');
+    const card = page.locator('section.side-card', { has: page.getByRole('heading', { name: '浏览器截图与步骤', exact: true }) });
     await expect(card.getByText('共 1 步，其中 1 张截图可打开查看。')).toBeVisible();
     await expect(card.getByRole('img', { name: 'screenshot 第 1 步截图' })).toBeVisible();
     await expect(card.getByRole('link', { name: '打开截图', exact: true })).toHaveAttribute('href', '/api/tasks/browse-ui/browser-evidence/step-1.png');
     await card.scrollIntoViewIfNeeded();
     await page.setViewportSize({ width: 390, height: 844 });
     await card.scrollIntoViewIfNeeded();
-    await expect(card.getByRole('heading', { name: '浏览器证据', exact: true })).toBeVisible();
+    await expect(card.getByRole('heading', { name: '浏览器截图与步骤', exact: true })).toBeVisible();
     await expect(card.getByRole('img', { name: 'screenshot 第 1 步截图' })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(errors).toEqual([]);

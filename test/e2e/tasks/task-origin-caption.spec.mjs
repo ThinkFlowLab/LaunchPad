@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskTab } from '../helpers/task-page.mjs';
 import { openTaskFromRow } from '../helpers/project-tasks.mjs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { boardFixtures } from '../../fixtures/board-fixtures.mjs';
@@ -39,29 +40,29 @@ test('任务详情和待处理列表的来源用白话写明从哪来、交给�
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     const expected = [
-      ['foreign-review', '来源：角色委派 · Manager交给Developer'],
-      ['developing', '来源：GitHub 事件 · 调度组交给Dev'],
-      ['source-review', '来源：角色委派 · 调度组交给retired-role'],
-      ['reviewing', '来源：有人手动创建 · 交给Reviewer'],
-      ['developed', '来源：连续会话 · Dev自己执行'],
-      ['failed-review', '来源：角色委派 · 由 Manager 团队处理'],
-      ['reviewed', '来源：其他来源 · 调度组交给Independent QA'],
+      ['foreign-review', '来源：角色委派 · Manager 交给 Developer'],
+      ['developing', '来源：GitHub 事件 · 调度组交给 Dev'],
+      ['source-review', '来源：角色委派 · 调度组交给 retired-role'],
+      ['reviewing', '来源：有人手动创建 · 交给 Reviewer'],
+      ['developed', '来源：连续会话 · Dev 自己执行'],
+      ['failed-review', '来源：角色委派 · 由 Project controller 处理'],
+      ['reviewed', '来源：其他来源 · 调度组交给 Independent QA'],
       ['developed-review', '来源：角色委派 · 调度组交给复核小组']
     ];
     for (const [taskId, caption] of expected) {
       await page.goto(h.admin + '/#/tasks/' + taskId);
       await expect(page.locator('#task-view').getByText(caption, { exact: true }).first()).toBeVisible();
       for (const raw of ['event', 'operator', 'mystery', 'manager →', '→ dev', '（委派）', 'chat-7f3c']) {
-        await expect(page.locator('#task-external-bar')).not.toContainText(raw);
+        await expect(page.locator('[data-entry="created"]')).not.toContainText(raw);
       }
     }
     // The inbox receives task origin data and shows the same plain-language caption.
     await seed(h.store, "UPDATE tasks SET status='needs_help' WHERE id='developing'");
     await page.goto(h.admin + '/#/inbox/all');
     await page.locator('.inbox-row').filter({ hasText: '#3' }).first().click();
-    await expect(page.getByTestId('inbox-detail')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
+    await expect(page.getByTestId('inbox-detail')).toContainText('来源：GitHub 事件 · 调度组交给 Dev');
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByTestId('inbox-detail')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
+    await expect(page.getByTestId('inbox-detail')).toContainText('来源：GitHub 事件 · 调度组交给 Dev');
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });
@@ -81,7 +82,7 @@ test.describe('task-development-basis', () => {
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
       await openTaskFromRow(page, 'dev-basis');
-      await page.locator('details.task-archive-fold > summary').click();
+      await taskTab(page, '记录');
       const card = page.locator('#task-side section').filter({ hasText: '开发依据' });
       await expect(card).toBeVisible();
       await expect(card).toContainText('维护者在评论里要求'); await expect(card).toContainText('maria（triage）'); await expect(card).toContainText('Please implement the CRLF fix now');
@@ -107,11 +108,12 @@ test.describe('task-priority', () => {
     await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('button',{name:'退出登录',exact:true})).toBeVisible();await page.goto(h.admin+'/#/projects/101/activity');await expect(page.getByRole('heading',{name:'自动化',level:1,exact:true})).toBeVisible();
     await page.evaluate(()=>openTask('priority-ui'));
     await expect(page).toHaveURL(/#\/tasks\/priority-ui$/);
-    await page.locator('#task-archive-summary').click();
-    await expect(page.getByLabel('任务优先级',{exact:true})).toHaveValue('P2');
-    await page.getByLabel('任务优先级',{exact:true}).selectOption('P3');await page.getByLabel('优先级调整理由',{exact:true}).fill('仅文档措辞；功能和必需测试已经通过，不阻塞交付');await page.getByRole('button',{name:'调整优先级',exact:true}).click();
-    await expect(page.getByLabel('任务优先级',{exact:true})).toHaveValue('P3');
-    await expect(page.locator('#task-badges')).toContainText('P3');
+    const facts=page.locator('#task-external-bar'),dialog=page.getByRole('dialog',{name:'修改优先级',exact:true});
+    await expect(facts).toContainText('P2正常开发');await facts.getByRole('button',{name:'修改',exact:true}).click();
+    await expect(dialog.getByRole('combobox',{name:'优先级',exact:true})).toHaveValue('P2');
+    await dialog.getByRole('combobox',{name:'优先级',exact:true}).selectOption('P3');await dialog.getByLabel('修改原因',{exact:true}).fill('仅文档措辞；功能和必需测试已经通过，不阻塞交付');await dialog.getByRole('button',{name:'保存',exact:true}).click();
+    await expect(dialog).toBeHidden();await expect(facts).toContainText('P3非核心完善');
+    await expect(page.locator('#role-runs-list')).toContainText('你把优先级从 P2 改成 P3');
     const row=copyGet(h.store, "SELECT priority,queue_seq FROM tasks WHERE id='priority-ui'");expect(row.priority).toBe('P3');expect(row.queue_seq).toBeGreaterThan(before);
     expect(copyGet(h.store, "SELECT data FROM task_history WHERE task_id='priority-ui' AND type='priority_changed'").data).toContain('不阻塞交付');
     await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);
@@ -138,8 +140,8 @@ test.describe('task-source-delivery', () => {
       await page.getByRole('button', { name: '登录', exact: true }).click();
       await openTaskFromRow(page, 'source-task');
       await expect(page).toHaveURL(/#\/tasks\/source-task$/);
-      const extBar = page.locator('#task-external-bar');
-      const source = extBar.locator('[data-source-delivery]');
+      await taskTab(page, '记录');
+      const source = page.locator('#task-side [data-source-delivery]');
       await expect(source).toBeVisible();
       await expect(source).toContainText('来源投递');
       await source.getByRole('button', { name: '查看投递', exact: true }).click();
@@ -161,7 +163,7 @@ test.describe('task-source-delivery', () => {
       await expect(page.locator('#task-view')).toBeVisible();
       // The same facts stay readable at 390px without horizontal scrolling.
       await page.setViewportSize({ width: 390, height: 844 });
-      await expect(extBar.locator('[data-source-delivery]')).toContainText('来源投递');
+      await expect(source).toContainText('来源投递');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       expect(errors).toEqual([]);
     } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

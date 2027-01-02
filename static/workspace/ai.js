@@ -9,8 +9,7 @@ function aiStatus(label, tone = '') {
 }
 
 function aiResult(status) {
-  const [label, tone] = states[status] || [status, ''];
-  const tag = aiStatus(label, tone);
+  const tag = aiStatus(stateText(status), states[status]?.[1]);
   tag.title = status;
   return tag;
 }

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskNow, taskTab } from '../helpers/task-page.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
@@ -77,18 +78,19 @@ test('控制台按 Manager、角色、任务三层展示：没开协调时走原
 
     const side = page.locator('#task-side'), fact = name => side.locator(`.task-fact[data-fact="${name}"]`);
     await page.evaluate(() => openTask('plain'));
-    const next = page.locator('#task-next-text');
-    await expect(next).toHaveText('独立 QA 正在新的上下文里验收候选 cand12345678。');
+    const next = taskNow(page);
+    await expect(next.locator('.task-entry-title')).toHaveText('独立 QA 正在检查结果');
+    await taskTab(page, '记录');
     await expect(side.locator('.task-fact')).toHaveCount(5);
     await expect(side.locator('.task-fact h4')).toHaveText(['目标', '候选', '证据', '验收', '发布']);
     await expect(side.locator('.task-execution')).toContainText('没有读取到主控记录；实际 Agent 和模型以运行记录为准。');
     await expect(side.locator('.task-execution')).not.toContainText('Pi 进程');
     await expect(side.locator('.task-execution')).not.toContainText('委派记录');
-    // The dialog's close event arrives after the click; open the next task once it has.
-    await page.locator('#task-actions').getByRole('button', { name: '关闭', exact: true }).click(); await page.waitForFunction(() => openTaskId === null);
+    await page.locator('#task-back-link').click(); await page.waitForFunction(() => openTaskId === null);
 
     await page.evaluate(() => openTask('coordinated'));
-    await expect(next).toHaveText('Release reviewer（Codex）正在做主控交给它的工作：Check the redirect against both criteria');
+    await expect(next.locator('p')).toHaveText(['Release reviewer 正在处理', 'Check the redirect against both criteria']);
+    await taskTab(page, '记录');
     await expect(fact('目标')).toContainText('The redirect keeps ?next='); await expect(fact('候选')).toContainText('cand12345678');
     await expect(fact('证据')).toContainText('历史策略校验'); await expect(fact('证据')).toContainText('1/1 已核验');
     await expect(fact('验收')).toContainText('退回修改'); await expect(fact('验收')).toContainText('Keep #fragment as well');
@@ -98,15 +100,7 @@ test('控制台按 Manager、角色、任务三层展示：没开协调时走原
     await expect(execution.locator('.role-work > li')).toHaveCount(2);
     await expect(execution.locator('.role-work > li').nth(1)).toContainText('Check the redirect against both criteria');
     await expect(execution).toContainText('这不是预设流程，也不授予权限');
-    // #952 + #50 S3: single-column standalone task page stacks summary (with #task-next) -> collaboration view ->
-    // diagnostics drawer (#task-layout) -> archive disclosure (#task-archive-fold).
-    await page.locator('#task-diagnostics-summary').click();
-    await page.locator('#task-archive-summary').click();
-    const [collabBox, traceBox, sideBox, nextBox] = await Promise.all([page.locator('#task-collab').boundingBox(), page.locator('#task-layout').boundingBox(), side.boundingBox(), page.locator('#task-next').boundingBox()]);
-    expect(nextBox.y + nextBox.height).toBeLessThanOrEqual(collabBox.y + 40);
-    expect(collabBox.y + collabBox.height).toBeLessThanOrEqual(traceBox.y + 1);
-    expect(traceBox.y + traceBox.height).toBeLessThanOrEqual(sideBox.y + 1);
-    await page.locator('#task-actions').getByRole('button', { name: '关闭', exact: true }).click(); await page.waitForFunction(() => openTaskId === null);
+    await page.locator('#task-back-link').click(); await page.waitForFunction(() => openTaskId === null);
 
     // 6. Narrow screens stack the delegation lanes.
     await page.setViewportSize({ width: 390, height: 900 });
@@ -115,16 +109,16 @@ test('控制台按 Manager、角色、任务三层展示：没开协调时走原
     await expect(cardOf('角色概览')).toBeVisible();
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 
-    // 7. At 390px a task with a long timeline still opens with its next step in view, without horizontal overflow.
+    // 7. At 390px a task with a long log still opens with how it stands in view, without horizontal overflow.
     await task('logged', 'review.issue', 13, 'model'); await record('logged', { next: 'Compare the redirect handler with the issue and reply' });
     for (let n = 1; n <= 30; n++) await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', 'log-' + n, 'logged',
       JSON.stringify({ type: 'model', step: n, content: `Step ${n}: read the redirect handler and the tests around it before deciding what to report.` }), now);
     await page.evaluate(() => openTask('logged'));
     await expect(page.locator('#timeline .step-model')).toHaveCount(30);
-    await expect(next).toHaveText('执行器正在处理：Compare the redirect handler with the issue and reply');
-    const banner = await page.locator('#task-next').boundingBox();
+    await expect(next.locator('p')).toHaveText(['正在执行', '下一步：Compare the redirect handler with the issue and reply']);
+    const banner = await next.boundingBox();
     expect(banner.y).toBeGreaterThanOrEqual(0); expect(banner.y + banner.height).toBeLessThanOrEqual(900);
-    expect(await page.evaluate(() => [document.documentElement.scrollWidth, document.getElementById('task-next').scrollWidth <= document.getElementById('task-next').clientWidth])).toEqual([390, true]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     expect(errors).toEqual([]);
   } finally { await model.close(); await h.stop(); }
 });

@@ -1,16 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConsole } from '../../fixtures/console-page.mjs';
-
-const scripts = [
-  'static/app/states.js',
-  'static/app/state.js',
-  'static/app/boot.js',
-  'static/app/api.js',
-  'static/app/addresses.js',
-  'static/views.js',
-  'static/workspace.js',
-];
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 function collectText(node) {
   if (!node) return '';
@@ -21,7 +11,7 @@ function collectText(node) {
 }
 
 test('isPrTask, objectLabel, and githubUrl use lightweight target without confusing task.request PRs with Issues', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+  const page = loadConsoleShell();
 
   // task.request targeting a PR whose summary does not match legacy "PR #..." regex
   const prReq = {
@@ -68,8 +58,8 @@ test('isPrTask, objectLabel, and githubUrl use lightweight target without confus
   assert.equal(page.run(`isPrTask({ kind: 'development.issue', object_number: 12, summary: 'PR #99 regression' })`), false);
 });
 
-test('task detail external bar renders bot PR + root Issue, non-bot PR without Issue, and PR fallback via isPrTask', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+test('the facts of a task name the issue, the pull request and the checks it has, and leave out what it has not', () => {
+  const page = loadConsoleShell();
   const sha = 'a'.repeat(40);
 
   // 1. Running task.request on bot PR #1325 with resolved root Issue #1237 and Actions checks
@@ -88,20 +78,19 @@ test('task detail external bar renders bot PR + root Issue, non-bot PR without I
       actions: { status: 'running', head_sha: sha, total: 1, passed: 0, running: 1, failed: 0, checks: [{ name: 'unit', status: 'in_progress', conclusion: null, details_url: 'https://github.com/agent-CI-Infra/bot/runs/1' }], url: 'https://github.com/agent-CI-Infra/bot/pull/1325/checks' },
     },
   };
-  page.run(`renderTaskHeader(${JSON.stringify(botPrTask)}, {}); renderTaskSummaryBody(${JSON.stringify(botPrTask)}, {})`);
+  page.run(`renderTaskHeader(${JSON.stringify(botPrTask)}, {}); renderTaskAbout(${JSON.stringify(botPrTask)}, {})`);
   assert.equal(page.$('task-title').textContent, 'PR #1325 · Address review feedback');
   const bar1 = page.$('task-external-bar');
-  const issueText1 = collectText(bar1.children[0]);
-  const prText1 = collectText(bar1.children[1]);
-  const actText1 = collectText(bar1.children[2]);
+  const titles = bar => bar.children.map(child => child.querySelector('h2').textContent);
+  assert.deepEqual(titles(bar1), ['Issue', 'PR', '检查', '优先级']);
+  const [issueText1, prText1, actText1] = bar1.children.map(collectText);
   assert.match(issueText1, /#1237 · Support incremental sync/);
   assert.doesNotMatch(issueText1, /#1325/);
-  assert.match(prText1, /PR #1325 \(bot\/issue-1237\)/);
-  assert.doesNotMatch(prText1, /尚未创建 PR/);
-  assert.match(actText1, /unit ● 运行中/);
-  assert.match(actText1, /同步检查/);
+  assert.match(prText1, /#1325 进行中 bot\/issue-1237/);
+  assert.match(actText1, /unit 运行中/);
+  assert.match(actText1, /重新读取/);
 
-  // 2. Non-bot external PR #1400 with ext.issue = null must show "未关联 Issue" (never #1400)
+  // 2. Non-bot external PR #1400 with ext.issue = null has no issue part (never #1400)
   const extPrTask = {
     id: 't-ext-pr',
     repository_id: '101',
@@ -117,14 +106,13 @@ test('task detail external bar renders bot PR + root Issue, non-bot PR without I
       actions: { status: 'none', head_sha: sha, total: 0, passed: 0, running: 0, failed: 0, checks: [], url: 'https://github.com/agent-CI-Infra/bot/pull/1400/checks' },
     },
   };
-  page.run(`renderTaskHeader(${JSON.stringify(extPrTask)}, {}); renderTaskSummaryBody(${JSON.stringify(extPrTask)}, {})`);
+  page.run(`renderTaskHeader(${JSON.stringify(extPrTask)}, {}); renderTaskAbout(${JSON.stringify(extPrTask)}, {})`);
   assert.equal(page.$('task-title').textContent, 'PR #1400 · Inspect dependency bump');
   const bar2 = page.$('task-external-bar');
-  assert.match(collectText(bar2.children[0]), /未关联 Issue/);
-  assert.doesNotMatch(collectText(bar2.children[0]), /#1400/);
-  assert.match(collectText(bar2.children[1]), /PR #1400 \(chore\/deps\)/);
+  assert.deepEqual(titles(bar2), ['PR', '检查', '优先级']);
+  assert.match(collectText(bar2.children[0]), /#1400 进行中 chore\/deps/);
 
-  // 3. Fallback when external is omitted on a PR-targeted task.request must still route to PR, never Issue or "尚未创建 PR"
+  // 3. Fallback when external is omitted on a PR-targeted task.request must still route to the PR, never to an issue
   const fallbackPrTask = {
     id: 't-fb-pr',
     repository_id: '101',
@@ -135,16 +123,13 @@ test('task detail external bar renders bot PR + root Issue, non-bot PR without I
     target: { type: 'pr', number: 1325 },
     summary: 'Queued revision',
   };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(fallbackPrTask)}, {})`);
+  page.run(`renderTaskAbout(${JSON.stringify(fallbackPrTask)}, {})`);
   const bar3 = page.$('task-external-bar');
-  assert.match(collectText(bar3.children[0]), /未关联 Issue/);
-  assert.doesNotMatch(collectText(bar3.children[0]), /#1325/);
-  assert.match(collectText(bar3.children[1]), /PR #1325/);
-  assert.doesNotMatch(collectText(bar3.children[1]), /尚未创建 PR/);
-  const prLink3 = bar3.children[1].querySelector('a');
+  assert.deepEqual(titles(bar3), ['PR', '优先级']);
+  const prLink3 = bar3.children[0].querySelector('a');
   assert.equal(prLink3.href, 'https://github.com/agent-CI-Infra/bot/pull/1325');
 
-  // 4. Fallback when external is omitted on an Issue-targeted task.request keeps Issue link and "尚未创建 PR"
+  // 4. Fallback when external is omitted on an Issue-targeted task.request keeps the issue link and says nothing about a PR
   const fallbackIssueTask = {
     id: 't-fb-issue',
     repository_id: '101',
@@ -155,15 +140,15 @@ test('task detail external bar renders bot PR + root Issue, non-bot PR without I
     target: { type: 'issue', number: 1237 },
     summary: 'Implement feature',
   };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(fallbackIssueTask)}, {})`);
+  page.run(`renderTaskAbout(${JSON.stringify(fallbackIssueTask)}, {})`);
   const bar4 = page.$('task-external-bar');
+  assert.deepEqual(titles(bar4), ['Issue', '优先级']);
   assert.match(collectText(bar4.children[0]), /#1237/);
   assert.equal(bar4.children[0].querySelector('a').href, 'https://github.com/agent-CI-Infra/bot/issues/1237');
-  assert.match(collectText(bar4.children[1]), /尚未创建 PR/);
 });
 
 test('workspace task list row and role board chip label classify task.request PRs accurately', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+  const page = loadConsoleShell();
 
   // Bot PR row: shows both root Issue #1237 and PR #1325
   const botPrRow = {
@@ -222,8 +207,8 @@ test('workspace task list row and role board chip label classify task.request PR
   assert.equal(page.run(`roleTaskRefLabel({ task_id: 't2', kind: 'task.request', object_number: 1237, target: { type: 'issue', number: 1237 }, summary: 'PR #99 follow-up' })`), '#1237');
 });
 
-test('task detail renders #task-mainline-bar from delivery_mainline, hides when null, and separates skipped checks from passed (#608)', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+test('the five stages come from delivery_mainline and are left out without it; a skipped check never counts as passed (#608)', () => {
+  const page = loadConsoleShell();
   const sha = 'b'.repeat(40);
   const mainline = {
     object_type: 'issue',
@@ -271,52 +256,37 @@ test('task detail renders #task-mainline-bar from delivery_mainline, hides when 
     },
   };
 
-  page.run(`ensureTaskDetailView(); renderTaskSummaryBody(${JSON.stringify(task)}, ${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: 'pr' })})`);
+  page.run(`ensureTaskDetailView(); renderTaskMainline(${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: 'pr' })})`);
   const mlBar = page.$('task-mainline-bar');
   assert.equal(mlBar.hidden, false);
   const mlText = collectText(mlBar);
   assert.match(mlText, /所属交付主线/);
   assert.match(mlText, /Issue #1237/);
-  assert.match(mlText, /PR \/ 开发/);
-  assert.match(mlText, /以下方五阶段主线为准/);
-  assert.doesNotMatch(mlText, /以上方主线为准/);
+  assert.match(mlText, /这个任务在做：开发与 PR/);
   assert.match(mlText, /PR #1325 必需检查失败/);
   assert.match(mlText, /卡点：Gate \/ Merge 未通过/);
   const mlLink = mlBar.querySelectorAll('a').find(a => a.dataset?.testid === 'task-mainline-link');
   assert.equal(mlLink.href, '#/projects/101/delivery/issue/1237');
   assert.equal(mlBar.querySelectorAll('.dm-stage-pill').length, 5);
 
-  // Verify stage scope wording directly reflects backend `delivery_task_stage` across review / issue / gate / merge stages
-  const taskReqPrReview = { ...task, id: 't-ml-rev-pr', kind: 'task.request', target: { type: 'pr', number: 1325 } };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqPrReview)}, ${JSON.stringify({ delivery_mainline: { ...mainline, object_type: 'pr', number: 1325 }, delivery_task_stage: 'review' })})`);
-  assert.match(collectText(mlBar), /「检视」阶段的一轮内部执行步骤/);
+  // The line says which stage the task itself works on, as the server names it.
+  for (const [stage, words] of [['review', '检视'], ['issue', 'Issue'], ['gate', '检查'], ['merge', '合入']]) {
+    page.run(`renderTaskMainline(${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: stage })})`);
+    assert.ok(collectText(mlBar).includes('这个任务在做：' + words), words);
+  }
 
-  const taskReqIssueReview = { ...task, id: 't-ml-rev-iss', kind: 'task.request', target: { type: 'issue', number: 1237 } };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(taskReqIssueReview)}, ${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: 'issue' })})`);
-  assert.match(collectText(mlBar), /「Issue」阶段的一轮内部执行步骤/);
-
-  const gateTask = { ...task, id: 't-ml-gate', kind: 'actions.run_failed', target: { type: 'pr', number: 1325 } };
-  page.run(`renderTaskSummaryBody(${JSON.stringify(gateTask)}, ${JSON.stringify({ delivery_mainline: mainline, delivery_task_stage: 'gate' })})`);
-  assert.match(collectText(mlBar), /「门禁」阶段的一轮内部执行步骤/);
-
-  // needs_help status maps to user-facing Chinese caption (zero raw `needs_help` leak in badge or next-step line)
+  // needs_help has a caption of its own; the raw state is never shown.
   const needsHelpBadgeText = page.run(`state('needs_help').textContent`);
   assert.equal(needsHelpBadgeText, '需要人工介入');
-  const needsHelpNext = page.run(`taskNextStep({ status: 'needs_help', error_code: null }, {}, null)`);
-  assert.doesNotMatch(needsHelpNext, /needs_help/);
-  assert.match(needsHelpNext, /需要人工介入/);
 
-  // Skipped check must show "– 跳过" with check-pill-skipped (never "✓")
+  // What failed comes first; a skipped check says so and never carries the mark of a passed one.
+  page.run(`renderTaskAbout(${JSON.stringify(task)}, {})`);
   const extBar = page.$('task-external-bar');
   const pills = extBar.querySelectorAll('.task-check-pill');
-  assert.equal(pills[0].textContent, 'lint ✓');
-  assert.ok(pills[0].className.includes('check-pill-pass'));
-  assert.equal(pills[1].textContent, 'docs-only – 跳过');
-  assert.ok(pills[1].className.includes('check-pill-skipped'));
-  assert.equal(pills[2].textContent, 'Gate / Merge ✕');
-  assert.ok(pills[2].className.includes('check-pill-fail'));
+  assert.deepEqual(pills.map(pill => pill.textContent), ['Gate / Merge ✕', 'lint ✓', 'docs-only 跳过']);
+  assert.deepEqual(pills.map(pill => pill.className.split(' ').at(-1)), ['check-pill-fail', 'check-pill-pass', 'check-pill-skipped']);
 
   // Standalone task with delivery_mainline = null hides #task-mainline-bar
-  page.run(`renderTaskSummaryBody(${JSON.stringify(task)}, { delivery_mainline: null })`);
+  page.run('renderTaskMainline({ delivery_mainline: null })');
   assert.equal(mlBar.hidden, true);
 });

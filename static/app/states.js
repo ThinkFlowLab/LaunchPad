@@ -30,12 +30,24 @@ const states = {
   waiting_pr_head:['等待 PR 更新','info'], waiting_publication:['发布待确认','warning'], retry_wait:['等待重试','warning'], needs_help:['需要人工介入','warning'], needs_replan:['需重新规划','warning'], paused:['已暂停','warning'], cancelled:['已取消',''], superseded:['已过时',''],
   ready:['就绪','success'], busy:['执行中','info'], stopped:['已停止',''], provisioning:['创建中','info'], recovering:['恢复中','info'], resetting:['重置中','warning'], reset_failed:['重置失败','danger'], unavailable:['不可用','danger'], result_ready:['待发布','info'], deleted:['已移除','']
 };
-// A task someone paused or cancelled has no fault: one sentence says who did it, when, and how to go on. Null for every other task.
-const taskStopCodes = { user_pause: '暂停', user_cancel: '取消', manager_pause: '暂停', manager_cancel: '取消' };
+const statesEn = {
+  accepted:'Accepted', invalid_signature:'Invalid signature', invalid_payload:'Invalid body', payload_too_large:'Body too large', unknown_endpoint:'Unknown endpoint', missing_event_or_delivery:'Incomplete delivery',
+  queued:'Queued', running:'Running', preparing:'Preparing', implementing:'Developing', validating:'Testing', publishing:'Publishing', succeeded:'Done', completed:'Done', pr_opened:'PR created', failed:'Failed',
+  waiting_configuration:'Settings missing', waiting_environment:'Waiting for the environment', waiting_permission:'Permission needed', waiting_coordination:'Waiting for other tasks', waiting_event:'Waiting for an event',
+  waiting_pr_head:'Waiting for the PR', waiting_publication:'Publication to confirm', retry_wait:'Waiting to retry', needs_help:'Your decision', needs_replan:'Needs a new plan', paused:'Paused', cancelled:'Cancelled', superseded:'Out of date',
+  ready:'Ready', busy:'Busy', stopped:'Stopped', provisioning:'Creating', recovering:'Recovering', resetting:'Resetting', reset_failed:'Reset failed', unavailable:'Unavailable', result_ready:'Ready to publish', deleted:'Removed',
+};
+const stateText = value => (currentLocale() === 'en' ? statesEn[value] : states[value]?.[0]) || value;
+/** A sentence with names in it. Chinese puts a space between Latin and Chinese words: "alice 暂停了任务" but "你暂停了任务". */
+function sentence(key, names, rest = {}) {
+  const spaced = Object.entries(names).map(([name, value]) => [name, currentLocale() === 'en' ? value : String(value).replace(/^(?=[!-~])/, ' ').replace(/([!-~])$/, '$1 ')]);
+  return t(key, { ...Object.fromEntries(spaced), ...rest }).trim();
+}
+// A task someone paused or cancelled has no fault: one sentence says who did it and when. Null for every other task.
+const taskStopCodes = { user_pause: 'paused', user_cancel: 'cancelled', manager_pause: 'paused', manager_cancel: 'cancelled' };
 function taskStopText(task) {
   if (!['paused', 'cancelled'].includes(task?.status) || !Object.hasOwn(taskStopCodes, task.error_code || '')) return null;
-  const action = taskStopCodes[task.error_code];
-  const stop = task.stopped, who = task.error_code.startsWith('manager_') ? '项目 Manager' : stop?.by === 'self' ? '你' : stop?.name || '有人';
-  return `${who}${stop?.at ? `${/[!-~]$/.test(who) ? ' ' : ''}于 ${timestamp(stop.at)} ` : ''}${action}了这个任务。${action === '暂停' ? '已有进度和证据都保留；需要继续时点「重试」。' : ''}`;
+  const stop = task.stopped, who = task.error_code.startsWith('manager_') ? t('task.controller') : stop?.by === 'self' ? t('task.you') : stop?.name || t('task.someone');
+  return sentence(`task.stop_${taskStopCodes[task.error_code]}${stop?.at ? '_at' : ''}`, { who }, { time: stop?.at ? timestamp(stop.at) : '' });
 }
-function state(value) { const [caption,tone]=states[value]||[value,'']; const badge=element('span',caption,'status'+(tone?' status-'+tone:''));badge.title=value;return badge; }
+function state(value) { const badge=element('span',stateText(value),'status'+(states[value]?.[1]?' status-'+states[value][1]:''));badge.title=value;return badge; }

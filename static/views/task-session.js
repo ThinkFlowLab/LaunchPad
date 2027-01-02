@@ -1,5 +1,19 @@
 let openTaskId = null, taskTimer = null, taskRetryDelay = 0, renderedLogs = new Set(), liveCommand = null, snapshotProgress = null, taskLogState = null, taskReadVersion = 0, taskPollError = '';
 let taskReturnOrigin = null, pendingTaskReturn = null, currentTaskRepoId = null, taskFoldState = null;
+// The panes of the page, as `?tab=` names them: what happened (no name), what changed, the records.
+const TASK_TABS = ['', 'changes', 'records'];
+const taskTab = () => { const key = new URLSearchParams(location.hash.split('?')[1] || '').get('tab') || ''; return TASK_TABS.includes(key) ? key : ''; };
+/**
+ * Shows one pane. `pick`: the reader chose it, so the address says so too; it is replaced, not added, because the way
+ * back from a task leads to the list. A pane without content falls back to the time line.
+ */
+function showTaskTab(key = taskTab(), pick = false) {
+  const tabs = $('task-tabs'), empty = tab => tabs.querySelector(`[data-task-tab="${tab}"]`)?.hidden;
+  if (pick) history.replaceState(history.state, '', location.hash.split('?')[0] + (key ? '?tab=' + key : ''));
+  const shown = key && empty(key) ? '' : key;
+  for (const tab of tabs.querySelectorAll('[data-task-tab]')) tab.setAttribute('aria-pressed', String(tab.dataset.taskTab === shown));
+  $('task-layout').hidden = shown !== ''; $('task-changes').hidden = shown !== 'changes'; $('task-records').hidden = shown !== 'records';
+}
 
 function hasPendingTaskReturn() {
   return Boolean(pendingTaskReturn && typeof me !== 'undefined' && pendingTaskReturn.actor === me && location.hash === pendingTaskReturn.address);
@@ -58,92 +72,65 @@ function resetTaskRendering() {
   renderedLogs = new Set(); liveCommand = null; snapshotProgress = null;
   const actions = $('task-actions');
   if (actions?.dataset) delete actions.dataset.signature;
-  const fault = $('task-fault-box');
-  if (fault?.dataset) delete fault.dataset.signature;
 }
 
 function computeTaskReturnLabel() {
-  const proj = typeof projectRoute === 'function' ? projectRoute() : null;
+  const proj = projectRoute();
   if (proj) {
-    const repo = (typeof repositories !== 'undefined' ? repositories : []).find(r => String(r.id) === String(proj.id));
-    const name = repo?.full_name ? repo.full_name.split('/').pop() : `项目 ${proj.id}`;
-    const viewName = proj.section === 'tasks' ? '任务' : projectSectionCaption(proj.section) || '项目页';
-    return `返回 ${name} ${viewName}`;
+    const repo = repositories.find(r => String(r.id) === String(proj.id));
+    const project = repo?.full_name ? repo.full_name.split('/').pop() : t('task.project', { id: proj.id });
+    return t('task.return_project', { project, page: proj.section === 'tasks' ? t('nav.project_tasks') : projectSectionCaption(proj.section) || t('task.project_page') });
   }
-  if (typeof tab !== 'undefined') {
-    if (tab === 'inbox') return '返回待处理';
-    if (tab === 'conversations') return '返回飞书会话';
-    if (tab === 'costs') return '返回用量与成本';
-  }
-  return '返回任务';
+  return t({ inbox: 'task.return_inbox', conversations: 'task.return_conversations', costs: 'task.return_costs' }[tab] || 'task.return_tasks');
 }
 
 function bindTaskDetailControls(node) {
-  const backLink = node.querySelector('#task-back-link') || $('task-back-link');
-  if (backLink && !backLink.dataset.bound) {
-    backLink.dataset.bound = '1';
-    backLink.addEventListener('click', event => {
-      event.preventDefault();
-      closeTaskDetail();
-    });
-  }
-  const expandAll = node.querySelector('#task-expand-all') || $('task-expand-all');
-  if (expandAll && !expandAll.dataset.bound) {
-    expandAll.dataset.bound = '1';
-    expandAll.addEventListener('click', () => { if (typeof setAllTaskFolds === 'function') setAllTaskFolds(true); });
-  }
-  const collapseAll = node.querySelector('#task-collapse-all') || $('task-collapse-all');
-  if (collapseAll && !collapseAll.dataset.bound) {
-    collapseAll.dataset.bound = '1';
-    collapseAll.addEventListener('click', () => { if (typeof setAllTaskFolds === 'function') setAllTaskFolds(false); });
-  }
-  const guidanceForm = node.querySelector('#task-guidance-form') || $('task-guidance-form');
-  if (guidanceForm && !guidanceForm.dataset.bound) {
-    guidanceForm.dataset.bound = '1';
-    guidanceForm.addEventListener('submit', event => {
-      event.preventDefault();
-      return sendTaskGuidance();
-    });
-  }
+  const on = (id, type, listener) => node.querySelector('#' + id).addEventListener(type, listener);
+  on('task-back-link', 'click', event => { event.preventDefault(); closeTaskDetail(); });
+  on('task-expand-all', 'click', () => setAllTaskFolds(true));
+  on('task-collapse-all', 'click', () => setAllTaskFolds(false));
+  on('task-guidance-form', 'submit', event => { event.preventDefault(); return sendTaskGuidance(); });
+  // Enter starts a new line; with Ctrl or Cmd it sends, as in the other boxes of the console.
+  on('task-guidance-input', 'keydown', event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void sendTaskGuidance(); } });
 }
 
 let taskGuidanceState = null;
 let taskGuidanceSending = false;
 
-// #50 S3: the collaboration view keeps a guidance composer beside the timeline; sending posts to the existing
-// live-steering endpoint and leaves the input in place on failure so the person can retry without retyping.
+/** The box for more instructions is there while the task can still take them, and only for someone who may manage it. */
+function renderTaskComposer(task, detail) {
+  const enabled = detail?.can_manage !== false && !terminalStates.includes(task?.status);
+  taskGuidanceState = { taskId: task?.id, enabled };
+  $('task-guidance').hidden = !enabled;
+  $('task-guidance-hint').textContent = t(['paused', 'queued', 'retry_wait'].includes(task?.status) || String(task?.status).startsWith('waiting_') || ['needs_help', 'needs_replan'].includes(task?.status) ? 'task.composer_hint_later' : 'task.composer_hint');
+  $('task-guidance-submit').disabled = !enabled || taskGuidanceSending;
+}
+// The message goes to the role at its next safe point, and its entry in the time line says what became of it. A message
+// that was not sent stays in the box.
 async function sendTaskGuidance() {
-  const id = openTaskId;
-  const input = $('task-guidance-input'), status = $('task-guidance-status'), submit = $('task-guidance-submit');
-  if (!id || !taskGuidanceState || taskGuidanceState.taskId !== id || !taskGuidanceState.enabled || taskGuidanceSending) return;
-  const instruction = String(input?.value || '').trim();
-  if (!instruction) {
-    if (status) { status.className = 'task-guidance-status error'; status.textContent = '请填写运行中指导内容'; input?.focus?.(); }
-    return;
-  }
-  taskGuidanceSending = true;
-  if (submit) submit.disabled = true;
-  if (status) { status.className = 'task-guidance-status progress'; status.textContent = '正在发送指导…'; }
+  const id = openTaskId, input = $('task-guidance-input'), status = $('task-guidance-status'), submit = $('task-guidance-submit');
+  if (!id || taskGuidanceState?.taskId !== id || !taskGuidanceState.enabled || taskGuidanceSending) return;
+  const say = (tone, text) => { if (openTaskId === id) { status.className = 'task-guidance-status ' + tone; status.textContent = text; } };
+  const instruction = input.value.trim();
+  if (!instruction) { say('error', t('task.composer_empty')); input.focus(); return; }
+  taskGuidanceSending = submit.disabled = true;
+  say('progress', t('task.composer_sending'));
   try {
     await api('/api/tasks/' + encodeURIComponent(id) + '/steering', 'POST', { instruction });
-    if (openTaskId === id) {
-      if (input) input.value = '';
-      if (status) { status.className = 'task-guidance-status success'; status.textContent = '指导已提交，将在下一个安全工具回合投递。'; }
-      if (taskGuidanceState?.taskId === id) { taskPollError = ''; notice('task-error'); }
-      await refreshTask();
-    }
-  } catch (err) {
-    if (openTaskId === id && status) { status.className = 'task-guidance-status error'; status.textContent = readErrorText(err); }
-  } finally {
+    if (openTaskId !== id) return;
+    input.value = ''; taskPollError = ''; notice('task-error');
+    say('success', t('task.composer_sent'));
+    await refreshTask();
+  } catch (err) { say('error', readErrorText(err)); }
+  finally {
     taskGuidanceSending = false;
-    if (openTaskId === id && submit) submit.disabled = !(taskGuidanceState?.taskId === id && taskGuidanceState.enabled);
+    if (openTaskId === id) submit.disabled = !taskGuidanceState?.enabled;
   }
 }
 
 function focusRoleRunBlock(runId) {
   if (!runId) return;
-  const diagnostics = $('task-diagnostics');
-  if (diagnostics) diagnostics.open = true;
+  showTaskTab('', true);
   const state = ensureTaskFoldState(openTaskId);
   state.outer.set(runId, true);
   const list = $('role-runs-list');
@@ -190,53 +177,42 @@ function closeTaskDetail() {
   }
 }
 
+// The output of the running command sits in the run that started it. It goes back to its own place before the runs are
+// cleared, or it would be lost with them.
+function parkTaskCommand() { $('task-layout').insertBefore($('timeline-command'), $('task-guidance')); }
+// What an earlier task, or one that cannot be read any more, left on the page.
+function clearTaskParts() {
+  parkTaskCommand();
+  for (const id of ['task-ident', 'task-badges', 'task-actions', 'task-mainline-bar', 'task-log-controls', 'role-runs-list', 'timeline', 'task-result', 'task-progress', 'task-delivery-summary', 'task-browser-evidence', 'task-side', 'task-goal-box', 'task-external-bar', 'task-flow-bar']) {
+    const part = $(id);
+    if (!part) continue;
+    part.replaceChildren(); delete part.dataset.signature; delete part._entries; delete part._arrange;
+  }
+  delete $('task-changes')._sign;
+  $('task-columns').hidden = $('task-guidance').hidden = $('task-mainline-bar').hidden = $('task-fold-buttons').hidden = true;
+}
 async function startTaskDetailSession(id, routeRequest = null) {
   ensureTaskDetailView();
   taskReadVersion++;
   ensureTaskFoldState(id);
   taskLogState = { id, logs: [], page: null, error: '', olderPending: false, roleRuns: [] };
-  $('task-log-controls').replaceChildren();
   openTaskId = id;
   resetTaskRendering();
   $('timeline-command').hidden = true;
   clearTimeout(taskTimer);
   taskRetryDelay = 0;
   closeTaskPicker();
-  $('task-layout').hidden = false;
-  $('task-archive-fold').hidden = false;
-  $('task-archive-fold').open = false;
-  $('task-next').hidden = true;
-  $('task-next-text').textContent = '';
-  $('task-fault-box').hidden = true;
-  $('task-fault-box').replaceChildren();
-  if ($('task-mainline-bar')) {
-    $('task-mainline-bar').hidden = true;
-    $('task-mainline-bar').replaceChildren();
-    delete $('task-mainline-bar').dataset.signature;
-  }
-  for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-goal-box', 'task-mainline-bar', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-browser-evidence', 'task-collab-timeline', 'task-guidance-list']) {
-    $(part)?.replaceChildren();
-  }
-  if ($('task-guidance-input')) $('task-guidance-input').value = '';
-  if ($('task-guidance-status')) { $('task-guidance-status').className = 'task-guidance-status'; $('task-guidance-status').textContent = ''; }
-  if ($('task-guidance-readonly')) $('task-guidance-readonly').hidden = true;
-  if ($('task-diagnostics')) $('task-diagnostics').open = false;
+  clearTaskParts();
+  $('task-guidance-input').value = '';
+  $('task-guidance-status').textContent = '';
   taskGuidanceState = null;
   taskGuidanceSending = false;
-  $('role-runs-list').hidden = true;
-  $('timeline').hidden = false;
-  const backLink = $('task-back-link');
-  if (backLink) {
-    const label = taskReturnOrigin?.label || '返回任务';
-    backLink.textContent = '← ' + label;
-    backLink.href = taskReturnOrigin?.address || (currentTaskRepoId ? `#/projects/${currentTaskRepoId}/tasks` : '#/projects');
-  }
-  $('task-title').textContent = '正在加载…';
+  showTaskTab();
+  $('task-back-link').textContent = '← ' + (taskReturnOrigin?.label || t('task.return_tasks'));
+  $('task-back-link').href = taskReturnOrigin?.address || (currentTaskRepoId ? `#/projects/${currentTaskRepoId}/tasks` : '#/projects');
+  $('task-title').textContent = t('task.loading');
   taskPollError = '';
   notice('task-error');
-  $('timeline-live').hidden = true;
-  $('task-progress').hidden = true;
-  $('task-delivery-summary').hidden = true;
   if (typeof scrollTo === 'function') scrollTo(0, 0);
   if (routeRequest !== null && typeof renderVersion !== 'undefined' && routeRequest !== renderVersion) return;
   await refreshTask();
@@ -361,28 +337,25 @@ async function refreshTask() {
     }
     logState.roleRuns = Array.isArray(detail.role_runs) ? detail.role_runs : Array.isArray(roleView?.role_runs) ? roleView.role_runs : [];
 
+    $('task-columns').hidden = false;
     renderTaskHeader(detail.task, detail);
-    renderTaskNext(detail.task, roles, purposes);
-    renderTaskSummaryBody(detail.task, detail);
-    if (typeof renderTaskProgress === 'function') renderTaskProgress(progress);
-    if (typeof renderTaskDeliverySummary === 'function') renderTaskDeliverySummary(deliverySummary);
+    renderTaskAbout(detail.task, detail);
+    renderTaskMainline(detail);
+    renderTaskComposer(detail.task, detail);
+    renderTaskChanges(detail, progress, deliverySummary);
+    logState.entries = taskEntries(detail, { roles, purposes, progress, summary: deliverySummary });
 
     if (logResult.error && pollAfterError(logResult.error).terminal) throw logResult.error;
     if (logResult.error) logState.error = readErrorText(logResult.error);
-    else {
-      logState.error = '';
-      mergeTaskLogs(logState, logResult, !after);
-      renderTimeline(detail.task, logState.logs, logState.roleRuns);
-    }
-    if (typeof renderTaskCollabTimeline === 'function') renderTaskCollabTimeline(logState.logs);
-    if (typeof renderTaskGuidance === 'function') renderTaskGuidance(detail.task, detail, progress, logState.logs);
+    else { logState.error = ''; mergeTaskLogs(logState, logResult, !after); }
+    renderTimeline(detail.task, logState.logs, logState.roleRuns, logState.entries);
     logState.task = detail.task;
     updateTaskLogControls(logState);
     await refreshLive(detail.task, current);
     if (!current()) return;
     if (typeof applyDocumentTitle === 'function') applyDocumentTitle(false, null);
     keepOpen($('task-side'), () => renderTaskSide(detail, environment, roles, purposes));
-    renderBrowserEvidence(detail);
+    showTaskTab();
     if (!terminalStates.includes(detail.task.status)) {
       taskTimer = setTimeout(refreshTask, detail.task.status.startsWith('waiting_') ? 5000 : 2000);
     }
@@ -393,18 +366,10 @@ async function refreshTask() {
     if (poll.terminal) {
       resetTaskRendering();
       taskLogState = { id, logs: [], page: null, error: '', olderPending: false, roleRuns: [] };
-      for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-log-controls', 'task-goal-box', 'task-mainline-bar', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-fault-box', 'task-browser-evidence']) {
-        $(part)?.replaceChildren();
-      }
-      if ($('task-mainline-bar')) {
-        $('task-mainline-bar').hidden = true;
-        delete $('task-mainline-bar').dataset.signature;
-      }
-      $('task-next').hidden = $('timeline-command').hidden = $('timeline-live').hidden = $('task-fault-box').hidden = true;
-      $('role-runs-list').hidden = true;
-      $('task-archive-fold').hidden = true;
-      $('task-title').textContent = '任务暂不可访问';
-      $('task-actions').append(button('关闭', () => taskView.close()), button('重新读取', () => refreshTask()));
+      clearTaskParts();
+      $('timeline-command').hidden = true;
+      $('task-title').textContent = t('task.unavailable');
+      $('task-actions').append(button(t('task.reload'), () => refreshTask(), 'quiet'));
       notice('task-error', taskPollError);
       taskRetryDelay = 0;
       return;
@@ -424,22 +389,21 @@ function mergeTaskLogs(cache, result, initial = false) {
   }
 }
 
+// Shown only when there is something to load or to read again.
 function updateTaskLogControls(cache) {
   if (taskLogState !== cache) return;
   if (!cache.controls) {
-    const status = element('p', '', 'muted'), message = element('p', '', 'view-error');
-    status.setAttribute('role', 'status'); message.setAttribute('role', 'alert');
-    const older = button('加载更早日志', () => loadOlderTaskLogs(cache));
-    const retry = button('重新读取日志', () => refreshTask());
-    const newer = button('加载后续日志', () => refreshTask());
-    $('task-log-controls').replaceChildren(status, older, newer, retry, message);
-    cache.controls = { status, older, newer, retry, message };
+    const message = element('p', '', 'view-error'); message.setAttribute('role', 'alert');
+    const older = button(t('task.logs_older'), () => loadOlderTaskLogs(cache)), newer = button(t('task.logs_newer'), () => refreshTask()), retry = button(t('task.logs_retry'), () => refreshTask());
+    cache.controls = { older, newer, retry, message };
+    $('task-log-controls').replaceChildren(older, newer, retry, message);
   }
-  const { status, older, newer, retry, message } = cache.controls;
-  status.textContent = `已读取 ${cache.logs.length} 条日志` + (cache.page?.has_older ? ' · 还有更早记录' : '') + (cache.page?.has_newer ? ' · 后续记录待载入' : '');
+  const { older, newer, retry, message } = cache.controls;
   older.hidden = !cache.page?.has_older; older.disabled = cache.olderPending;
-  newer.hidden = !cache.page?.has_newer; retry.hidden = !cache.error;
-  message.textContent = cache.error ? '日志读取失败：' + cache.error + '。已读取内容保留，可重试。' : '';
+  newer.hidden = !cache.page?.has_newer; retry.hidden = message.hidden = !cache.error;
+  message.textContent = cache.error ? t('task.logs_failed', { error: cache.error }) : '';
+  $('task-log-controls').hidden = older.hidden && newer.hidden && retry.hidden;
+  $('task-fold-buttons').hidden = !cache.roleRuns?.length && !cache.logs.length;
 }
 
 async function loadOlderTaskLogs(cache) {
@@ -452,13 +416,12 @@ async function loadOlderTaskLogs(cache) {
     const container = cache.roleRuns?.length ? $('role-runs-list') : $('timeline');
     const panel = scroller(container.parentElement), top = panel.scrollTop, height = panel.scrollHeight;
     keepOpen(container, () => {
+      parkTaskCommand();
       $('timeline').replaceChildren();
       $('role-runs-list').replaceChildren();
       renderedLogs = new Set(); snapshotProgress = null;
-      renderTimeline(cache.task, cache.logs, cache.roleRuns || []);
+      renderTimeline(cache.task, cache.logs, cache.roleRuns || [], cache.entries);
     });
-    if (typeof renderTaskCollabTimeline === 'function') renderTaskCollabTimeline(cache.logs);
-    if (typeof renderTaskGuidance === 'function') renderTaskGuidance(cache.task, null, null, cache.logs);
     panel.scrollTop = top + panel.scrollHeight - height;
   } catch (err) { if (taskLogState === cache) cache.error = globalErrorText(err); }
   finally { cache.olderPending = false; if (taskLogState === cache) updateTaskLogControls(cache); }

@@ -584,7 +584,7 @@ function workRunFilters(id, query, href, apply) {
     };
     select('days', t('work.run_days'), [['', t('work.run_days_30')], ['7', t('work.run_days_7')], ['all', t('work.run_days_all')]], query.get('days') || '');
     const role = select('role', t('work.run_role'), [['', t('work.run_role_all')], ...(query.has('role') ? [[query.get('role'), query.get('role')]] : [])], query.get('role') || '');
-    select('status', t('work.run_state'), [['', t('work.run_state_all')], ...WORK_RUN_STATUSES.map(key => [key, states[key][0]])], query.get('status') || '');
+    select('status', t('work.run_state'), [['', t('work.run_state_all')], ...WORK_RUN_STATUSES.map(key => [key, stateText(key)])], query.get('status') || '');
     api(`/api/repositories/${id}/role-board`).then(board => {
       const value = role.value; role.replaceChildren(new Option(t('work.run_role_all'), ''), ...board.roles.map(row => new Option(row.name || row.role, row.role)));
       if (value && ![...role.options].some(option => option.value === value)) role.add(new Option(value, value));

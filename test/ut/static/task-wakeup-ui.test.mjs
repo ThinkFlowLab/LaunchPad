@@ -1,16 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConsole } from '../../fixtures/console-page.mjs';
-
-const scripts = [
-  'static/app/states.js',
-  'static/app/state.js',
-  'static/app/boot.js',
-  'static/app/api.js',
-  'static/app/addresses.js',
-  'static/views.js',
-  'static/workspace.js',
-];
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 function collectText(node) {
   if (!node) return '';
@@ -33,17 +23,17 @@ const timerSub = {
 };
 const pausedTask = { id: 't1', repository_id: '101', kind: 'task.request', status: 'paused', error_code: 'user_pause', summary: '修复同步失败', target: { type: 'issue', number: 1237 } };
 
-test('an arranged wakeup reads as a timer, not as a webhook wait, and can be cancelled from the bar', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+test('an arranged wakeup reads as a timer, not as a webhook wait, and can be cancelled where it is shown', () => {
+  const page = loadConsoleShell();
   const detail = { can_manage: true, event_subscriptions: [timerSub] };
-  page.run(`renderTaskHeader(${JSON.stringify(pausedTask)}, ${JSON.stringify(detail)}); renderTaskSummaryBody(${JSON.stringify(pausedTask)}, ${JSON.stringify(detail)})`);
+  page.run(`renderTaskHeader(${JSON.stringify(pausedTask)}, ${JSON.stringify(detail)}); renderTaskAbout(${JSON.stringify(pausedTask)}, ${JSON.stringify(detail)})`);
 
   const bar = page.$('task-external-bar').querySelector('.task-ext-subscriptions');
   const text = collectText(bar);
-  assert.match(text, /定时唤醒/);
-  assert.match(text, /将于/);
+  assert.match(text, /定时继续/);
+  assert.match(text, /自动继续/);
   assert.match(text, /早上核对 CI/);
-  assert.doesNotMatch(text, /超时唤醒/, 'a timer is the reason the task waits, not a fallback');
+  assert.doesNotMatch(text, /最晚等到/, 'a timer is the reason the task waits, not a fallback');
   assert.doesNotMatch(text, /仓库事件/);
 
   const cancel = bar.querySelector('.task-ext-sublink');
@@ -52,26 +42,26 @@ test('an arranged wakeup reads as a timer, not as a webhook wait, and can be can
 });
 
 test('a parked task offers one wakeup at a time, and only to someone who may manage it', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+  const page = loadConsoleShell();
   page.run(`renderTaskHeader(${JSON.stringify(pausedTask)}, ${JSON.stringify({ can_manage: true, event_subscriptions: [] })})`);
   const actions = collectText(page.$('task-actions'));
-  assert.match(actions, /定时唤醒/);
+  assert.match(actions, /定时继续/);
 
-  const reader = loadConsole(scripts, async () => [200, {}]);
+  const reader = loadConsoleShell();
   reader.run(`renderTaskHeader(${JSON.stringify(pausedTask)}, ${JSON.stringify({ can_manage: false, event_subscriptions: [] })})`);
-  assert.doesNotMatch(collectText(reader.$('task-actions')), /定时唤醒/);
+  assert.doesNotMatch(collectText(reader.$('task-actions')), /定时继续/);
 
-  const arranged = loadConsole(scripts, async () => [200, {}]);
+  const arranged = loadConsoleShell();
   arranged.run(`renderTaskHeader(${JSON.stringify(pausedTask)}, ${JSON.stringify({ can_manage: true, event_subscriptions: [timerSub] })})`);
-  assert.doesNotMatch(collectText(arranged.$('task-actions')), /定时唤醒/, 'one timer is enough; the bar owns the cancel');
+  assert.doesNotMatch(collectText(arranged.$('task-actions')), /定时继续/, 'one timer is enough; the facts on the right own the cancel');
 
-  const running = loadConsole(scripts, async () => [200, {}]);
+  const running = loadConsoleShell();
   running.run(`renderTaskHeader(${JSON.stringify({ ...pausedTask, status: 'running' })}, ${JSON.stringify({ can_manage: true, event_subscriptions: [] })})`);
-  assert.doesNotMatch(collectText(running.$('task-actions')), /定时唤醒/, 'a running task has nothing to resume');
+  assert.doesNotMatch(collectText(running.$('task-actions')), /定时继续/, 'a running task has nothing to resume');
 });
 
 test('the subscriptions card names the timer, its wake time and its own cancel action', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+  const page = loadConsoleShell();
   const card = page.run(`taskSubscriptionsCard(${JSON.stringify(pausedTask)}, ${JSON.stringify([timerSub])}, true)`);
   const text = collectText(card);
   assert.match(text, /定时唤醒/);
@@ -82,7 +72,7 @@ test('the subscriptions card names the timer, its wake time and its own cancel a
 });
 
 test('the subscriptions card renders QuickJS filter_script, webhook_script_matched, and sanitized last_filter_error (#309)', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+  const page = loadConsoleShell();
   const scriptMatchedSub = {
     id: 'sub-script-1',
     task_id: 't1',

@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConsole } from '../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 import { modelTextIdentity } from '../../../dist/storage/history-bodies.js';
 
 const consolePage = () => {
-  const page = loadConsole(['static/app.js', 'static/views.js'], () => [200, {}]);
+  const page = loadConsoleShell(() => [200, {}]);
   page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
   return page;
 };
@@ -287,7 +287,7 @@ test('QA default reason is not shown as the QA verdict, platform derived fields 
   assert.ok(!qaStep.text.includes('"outcome"'));
   assert.equal(qaStep.bodyCount, 0, 'the role output keeps the one raw-record fold');
 
-  const qaTimeline = loadConsole(['static/app.js', 'static/views.js'], () => [200, {}]);
+  const qaTimeline = loadConsoleShell(() => [200, {}]);
   qaTimeline.run("scroller = node => node; taskMetricsCard = () => element('section','');");
   const qaRun = {
     run_id: 'qa-display', index_label: '2', name: 'QA', role: 'qa', kind: 'evaluator', state: 'completed', verdict_badge: '验收通过',
@@ -303,12 +303,12 @@ test('QA default reason is not shown as the QA verdict, platform derived fields 
   assert.ok(!flatten(qaTimeline, `document.getElementById('role-runs-list')`).includes('Lightweight gatekeeper QA passed.'));
 });
 
-test('completed role runs show input/output by default and keep their execution record folded with a readable summary', async () => {
+test('a finished role run is one line until it is opened; its input and output are then in sight and its execution record stays folded', async () => {
   const sources = {
     'model_requests:r1:request': { input: [{ role: 'developer', content: '你是开发。' }, { role: 'user', content: '修复登录按钮' }] },
     'model_requests:r1:response': { id: 'resp-1', model: 'gpt-5.4', content: '我先读取文件。完整输出补充。', thinking: 'HIDDEN', tool_calls: [], stop_reason: 'completed', usage: {} },
   };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.includes('/source?ref=')) {
       const ref = decodeURIComponent(path.slice(path.indexOf('/source?ref=') + '/source?ref='.length));
       return [200, { source: sources[ref] ?? { complete: false, missing_reason: 'not_captured_or_unavailable' } }];
@@ -339,7 +339,8 @@ test('completed role runs show input/output by default and keep their execution 
   const container = page.$('role-runs-list');
   const outer = container.querySelector('details.role-run-fold');
   assert.ok(outer);
-  assert.equal(outer.open, true, 'completed runs are expanded by default so input/output are visible');
+  assert.equal(outer.open, false, 'its line already says who it was and what came of it');
+  outer.open = true;
   const io = outer.querySelector('.role-run-io');
   assert.deepEqual([...io.children].map(child => child.className.split(' ').slice(-1)[0]), ['role-run-input', 'role-middle-fold', 'role-run-output']);
   const roleText = flatten(page, `document.getElementById('role-runs-list')`);
@@ -405,7 +406,7 @@ test('request captions include an ordinal so missing or identical responses stay
 test('role timeline polling preserves open state and lazy-loads older run steps per run without step sources', async () => {
   const sources = {};
   const requested = [];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     requested.push(path);
     if (path === '/api/tasks/t-old/runs/run-old/steps') {
       return [200, {
@@ -444,7 +445,8 @@ test('role timeline polling preserves open state and lazy-loads older run steps 
   page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-old' }, ${JSON.stringify(clientLogs)}, __runs, document.getElementById('role-runs-list'));`);
   await new Promise(resolve => setTimeout(resolve, 10));
   const outer = page.$('role-runs-list').querySelector('details.role-run-fold');
-  assert.equal(outer.open, true);
+  assert.equal(outer.open, false);
+  outer.open = true;
   const roleText = flatten(page, `document.getElementById('role-runs-list')`);
   for (const expected of ['本棒输入', '完整提示词', '本棒输出', '中间过程', '2 步', '工具 1']) assert.ok(roleText.includes(expected), expected);
   assert.ok(!roleText.includes('较早一棒的模型文字。'), 'older run steps are not in the list payload');
@@ -536,7 +538,7 @@ test('execution errors mark the middle summary and expand a failed result automa
 
 test('a running role gains 本棒输入 完整提示词 when its first model request arrives', async () => {
   const request = { model: 'gpt', input: [{ role: 'developer', content: '系统提示词' }, { role: 'user', content: '任务' }] };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.includes('/source?ref=')) {
       const ref = decodeURIComponent(path.slice(path.indexOf('/source?ref=') + '/source?ref='.length));
       return [200, { source: ref === 'model_requests:first:request' ? request : { complete: false, missing_reason: 'not_captured_or_unavailable' } }];
@@ -585,7 +587,7 @@ test('writer output only shows a candidate when the run output carries one', () 
 
 test('middle process treats per-run steps as authoritative so a sparse rich log page cannot drop tool steps', async () => {
   const sourceRequests = [];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.includes('/source?ref=')) sourceRequests.push(path);
     if (path === '/api/tasks/t-steps/runs/run-steps/steps') {
       return [200, {
@@ -628,7 +630,7 @@ test('middle process treats per-run steps as authoritative so a sparse rich log 
 
 test('unauthorized step bodies show an explicit permission reason and never request /source', async () => {
   const sourceRequests = [];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.includes('/source?ref=')) sourceRequests.push(path);
     return [200, {}];
   });
@@ -664,7 +666,7 @@ test('oversized tool arguments and role event bodies keep on-demand source folds
     'task_history:12': { data: { type: 'message', data: { text: hugeEvent } } },
   };
   const sourceRequests = [];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.includes('/source?ref=')) {
       sourceRequests.push(path);
       const ref = decodeURIComponent(path.slice(path.indexOf('/source?ref=') + '/source?ref='.length));
@@ -777,7 +779,7 @@ test('protocol tool results render readable text while raw JSON stays in the raw
 
 test('empty model text renders one weak hint instead of an empty model card or full-output fold', () => {
   const sourceRequests = [];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.includes('/source?ref=')) sourceRequests.push(path);
     return [200, {}];
   });
@@ -801,7 +803,7 @@ test('empty model text renders one weak hint instead of an empty model card or f
 });
 
 test('polling keeps nested result and full-text folds open and restores middle scroll position', async () => {
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path.includes('/source?ref=')) return [200, { source: { id: 'resp', model: 'gpt', content: 'FULL-MODEL-TEXT', tool_calls: [], stop_reason: 'completed', usage: {} } }];
     return [200, {}];
   });
@@ -859,7 +861,7 @@ test('a stale lazy step response cannot repaint another task after navigation', 
     steps_summary: { steps: 1, tools: 1, commands: 0, has_error: false },
     history_steps: [{ id: 'stale-a', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:01:00Z', status: 'ok', arguments: { path: 'src/stale-a.ts' }, output: { content: 'TASK_A_STALE' }, input_source: 'task_history:1', output_source: 'task_history:2' }],
   }]); });
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path === '/api/tasks/t-a/runs/run-a/steps') return pending;
     return [200, {}];
   });
@@ -1033,7 +1035,7 @@ test('lazy step response still repaints the same terminal task after a poll adva
     history_steps: [{ id: 'term-step', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:01:00Z', status: 'ok', arguments: { path: 'src/terminal.ts' }, output: { content: 'TERMINAL-STEP-BODY' }, input_source: 'task_history:1', output_source: 'task_history:2' }],
   }]); });
   let stepRequests = 0;
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path === '/api/tasks/t-term/runs/run-term/steps') { stepRequests++; return pending; }
     return [200, {}];
   });
@@ -1202,7 +1204,7 @@ test('collapsed and expanded summaries both include log-only tool/command/model 
       ],
     },
   };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     const match = /^\/api\/tasks\/t-mixed-summary\/runs\/([^/]+)\/steps$/.exec(path);
     if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
     return [200, {}];
@@ -1290,7 +1292,7 @@ test('same-category mixed history and log steps keep one merged summary when col
       ],
     },
   };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     const match = /^\/api\/tasks\/t-same-category\/runs\/([^/]+)\/steps$/.exec(path);
     if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
     return [200, {}];
@@ -1340,7 +1342,7 @@ test('legacy task logs with NULL run_id use run-time attribution so collapsed an
       ],
     },
   };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     const match = /^\/api\/tasks\/t-legacy-null\/runs\/([^/]+)\/steps$/.exec(path);
     if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
     return [200, {}];
@@ -1387,7 +1389,7 @@ test('history message model logs stay distinct while model_request logs dedupe b
       ],
     },
   };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     const match = /^\/api\/tasks\/t-model-match\/runs\/([^/]+)\/steps$/.exec(path);
     if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
     return [200, {}];
@@ -1467,7 +1469,7 @@ test('read-only hidden previews, truncated model logs, and long shared-prefix me
     'run-long-nohash': [{ id: 'log-long-nohash', run_id: 'run-long-nohash', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: longB }) }],
     'run-long-same': [{ id: 'log-long-same', run_id: 'run-long-same', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: longA }) }],
   };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     const match = /^\/api\/tasks\/t-model-edge\/runs\/([^/]+)\/steps$/.exec(path);
     if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
     return [200, {}];
@@ -1526,7 +1528,7 @@ test('backend matched_log_ids keep read-only hidden model history and public log
     'run-hidden-distinct': [{ id: 'log-hidden-distinct', run_id: 'run-hidden-distinct', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: 'PUBLIC-DISTINCT-MODEL-LOG' }) }],
     'run-hidden-same': [{ id: 'log-hidden-same', run_id: 'run-hidden-same', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: 'PUBLIC-SAME-MODEL-LOG' }) }],
   };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     const match = /^\/api\/tasks\/t-hidden-match\/runs\/([^/]+)\/steps$/.exec(path);
     if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
     return [200, {}];

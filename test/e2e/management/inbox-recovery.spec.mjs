@@ -33,7 +33,7 @@ for (const width of [390, 1440]) test(`configuration recovery returns to the sam
     const model = (await admin('/api/models', 'POST', { repository_id: '101', model_name: 'Recovery model', api_url: 'http://127.0.0.1:9/v1', api_key: testPassword() })).value.model;
     const before = (await auditAll(h.store, 'SELECT * FROM audit'));
     const address = page.url(); await expect(page.getByTestId('inbox-detail')).toContainText('检查项目的模型地址、模型名和 API Key');
-    await open(page).click(); await detail(page).getByRole('button', { name: '打开项目模型配置', exact: true }).click();
+    await open(page).click(); await detail(page).getByRole('button', { name: '打开模型设置', exact: true }).click();
     await expect(detail(page)).toBeHidden(); await expect(page).toHaveURL(/#\/projects\/101\/model$/);
     expect((await auditAll(h.store, 'SELECT * FROM audit'))).toEqual(before);
     await page.getByRole('combobox', { name: '默认模型', exact: true }).selectOption(model.id);
@@ -46,7 +46,7 @@ for (const width of [390, 1440]) test(`configuration recovery returns to the sam
     await open(page).click();
     await detail(page).getByRole('button', { name: '重试', exact: true }).click();
     await expect(detail(page).locator('#task-badges')).toContainText('待执行');
-    await detail(page).getByRole('button', { name: '关闭', exact: true }).click();
+    await detail(page).locator('#task-back-link').click();
     // It no longer waits for anybody: the page is the list again, with a way to the pages before.
     await expect(item(page)).toHaveCount(0); await expect(page.getByTestId('inbox-detail')).toBeHidden();
     await expect(page).toHaveURL(/#\/inbox\?offset=50$/); await expect(page.getByTestId('inbox-tab-all')).toContainText('50');
@@ -65,14 +65,14 @@ test('a rejected retry keeps the item and return focus, and recorded failures ch
     await detail(page).getByRole('button', { name: '重试', exact: true }).click();
     await expect(detail(page).locator('#task-error')).toContainText('不用再次重试');
     await page.keyboard.press('Escape'); await expect(open(page)).toBeFocused();
-    for (const [code, caption, section] of [['role_disabled', '打开角色配置', 'roles'], ['environment_not_ready', '检查项目电脑', 'machine']]) {
+    for (const [code, caption, section] of [['role_disabled', '打开角色设置', 'roles'], ['environment_not_ready', '打开运行环境设置', 'machine']]) {
       await seed(h.store, "UPDATE tasks SET error_code=? WHERE id='inbox-50'", code);
       await open(page).click(); await detail(page).getByRole('button', { name: caption, exact: true }).click();
       await expect(page).toHaveURL(new RegExp('#/projects/101/' + section + '$'));
       await page.getByRole('link', { name: '返回待处理', exact: false }).click(); await expect(open(page)).toBeFocused();
     }
     await seed(h.store, "UPDATE tasks SET error_code='model_unavailable' WHERE id='inbox-50'");
-    await open(page).click(); await expect(detail(page).getByRole('button', { name: /打开项目模型配置|打开角色配置|检查项目电脑/ })).toHaveCount(0);
+    await open(page).click(); await expect(detail(page).getByRole('button', { name: /^打开.*设置$/ })).toHaveCount(0);
     expect((await auditAll(h.store, "SELECT * FROM audit WHERE action='task.retry'"))).toHaveLength(0);
   } finally { await h.stop(); }
 });

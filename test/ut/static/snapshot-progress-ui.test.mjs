@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {loadConsole} from '../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 const text=node=>[node.textContent,...node.children.map(text)].filter(Boolean).join('\n');
 const prepare={type:'phase',phase:'prepare',detail:'正在准备工作区：拉取固定提交 abc 并写入虚拟电脑…'};
@@ -8,7 +8,7 @@ const progress=files=>({type:'snapshot_progress',sha:'abc',files,bytes:files*10,
 function fixture(t){
   const task={id:'task',repository_id:'101',kind:'review.issue',object_number:1,status:'running',phase:'prepare'},logs=[];
   const second={task:{...task,id:'second'},logs:[]};
-  const page=loadConsole(['static/app.js','static/views.js'],(_method,path)=>{
+  const page=loadConsoleShell((_method,path)=>{
     const current=path.startsWith('/api/tasks/second')?second:{task,logs};
     if(path.endsWith('/logs'))return [200,{logs:current.logs}];
     if(path==='/api/tasks/'+current.task.id)return [200,{task:current.task,publications:[]}];

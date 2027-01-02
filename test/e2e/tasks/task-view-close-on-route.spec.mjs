@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskTab } from '../helpers/task-page.mjs';
 import { openTaskFromRow } from '../helpers/project-tasks.mjs';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
@@ -45,7 +46,7 @@ test('changing the address closes the task detail at 390 and at desktop width', 
       await page.locator('.inbox-row').click();
       await page.getByTestId('inbox-detail').getByRole('button', { name: '查看任务', exact: true }).click();
       await expect(taskView(page)).toBeVisible();
-      await page.getByRole('button', { name: '关闭', exact: true }).first().click();
+      await page.locator('#task-back-link').click();
       await expect(taskView(page)).toBeHidden();
       await setAddress(page, '#/projects/101/tasks');
       await expect(page.locator('.work-row[data-task-id="route-task"]')).toBeVisible();
@@ -68,7 +69,7 @@ test('a repaint of the same address keeps the task detail open', async ({ page }
       await expect(taskView(page)).toBeVisible();
       await expect(page.locator('#task-title')).toContainText('PR #7');
       await expect(page.locator('#timeline .step')).not.toHaveCount(0);
-      await page.getByRole('button', { name: '关闭', exact: true }).first().click();
+      await page.locator('#task-back-link').click();
       await expect(taskView(page)).toBeHidden();
     }
     expect(errors).toEqual([]);
@@ -89,7 +90,8 @@ test('changing the address closes an open delivery detail as well', async ({ pag
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await openTaskFromRow(page, 'delivery-task');
     await expect(taskView(page)).toBeVisible();
-    const source = page.locator('#task-external-bar [data-source-delivery]');
+    await taskTab(page, '记录');
+    const source = page.locator('#task-side [data-source-delivery]');
     await expect(source).toBeVisible();
     await source.getByRole('button', { name: '查看投递', exact: true }).click();
     await expect(page.locator('#detail')).toBeVisible();

@@ -34,7 +34,7 @@ test('split console pages still define their entry functions in source order', (
   const pages = {
     'static/project.js': ['function renderProject', 'function projectPermissionsPolicyForm', 'function membersSection', 'function integrationsSection', 'function schedulesSection'],
     'static/workspace.js': ['function roleCapacityMeta(', 'function renderWorkbenchTaskRow(', 'function renderDeliveryChainPanel(', 'function deliveryDetailSection(', 'function workSection(', 'async function renderProjects(', 'function projectHealthSection('],
-    'static/views.js': ['function openTask(', 'function refreshTask(', 'function renderTaskHeader(', 'function renderTaskSummaryBody(', 'function refreshLive(', 'function renderTimeline(',
+    'static/views.js': ['function openTask(', 'function refreshTask(', 'function renderTaskHeader(', 'function renderTaskAbout(', 'function refreshLive(', 'function renderTimeline(',
       'function renderRoleRunTimeline(', 'function appendSnapshotProgress(', 'function step(', 'function projectLifecycleControl'],
     'static/channels.js': ['async function renderFeishuBindingsPage', 'async function channelSchedules', 'async function channelEventSubscriptions', 'function channelLink'],
     'static/roles.js': ['function rolesConsole', 'function roleSettingsCard'],
