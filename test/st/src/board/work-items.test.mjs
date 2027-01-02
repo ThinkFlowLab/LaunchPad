@@ -112,6 +112,43 @@ test('「等我处理」 is one number: sidebar, tab, rows and the project subto
   assert.equal(filtered.value.totals.needs_human, 8);
 });
 
+test('all projects: the tabs, the rows and the subtotals of 待处理 are the same number, start requests included', async t => {
+  const { h, admin, member, user } = await fixture(t), owner = (await admin('/api/accounts')).value.accounts[0].id;
+  // One repository waits for its start to be approved; the other left the installation after it was asked for.
+  await h.store.pg.sql`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,installed,synced_at) VALUES(${owner},'303','org/asked','10',true,${at})`;
+  for (const [id, repo] of [['r-1', '303'], ['r-2', '404']]) {
+    await h.store.pg.sql`INSERT INTO onboarding_requests(id,repository_id,requested_by,requested_at,state,updated_at) VALUES(${id},${repo},${user.id},${at},'pending',${at})`;
+  }
+  const list = (client, query = '') => client('/api/board/delivery-progress?bucket=needs_human&limit=100' + query);
+  for (const [client, requests, total] of [[admin, 1, 10], [member, 0, 8]]) {
+    const [attention, all] = [(await client('/api/board/attention')).value, (await list(client)).value];
+    assert.deepEqual([attention.total, attention.requests, all.total, all.totals.needs_human, all.items.length], [total, requests, total, total, total]);
+    const { sampled_at: _, ...numbers } = attention;
+    assert.deepEqual(all.attention, numbers, 'the list brings the same numbers with its rows');
+    assert.equal(attention.total, requests + attention.repositories.reduce((n, row) => n + row.total, 0));
+    for (const kind of ['decide', 'review', 'stopped']) {
+      const tab = (await list(client, '&attention=' + kind)).value;
+      assert.equal(tab.total, attention[kind], kind);
+      assert.ok(tab.items.every(row => row.attention === kind));
+      assert.equal(tab.totals.needs_human, total, 'a tab never changes the number of the list');
+    }
+    assert.deepEqual([all.totals.done, all.totals.all, all.counts.done], [null, null, null], 'what is finished was not read');
+  }
+  const request = (await list(admin, '&q=asked')).value.items[0];
+  assert.deepEqual([request.object_type, request.count_key, request.full_name, request.headline.waiting_on.label], ['request', 'request:r-1', 'org/asked', '等你同意启动']);
+  assert.ok((await admin('/api/board/delivery-progress?bucket=done')).value.totals.done > 0, 'the finished things of all projects are read when asked for');
+  assert.equal((await admin('/api/board/attention?repository_id=101')).value.requests, 0, 'a start request belongs to no project');
+  assert.equal((await list(admin, '&attention=mine')).value.error, 'invalid_attention');
+
+  // Trusting the organization lets its administrators start the repository themselves: nobody decides the request any more.
+  await h.store.pg.sql`INSERT INTO trusted_organizations(owner_id,owner_login,trusted_by,trusted_at,capability_ceiling,updated_at) VALUES('10','org',${user.id},${at},'issue',${at})`;
+  const trusted = (await admin('/api/board/attention')).value;
+  assert.deepEqual([trusted.requests, trusted.total, (await list(admin)).value.total], [0, 9, 9], 'the number is right before anyone reads the requests');
+
+  await admin('/api/project-admin-assignments', 'PUT', { user_id: user.id, repository_ids: [] });
+  assert.deepEqual([(await member('/api/board/attention')).value.total, (await list(member)).value.total], [0, 0], 'nothing is left of a project the account lost');
+});
+
 test('the work list holds every live task once, names who has the work and filters tasks', async t => {
   const { member } = await fixture(t);
   const { rows } = await rowsOf(member, '&bucket=all&include_done=1');
