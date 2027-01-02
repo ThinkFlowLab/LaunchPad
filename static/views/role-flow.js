@@ -13,7 +13,7 @@ function formatDurationMs(ms) {
 function taskElapsedLabel(task) {
   const metrics = task?.metrics, elapsed = formatDurationMs(metrics?.runtime_ms);
   if (!elapsed || !metrics.complete && !metrics.runtime_ms) return '';
-  return '已耗时 ' + (metrics.complete ? '' : '至少 ') + elapsed;
+  return t(metrics.complete ? 'task.elapsed' : 'task.elapsed_least', { time: elapsed });
 }
 
 function renderFlowNode(node, options = {}) {
@@ -53,11 +53,11 @@ function renderFlowNode(node, options = {}) {
 function renderRoleFlowDiagram(flow, options = {}) {
   const wrap = element('div', '', 'role-flow-diagram' + (options.compact ? ' role-flow-compact' : ' role-flow-detail'));
   wrap.setAttribute('role', 'list');
-  wrap.setAttribute('aria-label', '角色流转情况');
+  wrap.setAttribute('aria-label', t('task.flow'));
 
   const stages = Array.isArray(flow?.stages) ? flow.stages : [];
   if (!stages.length) {
-    const empty = element('span', '单步执行记录', 'flow-node flow-node-queued');
+    const empty = element('span', t('task.flow_single'), 'flow-node flow-node-queued');
     empty.setAttribute('role', 'listitem');
     wrap.append(empty);
     return wrap;
@@ -73,7 +73,7 @@ function renderRoleFlowDiagram(flow, options = {}) {
     if (stage.parallel && nodes.length > 1) {
       const stack = element('div', '', 'flow-parallel-stack');
       stack.setAttribute('role', 'listitem');
-      stack.setAttribute('aria-label', '并行角色阶段');
+      stack.setAttribute('aria-label', t('task.flow_parallel'));
       for (const node of nodes) {
         stack.append(renderFlowNode(node, options));
       }

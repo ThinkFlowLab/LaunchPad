@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskMenu, taskNow, taskTab } from '../helpers/task-page.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -109,26 +110,27 @@ for (const width of [1440, 390]) test(`a new report survives pause/retry and sho
     const id = JSON.parse(commands[0].result).id;
     await page.getByRole('button', { name: '查看已创建的任务', exact: true }).click();
     expect((await f.admin('/api/tasks/' + id + '/pause', 'POST', {})).status).toBe(201);
-    await page.getByRole('button', { name: '刷新任务', exact: true }).click();
+    await taskMenu(page, '刷新');
     await expect(page.locator('#task-badges')).toContainText('已暂停');
-    await page.getByRole('button', { name: '重试', exact: true }).click();
+    await page.getByRole('button', { name: '继续执行', exact: true }).click();
     await expect(page.locator('#task-badges')).toContainText('待执行');
     [running] = await f.startQueuedTasks(); await f.qaStarted;
-    await page.getByRole('button', { name: '刷新任务', exact: true }).click();
+    await taskMenu(page, '刷新');
     const dialog = page.locator('#task-view');
-    await expect(dialog).toContainText('独立 QA 正在新的上下文里验收候选');
+    await expect(taskNow(page)).toContainText('独立 QA 正在检查结果');
     const candidate = (await f.admin('/api/tasks/' + id)).value.task.structured.candidate;
     expect(candidate.artifacts.some(a => a.kind === 'report')).toBe(true);
     expect(candidate.evidence.some(e => e.source.startsWith('task_history:'))).toBe(true);
     f.releaseQA(); await running;
-    await page.getByRole('button', { name: '刷新任务', exact: true }).click();
+    await taskMenu(page, '刷新');
     await expect(page.locator('#task-badges')).toContainText('已完成');
-    await expect(dialog).toContainText('独立 QA 对当前候选的验收已通过');
+    await expect(taskNow(page)).toContainText('独立 QA 已通过这一版结果。');
     await expect(dialog.locator('#role-runs-list .role-run-fold')).toHaveCount(3);
-    await dialog.locator('#task-archive-summary').click();
-    await expect(dialog).toContainText('没有写到 GitHub');
+    await taskTab(page, '改动与验证');
     await expect(dialog.getByRole('heading', { name: '任务结果', exact: true })).toBeVisible();
     await expect(dialog.getByRole('heading', { name: '开发结果', exact: true })).toHaveCount(0);
+    await taskTab(page, '记录');
+    await expect(dialog).toContainText('没有写到 GitHub');
     await expect(dialog.locator('.task-execution')).toContainText('主控 Manager');
     expect(copyAll(f.h.store, 'SELECT DISTINCT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY role', id).map(row => row.role)).toEqual(['dev', 'manager', 'qa']);
     await expect(dialog.locator('.task-execution')).not.toContainText('Pi 进程');
@@ -147,10 +149,10 @@ for (const width of [1440, 390]) test(`a new report survives pause/retry and sho
       await page.evaluate(() => scrollTo(0, 0));
       expect(await page.evaluate(() => ({ width: innerWidth, dpr: devicePixelRatio }))).toEqual({ width: 720, dpr: 2 });
       expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-      await expect(page.getByRole('button', { name: '关闭', exact: true })).toBeInViewport();
+      await expect(page.locator('#task-back-link')).toBeInViewport();
       await cdp.send('Emulation.clearDeviceMetricsOverride'); await cdp.detach();
     }
-    await page.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.locator('#task-back-link').click();
     await page.goto(f.h.admin + '/#/projects/101/overview/tasks.all');
     const row = page.locator('.workbench-task-row').filter({ hasText: 'Read the current repository and produce an observed report.' });
     await expect(row).toHaveCount(1); await row.locator('button').first().click();
@@ -203,7 +205,7 @@ test.describe('obsolete-attention', () => {
       await expect(timeline).toContainText('Bad credentials');
       await expect(obsolete).toContainText('自动移出待处理');await expect(obsolete).toContainText('原状态 waiting_permission（github_permission_401）');
       await expect(obsolete).toContainText('原因码 obsolete_superseded');
-      await expect(page.locator('#task-next')).toContainText('已自动移出待处理，无需处理');
+      await expect(taskNow(page)).toContainText('任务已取消'); await expect(taskNow(page)).toContainText('无需处理');
       await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
       await page.setViewportSize({width:1280,height:900});
       await page.locator('#task-actions').getByRole('button',{name:'重试',exact:true}).click();
@@ -245,7 +247,7 @@ test.describe('empty-repository', () => {
     try{
       await h.run();await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();await page.goto(h.adminBase+'/#/projects/101/overview/tasks');
       const row=page.locator('.workbench-task-row').first();await expect(row).toContainText('仓库还没有提交');await expect(row).not.toContainText('github_http_409');
-      await row.locator('button').first().click();await expect(page.locator('#task-badges')).toContainText('仓库还没有提交');await expect(page.locator('#timeline')).toContainText('等待首次提交');await expect(page.locator('#timeline-live')).toHaveText('仓库还没有提交；默认分支出现提交后会自动继续。');await expect(page.locator('#timeline')).not.toContainText('任务暂停或失败');
+      await row.locator('button').first().click();await expect(page.locator('#task-badges')).toContainText('仓库还没有提交');await expect(page.locator('#timeline')).toContainText('等待首次提交');await expect(taskNow(page)).toContainText('仓库还没有提交，推送第一个提交后自动继续');await expect(page.locator('#timeline')).not.toContainText('任务暂停或失败');
       await expect(page.locator('#timeline .step-waiting')).toHaveCount(1);await expect(page.locator('#timeline .step-fault')).toHaveCount(0);await expect(page.locator('#task-side')).toContainText('等待原因');
       await page.setViewportSize({width:1440,height:1000});
       await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);

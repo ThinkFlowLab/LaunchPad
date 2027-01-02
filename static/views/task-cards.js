@@ -1,229 +1,91 @@
-// The next step is the first thing under the title, above the timeline and the side panel on every screen width.
-function renderTaskNext(task, roles, purposes) {
-  const text = taskNextStep(task, task.structured, roles, purposes), line = $('task-next-text');
-  if (line.textContent !== text) line.textContent = text;
-  $('task-next').hidden = false;
+// What the task changed and how it was checked: its result, the files, the commands that verified it, the guide to the
+// change, the comparison with the issue, known risks and the browser's pictures. The pane is there only when one of them is.
+function renderTaskChanges(detail, progress, summary) {
+  // Rebuilt only when something in it changed: a poll must not load the pictures again or move the reader's place.
+  const pane = $('task-changes'), sign = JSON.stringify([currentLocale(), detail.task.id, detail.task.result, progress?.stages, progress?.stage?.key, progress?.files, progress?.verification, summary, detail.browser_evidence]);
+  if (pane._sign === sign) return;
+  pane._sign = sign;
+  const { task } = detail, put = (id, nodes) => { const host = $(id), made = nodes.filter(Boolean); host.replaceChildren(...made); host.hidden = !made.length; return made.length; };
+  const evidence = detail.browser_evidence?.steps?.length ? browserEvidenceCard(task, detail.browser_evidence) : null;
+  let count = 0;
+  keepOpen(pane, () => {
+    count = put('task-result', [resultCard(task)]) + put('task-delivery-summary', deliverySections(progress, summary)) + put('task-browser-evidence', [evidence]);
+    count += put('task-progress', [taskFilesCard(progress)]);
+  });
+  // The five steps alone say nothing about a change, so they never open the pane by themselves.
+  if (count && progress?.stages?.length) $('task-progress').prepend(taskStepsNode(progress));
+  $('task-progress').hidden = !$('task-progress').childElementCount;
+  $('task-tabs').querySelector('[data-task-tab="changes"]').hidden = !count;
 }
-// Read-only process progress (#49 S1): stages, the latest readable action, the files the task proposes/changed and the
-// latest local verification commands. The server sends only whitelisted, redacted fields; the panel never reads raw
-// model output or secrets.
-const progressStageStateLabels = { done: '已完成', active: '进行中', pending: '未开始', skipped: '已跳过' };
-const progressVerifyLabels = { passed: ['通过', 'success'], failed: ['失败', 'danger'], running: ['运行中', 'info'] };
-let currentTaskProgress = null;
-function renderTaskProgress(progress) {
-  const host = $('task-progress');
-  if (!host) return;
-  currentTaskProgress = progress || null;
-  host.replaceChildren();
-  if (!progress || !Array.isArray(progress.stages)) { host.hidden = true; return; }
-  host.hidden = false;
-
-  const head = element('div', '', 'task-progress-head');
-  head.append(element('h3', '过程进度', 'task-progress-title'));
-  const meta = element('div', '', 'task-progress-meta');
-  if (progress.stage?.label) meta.append(badge('当前阶段：' + progress.stage.label, 'info'));
-  if (typeof progress.elapsed_ms === 'number') meta.append(element('span', '已耗时 ' + formatDurationMs(progress.elapsed_ms), 'muted'));
-  if (progress.running) meta.append(badge('运行中', 'info'));
-  head.append(meta);
-
-  const stages = element('ol', '', 'task-progress-stages');
+const progressStageStates = ['done', 'active', 'pending', 'skipped'];
+function taskStepsNode(progress) {
+  const steps = element('ol', '', 'task-progress-stages'); steps.setAttribute('aria-label', t('task.steps'));
   for (const stage of progress.stages) {
-    const state = progressStageStateLabels[stage.state] ? stage.state : 'pending';
-    const item = element('li', '', 'task-progress-stage task-progress-stage-' + state + (progress.stage?.key === stage.key ? ' task-progress-stage-current' : ''));
-    item.dataset.stage = stage.key;
-    item.dataset.state = state;
-    const label = element('span', stage.label, 'task-progress-stage-label');
-    const stateText = element('span', progressStageStateLabels[state], 'task-progress-stage-state');
-    item.append(label, stateText);
-    stages.append(item);
+    const state = progressStageStates.includes(stage.state) ? stage.state : 'pending', known = ['understand', 'code', 'verify', 'qa', 'publish'].includes(stage.key);
+    const item = element('li', '', `task-progress-stage task-progress-stage-${state}` + (progress.stage?.key === stage.key ? ' task-progress-stage-current' : ''));
+    item.dataset.stage = stage.key; item.dataset.state = state;
+    item.append(element('span', known ? t('task.step_' + stage.key) : stage.label, 'task-progress-stage-label'), element('span', t('task.step_state_' + state), 'task-progress-stage-state'));
+    steps.append(item);
   }
-  host.append(head, stages);
-
-  if (progress.current_action) {
-    const action = element('p', '', 'task-progress-action');
-    action.dataset.testid = 'task-progress-action';
-    action.append(element('strong', '当前动作：', 'task-progress-key'), element('span', progress.current_action.text || '—'));
-    host.append(action);
+  return steps;
+}
+// One list: a file that was proposed and then changed is a changed file.
+function taskFilesCard(progress) {
+  const changed = progress?.files?.changed || [], planned = (progress?.files?.proposed || []).filter(path => !changed.includes(path));
+  if (!changed.length && !planned.length) return null;
+  const section = card(t('task.files'), 'h2'); section.classList.add('task-progress-files');
+  for (const [title, paths, state] of [[t('task.files_changed'), changed, 'changed'], [t('task.files_planned'), planned, 'proposed']]) {
+    if (!paths.length) continue;
+    const row = element('div', '', 'task-progress-file-row'), list = element('ul', '', 'task-progress-file-list');
+    for (const path of paths) { const item = element('li', ''); item.dataset.fileState = state; item.append(element('code', path)); list.append(item); }
+    row.append(element('span', title, 'task-progress-key'), list); section.append(row);
   }
-
-  const files = progress.files || { proposed: [], changed: [] };
-  const fileBox = element('div', '', 'task-progress-files');
-  fileBox.dataset.testid = 'task-progress-files';
-  const fileList = (title, items, state) => {
-    const row = element('div', '', 'task-progress-file-row');
-    row.append(element('span', title, 'task-progress-key'));
-    if (!items.length) { row.append(element('span', '尚无记录', 'muted')); return row; }
-    const list = element('ul', '', 'task-progress-file-list');
-    for (const path of items) {
-      const item = element('li', '');
-      item.dataset.fileState = state;
-      item.append(element('code', path));
-      list.append(item);
-    }
-    row.append(list);
-    return row;
-  };
-  fileBox.append(fileList('拟改文件', files.proposed || [], 'proposed'), fileList('已改文件', files.changed || [], 'changed'));
-  host.append(fileBox);
-
-  const verification = progress.verification || { total: 0, passed: 0, failed: 0, running: 0, latest: [] };
-  const verifyBox = element('div', '', 'task-progress-verification');
-  verifyBox.dataset.testid = 'task-progress-verification';
-  const verifyHead = element('div', '', 'task-progress-file-row');
-  verifyHead.append(element('span', '最近验证', 'task-progress-key'), element('span', progressElapsedSummary(verification), 'muted'));
-  verifyBox.append(verifyHead);
-  if (verification.latest?.length) {
-    const list = element('ul', '', 'task-progress-verify-list');
-    for (const item of verification.latest) {
-      const [label, tone] = progressVerifyLabels[item.state] || [item.state || '已执行', ''];
-      const row = element('li', '');
-      row.append(badge(label, tone), element('code', item.command || '—'));
-      if (item.state !== 'running' && item.exit_code !== null && item.exit_code !== undefined) row.append(element('span', '退出码 ' + item.exit_code, 'muted'));
-      list.append(row);
-    }
-    verifyBox.append(list);
-  } else verifyBox.append(element('p', noVerificationText, 'muted'));
-  host.append(verifyBox);
+  return section;
 }
-// Said the same way in the progress panel and the delivery summary: only these commands count as verification.
-const noVerificationText = '没有测试、类型检查、lint 或构建命令的运行记录。';
-function progressElapsedSummary(v) {
-  const parts = [];
-  if (v.passed) parts.push(`通过 ${v.passed}`);
-  if (v.failed) parts.push(`失败 ${v.failed}`);
-  if (v.running) parts.push(`运行中 ${v.running}`);
-  return v.total ? `共 ${v.total} 条${parts.length ? ' · ' + parts.join(' · ') : ''}` : '暂无';
-}
-// Read-only trust-delivery summary (#49 S5): reuses the #44 walkthrough/compliance shapes and adds the task-only
-// delivery_summary fields. The server sends whitelisted, redacted fields; the panel only renders them, it never
-// replaces the PR description or the published summary comment.
-let currentTaskDeliverySummary = null;
-const deliveryMilestoneLabels = { start: '开始', plan: '方案', completed: '完成', stopped: '停止', steering: '人工指导' };
-const deliveryVerifyLabels = { passed: ['通过', 'success'], failed: ['失败', 'danger'], running: ['运行中', 'info'] };
-function deliverySummaryTime(at) { if (!at) return ''; const ms = Date.parse(at); return Number.isNaN(ms) ? '' : timestamp(at); }
-function deliverySummarySections(summary) {
-  const nodes = [];
-  const data = summary?.delivery_summary;
-  if (!data) return nodes;
-  const section = (title, testid, content) => {
-    const box = element('div', '', 'task-delivery-section');
-    box.dataset.testid = testid;
-    box.append(element('h4', title, 'task-delivery-section-title'), content);
-    nodes.push(box);
-  };
-  const muted = text => element('p', text, 'muted');
-  const list = (items, className) => {
-    const ul = element('ul', '', className || 'task-delivery-list');
-    for (const item of items) { const li = element('li', ''); if (item instanceof Node) li.append(item); else li.textContent = String(item); ul.append(li); }
-    return ul;
-  };
-  const labeled = (title, ...values) => { const p = element('p', '', 'task-delivery-line'); p.append(element('strong', title + '：', 'task-delivery-key'), ...values); return p; };
-  const intent = data.intent;
-  if (intent && (intent.goal || intent.criteria?.length)) {
-    const wrap = element('div');
-    if (intent.goal) wrap.append(element('p', intent.goal, 'say'));
-    if (intent.criteria?.length) wrap.append(element('p', '验收标准', 'muted'), list(intent.criteria));
-    section('改动意图', 'delivery-summary-intent', wrap);
-  } else section('改动意图', 'delivery-summary-intent', muted('暂无改动意图记录。'));
+/** The parts of the delivery summary (#49 S5) that say how the change was checked; its goal and milestones are shown elsewhere. */
+function deliverySections(progress, summary) {
+  const data = summary?.delivery_summary || {}, sections = [];
+  const section = (title, testid, ...nodes) => { const box = card(title, 'h2'); box.classList.add('task-delivery-section'); box.dataset.testid = testid; box.append(...nodes); sections.push(box); };
+  const list = (items, className = 'task-delivery-list') => { const ul = element('ul', '', className); ul.append(...items); return ul; };
 
-  if (summary.walkthrough?.layers?.length) {
-    const wrap = element('div');
-    const ol = element('ol', '', 'task-delivery-walkthrough');
+  const checks = data.verification || {}, commands = checks.commands?.length ? checks.commands : progress?.verification?.latest || [], counts = checks.total ? checks : progress?.verification || {};
+  if (commands.length || checks.reported_tests?.length) {
+    const nodes = [];
+    if (counts.total) nodes.push(element('p', t('task.verified', { passed: counts.passed || 0, failed: counts.failed || 0, running: counts.running || 0 }), 'muted'));
+    if (commands.length) nodes.push(list(commands.map(item => {
+      const line = element('li', ''), [label, tone] = { passed: ['passed', 'success'], failed: ['failed', 'danger'], running: ['running', 'info'] }[item.state] || ['ran', ''];
+      line.append(badge(t('task.command_' + label), tone), element('code', item.command || '—'));
+      if (item.state !== 'running' && item.exit_code != null) line.append(element('span', t('task.exit_code', { code: item.exit_code }), 'muted'));
+      if (item.at) line.append(taskTimeNode(item.at));
+      return line;
+    }), 'task-delivery-verify-list'));
+    if (checks.reported_tests?.length) nodes.push(element('p', t('task.reported_tests', { list: checks.reported_tests.join(currentLocale() === 'en' ? '; ' : '；') })));
+    section(t('task.verification'), 'delivery-summary-verification', ...nodes);
+  }
+  if (summary?.walkthrough?.layers?.length) {
+    const layers = element('ol', '', 'task-delivery-walkthrough');
     for (const layer of summary.walkthrough.layers) {
-      const li = element('li', '');
-      li.append(element('strong', layer.title || ''));
-      if (layer.summary) li.append(element('p', layer.summary));
-      if (layer.files?.length) {
-        const files = element('ul', '', 'task-delivery-files');
-        for (const file of layer.files) { const fi = element('li', ''); fi.append(element('code', file)); files.append(fi); }
-        li.append(files);
-      }
-      ol.append(li);
+      const item = element('li', ''); item.append(element('strong', layer.title || ''));
+      if (layer.summary) item.append(element('p', layer.summary));
+      if (layer.files?.length) item.append(list(layer.files.map(file => { const li = element('li', ''); li.append(element('code', file)); return li; }), 'task-delivery-files'));
+      layers.append(item);
     }
-    wrap.append(ol);
-    if (summary.walkthrough.impact) wrap.append(labeled('影响面', element('span', summary.walkthrough.impact)));
-    section('分层改动导读', 'delivery-summary-walkthrough', wrap);
-  } else section('分层改动导读', 'delivery-summary-walkthrough', muted('暂无分层改动导读记录。'));
-
-  if (summary.compliance?.length) {
-    const wrap = element('div', '', 'task-delivery-compliance');
-    for (const entry of summary.compliance) {
+    section(t('task.walkthrough'), 'delivery-summary-walkthrough', layers, ...(summary.walkthrough.impact ? [element('p', t('task.impact', { text: summary.walkthrough.impact }))] : []));
+  }
+  if (summary?.compliance?.length) {
+    section(t('task.compliance'), 'delivery-summary-compliance', ...summary.compliance.map(entry => {
       const box = element('div', '', 'task-delivery-compliance-issue');
-      box.append(element('strong', 'Issue #' + entry.issue_number + ' 验收对照'));
-      const ul = element('ul', '', 'task-delivery-list');
-      for (const req of entry.requirements || []) {
-        const li = element('li', '');
-        const [label, tone] = req.status === 'missing' ? ['疑似遗漏', 'warning'] : ['已覆盖', 'success'];
-        li.append(badge(label, tone), element('span', req.requirement || ''));
-        if (req.evidence) li.append(element('span', '（' + req.evidence + '）', 'muted'));
-        ul.append(li);
-      }
-      box.append(ul);
-      wrap.append(box);
-    }
-    section('关联 Issue 验收对照', 'delivery-summary-compliance', wrap);
-  } else section('关联 Issue 验收对照', 'delivery-summary-compliance', muted('暂无关联 Issue 验收对照记录。'));
-
-  if (data.milestones?.length) {
-    const ol = element('ol', '', 'task-delivery-milestones');
-    for (const milestone of data.milestones) {
-      const li = element('li', '');
-      const head = element('div', '', 'task-delivery-milestone-head');
-      head.append(badge(deliveryMilestoneLabels[milestone.key] || milestone.key, milestone.key === 'steering' ? 'info' : ''));
-      const when = deliverySummaryTime(milestone.at);
-      if (when) head.append(element('span', when, 'muted'));
-      if (milestone.actor) head.append(element('span', '· ' + milestone.actor, 'muted'));
-      li.append(head);
-      if (milestone.summary) li.append(element('p', milestone.summary));
-      if (milestone.items?.length) li.append(labeled('主要改动', element('span', milestone.items.join('；'))));
-      if (milestone.acceptance?.length) li.append(labeled('验收', element('span', milestone.acceptance.join('；'))));
-      if (milestone.tests?.length) li.append(labeled('测试', element('span', milestone.tests.join('；'))));
-      if (milestone.human_action) li.append(labeled('需要人做的', element('span', milestone.human_action)));
-      ol.append(li);
-    }
-    section('过程里程碑', 'delivery-summary-milestones', ol);
-  } else section('过程里程碑', 'delivery-summary-milestones', muted('暂无过程里程碑记录。'));
-
-  const verification = data.verification || {};
-  const verifyWrap = element('div');
-  if (verification.total || verification.commands?.length || verification.reported_tests?.length) {
-    if (!verification.total) verifyWrap.append(muted(noVerificationText));
-    else verifyWrap.append(element('p', `通过 ${verification.passed || 0} · 失败 ${verification.failed || 0} · 运行中 ${verification.running || 0}`, 'muted'));
-    if (verification.commands?.length) {
-      const ul = element('ul', '', 'task-delivery-verify-list');
-      for (const item of verification.commands) {
-        const [label, tone] = deliveryVerifyLabels[item.state] || [item.state || '已执行', ''];
-        const li = element('li', '');
-        li.append(badge(label, tone), element('code', item.command || '—'));
-        if (item.state !== 'running' && item.exit_code !== null && item.exit_code !== undefined) li.append(element('span', '退出码 ' + item.exit_code, 'muted'));
-        const when = deliverySummaryTime(item.at);
-        if (when) li.append(element('span', when, 'muted'));
-        ul.append(li);
-      }
-      verifyWrap.append(ul);
-    }
-    if (verification.reported_tests?.length) verifyWrap.append(labeled('已汇报测试', element('span', verification.reported_tests.join('；'))));
-    section('验证证据', 'delivery-summary-verification', verifyWrap);
-  } else section('验证证据', 'delivery-summary-verification', muted(noVerificationText));
-
-  if (data.risks_and_assumptions?.length) section('已知风险与假设', 'delivery-summary-risks', list(data.risks_and_assumptions));
-  else section('已知风险与假设', 'delivery-summary-risks', muted('暂无已知风险与假设记录。'));
-  return nodes;
-}
-function renderTaskDeliverySummary(summary) {
-  const host = $('task-delivery-summary');
-  currentTaskDeliverySummary = summary && summary.delivery_summary ? summary : null;
-  if (!host) return;
-  host.replaceChildren();
-  if (!currentTaskDeliverySummary) { host.hidden = true; return; }
-  host.hidden = false;
-  const head = element('div', '', 'task-delivery-head');
-  head.append(element('h3', '交付信任摘要', 'task-delivery-title'));
-  const meta = element('div', '', 'task-delivery-meta');
-  if (currentTaskDeliverySummary.target?.type && currentTaskDeliverySummary.target.number) meta.append(badge((currentTaskDeliverySummary.target.type === 'pr' ? 'PR #' : 'Issue #') + currentTaskDeliverySummary.target.number, 'info'));
-  meta.append(element('span', '只读汇总，来自任务记录、里程碑、验证命令与最新检视结果。', 'muted'));
-  head.append(meta);
-  host.append(head, ...deliverySummarySections(currentTaskDeliverySummary));
+      box.append(element('strong', 'Issue #' + entry.issue_number), list((entry.requirements || []).map(need => {
+        const line = element('li', ''), missing = need.status === 'missing';
+        line.append(badge(t(missing ? 'task.requirement_missing' : 'task.requirement_met'), missing ? 'warning' : 'success'), element('span', need.requirement || ''));
+        if (need.evidence) line.append(element('span', need.evidence, 'muted'));
+        return line;
+      })));
+      return box;
+    }));
+  }
+  if (data.risks_and_assumptions?.length) section(t('task.risks'), 'delivery-summary-risks', list(data.risks_and_assumptions.map(text => element('li', text))));
+  return sections;
 }
 const evidenceSource = source => source === 'policy_validation' ? '历史策略校验' : /^task_history:\d+$/.test(source) ? '任务记录 #' + source.slice(13) : source;
 // Goal, candidate, evidence, acceptance and publication, each read from the task's own record. A part that has not
@@ -515,13 +377,7 @@ function renderTaskSide(detail, environment, roles = null, purposes = {}) {
     ...(taskStopText(task)?[['状态说明', taskStopText(task)]]:[[task.error_code==='repository_has_no_commit'?'等待原因':'故障', task.error_detail||(task.error_code==='pr_head_pending'?'PR 尚未指向刚推送的提交':ownershipErrors[task.error_code]||taskErrorText(task.error_code))],
     ['原因', task.error_code&&task.error_code!=='repository_has_no_commit'&&task.error_cause?faultSummary(task.error_code,task.error_cause):null], ['处理', task.error_code!=='repository_has_no_commit'?task.error_cause?.action:null]]), ['已推送提交',task.pushed_sha], ['创建', timestamp(task.created_at)], ['更新', timestamp(task.updated_at)]]));
   if (task.source_task_id) info.append(button('查看来源检视', () => openTask(task.source_task_id)));
-  if (detail.can_manage !== false && !terminalStates.includes(task.status)) {
-    const priority=element('select'),reason=element('input','','priority-reason-input');priority.setAttribute('aria-label','任务优先级');reason.placeholder='影响证据与调整理由';reason.setAttribute('aria-label','优先级调整理由');
-    for(const level of ['P0','P1','P2','P3']){const option=element('option',level);option.value=level;priority.append(option);}priority.value=task.priority||'P2';
-    info.append(mutedLine('P0 紧急止损 · P1 核心阻塞 · P2 正常开发 · P3 非核心完善；改级排到新级队尾，严格更高优先级会抢占运行中的低优先级任务，被抢占任务保留原排队序号、不消耗重试。'),priority,reason,button('调整优先级',async()=>{try{await api('/api/tasks/'+task.id+'/priority','POST',{priority:priority.value,reason:reason.value});await refreshTask();}catch(e){taskPollError='';notice('task-error',readErrorText(e));}}));
-  }
   if(record?.relations?.length){const relations=card('关联任务');for(const r of record.relations){const target=r.source_task_id===task.id?r.target_task_id:r.source_task_id;relations.append(button(shortId(target)+' · '+r.relationship,()=>openTask(target)),element('p',r.reason,'muted'));}side.append(relations);}
-  const result = resultCard(task); if (result) side.append(result);
   side.append(info,taskMetricsCard(task), computerCard(task, environment));
   // A task without a structured record still lists what was written to GitHub.
   if (!record && publications?.length) {
@@ -551,7 +407,7 @@ function computerCard(task, environment) {
 }
 function resultCard(task) {
   const result = task.result; if (!result) return null;
-  const review = task.kind.startsWith('review.'), section = card(review ? '检视结论' : task.kind === 'task.request' ? '任务结果' : '开发结果');
+  const review = task.kind.startsWith('review.'), section = card(t(review ? 'task.result_review' : task.kind === 'task.request' ? 'task.result' : 'task.result_development'), 'h2');
   if (result.summary) section.append(element('p', result.summary, 'say'));
   if (review && Array.isArray(result.findings)) {
     section.append(element('p', `${result.findings.length} 条发现`, 'muted'));
@@ -567,13 +423,6 @@ function resultCard(task) {
     section.append(facts([['分支', result.branch], ['PR', result.pr_url ? link(result.pr_url, 'PR #' + result.pr_number) : null],
       ['测试', result.validation?.command && result.validation?.exit_code !== undefined ? `${result.validation.command} · 退出码 ${result.validation.exit_code}` : (result.test_command || result.validation?.command || null)], ['提交', result.sha?.slice(0, 12)]]));
   }
-  // Non-PR results show the same trust-delivery structure in the task result card (#49 S5) as well as the dedicated block.
-  if (!review && !result.pr_url && currentTaskDeliverySummary?.delivery_summary) {
-    const box = element('div', '', 'task-delivery-embedded');
-    box.dataset.testid = 'task-result-delivery-summary';
-    box.append(element('h4', '交付信任摘要', 'task-delivery-title'), ...deliverySummarySections(currentTaskDeliverySummary));
-    section.append(box);
-  }
   return section;
 }
 
@@ -581,7 +430,7 @@ $('logout').addEventListener('click', () => { if (taskView.open) leaveTaskDetail
 
 
 function browserEvidenceCard(task, evidence) {
-  const section = card('浏览器证据');
+  const section = card(t('task.evidence'), 'h2');
   const total = Number(evidence.total_steps || evidence.steps.length) || evidence.steps.length;
   const shots = evidence.steps.filter(step => step.screenshot);
   const listed = evidence.truncated ? `仅展示最近 ${evidence.steps.length} 步（共 ${total} 步）` : `共 ${total} 步`;
@@ -619,109 +468,4 @@ function browserEvidenceCard(task, evidence) {
   });
   section.append(list);
   return section;
-}
-
-function renderBrowserEvidence(detail) {
-  const host = $('task-browser-evidence');
-  if (!host) return;
-  host.replaceChildren();
-  if (detail.browser_evidence?.steps?.length) host.append(browserEvidenceCard(detail.task, detail.browser_evidence));
-}
-
-
-// #50 S3: the readable process timeline on the collaboration page. It only consumes the whitelisted delivery
-// milestones and progress summary already loaded by the task page, never raw logs or private reasoning.
-const collabMilestoneLabels = { start: '开始', plan: '方案', completed: '完成', stopped: '停止', steering: '人工指导' };
-function renderTaskCollabTimeline(logs = []) {
-  const host = $('task-collab-timeline');
-  if (!host) return;
-  const milestones = currentTaskDeliverySummary?.delivery_summary?.milestones || [];
-  const progress = currentTaskProgress;
-  host.replaceChildren();
-  const addEntry = (caption, tone, at, nodes) => {
-    const li = element('li', '', 'task-collab-entry');
-    const head = element('div', '', 'task-collab-entry-head');
-    head.append(badge(caption, tone));
-    const when = deliverySummaryTime(at);
-    if (when) head.append(element('span', when, 'muted'));
-    li.append(head);
-    for (const node of nodes) if (node) li.append(node);
-    host.append(li);
-  };
-  for (const milestone of milestones) {
-    const nodes = [];
-    if (milestone.summary) nodes.push(element('p', milestone.summary, 'task-collab-entry-summary'));
-    if (milestone.items?.length) nodes.push(element('p', '主要改动：' + milestone.items.join('；'), 'task-collab-entry-detail'));
-    if (milestone.acceptance?.length) nodes.push(element('p', '验收：' + milestone.acceptance.join('；'), 'task-collab-entry-detail'));
-    if (milestone.tests?.length) nodes.push(element('p', '测试：' + milestone.tests.join('；'), 'task-collab-entry-detail'));
-    if (milestone.human_action) nodes.push(element('p', '需要人做的：' + milestone.human_action, 'task-collab-entry-detail'));
-    if (milestone.actor) nodes.push(element('span', '操作者：' + milestone.actor, 'muted'));
-    const tone = milestone.key === 'steering' ? 'info' : milestone.key === 'stopped' ? 'warning' : milestone.key === 'completed' ? 'success' : '';
-    addEntry(collabMilestoneLabels[milestone.key] || milestone.key, tone, milestone.at, nodes);
-  }
-  if (!milestones.length && progress) {
-    if (progress.stage?.label) addEntry('当前阶段', 'info', null, [element('p', progress.stage.label, 'task-collab-entry-summary')]);
-    if (progress.current_action?.text) addEntry('当前动作', 'info', progress.current_action.at, [element('p', progress.current_action.text, 'task-collab-entry-summary')]);
-  }
-  if (!host.children.length) host.append(element('li', '尚无过程里程碑记录；任务推进后会在这里汇总阶段与人工指导。', 'muted task-collab-timeline-empty'));
-}
-
-// #50 S3: guidance history and composer state for the collaboration panel, built from the existing live-steering
-// task logs. The composer stays mounted across the 2 s poll so typing is never reset.
-const guidancePhaseLabels = { submitted: '已提交', delivered: '已投递', absorbed: '已吸收', unacknowledged: '未确认' };
-function taskGuidanceEntries(logs = []) {
-  const entries = [];
-  for (const log of logs || []) {
-    let value; try { value = JSON.parse(log.content); } catch { continue; }
-    if (value?.type !== 'steering') continue;
-    entries.push({
-      phase: value.phase || 'submitted',
-      instruction: value.instruction || '',
-      summary: value.summary || '',
-      actor: value.actor || '',
-      source: value.source || '',
-      at: log.created_at || null,
-    });
-  }
-  return entries;
-}
-function renderTaskGuidance(task, detail, progress, logs = []) {
-  const id = task?.id;
-  const previous = taskGuidanceState && taskGuidanceState.taskId === id ? taskGuidanceState : null;
-  const canManage = detail ? detail.can_manage !== false : previous?.canManage === true;
-  const enabled = canManage && !terminalStates.includes(task?.status);
-  taskGuidanceState = { taskId: id, enabled, canManage };
-  const form = $('task-guidance-form'), input = $('task-guidance-input'), submit = $('task-guidance-submit'), readonly = $('task-guidance-readonly');
-  if (form) form.hidden = !enabled;
-  if (input) input.disabled = !enabled;
-  if (submit) submit.disabled = !enabled || taskGuidanceSending;
-  if (readonly) {
-    readonly.hidden = enabled;
-    readonly.textContent = enabled ? '' : canManage === false ? '当前账号仅可查看，不能发送运行中指导。' : '任务已结束，不能再发送运行中指导。';
-  }
-  const host = $('task-guidance-list');
-  if (!host) return;
-  host.replaceChildren();
-  host.append(element('h3', '指导记录', 'task-guidance-list-title'));
-  const entries = taskGuidanceEntries(logs).slice(-8).reverse();
-  if (!entries.length) { host.append(element('p', '还没有运行中指导记录。', 'muted')); return; }
-  const list = element('ol', '', 'task-guidance-entries');
-  for (const entry of entries) {
-    const li = element('li', '', 'task-guidance-entry');
-    const head = element('div', '', 'task-guidance-entry-head');
-    const tone = entry.phase === 'absorbed' ? 'success' : entry.phase === 'unacknowledged' ? 'warning' : 'info';
-    head.append(badge(guidancePhaseLabels[entry.phase] || entry.phase, tone));
-    const when = deliverySummaryTime(entry.at);
-    if (when) head.append(element('span', when, 'muted'));
-    li.append(head);
-    const text = entry.phase === 'absorbed' && entry.summary ? entry.summary : entry.instruction || entry.summary;
-    if (text) li.append(element('p', clipText(text, 500), 'task-guidance-entry-text'));
-    if (entry.actor || entry.source) {
-      const actor = String(entry.actor).startsWith('user:') ? String(entry.actor).slice(5) : entry.actor;
-      const source = entry.source === 'console' ? '控制台' : entry.source === 'executing_role_reply' ? '执行角色回复' : entry.source || '';
-      li.append(element('p', [actor ? '操作者：' + actor : '', source ? '来源：' + source : ''].filter(Boolean).join(' · '), 'muted'));
-    }
-    list.append(li);
-  }
-  host.append(list);
 }

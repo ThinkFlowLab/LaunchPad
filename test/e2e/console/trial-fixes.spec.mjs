@@ -1,3 +1,4 @@
+import { taskNow } from '../helpers/task-page.mjs';
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
 import { promptEditor, promptReading } from '../helpers/prompt-editor.mjs';
 import { openModelCatalog } from '../helpers/open-model-folds.mjs';
@@ -82,6 +83,6 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   for(const caption of ['1. 公网 HTTPS','2. GitHub App','3. GitHub 登录','4. 安装','5. 模型','6. 规则','7. 完成'])await expect(page.getByRole('button',{name:caption,exact:true})).toBeVisible();
   await page.getByRole('button',{name:'7. 完成',exact:true}).click();const fresh=page.locator('#onboarding-panel .row').filter({hasText:'fixture/new-project'});await expect(fresh).toContainText('未启动');await expect(fresh.getByRole('button',{name:'启动并启用检视',exact:true})).toBeEnabled();await fresh.getByRole('button',{name:'启动并启用检视',exact:true}).click();await expect(page.locator('#onboarding-panel .row').filter({hasText:'fixture/new-project'})).toContainText('检视已开启');
   await page.goto(h.admin+'/#/tasks/timeline');await expect(page.locator('#timeline')).toContainText('第 2 步');await expect(page.locator('#timeline')).not.toContainText('undefined');const raw=page.locator('#timeline details').filter({has:page.locator('summary',{hasText:'原始 JSON'})});await expect(raw).not.toHaveAttribute('open','');await expect(page.locator('#timeline')).toContainText('Fixed the requested behavior');
-  await page.goto(h.admin+'/#/tasks/head-wait');await expect(page.locator('#timeline-live')).toContainText('PR 尚未指向刚推送的提交');await expect(page.locator('#timeline-live')).toContainText('c'.repeat(40));await expect(page.locator('#task-view')).not.toContainText('权限待处理');await page.setViewportSize({width:1365,height:900});expect(errors).toEqual([]);
+  await page.goto(h.admin+'/#/tasks/head-wait');await expect(taskNow(page)).toContainText('等 GitHub 更新 PR');await expect(taskNow(page)).toContainText('c'.repeat(12));await expect(page.locator('#task-view')).not.toContainText('权限待处理');await page.setViewportSize({width:1365,height:900});expect(errors).toEqual([]);
  }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
 });

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {loadConsole} from '../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 const text=node=>[node.textContent,...node.children.flatMap(text)].join(' ');
 const click=node=>node.listeners.click[0]({currentTarget:node});
@@ -9,7 +10,7 @@ const task={id:'task',repository_id:'101',kind:'review.issue',object_number:1,st
 test('task dialog explains retry conflicts and keeps the error after the immediate and later refresh',async()=>{
   for(const [code,message]of [['task_already_running','这个任务已经在执行或排队，不用再次重试。'],['task_not_retryable','这个任务已经结束，不能重试。']]){
     let reject=true;
-    const page=loadConsole(['static/app.js','static/views.js'],(method,path)=>method==='POST'?[reject?409:200,reject?{error:code}:{ok:true}]:path.endsWith('/logs')?[200,{logs:[]}]:[200,{task,publications:[]}]);
+    const page=loadConsoleShell((method,path)=>method==='POST'?[reject?409:200,reject?{error:code}:{ok:true}]:path.endsWith('/logs')?[200,{logs:[]}]:[200,{task,publications:[]}]);
     page.run("renderTimeline=()=>{};refreshLive=async()=>{};renderTaskSide=()=>{};keepOpen=(node,draw)=>draw();openTaskId='task';taskView.showModal();");
     try{
       await page.run('refreshTask();');await click(page.$('task-actions').querySelectorAll('button').find(node=>node.textContent==='重试'));

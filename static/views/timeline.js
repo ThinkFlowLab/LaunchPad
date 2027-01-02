@@ -96,27 +96,18 @@ function isDocumentScroller(node) {
   return typeof document !== 'undefined' && (node === document.scrollingElement || node === document.documentElement || node === document.body);
 }
 
-function renderTimeline(task, logs, roleRuns = []) {
-  const roleList = $('role-runs-list');
-  const list = $('timeline');
-  const live = liveText(task);
-  $('timeline-live').hidden = !live;
-  $('timeline-live').textContent = live || '';
-
-  if (Array.isArray(roleRuns) && roleRuns.length > 0 && roleList) {
-    list.hidden = true;
-    roleList.hidden = false;
-    renderRoleRunTimeline(task, logs, roleRuns, roleList);
-    return;
-  }
-
-  if (roleList) roleList.hidden = true;
-  list.hidden = false;
-  const cmdBox = $('timeline-command'), layout = $('task-layout');
-  if (cmdBox && layout && cmdBox.parentElement !== layout) {
-    if (typeof layout.insertBefore === 'function' && $('timeline-live')?.parentElement === layout) layout.insertBefore(cmdBox, $('timeline-live'));
-    else layout.append(cmdBox);
-  }
+/**
+ * The time line: the role runs and `entries` (task-timeline.js) in one order. A task from before the role runs keeps its
+ * log below the entries, one step per row.
+ */
+function renderTimeline(task, logs, roleRuns = [], entries = null) {
+  const roleList = $('role-runs-list'), list = $('timeline'), runs = Array.isArray(roleRuns) ? roleRuns : [];
+  if (entries) roleList._arrange = (nodes, shown) => arrangeTaskEntries(roleList, entries, nodes, shown);
+  if (runs.length || entries) renderRoleRunTimeline(task, logs, runs, roleList);
+  roleList.hidden = !roleList.childElementCount;
+  list.hidden = runs.length > 0 || !logs.length;
+  if (runs.length) return;
+  if ($('timeline-command').parentElement !== $('task-layout')) parkTaskCommand();
 
   let modelStep = 0;
   const box = scroller(list.parentElement), first = !list.childElementCount, atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
@@ -139,11 +130,12 @@ function renderTimeline(task, logs, roleRuns = []) {
     list.append(step(log));
   }
   if (snapshotProgress) setSnapshotStatus(snapshotProgress, snapshotProgress.prepared ? 'succeeded' : task.status);
-  if (isDocumentScroller(box) ? (!first && atBottom && box.scrollTop > 0) : (first ? !!live : atBottom)) box.scrollTop = box.scrollHeight;
+  if (isDocumentScroller(box) ? (!first && atBottom && box.scrollTop > 0) : (first ? task.status === 'running' : atBottom)) box.scrollTop = box.scrollHeight;
 }
 
 function assignLogsToRuns(logs, roleRuns) {
   const byRun = new Map(roleRuns.map(r => [r.run_id, []]));
+  if (!roleRuns.length) return byRun;
   const spans = roleRuns.map(r => ({
     id: r.run_id,
     role: r.role,
@@ -1391,12 +1383,13 @@ function buildRoleRunIoNodes(task, block, stepSpecs, readSource, promptState = {
 
 function buildRoleRunSummaryNode(block, modelMeta, totalSteps, durText) {
   const summary = element('summary', '', 'role-run-summary');
-  const left = element('div', '', 'role-run-title-row');
+  const left = element('div', '', 'role-run-title-row'), icon = element('span', '', 'task-entry-icon');
+  icon.append(consoleIcon('bot')); icon.setAttribute('aria-hidden', 'true');
   const nameNode = element('strong', `${block.index_label}. ${block.name}`, 'role-run-name');
   const badgeNode = badge(block.verdict_badge, roleVerdictTone(block.state));
   const briefNode = element('span', block.summary ? displayRoleSummary(block.summary) : '', 'role-run-brief');
   briefNode.hidden = !block.summary;
-  left.append(nameNode, badgeNode, briefNode);
+  left.append(nameNode, badgeNode);
   const right = element('div', '', 'role-run-meta');
   const modelNode = element('span', modelMeta || '', 'role-run-model');
   modelNode.hidden = !modelMeta;
@@ -1404,7 +1397,8 @@ function buildRoleRunSummaryNode(block, modelMeta, totalSteps, durText) {
   const durationNode = element('span', durText || '', 'role-run-duration');
   durationNode.hidden = !durText;
   right.append(modelNode, countNode, durationNode);
-  summary.append(left, right);
+  if (block.started_at) right.append(taskTimeNode(block.started_at));
+  summary.append(icon, left, right, briefNode);
   return { summary, nameNode, badgeNode, briefNode, modelNode, countNode, durationNode };
 }
 
@@ -2306,7 +2300,8 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       outer._ioState ||= {};
       if (!outer._body) outer._body = outer.querySelector?.('.role-run-body') || outer.children[1];
     }
-    outer.open = foldState.outer.has(runId) ? foldState.outer.get(runId) : true;
+    // The run that is going on starts open, and stays so when it ends; the others show their summary until the reader opens them.
+    outer.open = foldState.outer.has(runId) ? foldState.outer.get(runId) : block.state === 'running';
     updateRoleRunSummary(outer, block, modelMeta, totalSteps, durText);
 
     if (!outer._middle) {
@@ -2422,16 +2417,9 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     nextChildren.push(outer);
   }
 
-  syncChildrenInOrder(container, nextChildren);
+  syncChildrenInOrder(container, container._arrange ? container._arrange(nextChildren, roleRuns) : nextChildren);
 
-  if (cmdBox) {
-    const targetParent = activeBody || $('task-layout');
-    if (targetParent && cmdBox.parentElement !== targetParent) {
-      if (targetParent === $('task-layout') && typeof targetParent.insertBefore === 'function' && $('timeline-live')?.parentElement === targetParent) {
-        targetParent.insertBefore(cmdBox, $('timeline-live'));
-      } else {
-        targetParent.append(cmdBox);
-      }
-    }
-  }
+  // The output of the command that runs now belongs to the run that started it.
+  if (!activeBody) parkTaskCommand();
+  else if (cmdBox.parentElement !== activeBody) activeBody.append(cmdBox);
 }

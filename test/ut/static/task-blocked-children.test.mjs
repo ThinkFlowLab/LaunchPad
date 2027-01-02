@@ -1,12 +1,12 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConsole } from '../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 // #1285: when every unreturned child waits on the project computer or its configuration, the parent used to show only
 // "automatically continues when any result arrives". The summary now names each child's status, error code and recovery.
 // The aggregate cause and settings destination must come from each child's failure cause (status + error code), so a
 // model/repository wait never opens the wrong settings page and disagreeing children fall back to the child entries.
-const scripts = ['static/app/states.js', 'static/app/state.js', 'static/app/api.js', 'static/app/addresses.js', 'static/views.js'];
 const child = (id, status, error_code, recovery) => ({ id, status, error_code, recovery });
 const task = (blocked, error_cause = null) => ({
   id: 'parent', repository_id: '101', status: 'waiting_coordination', error_code: 'task_children_pending',
@@ -19,105 +19,83 @@ const block = (children, { cause = null, destination = null, mixed = false, labe
   cause, destination, mixed, label, action, children,
 });
 
+/** How the task stands, drawn as the last entry of its time line. */
+const standing = (page, value) => {
+  const shown = JSON.parse(page.run(`JSON.stringify((({ title, lines, tone }) => ({ title, lines, tone }))(taskNow({ task: ${JSON.stringify(value)} })))`));
+  const node = page.run(`taskEntryNode({ key: 'now', at: null, ...taskNow({ task: ${JSON.stringify(value)} }) })`);
+  return { ...shown, children: (node.querySelector('.task-blocked-children')?.children || []).map(item => item.children.map(part => part.textContent)), settings: node.querySelectorAll('button').at(-1)?.textContent };
+};
+
 test('#1285: an all-waiting parent lists each child, derives its settings entry and does not rebuild unchanged polls', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+  const page = loadConsoleShell();
   const environment = task(block([
     child('c-env', 'waiting_environment', 'fixture_tool_scope_denied', '环境或外部条件恢复后子任务会自动继续。'),
     child('c-config', 'waiting_configuration', 'model_not_configured', '按子任务说明修正模型配置后子任务会自动继续。'),
   ], { cause: 'environment', destination: { section: 'machine', caption: '检查项目电脑' }, label: '子任务等待项目电脑或运行环境',
     action: '检查项目电脑或运行环境，并打开子任务查看各自的阻塞原因；条件恢复后子任务会自动继续。' }));
-  page.run(`renderTaskSummaryBody(${JSON.stringify(environment)}, {})`);
-  const box = page.$('task-fault-box');
-  assert.equal(box.hidden, false);
-  assert.equal(box.classList.contains('task-blocked-callout'), true);
-  assert.equal(box.children[0].textContent, '子任务阻塞原因：');
-  assert.equal(box.children[1].textContent, '子任务等待项目电脑或运行环境（2 个子任务）');
-  const rows = box.children[2].children;
-  assert.equal(box.children[2].className, 'task-blocked-children');
-  assert.deepEqual(rows.map(item => item.children[0].tagName), ['BUTTON', 'BUTTON']);
-  assert.deepEqual(rows.map(item => item.children[0].textContent), ['子任务 c-env', '子任务 c-config']);
-  assert.deepEqual(rows.map(item => item.children[1].textContent), [
-    ' · 等待环境 · fixture_tool_scope_denied · 环境或外部条件恢复后子任务会自动继续。',
-    ' · 配置待补 · model_not_configured · 按子任务说明修正模型配置后子任务会自动继续。',
+  const shown = standing(page, environment);
+  assert.equal(shown.title, '2 个子任务停下：子任务等待项目电脑或运行环境');
+  assert.equal(shown.tone, 'warning');
+  assert.match(shown.lines[0], /^检查项目电脑或运行环境/);
+  assert.deepEqual(shown.children, [
+    ['任务 c-env', ' · 等待环境 · fixture_tool_scope_denied · 环境或外部条件恢复后子任务会自动继续。'],
+    ['任务 c-config', ' · 配置待补 · model_not_configured · 按子任务说明修正模型配置后子任务会自动继续。'],
   ]);
-  assert.match(box.children[3].textContent, /检查项目电脑或运行环境/);
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run(`taskConfigurationDestination(${JSON.stringify(environment)})`))), { section: 'machine', caption: '检查项目电脑' });
+  assert.equal(shown.settings, '打开运行环境设置');
 
-  // The poll redraws the same aggregate object: the focusable child button must survive until the content changes.
-  const button = rows[0].children[0];
-  page.run(`renderTaskSummaryBody(${JSON.stringify(environment)}, {})`);
-  assert.equal(page.$('task-fault-box').children[2].children[0].children[0], button);
+  // The poll draws the same aggregate again: the button of a child must survive until the content changes.
+  const draw = value => page.run(`globalThis.__list ||= element('div'); __list.replaceChildren(...arrangeTaskEntries(__list, { items: [], now: { key: 'now', at: null, ...taskNow({ task: ${JSON.stringify(value)} }) } }, [], [])); __list.querySelector('.task-blocked-children button')`);
+  const button = draw(environment);
+  assert.equal(draw(environment), button);
   const changed = structuredClone(environment);
   changed.structured.children.blocked.children[0].recovery = '等待环境恢复后子任务会自动继续。';
-  page.run(`renderTaskSummaryBody(${JSON.stringify(changed)}, {})`);
-  assert.notEqual(page.$('task-fault-box').children[2].children[0].children[0], button);
-  assert.match(page.$('task-fault-box').children[2].children[0].children[1].textContent, /等待环境恢复/);
+  assert.notEqual(draw(changed), button);
+  assert.match(page.run("__list.querySelector('.task-blocked-children')").children[0].children[1].textContent, /等待环境恢复/);
 });
 
 test('#1285: recovery follows the real child causes and mixed causes stay neutral', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
+  const page = loadConsoleShell(), destination = value => JSON.parse(page.run(`JSON.stringify(taskConfigurationDestination(${JSON.stringify(value)}))`));
   const configuration = task(block([child('c-role', 'waiting_configuration', 'role_configuration_changed', '按子任务说明修正配置后子任务会自动继续。')],
     { cause: 'role_configuration', destination: { section: 'roles', caption: '打开角色配置' }, label: '子任务等待配置', action: '按子任务说明修正项目、角色或集成配置；条件满足后子任务会自动继续。' }));
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run(`taskConfigurationDestination(${JSON.stringify(configuration)})`))), { section: 'roles', caption: '打开角色配置' });
-  page.run(`renderTaskSummaryBody(${JSON.stringify(configuration)}, {})`);
-  assert.match(page.$('task-fault-box').children[1].textContent, /子任务等待配置/);
+  assert.deepEqual(destination(configuration), { section: 'roles', caption: '打开角色设置' });
+  assert.match(standing(page, configuration).title, /子任务等待配置/);
 
   const model = task(block([child('c-model', 'waiting_configuration', 'model_not_configured', '按子任务说明修正模型配置后子任务会自动继续。')],
     { cause: 'model', destination: { section: 'model', caption: '打开项目模型配置' }, label: '子任务等待模型配置', action: '按子任务说明修正项目模型配置；条件满足后子任务会自动继续。' }));
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run(`taskConfigurationDestination(${JSON.stringify(model)})`))), { section: 'model', caption: '打开项目模型配置' });
+  assert.deepEqual(destination(model), { section: 'model', caption: '打开模型设置' });
 
   // Repository-class waits have no settings page; the parent offers the child entries instead of guessing one.
   const repository = task(block([child('c-repo', 'waiting_configuration', 'repository_has_no_commit', '按子任务说明修正仓库内容或规则后子任务会自动继续。')],
     { cause: 'repository', label: '子任务等待仓库内容或规则修正', action: '按子任务说明修正仓库内容或规则；条件满足后子任务会自动继续。' }));
-  assert.equal(page.run(`taskConfigurationDestination(${JSON.stringify(repository)})`), null);
-  page.run(`renderTaskHeader(${JSON.stringify(repository)}, {}); renderTaskSummaryBody(${JSON.stringify(repository)}, {})`);
-  assert.equal(page.$('task-actions').children[0].textContent, '查看子任务');
-  assert.match(page.$('task-fault-box').children[1].textContent, /仓库内容或规则/);
+  assert.equal(destination(repository), null);
+  assert.match(standing(page, repository).title, /仓库内容或规则/);
+  assert.equal(standing(page, repository).settings, '任务 c-repo');
 
   const mixed = task(block([
     child('c-model', 'waiting_configuration', 'model_not_configured', '按子任务说明修正模型配置后子任务会自动继续。'),
     child('c-repo', 'waiting_configuration', 'repository_has_no_commit', '按子任务说明修正仓库内容或规则后子任务会自动继续。'),
   ], { mixed: true }));
-  assert.equal(page.run(`taskConfigurationDestination(${JSON.stringify(mixed)})`), null);
-  page.run(`renderTaskHeader(${JSON.stringify(mixed)}, {}); renderTaskSummaryBody(${JSON.stringify(mixed)}, {})`);
-  assert.equal(page.$('task-actions').children[0].textContent, '查看子任务');
-  assert.equal(page.$('task-fault-box').children[1].textContent, '子任务分别等待不同原因（2 个子任务）');
+  assert.equal(destination(mixed), null);
+  assert.equal(standing(page, mixed).title, '2 个子任务停下：子任务分别等待不同原因');
 
-  // A sibling that can still return keeps the ordinary wait-first contract: no aggregate child list is invented.
+  // A sibling that can still return keeps the ordinary wait: no list of children is invented.
   const ordinary = task(null);
-  page.run(`renderTaskSummaryBody(${JSON.stringify(ordinary)}, {})`);
-  assert.equal(page.$('task-fault-box').hidden, false);
-  assert.equal(page.$('task-fault-box').children[0].textContent, '异常原因：');
-  assert.equal(page.$('task-fault-box').classList.contains('task-blocked-callout'), false);
-  assert.equal(page.run(`taskConfigurationDestination(${JSON.stringify(ordinary)})`), null);
-});
-
-test('#1285: the progress sentence keeps only the short aggregate label while the callout owns the action', () => {
-  const page = loadConsole(scripts, async () => [200, {}]);
-  const blocked = block([child('c-role', 'waiting_configuration', 'role_configuration_changed', '按子任务说明修正配置后子任务会自动继续。')],
-    { cause: 'role_configuration', destination: { section: 'roles', caption: '打开角色配置' }, label: '子任务等待配置', action: '按子任务说明修正项目、角色或集成配置；条件满足后子任务会自动继续。' });
-  // The server keeps error_cause.action empty for the parent; the callout still carries the full advice.
-  const waiting = task(blocked, { cause: 'role_configuration', label: '子任务等待配置', action: '' });
-  assert.equal(page.run(`liveText(${JSON.stringify(waiting)})`), '已暂停：等待协调 · 子任务等待配置（task_children_pending）。');
-  assert.equal(page.run(`taskNextStep(${JSON.stringify(waiting)}, null)`), '已暂停（等待协调）：子任务等待配置。');
-  page.run(`renderTaskSummaryBody(${JSON.stringify(waiting)}, {})`);
-  assert.match(page.$('task-fault-box').children[3].textContent, /按子任务说明修正项目、角色或集成配置/);
+  assert.deepEqual([standing(page, ordinary).title, standing(page, ordinary).children], ['等子任务完成', []]);
+  assert.equal(destination(ordinary), null);
 });
 
 describe('task-goal-text', () => {
   // #1106: a review task's goal quotes the pull request body. The task view kept it on one line and showed the bot's hidden
   // `<!-- dept-bot:… -->` marker, which GitHub never shows. The goal now keeps its line breaks and leaves HTML comments out.
-  const scripts = ['static/app/state.js', 'static/app/api.js', 'static/views.js'];
-
   test('#1106: the task goal keeps its line breaks and leaves out HTML comments such as the bot markers', () => {
-    const page = loadConsole(scripts, async () => [200, {}]);
+    const page = loadConsoleShell();
     const goal = 'review.pr: Fix add. Requested result: ## What changed\n\nAdd rejects negatives.   \n\n\n\n### Tests\n\n```\nnpm test\n```\n\n<!-- dept-bot:'
       + 'a'.repeat(48) + ' -->\n\n<!-- dept-bot:' + 'b'.repeat(48) + ' -->';
-    page.run(`renderTaskSummaryBody({ id: 't', status: 'running', summary: 'Fix add', structured: { contract: { goal: ${JSON.stringify(goal)}, criteria: [] } } }, {})`);
+    page.run(`renderTaskAbout({ id: 't', status: 'running', summary: 'Fix add', structured: { contract: { goal: ${JSON.stringify(goal)}, criteria: [] } } }, {})`);
     const [label, text] = page.$('task-goal-box').children[0].children;
-    assert.equal(label.textContent, '任务目标：');
-    // The span is the one styled white-space: pre-wrap (static/views.css), so the breaks show as written.
-    assert.equal(text.className, 'task-goal-text');
+    assert.equal(label.textContent, '目标');
+    // The line is styled white-space: pre-wrap (static/views.css), so the breaks show as written.
+    assert.equal(text.classList.contains('task-goal-text'), true);
     assert.equal(text.textContent, 'review.pr: Fix add. Requested result: ## What changed\n\nAdd rejects negatives.\n\n### Tests\n\n```\nnpm test\n```');
     // A comment the stored goal cut off ends the text; a goal that is only a comment falls back to the task's own label.
     assert.equal(page.run(`goalText('Body\\n<!-- dept-bot:abc')`), 'Body');
@@ -133,26 +111,18 @@ describe('task-preemption-status', () => {
     summary: 'Docs task', error_detail: caption, error_cause: { cause: 'task_changed', label: '任务条件已变化', action: caption, automatic: true } });
 
   test('#476: a preempted task says it kept its queue ticket and its retry budget', () => {
-    const page = loadConsole(scripts, async () => [200, {}]);
-    const text = page.run(`liveText(${JSON.stringify(preempted('被更高优先级任务抢占，保留原排队序号、不消耗重试'))})`);
-    assert.match(text, /更高优先级/);
-    assert.match(text, /排队序号/);
-    assert.match(text, /不消耗重试/);
+    const page = loadConsoleShell();
+    const { title, lines } = standing(page, preempted('被更高优先级任务抢占，保留原排队序号、不消耗重试'));
+    assert.match(title, /优先级更高/);
+    assert.match(lines[0], /不消耗重试/);
     // `queue_seq` is a monotonic ticket, not the current position: a queue holding a few tasks would make "第 12 位" lie.
-    assert.match(text, /原排队序号 12/);
-    assert.doesNotMatch(text, /第 12 位/);
+    assert.match(lines[0], /排队序号 12/);
+    assert.doesNotMatch(lines[0], /第 12 位/);
     // The task card names the same reason where it shows a fault, instead of the raw error code.
     assert.equal(page.run('taskErrorText("preempted_by_priority")'), '被更高优先级任务抢占，保留原排队序号、不消耗重试');
-    // A plain queued task, and a task waiting for another reason, keep their existing wording.
-    const plain = { ...preempted(null), error_code: null, error_cause: null };
-    assert.equal(page.run(`liveText(${JSON.stringify(plain)})`), '排队中，等待这个仓库的虚拟电脑空闲…');
     assert.equal(page.run('taskErrorText("model_unavailable")'), 'model_unavailable');
-    // The next-step line in the same view says what happened too, instead of the plain queue wait (a task that only
-    // gave up its slot keeps its place, not its turn at the front of a fresh queue).
-    const next = page.run(`taskNextStep(${JSON.stringify(preempted(null))},null,null)`);
-    assert.match(next, /更高优先级/);
-    assert.match(next, /原排队序号 12/);
-    assert.equal(page.run(`taskNextStep(${JSON.stringify({...preempted(null),error_code:null,error_cause:null})},null,null)`), '排队中：等这个仓库的项目电脑空闲后开始。');
+    // A plain queued task only waits for its turn.
+    assert.equal(standing(page, { ...preempted(null), error_code: null, error_cause: null }).title, '排队中，轮到后自动开始');
   });
 });
 

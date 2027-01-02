@@ -8,7 +8,7 @@ import {GitHub} from '../../../../dist/github/client.js';
 import {Redactor,networkReason} from '../../../../dist/agent/common.js';
 import {automaticState,classifiedCodes,explainFailure,failureCause} from '../../../../dist/agent/failures.js';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
-import {loadConsole} from '../../../fixtures/console-page.mjs';
+import {loadConsoleShell} from '../../../fixtures/console-shell.mjs';
 import ts from 'typescript';
 import {eachCall,sourceFile,stringValues} from '../../../fixtures/source-tree.mjs';
 
@@ -269,8 +269,9 @@ test('a needs_replan retry starts over only while nothing was written to GitHub'
   assert.deepEqual({...await retry()},{phase:'publish',attempt:2,status:'queued'});
 });
 
-test('the console names the cause and the next step in the timeline, the live line and the task facts',()=>{
-  const page=loadConsole(['static/app.js','static/views.js'],()=>[404,{}]);
+test('the console names the cause and the next step in the log and at the end of the time line',()=>{
+  const page=loadConsoleShell(()=>[404,{}]);
+  const now=task=>JSON.parse(page.run(`JSON.stringify((({title,lines})=>[title,...lines])(taskNow({task:${JSON.stringify(task)}})))`));
   const cause={cause:'external',label:'外部服务或网络波动',action:'不是配置问题，bot 会自动重试，一般无需处理。',automatic:true};
   const text=code=>page.run(`(() => { const visible=node=>[node.textContent,...node.children.map(visible)].filter(Boolean).join('\\n'); return visible(${code}); })()`);
   const fault=JSON.stringify({type:'fault',state:'retry_wait',code:'github_response_unknown',detail:'GitHub 请求 POST /repos/o/r/pulls 返回 HTTP 500，写入结果尚未确认：Server Error'});
@@ -279,15 +280,15 @@ test('the console names the cause and the next step in the timeline, the live li
   // A log read from an older server has no cause and keeps the previous rendering.
   assert.match(text(`step({id:'2',content:${JSON.stringify(fault)}})`),/任务暂停或失败[\s\S]*github_response_unknown/);
   const task={id:'t',kind:'development.issue',object_number:1,status:'retry_wait',phase:'publish',error_code:'github_response_unknown',error_cause:cause,retry_count:2};
-  assert.equal(page.run(`liveText(${JSON.stringify(task)})`),'已暂停：等待重试 · 外部服务或网络波动（github_response_unknown）。同一种失败已连续出现 2 次，满 5 次后改为每 8 小时重试。不是配置问题，bot 会自动重试，一般无需处理。');
+  assert.deepEqual(now(task),['任务停下：外部服务或网络波动（github_response_unknown）','不是配置问题，bot 会自动重试，一般无需处理。','已重试 2 次。']);
   for(const [code,status] of [['github_response_unknown','retry_wait'],['execution_interrupted','waiting_environment']]){
     const next_run_at=Date.now()+5000,short={...task,status,error_code:code,error_cause:explainFailure(code,status),next_run_at};
     assert.equal(short.error_cause.attempt_retry,true);
-    assert.ok(page.run(`liveText(${JSON.stringify(short)})`).includes('下次重试：'+page.run(`timestamp(${next_run_at})`)));
+    assert.ok(now(short).at(-1).endsWith('下次重试：'+page.run(`timestamp(${next_run_at})`)+'。'));
   }
   const slow={...task,retry_count:5,retry_cycle_started_at:Date.now(),next_run_at:Date.now()+8*60*60*1000,error_cause:explainFailure(task.error_code,task.status,undefined,Date.now())};
-  assert.match(page.run(`liveText(${JSON.stringify(slow)})`),/大约 8 小时后再试[\s\S]*下次重试：/);
+  assert.match(now(slow).join('\n'),/大约 8 小时后再试[\s\S]*下次重试：/);
   const replan={...task,status:'needs_replan',error_code:'base_branch_changed',error_cause:{cause:'task_changed',label:'任务条件已变化',action:'点「重试」会基于最新的基础分支重新规划。'}};
-  assert.equal(page.run(`liveText(${JSON.stringify(replan)})`),'已暂停：需重新规划 · 任务条件已变化（base_branch_changed）。点「重试」会基于最新的基础分支重新规划。');
+  assert.deepEqual(now(replan),['任务停下：任务条件已变化（base_branch_changed）','点「重试」会基于最新的基础分支重新规划。']);
   assert.equal(page.run(`faultSummary('github_permission_403',{label:'GitHub 权限或配置'})`),'GitHub 权限或配置（github_permission_403）');
 });

@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConsole } from '../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 const text = node => [node.textContent, ...node.children.map(text)].filter(Boolean).join('\n');
 const byTestId = (node, id) => node.dataset?.testid === id ? node : node.children.map(child => byTestId(child, id)).find(Boolean) || null;
 
 function fixture(t, summary) {
   const task = { id: 'task', repository_id: '101', kind: 'task.request', object_number: 49, status: 'completed', phase: 'done', summary: '交付摘要', attempt: 1, queue_seq: 1, created_at: '2026-12-19T06:30:00Z', updated_at: '2026-12-19T06:55:00Z', result: { summary: '完成', unknowns: ['需要人工确认'] } };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     if (path === '/api/tasks/task') return [200, { task, publications: [] }];
     if (path === '/api/tasks/task/logs') return [200, { logs: [] }];
     if (path === '/api/tasks/task/delivery-summary') return summary ? [200, summary] : [404, { error: 'task_not_found' }];
@@ -33,30 +33,27 @@ const summary = {
   compliance: [{ issue_number: 49, requirements: [{ requirement: '控制台摘要', status: 'covered', evidence: 'server-test' }] }],
 };
 
-test('task detail renders the read-only trust-delivery block and embeds it in a non-PR result', async t => {
+test('the changes pane says how a delivery was checked, once, and leaves its goal and milestones to the other panes', async t => {
   const f = fixture(t, summary); await f.open();
-  const host = f.page.$('task-delivery-summary');
-  assert.equal(host.hidden, false);
-  const body = text(host);
-  for (const label of ['交付信任摘要', 'Issue #49', '改动意图', '实现交付信任摘要', '分层改动导读', '摘要模块', '关联 Issue 验收对照', '控制台摘要', '过程里程碑', '人工指导', '关注只读边界', '验证证据', 'npm test', '已知风险与假设', '需要人工确认']) assert.ok(body.includes(label), label);
-  const embedded = byTestId(f.page.$('task-side'), 'task-result-delivery-summary');
-  assert.ok(embedded, 'non-PR result embeds the same summary');
-  const embeddedText = text(embedded);
-  assert.ok(embeddedText.includes('交付信任摘要'));
-  assert.ok(embeddedText.includes('实现交付信任摘要'));
-  assert.ok(embeddedText.includes('需要人工确认'));
+  const host = f.page.$('task-delivery-summary'), sections = host.children.map(node => node.dataset.testid), body = text(host);
+  assert.deepEqual(sections, ['delivery-summary-verification', 'delivery-summary-walkthrough', 'delivery-summary-compliance', 'delivery-summary-risks']);
+  for (const label of ['验证', 'npm test', '改动导读', '摘要模块', 'src/a.ts', '影响：只读', '和 Issue 的要求对照', 'Issue #49', '控制台摘要', '满足', '风险与假设', '需要人工确认']) assert.ok(body.includes(label), label);
+  for (const elsewhere of ['实现交付信任摘要', '先写模块', '关注只读边界']) assert.ok(!body.includes(elsewhere), elsewhere);
+  assert.match(text(f.page.$('role-runs-list')), /方案已定[\s\S]*先写模块/);
+  assert.match(text(f.page.$('task-result')), /完成/);
+  assert.equal(byTestId(f.page.$('task-side'), 'delivery-summary-verification'), null, 'the records do not repeat it');
 });
 
-test('a delivery without a check on record says so instead of counting none as passed', async t => {
+test('a delivery without a check on record shows only what the role reported, and never counts none as passed', async t => {
   const verification = { total: 0, passed: 0, failed: 0, running: 0, commands: [], reported_tests: ['手工核对'] };
   const f = fixture(t, { ...summary, delivery_summary: { ...summary.delivery_summary, verification } }); await f.open();
   const section = text(byTestId(f.page.$('task-delivery-summary'), 'delivery-summary-verification'));
-  assert.ok(section.includes('没有测试、类型检查、lint 或构建命令的运行记录。') && section.includes('手工核对'), section);
+  assert.ok(section.includes('角色报告的测试：手工核对'), section);
   assert.ok(!section.includes('通过'), section);
 });
 
-test('task detail hides the trust-delivery block when the summary endpoint has nothing', async t => {
+test('without a delivery summary the pane keeps the result and nothing else', async t => {
   const f = fixture(t, null); await f.open();
   assert.equal(f.page.$('task-delivery-summary').hidden, true);
-  assert.equal(byTestId(f.page.$('task-side'), 'task-result-delivery-summary'), null);
+  assert.equal(f.page.$('task-result').hidden, false);
 });

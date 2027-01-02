@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskTab } from '../../helpers/task-page.mjs';
 import { openTaskFromRow } from '../../helpers/project-tasks.mjs';
 import { rmSync } from 'node:fs';
 import { nextFrames } from '../../helpers/settle.mjs';
@@ -216,7 +217,7 @@ test('#756: #editor and #detail take their accessible name from their visible ti
     // The delivery dialog names itself after the heading the reader sees: 投递详情. The task page opens that same dialog.
     await page.goto(h.admin + '/#/projects/101/tasks');
     await openTaskFromRow(page, 'dialog-task');
-    await page.locator('#task-external-bar').getByRole('button', { name: '查看投递', exact: true }).click();
+    await taskTab(page, '记录'); await page.locator('#task-side').getByRole('button', { name: '查看投递', exact: true }).click();
     const detail = page.locator('#detail');
     await expect(detail.getByRole('heading', { name: '投递详情', exact: true })).toBeVisible();
     await expect(detail).toHaveAccessibleName('投递详情');

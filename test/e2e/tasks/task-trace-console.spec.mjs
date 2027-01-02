@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { taskMenu, taskTab } from '../helpers/task-page.mjs';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { authorizeKnowledgeTask } from '../../fixtures/knowledge-fixture.mjs';
@@ -30,22 +31,20 @@ test('task logs load a bounded recent page, load earlier evidence on demand and 
   const f = await fixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
     await login(page, f); await open(page, 'trace-page');
-    await page.locator('#task-diagnostics-summary').click();
     await expect(page.locator('#timeline .step')).toHaveCount(100);
     await expect(page.locator('#timeline')).not.toContainText('Public output 0');
     await expect(page.locator('#timeline')).toContainText('Public output 214');
     await expect(page.locator('#task-view')).not.toContainText('PRIVATE_REASONING_SENTINEL');
-    await expect(page.locator('#task-log-controls')).toContainText('还有更早记录');
-    await page.getByRole('button', { name: '加载更早日志', exact: true }).click();
+    await page.getByRole('button', { name: '加载更早的记录', exact: true }).click();
     await expect(page.locator('#timeline .step')).toHaveCount(200);
-    await page.getByRole('button', { name: '加载更早日志', exact: true }).click();
+    await page.getByRole('button', { name: '加载更早的记录', exact: true }).click();
     await expect(page.locator('#timeline .step')).toHaveCount(215);
-    await expect(page.getByRole('button', { name: '加载更早日志', exact: true })).toBeHidden();
+    await expect(page.getByRole('button', { name: '加载更早的记录', exact: true })).toBeHidden();
     await seed(f.h.store, "INSERT INTO task_logs(id,task_id,content) VALUES('increment','trace-page',?)", JSON.stringify({ type: 'command', command: 'npm test', output: 'Incremental public result', exit_code: 0 }));
-    await page.getByRole('button', { name: '刷新任务', exact: true }).click();
+    await taskMenu(page, '刷新');
     const output = page.locator('#timeline details').filter({ hasText: 'Incremental public result' });
     await expect(output).toHaveAttribute('open', '');
-    await page.getByRole('button', { name: '刷新任务', exact: true }).click(); await expect(output).toHaveAttribute('open', '');
+    await taskMenu(page, '刷新'); await expect(output).toHaveAttribute('open', '');
     for (const width of [320, 390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.locator('#task-view').evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
@@ -58,20 +57,20 @@ test('a log outage keeps readable evidence, while a revoked task read clears all
   const f = await fixture();
   await page.clock.install();
   try {
-    await login(page, f); await open(page, 'trace-page'); await page.locator('#task-diagnostics-summary').click(); await expect(page.locator('#timeline .step')).toHaveCount(100);
+    await login(page, f); await open(page, 'trace-page'); await expect(page.locator('#timeline .step')).toHaveCount(100);
     await page.route('**/api/tasks/trace-page/logs?*', route => route.fulfill({ status: 503, json: { error: 'logs_unavailable' } }));
-    await page.getByRole('button', { name: '刷新任务', exact: true }).click();
+    await taskMenu(page, '刷新');
     await expect(page.locator('#task-log-controls [role=alert]')).toContainText('logs_unavailable');
     await expect(page.locator('#timeline .step')).toHaveCount(100);
-    await page.unroute('**/api/tasks/trace-page/logs?*'); await page.getByRole('button', { name: '重新读取日志', exact: true }).click();
+    await page.unroute('**/api/tasks/trace-page/logs?*'); await page.getByRole('button', { name: '重新读取记录', exact: true }).click();
     await expect(page.locator('#task-log-controls [role=alert]')).toBeEmpty();
     await page.route('**/api/tasks/trace-page/retry', route => route.fulfill({ status: 409, json: { error: 'task_already_running' } }));
     await page.getByRole('button', { name: '重试', exact: true }).click();
     await expect(page.getByRole('button', { name: '重试', exact: true })).toBeEnabled();
     await expect(page.locator('#task-error')).toContainText('不用再次重试');
     await page.route('**/api/tasks/trace-page', route => route.fulfill({ status: 403, json: { error: 'repository_forbidden' } }));
-    await page.getByRole('button', { name: '刷新任务', exact: true }).click();
-    await expect(page.getByRole('heading', { name: '任务暂不可访问', exact: true })).toBeVisible();
+    await taskMenu(page, '刷新');
+    await expect(page.getByRole('heading', { name: '读不到这个任务', exact: true })).toBeVisible();
     await expect(page.locator('#timeline .step')).toHaveCount(0); await expect(page.locator('#task-side')).toBeEmpty();
     await page.unroute('**/api/tasks/trace-page');
     // A terminal answer ends the poll, so nothing is read again until the person asks for it.
@@ -81,12 +80,10 @@ test('a log outage keeps readable evidence, while a revoked task read clears all
     // The explicit read in the same open dialog rebuilds the logs and the complete action bar.
     await page.getByRole('button', { name: '重新读取', exact: true }).click();
     await expect(page.locator('#timeline .step')).toHaveCount(100, { timeout: 10000 });
-    await expect(page.getByRole('button', { name: '刷新任务', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '重试', exact: true })).toBeVisible();
     await expect(page.locator('#task-side')).not.toBeEmpty();
     await page.keyboard.press('Escape'); await open(page, 'trace-page');
     await expect(page.locator('#timeline .step')).toHaveCount(100);
-    await expect(page.getByRole('button', { name: '刷新任务', exact: true })).toBeVisible();
   } finally { await f.close(); }
 });
 
@@ -197,14 +194,14 @@ test.describe('task-step-io', () => {
       await page.goto(f.h.admin + '/#/tasks/t-io');
       const detail = page.locator('#task-view');
       await expect(detail).toContainText('#296 类 Agent 对话视图');
-      await page.locator('#task-diagnostics-summary').click();
       const runs = detail.locator('#role-runs-list > details.role-run-fold');
       await expect(runs).toHaveCount(3);
 
-      // Every completed role shows input and output directly, without expanding the run first.
+      // A finished role is one line; opening it shows input and output, with the steps between them folded.
       for (const index of [0, 1, 2]) {
         const run = runs.nth(index);
-        expect(await run.evaluate(el => el.open)).toBe(true);
+        expect(await run.evaluate(el => el.open)).toBe(false);
+        await run.locator(':scope > summary').click();
         await expect(run.locator('.role-run-input')).toBeVisible();
         await expect(run.locator('.role-run-output')).toBeVisible();
         const middle = run.locator('details.role-middle-fold');
@@ -304,18 +301,17 @@ test.describe('task-step-io', () => {
     try {
       await login(page, f);
       await page.goto(f.h.admin + '/#/tasks/t-io');
-      await page.locator('#task-diagnostics-summary').click();
       await page.route('**/api/tasks/t-io/runs/run-dev/steps', async route => {
         const response = await route.fetch();
         await gate;
         await route.fulfill({ response });
       });
-      const dev = page.locator('#role-runs-list > details.role-run-fold').nth(1);
+      const dev = page.locator('#role-runs-list > details.role-run-fold').nth(1); await dev.locator(':scope > summary').click();
       const middle = dev.locator('details.role-middle-fold');
       await middle.locator(':scope > summary').click();
       await expect(middle).toContainText('正在读取本棒中间过程');
       // A refresh advances the task read version while the per-run steps request is still in flight.
-      await page.getByRole('button', { name: '刷新任务', exact: true }).click();
+      await taskMenu(page, '刷新');
       release();
       const refreshedMiddle = page.locator('#role-runs-list > details.role-run-fold').nth(1).locator('details.role-middle-fold');
       await expect(refreshedMiddle).toContainText('已完成修复并补充测试。');
@@ -384,13 +380,13 @@ test.describe('event-subscriptions', () => {
       await expect(page.locator('#task-badges')).toContainText('等待事件');
       const topBarSub = page.getByTestId('task-subscriptions-bar');
       await expect(topBarSub).toBeVisible();
-      await expect(topBarSub).toContainText('等待触发');
-      await expect(topBarSub).toContainText('workflow_run/check_suite');
+      await expect(topBarSub).toContainText('正在等待');
+      await expect(topBarSub).toContainText('workflow_run / check_suite');
       await expect(topBarSub).toContainText('run_id=94021');
-      await expect(topBarSub).toContainText('超时唤醒');
+      await expect(topBarSub).toContainText('最晚等到');
 
-      // Expand folded detail archive to verify the full 事件订阅 card as well
-      await page.locator('details.task-archive-fold > summary').click();
+      // The records have every subscription of the task, also those that are over.
+      await taskTab(page, '记录');
       const card = page.getByTestId('task-subscriptions-card');
       await expect(card).toBeVisible();
       await expect(card).toContainText('当前有 1 条待触发订阅');

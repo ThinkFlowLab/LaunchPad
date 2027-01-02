@@ -38,7 +38,7 @@ test('the mobile project overview keeps a compact new-task entry and carries the
   } finally { await f.close(); }
 });
 
-test('new task uses a real management receipt, persists the contract and opens the task with its existing retry action', async ({ page }) => {
+test('new task uses a real management receipt, persists the contract and opens the task, which a person can continue after a pause', async ({ page }) => {
   const f = await fixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
      await login(page, f); await fill(page);
@@ -59,7 +59,7 @@ test('new task uses a real management receipt, persists the contract and opens t
     // Pause through the same real management API used by the existing management-chat action.
     expect((await f.admin('/api/tasks/' + id + '/pause', 'POST', {})).status).toBe(201);
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT status FROM tasks WHERE id=${id}`)[0].status).toBe('paused');
-    await page.getByRole('button', { name: '重试', exact: true }).click();
+    await page.getByRole('button', { name: '继续执行', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT status FROM tasks WHERE id=${id}`)[0].status).toBe('queued');
     expect(createCount(f)).toBe(1); expect(errors).toEqual([]);
     await page.keyboard.press('Escape'); await page.getByRole('button', { name: '再建一个任务', exact: true }).click();

@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConsole } from '../../fixtures/console-page.mjs';
+import { loadConsoleShell } from '../../fixtures/console-shell.mjs';
 
 // #739: 401/403/404 on the task detail cannot start working by retrying: the page has already said the task is out of
 // reach, so the poll has to stop and offer an explicit read instead. Only a recoverable failure (5xx, network) keeps
 // polling, and it backs off instead of hitting a failing endpoint every five seconds.
 function taskPage(detail) {
   const requests = [];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+  const page = loadConsoleShell((_method, path) => {
     requests.push(path);
     if (path.endsWith('/logs')) return [200, { logs: [], log_page: { has_older: false, has_newer: false } }];
     if (path.includes('/roles?')) return [200, { instances: [], assignments: [], runs: [], snapshots: {} }];
@@ -26,13 +26,13 @@ test('a 403 on the task detail stops the poll, says it once and offers an explic
   const { page, requests } = taskPage([403, { error: 'forbidden' }]);
   t.after(() => page.run('taskView.close(); clearTimeout(taskTimer);'));
   await page.run('openTask("t9")');
-  assert.equal(page.$('task-title').textContent, '任务暂不可访问');
+  assert.equal(page.$('task-title').textContent, '读不到这个任务');
   assert.equal(detailReads(requests), 1);
   // Nothing is scheduled: the next read would fail the same way.
   assert.equal(page.run('taskTimer'), null, 'no timer is left behind after a terminal answer');
-  // The page reports the failure once and offers closing or reading again by hand, not a silent retry loop.
-  assert.equal(page.$('task-actions').querySelectorAll('button').length, 2);
-  assert.deepEqual(page.$('task-actions').querySelectorAll('button').map(node => node.textContent), ['关闭', '重新读取']);
+  // The page reports the failure once and offers to read again by hand, not a silent retry loop; the way back is above.
+  assert.deepEqual(page.$('task-actions').querySelectorAll('button').map(node => node.textContent), ['重新读取']);
+  assert.equal(page.$('task-columns').hidden, true);
   // notice() draws its text as a child span, so the failure is read there.
   assert.match(page.$('task-error').querySelector('span').textContent, /403 · forbidden/);
 });
@@ -43,7 +43,7 @@ test('a 404 and a 401 are terminal too, and the log read lands in the same place
     t.after(() => page.run('taskView.close(); clearTimeout(taskTimer);'));
     await page.run('openTask("t9")');
     assert.equal(page.run('taskTimer'), null, `a ${status} schedules nothing`);
-    assert.equal(page.$('task-actions').querySelectorAll('button').length, 2);
+    assert.equal(page.$('task-actions').querySelectorAll('button').length, 1);
   }
 });
 
@@ -99,7 +99,7 @@ test('pollAfterError is one rule: access lost stops, anything else backs off to 
 // withdrawn, and only after the existing `current()` guard has passed.
 const polledTask = { id: 't9', repository_id: '101', kind: 'review.issue', object_number: 1, status: 'waiting_pr_head', phase: 'publish', attempt: 1 };
 function pollPage(read, retry = () => [409, { error: 'task_already_running' }]) {
-  const page = loadConsole(['static/app.js', 'static/views.js'], async (method, path) => {
+  const page = loadConsoleShell(async (method, path) => {
     if (method === 'POST') return retry();
     if (method === 'GET' && path === '/api/tasks/t9') return read();
     if (path.endsWith('/logs')) return [200, { logs: [], log_page: { has_older: false, has_newer: false } }];
@@ -135,7 +135,7 @@ test('an explicit re-read after a terminal failure clears the old bar too (#877)
   const page = pollPage(() => status === 403 ? [403, { error: 'forbidden' }] : [200, { task: polledTask, publications: [] }]);
   t.after(() => page.run('taskView.close(); clearTimeout(taskTimer);'));
   await page.run('refreshTask()');
-  assert.equal(page.$('task-title').textContent, '任务暂不可访问');
+  assert.equal(page.$('task-title').textContent, '读不到这个任务');
   assert.match(barText(page), /403 · forbidden/);
   status = 200;
   await page.run('refreshTask()');
@@ -157,7 +157,7 @@ test('a retry conflict stays visible across a refresh that succeeds (#877 guard)
 test('a slow success from before the failure cannot withdraw the newer error (#877 guard)', async t => {
   let release; const gate = new Promise(resolve => { release = resolve; });
   let reads = 0;
-  const page = loadConsole(['static/app.js', 'static/views.js'], async (method, path) => {
+  const page = loadConsoleShell(async (method, path) => {
     if (method === 'GET' && path === '/api/tasks/t9') {
       reads += 1;
       if (reads === 1) { await gate; return [200, { task: polledTask, publications: [] }]; }
