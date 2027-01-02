@@ -1,3 +1,15 @@
+// The tabs of AI 团队. 角色池 (who is working on what) is its own page; the others are views of the role configuration.
+function aiTeamTabs(id, active) {
+  const evalBank = typeof evalBankUiEnabled === 'function' && evalBankUiEnabled(), skillCandidates = typeof skillCandidatesUiEnabled === 'function' && skillCandidatesUiEnabled();
+  const tab = (key, label, path) => ({ key, label, href: `#/projects/${id}/${path}`, testId: 'roles-tab-' + key });
+  return projectSubTabs(t('nav.ai'), [
+    tab('pool', t('nav.ai_roles'), 'ai/roles'),
+    tab('team', '角色配置', 'roles'),
+    tab('library', '技能', 'roles?tab=library'),
+    ...(skillCandidates ? [tab('skill-candidates', '技能候选（实验版）', 'roles?tab=skill-candidates')] : []),
+    ...(evalBank ? [tab('eval', '评测题库（实验性）', 'roles?tab=eval')] : []),
+  ], active);
+}
 function rolesConsole() {
   const target = current, id = target.id, token = renderToken, holder = element('div', '', 'roles-page'), message = element('p', '', 'view-error');
   message.setAttribute('role', 'alert');
@@ -37,13 +49,7 @@ function rolesConsole() {
           : 'team';
     const fields = element('fieldset', '', 'role-editor-fields'); fields.disabled = !!state.busy;
     const role = state.draft.roles.find(role => role.role_id === current.item);
-    const tabs = projectSubTabs('角色与工作流页签', [
-      { key: 'team', label: '团队角色', href: `#/projects/${id}/roles`, testId: 'roles-tab-team' },
-      { key: 'library', label: '技能', href: `#/projects/${id}/roles?tab=library`, testId: 'roles-tab-library' },
-      ...(skillCandidates ? [{ key: 'skill-candidates', label: '技能候选（实验版）', href: `#/projects/${id}/roles?tab=skill-candidates`, testId: 'roles-tab-skill-candidates' }] : []),
-      ...(evalBank ? [{ key: 'eval', label: '评测题库（实验性）', href: `#/projects/${id}/roles?tab=eval`, testId: 'roles-tab-eval' }] : []),
-    ], activeTab);
-    holder.append(tabs);
+    holder.append(aiTeamTabs(id, activeTab));
 
     if (activeTab === 'library') {
       fields.append(roleSkillLibraryWorkspace(state, draw, { live, failed, repositoryId: id }));

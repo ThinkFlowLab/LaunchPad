@@ -162,6 +162,7 @@ function renderWorkbenchTaskRow(row) {
   if (guidance) {
     infoCol.append(element('p', taskStopText(row) || row.error_cause?.action || guidance[1], 'muted task-row-guidance'));
   }
+  if (row.metrics?.requests) infoCol.append(taskMetricsLine(row));
 
   // Col 2: Current status
   const stateCol = element('div', '', 'task-col task-col-state');

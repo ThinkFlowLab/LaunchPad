@@ -118,7 +118,11 @@ async function login(page, h, password, username = 'administrator', hash = '#/pr
   await expect(page.locator('#workspace')).toBeVisible();
 }
 
-test('PR Progress panel, retired board redirects, and simplified navigation work across desktop & mobile (#1222)', async ({ page, browser }) => {
+const row = (page, type, number) => page.locator(`.work-row[data-object-type="${type}"][data-object-number="${number}"]`);
+const toggle = (page, type, number) => row(page, type, number).locator('.work-toggle');
+const tabCount = (page, key) => page.locator(`[data-tab-count="${key}"]`);
+
+test('任务 lists PRs with their stages, filters and history across desktop & mobile, and the retired board addresses lead away (#1222)', async ({ page, browser }) => {
   test.setTimeout(120000);
   const { h, admin, password } = await fixture();
   const memberPassword = testPassword();
@@ -141,99 +145,96 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
       await page.goto(h.admin + '/' + legacy);
       await expect(page).toHaveURL(/#\/projects$/);
     }
-    // Open project overview tasks workbench before switching to the PR Progress tab.
-    await page.goto(h.admin + '/#/projects/101/overview/tasks');
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
-    await expect(page.locator('.workspace-overview')).toBeVisible();
 
-    // 2. Legacy overview/prs bookmark redirects smoothly to overview/delivery-progress
+    // 2. A saved overview/prs opens the whole list: 6 open things and 2 finished PRs.
     await page.goto(h.admin + '/#/projects/101/overview/prs');
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
-    await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('a[data-delivery-bucket="all"] strong')).toHaveText('6');
-    await expect(page.locator('a[data-delivery-bucket="done"] strong')).toHaveText('2');
-    await expect(page.locator('.dm-row')).toHaveCount(6);
-    // Bot PRs #201 & #202 fold cleanly into their source Issues (#101 & #102) on the unified mainline;
-    // standalone human PRs explicitly display `人类 PR`, and draft PR #205 grays out unreached stages as `not_started`.
-    await expect(page.locator('.dm-row[data-issue-number="101"]')).toContainText('PR #201');
-    await expect(page.locator('.dm-row[data-issue-number="101"]')).toContainText('Bot PR');
-    await expect(page.locator('.dm-row[data-issue-number="102"]')).toContainText('PR #202');
-    await expect(page.locator('.dm-row[data-issue-number="102"]')).toContainText('Bot PR');
-    await expect(page.locator('.dm-row[data-pr-number="204"]')).toContainText('人类 PR');
-    await expect(page.locator('.dm-row[data-pr-number="204"]')).toContainText('待人工检视');
-    await expect(page.locator('.dm-row[data-pr-number="205"] [data-stage-state="not_started"]')).toHaveCount(3);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks\/all$/);
+    await expect(page.locator('.work-row')).toHaveCount(8);
+    await expect(tabCount(page, 'done')).toHaveText('2');
+    // The bot's PRs #201 and #202 are on the rows of their Issues; a PR of a person is a row of its own.
+    await expect(row(page, 'pr', 201)).toHaveCount(0);
+    await expect(row(page, 'pr', 202)).toHaveCount(0);
+    await expect(row(page, 'issue', 101)).toHaveAttribute('data-work-bucket', 'needs_human');
+    await expect(row(page, 'issue', 102)).toHaveAttribute('data-work-bucket', 'bot_working');
+    await expect(row(page, 'pr', 204).locator('.work-status')).toHaveText('等你检视与批准');
+    // A draft has not reached the later stages.
+    await expect(row(page, 'pr', 205).locator('.work-status')).toHaveText('草稿中（等作者转正）');
 
-    // 3. Expand PR #204 inline mainline drawer: no bogus Issue "关联 PR（0）", shows collapsed stage history
-    await page.locator('[data-delivery-toggle="pr:204"]').click();
+    // 3. The open row shows the delivery with its folded history, and keeps what the reader unfolded while a sibling
+    // opens and while the list is read again (#625).
+    await toggle(page, 'pr', 204).click();
     const chain204 = page.locator('[data-delivery-chain="pr:204"]');
     await expect(chain204).toBeVisible();
     await expect(chain204).not.toContainText('关联 PR（0）');
     await expect(chain204).not.toContainText('暂无关联 PR');
     await expect(chain204).toContainText('检视 PR #204');
-    await chain204.locator('[data-stage-history="review"] summary').click();
-    await expect(chain204.locator('[data-stage-history="review"]')).toContainText('检视已通过，无需额外修订');
-    await expect(chain204.locator('[data-stage-history="review"]')).toHaveAttribute('open', '');
-    // Expanding a sibling row and clicking 刷新总览 must keep PR #204's expanded stage-history fold open (#625)
-    await page.locator('[data-delivery-toggle="pr:205"]').click();
+    await expect(page.locator('[data-stage-state="not_started"]').first()).toBeVisible();
+    const history = chain204.locator('[data-stage-history="review"]');
+    await history.locator('summary').click();
+    await expect(history).toContainText('检视已通过，无需额外修订');
+    await toggle(page, 'pr', 205).click();
     await expect(page.locator('[data-delivery-chain="pr:205"]')).toBeVisible();
-    await expect(chain204.locator('[data-stage-history="review"]')).toHaveAttribute('open', '');
-    await page.getByRole('button', { name: '刷新总览', exact: true }).click();
-    await expect(chain204.locator('[data-stage-history="review"]')).toHaveAttribute('open', '');
-    await page.locator('[data-delivery-toggle="pr:205"]').click();
+    await expect(page.locator('[data-delivery-chain="pr:205"] [data-stage-state="not_started"]')).toHaveCount(3);
+    await expect(history).toHaveAttribute('open', '');
+    await seed(h.store, "UPDATE board_objects SET title='Add PR progress view, second title' WHERE repository_id='101' AND object_type='pr' AND object_number=204");
+    await expect(row(page, 'pr', 204).locator('.work-title')).toHaveText('Add PR progress view, second title', { timeout: 30000 });
+    await expect(history).toHaveAttribute('open', '');
+    await toggle(page, 'pr', 205).click();
 
-    // Open dedicated fixed mainline detail page for PR #204
-    await page.locator('.dm-row[data-pr-number="204"] .dm-title-link').click();
+    // The fixed delivery detail of PR #204
+    await row(page, 'pr', 204).locator('.work-title').click();
     await expect(page).toHaveURL(/#\/projects\/101\/delivery\/pr\/204$/);
-    await expect(page.getByTestId('delivery-mainline-detail')).toBeVisible();
     await expect(page.getByTestId('delivery-mainline-detail')).toContainText('现在在做什么');
-    await page.getByRole('link', { name: '← 返回交付进展' }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
+    await page.getByRole('link', { name: '← 返回任务', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
+    await expect(row(page, 'issue', 101)).toBeVisible();
 
-    // 4. Filter by bucket, Bot-only, search, and include_done (terminal PRs #207 & #208)
-    await page.locator('a[data-delivery-bucket="needs_human"]').click();
-    await expect(page).toHaveURL(/overview\/delivery-progress\.needs_human$/);
-    await expect(page.locator('.dm-row[data-issue-number="101"]')).toBeVisible();
+    // 4. Filters: chosen in the panel, kept in the address, and taken off again above the list.
+    await page.getByTestId('work-tab-all').click();
+    await expect(page.locator('.work-row')).toHaveCount(8);
+    const filter = page.locator('.work-filter-menu > summary');
+    await filter.click();
+    await page.locator('[data-work-filter="origin"][data-work-value="bot"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks\/all\?origin=bot$/);
+    await expect(row(page, 'issue', 101)).toBeVisible();
+    await expect(row(page, 'issue', 102)).toBeVisible();
+    await expect(row(page, 'pr', 204)).toHaveCount(0);
+    await page.locator('[data-work-filter="origin"][data-work-value="human"]').click();
+    await expect(row(page, 'pr', 204)).toBeVisible();
+    await expect(row(page, 'issue', 101)).toHaveCount(0);
+    await page.locator('[data-work-filter="type"][data-work-value="issue"]').click();
+    await expect(page.locator('.work-row')).toHaveCount(0);
+    await expect(page.locator('.work-rows')).toContainText('没有符合条件的任务');
+    await page.keyboard.press('Escape');
+    await page.reload();
+    await expect(page.locator('.work-chip')).toHaveText(['Issue×', '人的 PR×']);
+    await page.locator('.work-active').getByRole('button', { name: '清空筛选', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks\/all$/);
+    await expect(page.locator('.work-row')).toHaveCount(8);
 
-    await page.locator('a[data-delivery-bucket="all"]').click();
-    await expect(page.locator('.dm-row')).toHaveCount(6);
-    await page.locator('[data-delivery-origin="bot"]').click();
-    await expect(page.locator('.dm-row')).toHaveCount(2);
-    await expect(page.locator('.dm-row[data-issue-number="101"]')).toBeVisible();
-    await expect(page.locator('.dm-row[data-issue-number="102"]')).toBeVisible();
-    await page.locator('[data-delivery-origin="human"]').click();
-    await expect(page.locator('.dm-row')).toHaveCount(4);
-    await expect(page.locator('.dm-row[data-pr-number="204"]')).toBeVisible();
-    await page.locator('[data-delivery-type="issue"]').click();
-    await expect(page.locator('.dm-row')).toHaveCount(0);
-    await page.locator('[data-delivery-clear]').click();
-    await expect(page.locator('.dm-row')).toHaveCount(6);
-
-    const search = page.getByLabel('搜索交付事项');
+    const search = page.getByLabel('标题或编号', { exact: true });
     await search.fill('#205');
-    await expect(page.locator('.dm-row')).toHaveCount(1);
-    await expect(page.locator('.dm-row[data-pr-number="205"]')).toBeVisible();
+    await expect(page.locator('.work-row')).toHaveCount(1);
+    await expect(row(page, 'pr', 205)).toBeVisible();
     await search.fill('');
-    await expect(page.locator('.dm-row')).toHaveCount(6);
+    await expect(page.locator('.work-row')).toHaveCount(8);
 
-    await page.getByLabel('含已完成').check();
-    await expect(page.locator('.dm-row')).toHaveCount(8);
-    await expect(page.locator('.dm-row[data-pr-number="207"]')).toContainText('已关闭，未合入');
-    await expect(page.locator('.dm-row[data-pr-number="208"]')).toContainText('已合入');
-    await expect(page.locator('.dm-row[data-pr-number="208"]')).toContainText('合入于');
-    // Terminal PRs stay in done bucket and never inflate needs_human counts (#608)
-    await expect(page.locator('a[data-delivery-bucket="done"] strong')).toHaveText('2');
-    await page.locator('[data-delivery-toggle="pr:208"]').click();
+    // 5. Finished PRs stay in 已完成 and never count as waiting for a person (#608).
+    await page.getByTestId('work-tab-done').click();
+    await expect(page.locator('.work-row')).toHaveCount(2);
+    await expect(row(page, 'pr', 207).locator('.work-status')).toHaveText('已结束');
+    await expect(row(page, 'pr', 208).locator('.work-status')).toHaveText('已合入');
+    await toggle(page, 'pr', 208).click();
     const chain208 = page.locator('[data-delivery-chain="pr:208"]');
     await expect(chain208).toContainText('旧版本结论');
     await expect(chain208).toContainText('当时指出：旧提交上需要决定');
     await expect(chain208).not.toContainText('需人工处理：旧提交上需要决定');
     await expect(chain208).toContainText('检视 PR #208');
     await expect(chain208).not.toContainText('review.pr #208');
-    await page.locator('[data-delivery-toggle="pr:208"]').click();
-    await page.getByLabel('含已完成').uncheck();
-    await expect(page.locator('.dm-row')).toHaveCount(6);
 
-    // 5. Mobile 390px, 320px, 768px: zero horizontal overflow, 3-item bottom nav, >=44px touch targets
+    // 6. Phone widths: no horizontal overflow, 44px targets, and an open row fits.
+    await page.getByTestId('work-tab-all').click();
+    await expect(page.locator('.work-row')).toHaveCount(8);
     for (const width of [390, 320, 768]) {
       await page.setViewportSize({ width, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -245,22 +246,20 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
       expect(box.height).toBeGreaterThanOrEqual(44);
       expect(box.width).toBeGreaterThanOrEqual(44);
     }
-    const toggleBox = await page.locator('[data-delivery-toggle="issue:101"]').boundingBox();
-    expect(toggleBox.height).toBeGreaterThanOrEqual(44);
-
-    // Expand chain on 390px without overflow
-    await page.locator('[data-delivery-toggle="pr:204"]').click();
+    expect((await toggle(page, 'issue', 101).boundingBox()).height).toBeGreaterThanOrEqual(44);
+    await toggle(page, 'pr', 204).click();
     await expect(page.locator('[data-delivery-chain="pr:204"]')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
-    // 5b. Dedicated mainline detail page preserves expanded stage-history folds across 5s background polls (#625)
+    // 7. The fixed delivery detail keeps expanded folds across its 5 s polls (#625)
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.clock.install();
     let detailPolls = 0;
     const onDetailReq = req => {
       if (new URL(req.url()).pathname === '/api/board/delivery-progress/101/pr/204') detailPolls++;
     };
-    page.on('request', onDetailReq);
+    // Counted when the answer has arrived: only then the next poll is scheduled.
+    page.on('requestfinished', onDetailReq);
     await page.goto(h.admin + '/#/projects/101/delivery/pr/204');
     await expect(page.getByTestId('delivery-mainline-detail')).toContainText('现在在做什么');
     const detailReviewFold = page.locator('[data-stage-history="review"]');
@@ -280,19 +279,18 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect.poll(async () => { if (!await refreshed.count()) await page.clock.runFor(5500); return refreshed.count(); }).toBeGreaterThan(0);
     await expect(detailReviewFold).toHaveAttribute('open', '');
     await expect(detailChecksFold).toHaveAttribute('open', '');
-    page.off('request', onDetailReq);
+    page.off('requestfinished', onDetailReq);
 
-    // 6. Project admin role view & scope isolation (cannot see repo 202)
+    // 8. A project administrator sees the same list and nothing of another project.
     const memberCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const memberPage = await memberCtx.newPage();
     memberPage.on('pageerror', e => errors.push(e.message));
     try {
       await login(memberPage, h, memberPassword, 'proj-admin', '#/projects/101/overview/prs');
-      await expect(memberPage).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
-      await expect(memberPage.locator('#tabs').getByRole('link', { name: '任务看板', exact: true })).toHaveCount(0);
-      await expect(memberPage.locator('.dm-row')).toHaveCount(6);
-      await expect(memberPage.locator('.dm-list-rows')).not.toContainText('Secret repo PR');
-      await memberPage.goto(h.admin + '/#/projects/202/overview/delivery-progress');
+      await expect(memberPage).toHaveURL(/#\/projects\/101\/tasks\/all$/);
+      await expect(memberPage.locator('.work-row')).toHaveCount(8);
+      await expect(memberPage.locator('.work-rows')).not.toContainText('Secret repo PR');
+      await memberPage.goto(h.admin + '/#/projects/202/tasks');
       await expect(memberPage.locator('#project-page')).toContainText('403');
     } finally {
       await memberCtx.close();

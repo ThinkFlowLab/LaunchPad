@@ -17,7 +17,8 @@ async function login(page, h, password, hash = '#/projects', username = 'adminis
   await expect(page.locator('#access')).toBeHidden();
 }
 const trigger = page => page.locator(page.viewportSize().width <= 767 ? '#console-mobile-project' : '#console-project');
-const address = (page, id = '') => id ? `#/projects/${id}/${page}` : '#/' + page;
+// A project has no inbox of its own: what waits there is the first tab of 任务.
+const address = (page, id = '') => id ? `#/projects/${id}/${page === 'inbox' ? 'tasks' : page}` : '#/' + page;
 function queries(page, pathname, scope) {
   const seen = [];
   page.on('request', request => {
@@ -31,6 +32,7 @@ async function ready(page, name, id) {
   await expect(page.locator(page.viewportSize().width <= 767 ? '#console-project' : '#console-mobile-project')).toBeHidden();
   await expect(trigger(page)).toHaveAttribute('data-project-id', id);
   if (name === 'costs') await expect(page.locator('#cost-body').getByRole('heading', { name: '项目占比', exact: true })).toBeVisible();
+  else if (name === 'inbox' && id) await expect(page.getByTestId('project-tasks')).toBeVisible();
   else if (name === 'inbox') {
     await expect(page.locator('.console-inbox')).toBeVisible();
     await expect(page.locator('.console-inbox')).not.toHaveAttribute('aria-busy', 'true');
@@ -44,7 +46,8 @@ async function ready(page, name, id) {
   }
   else await expect(page.getByRole('button', { name: '任务项目（必填）', exact: true })).toBeVisible();
   if (id && page.viewportSize().width <= 767 && ['costs', 'inbox', 'new-task'].includes(name)) {
-    await expect(page.locator('#console-section')).toHaveValue(address(name, id));
+    // 新建任务 is a button of 任务, so the phone picker stays on 任务.
+    await expect(page.locator('#console-section')).toHaveValue(address(name === 'new-task' ? 'inbox' : name, id));
   }
   if (id && name === 'new-task') {
     expect(await page.locator('#console-page h1').evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)).toBe(true);
@@ -95,7 +98,7 @@ test('旧待处理、看板和新建地址原地重定向，后退不会再进�
   const { h, password } = await fixture();
   try {
     await login(page, h, password);
-    for (const [old, next] of [['#/inbox/101', '#/projects/101/inbox'], ['#/inbox/101/50', '#/projects/101/inbox/50'], ['#/new-task/101', '#/projects/101/new-task'], ['#/board', '#/projects']]) {
+    for (const [old, next] of [['#/inbox/101', '#/projects/101/tasks'], ['#/inbox/101/50', '#/projects/101/tasks?offset=50'], ['#/projects/101/inbox', '#/projects/101/tasks'], ['#/projects/101/overview', '#/projects/101/tasks'], ['#/new-task/101', '#/projects/101/new-task'], ['#/board', '#/projects']]) {
       await page.goto(h.admin + '/#/costs');
       await page.evaluate(hash => { location.hash = hash; }, old);
       await expect(page).toHaveURL(h.admin + '/' + next);
@@ -109,7 +112,7 @@ test('旧待处理、看板和新建地址原地重定向，后退不会再进�
 test('根地址进入工作台，明确深链覆盖记忆，个人设置保持当前范围', async ({ page }) => {
   const { h, password } = await fixture();
   try {
-    await login(page, h, password, '#/projects/101/inbox'); await ready(page, 'inbox', '101');
+    await login(page, h, password, '#/projects/101/tasks'); await ready(page, 'inbox', '101');
     await page.evaluate(() => { location.hash = '#/identity'; }); await expect(trigger(page)).toHaveAttribute('data-project-id', '101');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
     await login(page, h, password, ''); await expect(page).toHaveURL(/#\/workbench$/);
@@ -125,7 +128,7 @@ test('失效记忆降级到全部项目，账号之间不继承范围', async ({
   const memberPassword = testPassword();
   const member = (await admin('/api/users', 'POST', { username: 'member', password: memberPassword, role: 'project_admin', repository_ids: ['101', '202'] })).value.user;
   try {
-    await login(page, h, password, '#/projects/101/inbox'); await ready(page, 'inbox', '101');
+    await login(page, h, password, '#/projects/101/tasks'); await ready(page, 'inbox', '101');
     await page.locator('#logout').click(); await expect(page.locator('#access')).toBeVisible();
     await login(page, h, memberPassword, '', 'member'); await expect(page).toHaveURL(h.admin + '/#/workbench');
     await page.goto(h.admin + '/#/projects/202/costs'); await ready(page, 'costs', '202');
@@ -149,10 +152,10 @@ test('新地址沿用项目拒绝状态，不查询或泄露无权项目的数�
         await page.goto(h.admin + '/' + address(name, id)); await ready(page, name, id);
       }
     }
-    const forbiddenReads = queries(page, '/api/board/prs', url => url.searchParams.get('repository_id') || '');
+    const forbiddenReads = queries(page, '/api/board/delivery-progress', url => url.searchParams.get('repository_id') || '');
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
-      for (const name of ['overview/prs', 'costs', 'inbox', 'management', 'new-task']) {
+      for (const name of ['overview/prs', 'health', 'costs', 'inbox', 'management', 'new-task']) {
         await page.goto(h.admin + '/' + address(name, '202'));
         await expect(page.locator('[data-project-unavailable=forbidden]')).toBeVisible();
         await expect(page.locator('#workspace')).not.toContainText('fixture/project-202');
@@ -175,8 +178,8 @@ test('管理助手三种范围的会话独立，整页跟随地址且不出现�
       if (ids[scope]) expect(id).toBe(ids[scope]); else ids[scope] = id;
     }
     expect(new Set(Object.values(ids)).size).toBe(3);
-    await page.evaluate(() => { location.hash = '#/projects/202/inbox'; }); await ready(page, 'inbox', '202');
-    await page.locator('#tabs').getByRole('link', { name: '管理助手', exact: true }).click(); await ready(page, 'management', '202');
+    await page.evaluate(() => { location.hash = '#/projects/202/tasks'; }); await ready(page, 'inbox', '202');
+    await page.locator('#tabs').getByRole('link', { name: '助手', exact: true }).click(); await ready(page, 'management', '202');
     await expect(page.locator('.management-scope-name')).toHaveText('fixture/project-202');
     await expect(page.getByLabel('当前管理作用域', { exact: true })).toHaveCount(0);
     await expect(current).toHaveAttribute('data-conversation-id', ids['202']);
@@ -250,7 +253,7 @@ test('先前项目读取较晚完成时不覆盖新地址的统计或标题', as
     release(); await (await returned).finished();
     await expect(page).toHaveURL(/#\/projects\/202\/costs$/);
     await expect(trigger(page)).toHaveAttribute('data-project-id', '202');
-    await expect(page).toHaveTitle('fixture/project-202 · 用量与成本 · launchpad 管理');
+    await expect(page).toHaveTitle('fixture/project-202 · 用量 · launchpad 管理');
     expect(costs.at(-1)).toBe('202'); expect(costs).not.toContain('101');
   } finally { release(); await page.unrouteAll({ behavior: 'wait' }); await h.stop(); }
 });

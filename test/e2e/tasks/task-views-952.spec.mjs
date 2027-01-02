@@ -133,7 +133,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
 
     // 1. AI 团队 -> 角色池 (single split view with live concurrency & inline skills)
     await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
-    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('AI 团队');
     await expect(page.getByTestId('ai-pool-view-board')).toHaveCount(0);
     await expect(page.locator('.ai-pool')).toBeVisible();
 
@@ -174,8 +174,8 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     // 2. Switch to Task List View & verify inline Role Flow Diagram + aligned queue pill count + Search
-    await page.locator('[data-workbench-view="tasks"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
+    await page.goto(f.h.admin + '/#/projects/101/overview/tasks');
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks\/all\?each=1$/);
     await expect(page.locator('[data-task-group="queued"] strong')).toHaveText('1');
     const taskRow952 = page.locator('.workbench-task-row[data-task-id="t-952"]');
     await expect(taskRow952).toBeVisible();
@@ -190,10 +190,10 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await expect(taskRow952.locator('.role-flow-diagram')).toContainText('QA');
 
     // Search filters task rows cleanly
-    await page.getByLabel('搜索任务', { exact: true }).fill('944');
+    await page.getByLabel('标题或编号', { exact: true }).fill('944');
     await expect(page.locator('.workbench-task-row')).toHaveCount(1);
     await expect(page.locator('.workbench-task-row[data-task-id="t-cap"]')).toBeVisible();
-    await page.getByLabel('搜索任务', { exact: true }).fill('');
+    await page.getByLabel('标题或编号', { exact: true }).fill('');
     await expect(page.locator('.workbench-task-row')).toHaveCount(4);
 
     // 3. Click into Standalone Task Detail Page `#/tasks/t-952`
@@ -336,13 +336,13 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
 
     // Return link goes back to Task View cleanly
     await detail.locator('#task-back-link').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks\/all\?each=1$/);
     await expect(page.locator('.workbench-task-row[data-task-id="t-952"]')).toBeVisible();
-    await expect(page.locator('.wb-drill-bar [data-workbench-view="tasks"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('[data-work-mode="runs"]')).toHaveAttribute('aria-current', 'true');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    expect(await page.locator('.workspace-overview').evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
+    expect(await page.locator('.work-page').evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
 
-    await page.locator('.wb-drill-bar').getByRole('link', { name: '角色池 →', exact: true }).click();
+    await page.getByLabel('当前页面', { exact: true }).selectOption('#/projects/101/ai/roles');
     await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
     await expect(page.locator('[data-role="dev"]')).toContainText('gpt-5.4');
     await expect(page.getByTestId('ai-pool-view-board')).toHaveCount(0);
@@ -356,7 +356,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await page.goto(f.h.admin + '/#/projects/101/ai/roles');
     await expect(page.locator('.ai-pool')).toBeVisible();
-    await expect(page.locator('.workbench-new-task')).toBeHidden();
+    await expect(page.getByTestId('ai-pool-add-bot')).toHaveCount(0);
     await expect(page.getByTestId('ai-role-edit-skills')).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

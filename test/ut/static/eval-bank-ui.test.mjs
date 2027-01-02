@@ -74,7 +74,7 @@ test('flag off: roles page keeps its baseline tabs, folds toggle card under skil
   const root = await drawRoles(page);
   assert.deepEqual(
     root.querySelector('.project-subtabs').querySelectorAll('[data-testid]').map(node => node.getAttribute('data-testid')),
-    ['roles-tab-team', 'roles-tab-library'],
+    ['roles-tab-pool', 'roles-tab-team', 'roles-tab-library'],
   );
   // The toggle card lives inside the collapsed experimental fold at the bottom of the Skills tab.
   assert.ok(findByTestId(root, 'roles-experimental-flags'));

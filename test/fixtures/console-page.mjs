@@ -3,7 +3,7 @@ import { readConsoleScriptSync } from '../../dist/console/modules.js';
 
 // Loads console scripts from static/ into a sandbox with a small stand-in DOM: enough to load the scripts and draw
 // lists, so page logic can be tested without a browser. Selectors support tags, #id, .class, [attr], [attr=value], descendant and
-// `:scope >` steps and comma-separated selector lists.
+// `:scope >` steps and comma-separated selector lists. A quoted attribute value may not contain a space or a comma.
 class FakeElement {
   constructor(tagName) {
     Object.assign(this, { tagName: tagName.toUpperCase(), id: '', className: '', textContent: '', hidden: false, children: [], parentElement: null,
@@ -67,11 +67,11 @@ class FakeElement {
 }
 const camel = name => name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase());
 function simple(element, part) {
-  const [, tag, id, classes, attributes] = /^(\w+)?(?:#([\w-]+))?((?:\.[\w-]+)*)((?:\[[\w-]+(?:=[\w-]+)?\])*)$/.exec(part) || [];
+  const [, tag, id, classes, attributes] = /^(\w+)?(?:#([\w-]+))?((?:\.[\w-]+)*)((?:\[[\w-]+(?:=(?:[\w-]+|"[^"]*"))?\])*)$/.exec(part) || [];
   if (classes === undefined) throw new Error('unsupported selector: ' + part);
   return (!tag || element.tagName === tag.toUpperCase()) && (!id || element.id === id)
     && classes.split('.').filter(Boolean).every(name => element.classList.contains(name))
-    && [...attributes.matchAll(/\[([\w-]+)(?:=([\w-]+))?\]/g)].every(([, name, value]) => element.hasAttribute(name) && (value === undefined || element.getAttribute(name) === value));
+    && [...attributes.matchAll(/\[([\w-]+)(?:=(?:([\w-]+)|"([^"]*)"))?\]/g)].every(([, name, value, quoted = value]) => element.hasAttribute(name) && (quoted === undefined || element.getAttribute(name) === quoted));
 }
 function select(root, selector) {
   const selectors = selector.split(',').map(value => value.trim().split(/\s+/)), found = [];

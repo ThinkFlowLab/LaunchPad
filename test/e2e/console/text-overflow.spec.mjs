@@ -196,8 +196,8 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
         ellipsis: ts.textOverflow,
         roleDisplay: role ? getComputedStyle(role).display : 'missing',
         overflow: document.documentElement.scrollWidth,
-        // The overview link must sit under the name, not share its line (CI fonts used to
-        // truncate fixture/project-101 when 项目总览 and its note sat in an auto column).
+        // The project's link must sit under the name, not share its line (CI fonts used to
+        // truncate fixture/project-101 when the link and its note sat in an auto column).
         linkBelowName: linkBox.top >= nameBox.bottom - 1,
         linkText: link?.querySelector('span')?.textContent || '',
         noteTitle: note?.title || '',
@@ -210,7 +210,7 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
     expect(desktop.roleDisplay).not.toBe('none');
     expect(desktop.overflow).toBe(1440);
     expect(desktop.linkBelowName).toBe(true);
-    expect(desktop.linkText).toBe('项目总览');
+    expect(desktop.linkText).toBe('任务');
     expect(desktop.noteTitle).toBe(desktop.noteText);
     expect(desktop.noteTitle).toBeTruthy();
     // A clamped list subtitle always carries its full text in title (F4: the clamp is scoped to .row-content > p).

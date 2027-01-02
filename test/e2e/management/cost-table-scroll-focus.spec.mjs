@@ -51,7 +51,7 @@ async function loginCosts(page, url, username, password) {
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await page.goto(url + '/#/costs');
-  await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
 }
 
 test('the cost tables that scroll at 390 are reachable, named, and measured again when a fold opens', async ({ page }) => {

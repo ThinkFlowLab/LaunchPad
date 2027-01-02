@@ -393,6 +393,7 @@ export async function attentionDetail(store: Store, user: Actor, repoId: string,
   return store.pg.transaction(async () => {
     const { decisions } = await collectDecisionsAndReviews(store, 'o.repository_id=?', [repoId], repoId, target);
     const blockers = await queryBlockers(store, `t.repository_id=? AND ${filter.sql}`, [repoId, ...filter.args], 20, 0);
+    await attachTaskStops(store, user, blockers.items as Record<string, any>[]);
     return { can_write_tasks: canWriteTasksFor(user, repoId), decisions, blockers: blockers.items } as unknown as Json;
   }, { isolation: 'repeatable read', readOnly: true });
 }

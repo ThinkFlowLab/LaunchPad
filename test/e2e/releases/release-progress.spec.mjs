@@ -2,7 +2,7 @@ import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
 import {test,expect} from '@playwright/test';
 import {releaseFixture,run,target,writes} from '../../fixtures/release-fixtures.mjs';
-async function login(page,f){await page.goto(f.h.admin+'/#/projects/101/release');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(f.password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('heading',{name:'发版本',level:1,exact:true})).toBeVisible();}
+async function login(page,f){await page.goto(f.h.admin+'/#/projects/101/release');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(f.password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('heading',{name:'发布',level:1,exact:true})).toBeVisible();}
 
 async function holdReleaseRead(page, url, json) {
   const requested = Promise.withResolvers(), gate = Promise.withResolvers();
@@ -67,10 +67,10 @@ test('a later workflow attempt cannot inherit a previous attempt success and sta
     });
     await page.getByRole('button', { name: '刷新发布记录', exact: true }).click();
     await delayed.requested;
-    await page.locator('#tabs').getByRole('link', { name: '项目总览', exact: true }).click();
-    await expect(page).toHaveURL(/\/overview$/);
+    await page.locator('#tabs').getByRole('link', { name: '任务', exact: true }).click();
+    await expect(page).toHaveURL(/\/tasks$/);
     await delayed.deliver();
-    await expect(page).toHaveURL(/\/overview$/);
+    await expect(page).toHaveURL(/\/tasks$/);
     await expect(page.getByText('stale secret', { exact: true })).toHaveCount(0);
   } finally {
     delayed?.release();
@@ -168,7 +168,7 @@ test('a failed release names the failing step and its error text, a published on
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
     await page.goto(f.h.admin + '/#/projects/101/release');
-    await expect(page.getByRole('heading', { name: '发版本', level: 1, exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '发布', level: 1, exact: true })).toBeVisible();
     const failed = page.locator('[data-release-failure="save_draft"]');
     await expect(failed).toHaveCount(1);
     await failed.locator('summary').click();

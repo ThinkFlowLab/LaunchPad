@@ -45,7 +45,7 @@ async function renderProject(route) {
     current.section = route.section; current.shownSection = route.section;
     if (!repositories.some(repo => String(repo.id) === route.id)) repositories.push(current.repository);
     page.replaceChildren(); page.hidden = true;
-    const consolePage = ['inbox', 'new-task'].includes(route.section);
+    const consolePage = route.section === 'new-task';
     document.querySelector('.list-panel').hidden = consolePage || route.section === 'management';
     $('console-page').hidden = !consolePage;
     if (consolePage) await renderConsolePage(renderVersion);
@@ -54,13 +54,13 @@ async function renderProject(route) {
     if (token === renderToken && typeof syncConsoleShell === 'function') syncConsoleShell();
     return;
   }
-  const known = (route.section !== 'ai' || projectAiCaption(route.item)) && projectSections.some(([key, , superOnly]) => key === route.section && (!superOnly || isSuperAdminUser()) && (!projectConsolePages.includes(key) || projectConsoleRoute(route)));
+  const known = (route.section !== 'ai' || route.item === 'roles') && (route.section !== 'tasks' || !!workRoute(route.item)) && projectSections.some(([key]) => key === route.section && (!projectConsolePages.includes(key) || projectConsoleRoute(route)));
   const section = known ? route.section : 'basic';
   // A newly granted or externally created project may not be in the list loaded at login.
   if (!repositories.some(repo => String(repo.id) === String(current.id))) repositories.push(current.repository);
   // #642: an unknown section is not quietly replaced by another page: the address and the content have to agree.
   const missing = section !== route.section; setNotFoundTitle(missing);
-  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || null; page.replaceChildren(...(current.section === 'board-editor' ? [] : [projectHeader()]), projectBody(current.section));
+  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || null; page.replaceChildren(...(['board-editor', 'tasks'].includes(current.section) ? [] : [projectHeader()]), projectBody(current.section));
   const inboxReturn = typeof inboxReturnLink === 'function' ? inboxReturnLink(current.id) : null;
   if (inboxReturn) page.prepend(inboxReturn);
   if (typeof syncConsoleShell === 'function') syncConsoleShell();
@@ -74,7 +74,7 @@ async function renderProject(route) {
   // Opening a rule file from the overview, or saving one, brings its card into view.
   if (current.focusRule) { page.querySelector(`[data-rule-path="${CSS.escape(current.focusRule)}"]`)?.scrollIntoView({ block: 'start' }); current.focusRule = null; }
   const activeTab = projectQueryParams().get('tab') || '';
-  if ((section === 'machine' && !['secrets', 'ssh'].includes(activeTab)) || section === 'activity') refreshProjectStatus(token);
+  if (section === 'machine' && !['secrets', 'ssh'].includes(activeTab)) refreshProjectStatus(token);
   if ((section === 'basic' || section === 'automation') && current.policy.actions_failures_enabled) projectTimer = setTimeout(() => refreshActionsFailureStatus(token), 5000);
 }
 // The address of an installed repository nobody has started yet (a bookmark, or a link from elsewhere): it has no project
@@ -130,9 +130,10 @@ function projectUnavailable(err, route) {
 async function loadProject(id,section=current.section) {
   const superUser = me.role === 'super_admin';
   // Capture the visited object before awaiting: a different project replaces current while this request is in flight.
-  const knownSection = projectSections.some(([key, , superOnly]) => key === section && (!superOnly || superUser));
-  const overview = section === 'overview' || section === 'delivery' || section === 'ai' || section === 'board-editor' || projectConsolePages.includes(section) || !knownSection, target = current;
-  const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), overview ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, overview ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), overview ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
+  const knownSection = projectSections.some(([key]) => key === section);
+  // The pages that read what they show by themselves do not wait for the computer, the rules and the models.
+  const light = ['tasks', 'health', 'delivery', 'ai', 'activity', 'audit', 'board-editor', ...projectConsolePages].includes(section) || !knownSection, target = current;
+  const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), light ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, light ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), light ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
   const installedRow = installed?.repositories.find(r => r.id === id) || null;
   const availableAccounts = Array.isArray(repo.available_accounts)
     ? repo.available_accounts
@@ -162,24 +163,13 @@ async function reloadProject() {
 }
 // Reloads the project with the outcome of an action shown at the top of the section.
 async function reloadWith(notice) { if (notice) current.flash = notice; await reloadProject(); }
-function projectStatus() {
-  const { policy, installed } = current;
-  const status = !policy.enabled ? badge('已停用', 'warning') : badge('已启用', 'info');
-  // Issue #1: the overview header puts the same super-administrator stop/start action beside the status badge as the
-  // basic settings status row and the workspace list. The danger area keeps its own full-width action.
-  const lifecycle = typeof projectLifecycleControl === 'function'
-    ? projectLifecycleControl({ id: current.id, full_name: current.repository.full_name, enabled: !!policy.enabled }, () => reloadProject(), { caption: policy.enabled ? '停用' : '启用' })
-    : null;
-  return [status, ...(lifecycle ? [lifecycle] : []), ...(installed?.installed === false ? [badge('已移出安装', 'danger')] : []), ...(current.environment ? [projectEnvironmentState()] : [])];
-}
-// A background installation snapshot can change the header's membership status as well as the bar's grant details. Only
-// the header is redrawn: re-reading the page would discard what the reader has already typed into the settings forms.
+// A background installation snapshot can say that the project left the GitHub App. Only the 任务 page shows that, as a
+// notice of its own: re-reading the page would discard what the reader has already typed.
 function applyInstalledRow(row) {
   if (!row || !current || String(row.id) !== String(current.id) || projectRoute()?.id !== String(current.id)) return false;
   current.installed = { ...(current.installed || {}), ...row };
-  const title = document.querySelector('#project-page .project-head .title-group'), name = title?.querySelector('h1');
-  if (!name || current.section !== 'overview') return false;
-  title.replaceChildren(name, ...projectStatus());
+  if (current.section !== 'tasks' || !current.drawWorkNotices) return false;
+  current.drawWorkNotices();
   return true;
 }
 function projectEnvironmentState() {
@@ -189,44 +179,23 @@ function projectEnvironmentState() {
   const node=known?state(observed.state):badge(unknown,'warning');
   node.dataset.projectEnvironmentState='';return node;
 }
+// The sidebar (on a phone, the bar above the page) already names the project, so the title names only the page.
 function projectHeader(section = current.section) {
-  const overview = section === 'overview';
-  const head = element('div', '', 'project-head' + (overview ? ' project-head-overview' : '')), title = element('div', '', 'title-group');
+  const head = element('div', '', 'project-head'), title = element('div', '', 'title-group');
   head.dataset.projectId = current.id;
-  const fullName = current.repository?.full_name || '';
-  const caption = overview ? fullName : section === 'ai' ? projectAiCaption(projectRoute()?.item) : projectSectionCaption(section) || '找不到页面';
-  if (!overview && fullName) {
-    const scopeText = fullName.includes('/') ? fullName.split('/').join(' / ') : fullName;
-    const scope = element('span', section === 'ai' || section === 'roles' ? scopeText + ' · ' + t('nav.ai') : scopeText, 'eyebrow project-head-scope');
-    scope.title = fullName;
-    title.append(scope);
-  }
-  const heading = element('h1', caption); if (overview) heading.title = caption; title.append(heading);
-  if (overview) title.append(...projectStatus());
+  title.append(element('h1', projectSectionCaption(section) || '找不到页面'));
   head.append(title);
-  if (overview) {
-    const actions = element('div', '', 'actions'), github = link(`https://github.com/${fullName}`, 'GitHub', 'button-link btn-secondary');
-    github.setAttribute('aria-label', '在 GitHub 打开'); actions.append(github);
-    head.append(actions);
-  } else if (section === 'roles') {
-    const actions = element('div', '', 'actions');
-    const backToPool = element('a', '返回角色池', 'button-link btn-secondary');
-    backToPool.href = `#/projects/${current.id}/ai/roles`;
-    backToPool.dataset.testid = 'roles-back-to-pool';
-    actions.append(backToPool);
-    head.append(actions);
-  } else if (isProjectSettingsSection(section)) {
-    const actions = element('div', '', 'actions');
-    actions.append(button('刷新项目设置', () => reloadProject().catch(error), 'btn-secondary'));
-    head.append(actions);
-  }
+  const actions = element('div', '', 'actions');
+  if (section === 'health') actions.append(Object.assign(element('a', t('work.back'), 'button-link btn-secondary'), { href: `#/projects/${current.id}/tasks` }));
+  else if (isProjectSettingsSection(section) && section !== 'audit') actions.append(button('刷新项目设置', () => reloadProject().catch(error), 'btn-secondary'));
+  if (actions.childElementCount) head.append(actions);
   return head;
 }
 function projectSettingsNav(section) {
   const nav = element('nav', '', 'project-nav project-settings-nav');
   nav.setAttribute('aria-label', '项目设置类别');
   for (const [key, caption] of projectSettingsSections) {
-    const item = element('a', caption); item.href = `#/projects/${current.id}/${key}`;
+    const item = element('a', projectCaption(caption)); item.href = `#/projects/${current.id}/${key}`;
     item.dataset.testid = `project-nav-${key}`;
     if (key === section) item.setAttribute('aria-current', 'page');
     nav.append(item);
@@ -236,7 +205,7 @@ function projectSettingsNav(section) {
 function projectNav(section) {
   return isProjectSettingsSection(section) ? projectSettingsNav(section) : null;
 }
-const projectSectionCaption = section => projectSections.find(([key, , superOnly]) => key === section && (!superOnly || isSuperAdminUser()))?.[1] || null;
+const projectSectionCaption = section => { const caption = projectSections.find(([key]) => key === section)?.[1]; return caption ? projectCaption(caption) : null; };
 // #697: the loading state names the page being opened, so the reader sees the click took effect.
 function projectLoadingState(section) {
   const caption = projectSectionCaption(section);
@@ -253,9 +222,10 @@ function projectBody(section) {
   const body = element('div', '', 'project-body'), content = element('div', '', 'project-content');
   const nav = projectNav(section); if (nav) body.append(nav);
   if (current.flash) { const flash = element('p', current.flash, 'view-success flash'); flash.setAttribute('role', 'status'); content.append(flash); current.flash = null; }
+  if (projectEntryOf(section) === 'automation') content.append(projectSubTabs(t('nav.automation'), projectAutomationPages.map(([key, caption]) => ({ key, label: t(caption), href: `#/projects/${current.id}/${key}`, testId: `automation-tab-${key}` })), section));
   if (!section) content.append(pageNotFoundState(current.id));
-  else if (section === 'ai') content.append(projectAiPage());
-  else content.append(...({ overview: workspaceOverview, delivery: deliveryDetailSection, basic: basicSection, automation: automationSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, integrations: integrationsSection, activity: activitySection, 'approval-policy': approvalPolicySection, 'board-editor': boardEditorSection }[section])());
+  else if (section === 'ai') content.append(aiTeamTabs(current.id, 'pool'), projectAiPage());
+  else content.append(...({ tasks: workSection, health: projectHealthSection, delivery: deliveryDetailSection, basic: basicSection, automation: automationSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, integrations: integrationsSection, activity: activitySection, audit: () => [auditSection()], 'approval-policy': approvalPolicySection, 'board-editor': boardEditorSection }[section])());
   body.append(content); return body;
 }
 const patchPolicy = changes => Object.keys(changes).length ? api(`/api/repositories/${current.id}/policy`, 'PATCH', changes) : Promise.resolve();

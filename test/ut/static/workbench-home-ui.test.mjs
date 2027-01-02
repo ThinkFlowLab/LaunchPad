@@ -111,7 +111,7 @@ test('daily workbench renders three read-only sections from the existing APIs', 
   assert.ok(textOf(projects).includes('acme/app'));
   assert.ok(textOf(projects).includes('当前告警：默认分支 CI 持续红灯；高风险 PR 滞留超时'));
   const projectLink = anchors(projects).find(a => a.textContent === 'acme/app');
-  assert.equal(projectLink.href, '#/projects/101/overview');
+  assert.equal(projectLink.href, '#/projects/101/tasks');
   const projectAnchors = anchors(projects);
   assert.ok(projectAnchors.some(a => a.textContent === '查看全部项目 →' && a.href === '#/projects'));
   const headlines = [];

@@ -67,9 +67,10 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
     const timed = taskFor(copyGet(store, "SELECT id FROM schedule_occurrences WHERE source='timer'").id);
     await seed(store, "UPDATE tasks SET status='completed' WHERE id=?", timed);
 
-    await page.goto(f.h.admin + '/#/projects/101/overview');
-    await page.getByRole('link', { name: '全部任务表 →', exact: true }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
+    await page.goto(f.h.admin + '/#/projects/101/tasks');
+    await page.getByTestId('work-tab-all').click();
+    await page.locator('[data-work-mode="runs"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks\/all\?each=1$/);
     const badge = page.getByRole('button', { name: /^定时触发/ });
     const manualRow = page.locator(`.workbench-task-row[data-task-id="${manual}"]`);
     const timedRow = page.locator(`.workbench-task-row[data-task-id="${timed}"]`);
@@ -86,20 +87,19 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
     await expect(badge.locator('strong')).toHaveText('1');
     await expect(manualRow).toHaveCount(0);
     await expect(page.locator('[data-task-group="completed"] strong')).toHaveText('1');
-    await expect(page.locator('[data-workbench-view="tasks"] .workbench-tab-count')).toHaveText('3');
 
-    const search = page.getByRole('searchbox', { name: '搜索任务' });
+    const search = page.getByRole('searchbox', { name: '标题或编号' });
     await search.fill('No matching task');
     await expect(badge.locator('strong')).toHaveText('0');
     await search.fill('Nightly');
-    await expect(page).toHaveURL(/trigger=scheduled&q=Nightly$/);
+    await expect(page).toHaveURL(/tasks\/all\?each=1&trigger=scheduled&q=Nightly$/);
     await expect(badge.locator('strong')).toHaveText('1');
     await page.locator('[data-task-group="completed"]').click();
-    await expect(page).toHaveURL(/overview\/completed\?trigger=scheduled&q=Nightly$/);
+    await expect(page).toHaveURL(/tasks\/all\?(?=.*group=completed)(?=.*trigger=scheduled)(?=.*q=Nightly)/);
     await timedRow.locator('[data-attention-task]').click();
     await expect(page).toHaveURL(new RegExp(`/#/tasks/${timed}$`));
     await page.locator('#task-back-link').click();
-    await expect(page).toHaveURL(/overview\/completed\?trigger=scheduled&q=Nightly$/);
+    await expect(page).toHaveURL(/tasks\/all\?(?=.*group=completed)(?=.*trigger=scheduled)(?=.*q=Nightly)/);
     await expect(search).toHaveValue('Nightly');
     await expect(timedRow.locator('[data-attention-task]')).toBeFocused();
     await page.setViewportSize({ width: 390, height: 640 });

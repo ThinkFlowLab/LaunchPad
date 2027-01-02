@@ -85,7 +85,7 @@ test('#554 侧栏与移动端底栏使用线性图标，1440 与 390 可识别�
       await page.unrouteAll({ behavior: 'wait' });
       // Leave the inbox first: the second pass would otherwise keep the failed read from the first.
       await page.goto(h.admin + '/#/costs');
-      await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
       await page.goto(h.admin + '/#/inbox');
       // Pages keep other (hidden) list states in the DOM since #553; read the one on screen. Phones use a 24px mark.
       await stateIcon('.console-state-empty:visible', 'tray', width === 390 ? 24 : 32);

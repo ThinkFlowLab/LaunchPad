@@ -71,7 +71,7 @@ function basicSection() {
     ['项目状态', statusBadge],
   ]));
   if (typeof consoleMedia !== 'undefined' && consoleMedia?.matches === false) {
-    info.append(consoleLink(`#/projects/${id}/activity`, '运行诊断', '查看项目环境、任务队列、分派和审计记录'));
+    info.append(consoleLink(`#/projects/${id}/activity`, t('nav.automation_records')));
   }
   if (target.rules?.retired_files?.length) info.append(retiredRulesNotice(target.rules));
 
@@ -122,7 +122,7 @@ function projectRequiredChecksCard(editable, bridge) {
   box.classList.add('project-required-checks-card');
   box.dataset.overviewAnchor = 'required-checks';
   box.dataset.testid = 'project-required-checks-card';
-  box.append(note('与下方「平台合并队列」共用同一份必需检查配置，同时用于「交付进展」门禁判定与平台合并队列合入卡点。优先读取 GitHub 分支规则集 / 分支保护；若私有免费仓无法自动读取，可在此勾选近期上报的检查（支持 Status 与 Check Run）或手动添加。'));
+  box.append(note('与下方「平台合并队列」共用同一份必需检查配置，同时用于「任务」里的检查判定与平台合并队列合入卡点。优先读取 GitHub 分支规则集 / 分支保护；若私有免费仓无法自动读取，可在此勾选近期上报的检查（支持 Status 与 Check Run）或手动添加。'));
 
   const statusLine = element('div', '正在读取必需检查配置…', 'muted required-checks-status');
   statusLine.dataset.testid = 'required-checks-status';
@@ -466,7 +466,7 @@ function projectDangerCard() {
   impact.dataset.projectDangerTasks = '';
   impact.setAttribute('role', 'status');
   impact.textContent = '正在读取推进中的任务…';
-  danger.append(impact, consoleLink(`#/projects/${id}/overview/active`, '查看推进中的任务', '打开总览里同一范围的任务记录'));
+  danger.append(impact, consoleLink(`#/projects/${id}/tasks/running`, '查看推进中的任务'));
   api(`/api/tasks?${new URLSearchParams({ repository_id: id, summary: '1', group: 'active', limit: '1' })}`).then(data => {
     if (current !== target) return;
     const active = data.summary?.active;

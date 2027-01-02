@@ -4,16 +4,16 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { copyGet } from '../../fixtures/identity-copies.mjs';
 import { seed } from '../../fixtures/store.mjs';
 
-// #357 slice B: a read-only audit card on the project activity page. It renders the audit table as it is — actor, action,
+// #357 slice B: a read-only audit card on a page of its own in the project settings. It renders the audit table as it is — actor, action,
 // object, time — and says out loud what the table does not record (an outcome). The only links out of a row are the ones
 // the row itself proves: a management receipt the audit names by id, and the two actions whose object is a task.
 const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
 const login = async (page, admin, username, password) => {
-  await page.goto(admin + '/#/projects/101/activity');
+  await page.goto(admin + '/#/projects/101/audit');
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await expect(page.locator('#project-page h1')).toHaveText('运行状态');
+  await expect(page.locator('#project-page h1')).toHaveText('操作记录');
 };
 
 test('the audit card names who did what to which object, says the table records no result and links the receipt it names', async ({ page }) => {
@@ -176,7 +176,7 @@ test('a name map read as super administrator is not reused by the next signed-in
     await page.getByLabel('用户名', { exact: true }).fill('member');
     await page.getByLabel('密码', { exact: true }).fill(memberPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.goto(h.admin + '/#/projects/101/activity');
+    await page.goto(h.admin + '/#/projects/101/audit');
     const row = page.locator('#project-audit [data-audit-row]').nth(0);
     await expect(row.locator('.audit-row-head')).toHaveText('停用项目 · 其他成员');
     // A project administrator may not read account names, so the map from the previous sign-in must be gone.
@@ -195,11 +195,11 @@ test.describe('audit-filter', () => {
   // 20 at a time instead of all 100 at once. No endpoint, no schema and no write control is added.
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
   const login = async (page, admin, username, password) => {
-    await page.goto(admin + '/#/projects/101/activity');
+    await page.goto(admin + '/#/projects/101/audit');
     await page.getByLabel('用户名', { exact: true }).fill(username);
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(page.locator('#project-page h1')).toHaveText('运行状态');
+    await expect(page.locator('#project-page h1')).toHaveText('操作记录');
   };
 
   test('the audit card filters by action code and shows the rest 20 rows at a time', async ({ page }) => {

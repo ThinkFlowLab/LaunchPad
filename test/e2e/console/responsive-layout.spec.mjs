@@ -164,7 +164,7 @@ test('#562 390 / 768 / 1440 核心页不横向溢出，主操作不被浮钮或�
 
     // #50 S2: 用量与成本 moved into the project navigation; #/costs stays reachable as an address and fits the width.
     await page.goto(h.admin + '/#/costs');
-    await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
     const costs390 = await metrics(page, '用量与成本');
     expect(costs390.overflow).toBe(390);
 
@@ -207,12 +207,12 @@ test('#562 390 / 768 / 1440 核心页不横向溢出，主操作不被浮钮或�
       };
     });
     expect(tablet.overflow).toBe(768);
-    // #707, #1555, #421: the 7 project settings categories wrap instead of scrolling sideways (roles moved to AI 团队 → 角色池; 自动化规则 added).
+    // #707, #1555, #421: the 7 project settings categories wrap instead of scrolling sideways (roles live in AI 团队, rules in 自动化).
     expect(tablet.wrap).toBe('wrap');
-    expect(tablet.settingsCategories).toBe(8);
+    expect(tablet.settingsCategories).toBe(7);
     expect(tablet.allOnScreen).toBe(true);
     await page.goto(h.admin + '/#/costs');
-    await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
 
     // --- 1440 ---
     await page.setViewportSize({ width: 1440, height: 1100 });

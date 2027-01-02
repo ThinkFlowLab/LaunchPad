@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openTaskFromRow } from '../helpers/project-tasks.mjs';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 
@@ -16,14 +17,14 @@ async function fixture() {
   return { h, admin, password, close: async () => { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); } };
 }
 async function login(page, f) {
-  await page.goto(f.h.admin + '/#/projects/101/inbox');
+  await page.goto(f.h.admin + '/#/projects/101/tasks');
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
   await page.getByLabel('密码', { exact: true }).fill(f.password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await expect(page.locator('[data-task-id="route-task"]')).toBeVisible();
+  await expect(page.locator('.work-row[data-task-id="route-task"]')).toBeVisible();
 }
 const taskView = page => page.locator('#task-view');
-const openTask = page => page.locator('[data-task-id="route-task"]').getByRole('button', { name: '查看任务', exact: true }).click();
+const openTask = page => openTaskFromRow(page, 'route-task');
 const setAddress = (page, hash) => page.evaluate(next => { location.hash = next; }, hash);
 
 test('changing the address closes the task detail at 390 and at desktop width', async ({ page }) => {
@@ -46,8 +47,8 @@ test('changing the address closes the task detail at 390 and at desktop width', 
       await expect(taskView(page)).toBeVisible();
       await page.getByRole('button', { name: '关闭', exact: true }).first().click();
       await expect(taskView(page)).toBeHidden();
-      await setAddress(page, '#/projects/101/inbox');
-      await expect(page.locator('[data-task-id="route-task"]')).toBeVisible();
+      await setAddress(page, '#/projects/101/tasks');
+      await expect(page.locator('.work-row[data-task-id="route-task"]')).toBeVisible();
     }
     expect(errors).toEqual([]);
   } finally { await f.close(); }
@@ -82,11 +83,11 @@ test('changing the address closes an open delivery detail as well', async ({ pag
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('delivery-task','101','review.issue','failed','Review from webhook',1,'complete',?,'2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
   const errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
-    await page.goto(h.admin + '/#/projects/101/inbox');
+    await page.goto(h.admin + '/#/projects/101/tasks');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.locator('[data-task-id="delivery-task"]').getByRole('button', { name: '查看任务', exact: true }).click();
+    await openTaskFromRow(page, 'delivery-task');
     await expect(taskView(page)).toBeVisible();
     const source = page.locator('#task-external-bar [data-source-delivery]');
     await expect(source).toBeVisible();

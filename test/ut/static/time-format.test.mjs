@@ -179,18 +179,18 @@ describe('browser-time', () => {
     assert.equal(inZone('UTC','timestamp(0)'),'1970-01-01 00:00:00');
   });
 
-  test('timeline, snapshot stream, project tasks, sampling and sync use the same local clock',async t=>{
+  test('timeline, snapshot stream, a task row, sampling and sync use the same local clock',async t=>{
     for(const [zone,full] of [['Asia/Shanghai','2026-10-28 04:30:00'],['America/Los_Angeles','2026-10-27 13:30:00']])await t.test(zone,()=>{
       const result=inZone(zone,`(() => {
         const at='2026-10-27T20:30:00.123Z',log={created_at:at,content:JSON.stringify({type:'queued',detail:'排队'})};
         const visible=node=>[node.textContent,...node.children.map(visible)].filter(Boolean).join(' ');
         const timeline=step(log).querySelector('time');
         appendSnapshotProgress($('timeline'),log,{type:'snapshot_progress',sha:'abc',files:100,bytes:1000,detail:'已写入 100 个文件'});
-        current={id:'101',environment:{tasks:[{id:'recent',updated_at:at,kind:'review.issue',object_number:1,status:'succeeded'}]}};
+        current={id:'101'};waitedFor=()=>'';
         usage={id:'101',stats:{running:true,sampled_at:at}};
         return {full:timestamp(at),clock:timeline.textContent,title:timeline.title,dateTime:timeline.dateTime,
           snapshotClock:snapshotProgress.time.textContent,snapshotTitle:snapshotProgress.time.title,snapshotDateTime:snapshotProgress.time.dateTime,
-          snapshotOutput:visible(snapshotProgress.output),tasks:visible(activityCards()[2]),sampling:visible(usageCard()),
+          snapshotOutput:visible(snapshotProgress.output),activity:activityRow({id:'a',category:'pr',occurred_at:at,headline:'PR'}).children[0].title,sampling:visible(usageCard()),
           sync:syncSummary([{account_name:'Fixture',synced_at:at}])};
       })()`,['static/app.js','static/views.js','static/metrics.js','static/project.js']);
       const clock=full.slice(11,19);
@@ -199,7 +199,7 @@ describe('browser-time', () => {
       assert.equal(result.dateTime,'2026-10-27T20:30:00.123Z');assert.equal(result.snapshotDateTime,result.dateTime);
       assert.ok(result.snapshotOutput.includes('['+clock+'] 已写入 100 个文件'));
       // Resource samples include the local date so an old sample cannot look like today's reading.
-      assert.ok(result.tasks.includes(full));assert.ok(result.sampling.includes('采样 '+full));
+      assert.equal(result.activity,full);assert.ok(result.sampling.includes('采样 '+full));
       assert.ok(result.sync.includes('同步于 '+clock));
     });
   });

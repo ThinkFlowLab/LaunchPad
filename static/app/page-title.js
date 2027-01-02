@@ -11,7 +11,9 @@ const pageTitleKeys = {
 function pageTitleFor(missing, target) {
   if (missing) return t('page.not_found');
   if (target) {
-    let caption = target.section === 'ai' ? projectAiCaption(target.item) : projectSectionCaption(target.section);
+    // A page that is one tab of its entry says which one: 自动化 · 运行记录.
+    const part = projectAutomationPages.find(([key]) => key === target.section);
+    let caption = part ? `${t('nav.automation')} · ${t(part[1])}` : projectSectionCaption(target.section);
     if (target.section === 'delivery' && target.item) {
       const dm = /^(issue|pr)\/([1-9]\d*)$/.exec(target.item);
       if (dm) caption = `交付主线 · ${dm[1] === 'pr' ? 'PR' : 'Issue'} #${dm[2]}`;

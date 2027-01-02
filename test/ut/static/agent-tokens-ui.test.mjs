@@ -351,7 +351,7 @@ test('Agent API & Skill stays permanently pinned in the desktop sidebar footer a
       ['all-projects overview', 'null', '#/projects', 'projects', ['projects']],
       ['all-projects agent-tokens', 'null', '#/identity/agent-tokens', 'identity', ['agent-tokens']],
       ['all-projects personal settings', 'null', '#/identity', 'identity', ['preferences']],
-      ['single-project overview', "{ id: '101', full_name: 'owner/alpha' }", '#/projects/101/overview', 'project', ['overview']],
+      ['single-project tasks', "{ id: '101', full_name: 'owner/alpha' }", '#/projects/101/tasks', 'project', ['tasks']],
       ['single-project retained agent-tokens', "{ id: '101', full_name: 'owner/alpha' }", '#/identity/agent-tokens', 'identity', ['agent-tokens']],
       ['single-project retained personal settings', "{ id: '101', full_name: 'owner/alpha' }", '#/identity', 'identity', ['preferences']],
     ]) {

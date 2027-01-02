@@ -19,7 +19,7 @@ test('a project receipt retains the navigation scope and both back links reopen 
   const before=copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n;
   await login(page,f.h,f.password,'#/projects/101/management');await expect(page.locator('.management-scope-name')).toHaveAttribute('data-scope','project:101');
   await page.goto(f.h.admin+'/#/management/commands/'+receipt.id);await expect(page.locator('[data-receipt-state]')).toHaveText('已执行');
-  await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');await expect(page.locator('[data-console-nav=ai-decisions]')).toHaveAttribute('href','#/projects/101/ai/decisions');
+  await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');await expect(page.locator('[data-console-nav=tasks]')).toHaveAttribute('href','#/projects/101/tasks');
   expect(await page.evaluate(()=>localStorage.getItem('console-last-scope:'+me.id))).toBe('101');
   await page.setViewportSize({width:1440,height:1000});
   for(const caption of ['返回管理助手','回到管理会话']) {
@@ -34,8 +34,8 @@ test('a project receipt retains the navigation scope and both back links reopen 
 test('revoking a retained project clears neutral navigation and memory while its explicit address still explains denial',async({page})=>{
  const {h,admin,password}=await fixture(),memberPassword=testPassword();const member=(await admin('/api/users','POST',{username:'revoked-scope',password:memberPassword,repository_ids:['101','202']})).value.user;
  try{
-  await login(page,h,memberPassword,'#/projects/101/inbox','revoked-scope');await expect(page.locator('.console-inbox')).toBeVisible();
-  await admin('/api/project-admin-assignments','PUT',{user_id:member.id,repository_ids:['202']});await page.reload();await expect(page.locator('[data-project-unavailable=forbidden]')).toBeVisible();await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);
+  await login(page,h,memberPassword,'#/projects/101/tasks','revoked-scope');await expect(page.locator('.work-page')).toBeVisible();
+  await admin('/api/project-admin-assignments','PUT',{user_id:member.id,repository_ids:['202']});await page.reload();await expect(page.locator('[data-project-unavailable=forbidden]')).toBeVisible();await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
   await page.goto(h.admin+'/#/identity');await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','');
   await expect(page.locator('#tabs').getByRole('link',{name:'项目',exact:true})).toHaveAttribute('href','#/projects');
   expect(await page.evaluate(id=>localStorage.getItem('console-last-scope:'+id),member.id)).toBe('all');await page.goto(h.admin+'/#/inbox');await expect(page.locator('.console-inbox')).toBeVisible();await expect(page).toHaveURL(/#\/inbox$/);
@@ -76,7 +76,7 @@ for(const member of [false,true]) test(`neutral-page refresh keeps the stored sc
  const {h,admin,password}=await fixture();const user=member?'memory-member':'administrator',secret=member?testPassword():password;
  try{
   if(member)await admin('/api/users','POST',{username:user,password:secret,repository_ids:['101']});
-  await login(page,h,secret,'#/projects/101/overview',user);await expect(page.locator('.workspace-overview')).toBeVisible();await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');
+  await login(page,h,secret,'#/projects/101/tasks',user);await expect(page.locator('.work-page')).toBeVisible();await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');
   const key=await page.evaluate(()=> 'console-last-scope:'+me.id);expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe('101');
   await page.goto(h.admin+'/#/identity');await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await page.reload();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe('101');
   await page.locator('#logout').click();await expect(page.locator('#access')).toBeVisible();await login(page,h,secret,'',user);await expect(page).toHaveURL(/#\/workbench$/);await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','');expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe('all');

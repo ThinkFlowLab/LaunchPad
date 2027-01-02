@@ -317,7 +317,7 @@ async function renderIdentity() {
     for (const repo of startedRepos) {
       const item = element('li', '');
       const link = element('a', repo.full_name);
-      link.href = `#/projects/${repo.id}/overview`;
+      link.href = `#/projects/${repo.id}/tasks`;
       item.append(link);
       list.append(item);
     }

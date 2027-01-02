@@ -23,7 +23,7 @@ test('#614 无权限的项目地址：人话说明、面包屑「无法打开项
       // The authorization contract is unchanged: a project that exists and one that does not answer the same way.
       for (const id of ['202', '99999']) expect(await page.evaluate(async id => { try { await api('/api/repositories/' + id); return null; } catch (err) { return { status: err.status, code: err.code }; } }, id))
         .toEqual({ status: 403, code: 'repository_forbidden' });
-      for (const address of ['#/projects/202', '#/projects/99999/overview']) {
+      for (const address of ['#/projects/202', '#/projects/99999/tasks']) {
         await page.goto(h.admin + '/' + address);
         const state = page.locator('#project-page [data-project-unavailable="forbidden"]');
         await expect(state.getByRole('heading', { name: '没有权限打开这个项目', exact: true })).toBeVisible();
@@ -56,7 +56,7 @@ test('#614 超级管理员打开不存在的项目：「找不到这个项目」
       // The service answers a super administrator 404 repository_not_found for a repository nobody registered (src/app/auth.ts).
       expect(await page.evaluate(async () => { try { await api('/api/repositories/99999'); return null; } catch (err) { return { status: err.status, code: err.code }; } }))
         .toEqual({ status: 404, code: 'repository_not_found' });
-      await page.goto(h.admin + '/#/projects/99999/overview');
+      await page.goto(h.admin + '/#/projects/99999/tasks');
       const state = page.locator('#project-page [data-project-unavailable="missing"]');
       await expect(state.getByRole('heading', { name: '找不到这个项目', exact: true })).toBeVisible();
       await expect(page.getByText('没有权限打开这个项目')).toHaveCount(0);
@@ -80,7 +80,7 @@ test('#614 项目读取失败（非权限问题）时给出重试，重试后正
     for (const width of [1440, 390]) {
       const { context, page, errors } = await signIn(browser, h, width, 'administrator', password);
       let fail = true; await page.route('**/api/repositories/101', route => fail ? route.fulfill({ status: 500, json: { error: 'internal_error' } }) : route.continue());
-      await page.goto(h.admin + '/#/projects/101/overview');
+      await page.goto(h.admin + '/#/projects/101/tasks');
       const state = page.locator('#project-page [data-project-unavailable="failed"]');
       await expect(state.getByRole('heading', { name: '暂时打不开这个项目', exact: true })).toBeVisible();
       await expect(page.locator('.console-scope-trigger:visible')).toContainText('project-101');
@@ -90,7 +90,7 @@ test('#614 项目读取失败（非权限问题）时给出重试，重试后正
       await expect(retry).toBeInViewport();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       fail = false; await retry.click();
-      await expect(page.locator('#project-page .project-head h1')).toHaveText('fixture/project-101');
+      await expect(page.locator('#project-page .project-head h1')).toHaveText('任务');
       expect(errors).toEqual([]); await context.close();
     }
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
@@ -103,24 +103,24 @@ test('an overview permission change replaces the old project header with the sha
   page.on('pageerror', error => errors.push(error.message));
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-    await page.goto(h.admin + '/#/projects/101/overview');
+    await page.goto(h.admin + '/#/projects/101/tasks');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       if (width === 390) await page.reload();
-      else await page.goto(h.admin + '/#/projects/101/overview');
-      const tabs = page.locator('.workbench-top .workbench-tabs');
+      else await page.goto(h.admin + '/#/projects/101/tasks');
+      const tabs = page.locator('.work-page .project-subtabs');
       await expect(tabs).toBeVisible();
-      await expect(page.getByTestId('workbench-status-strip')).toBeVisible();
-      await page.route('**/api/repositories/101/workbench*', route => route.fulfill({ status: 403, json: { error: 'repository_forbidden' } }));
-      await page.getByRole('button', { name: '刷新总览', exact: true }).click();
-      await expect(page.getByRole('heading', { name: '项目访问已变化', exact: true })).toBeVisible();
+      await expect(page.locator('.work-rows')).toContainText('没有等你处理的任务');
+      await page.route('**/api/repositories/101/workbench/status', route => route.fulfill({ status: 403, json: { error: 'repository_forbidden' } }));
+      // The page's own refresh finds out.
+      await expect(page.getByRole('heading', { name: '项目访问已变化', exact: true })).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#project-page .project-head')).toHaveCount(0);
       await expect(tabs).toHaveCount(0);
       await expect(page.locator('.console-scope-trigger:visible')).toHaveAttribute('data-project-id', '');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await page.unroute('**/api/repositories/101/workbench*');
+      await page.unroute('**/api/repositories/101/workbench/status');
     }
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

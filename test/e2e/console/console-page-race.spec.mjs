@@ -35,7 +35,7 @@ test('#1369 旧地址 #/more 打开工作台首页，不请求 /api/more', async
     await expect(page.locator('[data-page-not-found]')).toHaveCount(0);
     // Inside a project the same address still opens the global workbench home, and Back does not revisit the redirect.
     await page.evaluate(() => { location.hash = '#/projects/101/knowledge'; });
-    await expect(page.locator('#project-page .project-head h1')).toHaveText('项目知识');
+    await expect(page.locator('#project-page .project-head h1')).toHaveText('知识库');
     await page.evaluate(() => { location.hash = '#/more'; });
     await expect(page).toHaveURL(/#\/workbench$/);
     await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();

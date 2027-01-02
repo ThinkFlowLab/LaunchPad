@@ -30,11 +30,11 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.getByLabel('密码', { exact: true }).fill(role === 'super_admin' ? password : memberPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
-    await expect(page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '自动化规则', exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByTestId('automation-tab-automation')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '监听的事件来源', exact: true })).toBeVisible();
     expect(roleReads).toEqual([]); // Project listeners do not need to load any role definition.
     // Navigate to 基本与自动化 for capability ceiling, auto-merge policy, and direct branch writes.
-    await page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '基本与自动化', exact: true }).click();
+    await page.locator('#tabs').getByRole('link', { name: '项目设置', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
     await expect(page.getByLabel('兜底 AI 分派策略提示词', { exact: true })).toHaveCount(0);
     // Capability ceiling, auto-merge policy, and direct branch writes share one unified PATCH /policy form (#1555),
@@ -102,9 +102,9 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.reload(); await expect(actions).toBeChecked();
     await expect(page.getByLabel('PR 推送新提交', { exact: true })).not.toBeChecked();
 
-    // Fallback AI dispatch prompt lives at the bottom of 自动化规则 (reached from AI 团队 → 角色池 → 自动化规则 too).
-    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
-    await page.getByTestId('ai-pool-manager-link').click();
+    // Fallback AI dispatch prompt lives at the bottom of 自动化 → 规则.
+    await page.locator('#tabs').getByRole('link', { name: 'AI 团队', exact: true }).click();
+    await page.locator('#tabs').getByRole('link', { name: '自动化', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
     await expect(promptReading(page, '兜底 AI 分派策略提示词')).toBeVisible();
     await expect(readOnly).toHaveCount(0); await expect(development).toHaveCount(0);
@@ -112,8 +112,8 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.getByRole('button', { name: '保存兜底 AI 分派提示词', exact: true }).click();
     await expect(page.getByText('已保存兜底 AI 分派提示词', { exact: true })).toBeVisible();
     await screenshots(page, role, 'manager', page.getByRole('heading', { name: '兜底 AI 分派策略提示词', exact: true }));
-    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
-    await page.getByTestId('ai-pool-all-roles').click();
+    await page.locator('#tabs').getByRole('link', { name: 'AI 团队', exact: true }).click();
+    await page.getByTestId('roles-tab-team').click();
     await page.getByTestId('role-list-manager').click();
     await page.getByLabel('职责', { exact: true }).fill('Coordinate the task.'); await consoleSave(page).click();
     await expect(page.locator('.flash')).toHaveText('角色配置已保存，新任务使用新配置；收回权限会阻止后续调用');
@@ -122,7 +122,7 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await expect(actions).toBeChecked();
     await actions.uncheck(); await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
     await expect(page.locator('#project-page .flash')).toContainText('已保存事件开关');
-    await page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '基本与自动化', exact: true }).click();
+    await page.locator('#tabs').getByRole('link', { name: '项目设置', exact: true }).click();
     await expect(development).toBeChecked();
     await readOnly.check(); await consoleSave(page).click();
     await expect(page.locator('#project-page .flash')).toHaveText('已保存');
@@ -132,8 +132,8 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.getByTestId('basic-automation-rules-link').click();
     await expect(actions).not.toBeChecked();
     await screenshots(page, role, 'events', page.getByRole('heading', { name: '监听的事件来源', exact: true }));
-    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
-    await page.getByTestId('ai-pool-all-roles').click();
+    await page.locator('#tabs').getByRole('link', { name: 'AI 团队', exact: true }).click();
+    await page.getByTestId('roles-tab-team').click();
     await expect(page.getByLabel('开启角色协调', { exact: true })).toHaveCount(0);
     await expect(page.getByText(/交给主控（/)).toHaveCount(0);
     await screenshots(page, role, 'roles', page.getByRole('link', { name: /基本与自动化设置/ }));

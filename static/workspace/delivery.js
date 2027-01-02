@@ -1,14 +1,40 @@
-// Unified Delivery Progress list rows, PR gate/review/queue cards,
-// and dedicated fixed mainline detail page (#/projects/:id/delivery/:type/:number) (#608).
+// One delivery in full: PR gate/review/queue cards and process rounds (the opened row on 任务 shows the same panel),
+// and the dedicated fixed mainline detail page (#/projects/:id/delivery/:type/:number) (#608).
 // Shared stage track, actor badges, and queue reason helpers live in static/views/delivery-mainline-strip.js.
 
-const DELIVERY_BUCKET_GROUPS = [
-  ['all', '全部'],
-  ['needs_human', '需要人处理'],
-  ['bot_working', 'bot 处理中'],
-  ['waiting_ci_or_queue', '等 CI 或排队'],
-  ['done', '已完成'],
-];
+const dispatchDecisionMeta = {
+  create: ['创建任务', 'info'],
+  continue: ['续接任务', 'info'],
+  ignore: ['跳过 / 忽略', ''],
+};
+
+const dispatchEventTypeLabels = {
+  'pull_request.opened': 'PR 已创建',
+  'pull_request.reopened': 'PR 已重新打开',
+  'pull_request.ready_for_review': 'PR 转为可检视',
+  'pull_request.synchronize': 'PR 推送新提交',
+  'pull_request.closed': 'PR 已关闭',
+  'pull_request.edited': 'PR 内容已编辑',
+  'review.published': '检视结果已发布',
+  'issue.opened': 'Issue 已创建',
+  'issue.reopened': 'Issue 已重新打开',
+  'issue.labeled': 'Issue 添加标签',
+  'issue.commented': 'Issue 新评论',
+  'check_suite.completed': 'CI 检查完成',
+};
+
+function reviewStaleBadgeLabel(review, obj) {
+  if (!review?.stale) return '';
+  const commitMismatch = Boolean(
+    review.head_sha && review.current_head_sha
+    && String(review.head_sha).toLowerCase() !== String(review.current_head_sha).toLowerCase(),
+  );
+  if (review.stale_reason === 'pr_closed' && !commitMismatch) {
+    return (obj?.status === 'merged' || obj?.merged) ? '合入前结论' : '关闭前结论';
+  }
+  if (review.stale_reason === 'issue_closed') return '关闭前结论';
+  return '旧版本结论';
+}
 
 const GATE_OUTCOME_META = {
   passed: ['通过', 'success'],
@@ -56,12 +82,10 @@ function snapshotDeliveryFoldState(container, foldState) {
 function captureDeliveryFocus(container) {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   if (!active || !container?.contains?.(active)) return null;
-  if (active.dataset?.deliveryToggle) return { kind: 'toggle', value: active.dataset.deliveryToggle };
   if (active.dataset?.attentionTask) return { kind: 'task', value: active.dataset.attentionTask };
   const fold = active.tagName === 'SUMMARY' ? active.parentElement : active.closest?.('details[data-dm-fold]');
   if (fold?.dataset?.dmFold) {
-    const row = fold.closest?.('[data-delivery-row]');
-    return { kind: 'fold', value: fold.dataset.dmFold, row: row?.dataset?.deliveryRow || '' };
+    return { kind: 'fold', value: fold.dataset.dmFold };
   }
   return null;
 }
@@ -69,15 +93,10 @@ function captureDeliveryFocus(container) {
 function restoreDeliveryFocus(container, saved) {
   if (!saved || !container?.querySelectorAll) return;
   let target = null;
-  if (saved.kind === 'toggle') {
-    target = [...container.querySelectorAll('[data-delivery-toggle]')].find(el => el.dataset?.deliveryToggle === saved.value) || null;
-  } else if (saved.kind === 'task') {
+  if (saved.kind === 'task') {
     target = [...container.querySelectorAll('[data-attention-task]')].find(el => el.dataset?.attentionTask === saved.value) || null;
   } else if (saved.kind === 'fold') {
-    const scope = saved.row
-      ? ([...container.querySelectorAll('[data-delivery-row]')].find(el => el.dataset?.deliveryRow === saved.row) || container)
-      : container;
-    const fold = [...scope.querySelectorAll('details[data-dm-fold]')].find(el => el.dataset?.dmFold === saved.value) || null;
+    const fold = [...container.querySelectorAll('details[data-dm-fold]')].find(el => el.dataset?.dmFold === saved.value) || null;
     target = fold?.querySelector?.('summary') || fold;
   }
   target?.focus?.({ preventScroll: true });
@@ -100,27 +119,6 @@ function renderGateCheckRow(item) {
     row.append(element('span', timestamp(item.updated_at) || '', 'muted dm-check-time'));
   }
   return row;
-}
-
-function prChipStatusTone(pr) {
-  if (!pr) return 'waiting';
-  if (pr.merged) return 'done';
-  if (pr.github_state === 'closed') return 'skipped';
-  if (
-    pr.has_conflict
-    || pr.stages?.[2]?.state === 'failed'
-    || pr.stages?.[3]?.state === 'blocked'
-    || pr.stages?.[4]?.state === 'blocked'
-    || pr.stages?.[1]?.state === 'blocked'
-  ) return 'failed';
-  if (
-    pr.bucket === 'bot_working'
-    || pr.stages?.[1]?.state === 'active'
-    || pr.stages?.[2]?.state === 'active'
-    || pr.stages?.[3]?.state === 'active'
-    || pr.stages?.[4]?.state === 'active'
-  ) return 'active';
-  return 'waiting';
 }
 
 function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning = false, foldState = null } = {}) {
@@ -490,159 +488,6 @@ function renderDeliveryActionLink(action, className = 'button-link btn-secondary
   return a;
 }
 
-function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onToggle, foldState = null }) {
-  const key = `${item.object_type}:${item.number}`;
-  const origin = deriveDeliveryPrOrigin(item);
-  const row = element('article', '', `dm-row is-bucket-${item.bucket} is-kind-${item.object_type}${expanded ? ' is-expanded' : ''}`);
-  row.dataset.deliveryRow = key;
-  row.dataset.deliveryBucket = item.bucket;
-  row.dataset.objectType = item.object_type;
-  row.dataset.objectNumber = String(item.number);
-  row.dataset.prOrigin = origin;
-  if (item.object_type === 'pr') row.dataset.prNumber = String(item.number);
-  else row.dataset.issueNumber = String(item.number);
-
-  const mainGrid = element('div', '', 'dm-row-main');
-
-  // Zone 1: Object identity & compact badges
-  const infoCol = element('div', '', 'dm-col dm-col-info');
-  const titleLine = element('div', '', 'dm-title-line');
-  const kindPrefix = item.object_type === 'pr' ? 'PR' : 'Issue';
-  titleLine.append(renderDeliveryKindChip(item.object_type));
-  titleLine.append(element('strong', `#${item.number}`, 'issue-num-tag'));
-  const titleLink = element('a', cardText(item.title) || `${kindPrefix} #${item.number}`, 'dm-title-link');
-  titleLink.href = item.detail_url;
-  titleLink.title = titleLink.textContent;
-  titleLine.append(titleLink);
-  if (item.url) {
-    const gh = link(item.url, '↗', 'issue-gh-link');
-    gh.setAttribute('aria-label', `在 GitHub 打开 ${kindPrefix} #${item.number}`);
-    gh.title = '在 GitHub 打开';
-    titleLine.append(gh);
-  }
-  infoCol.append(titleLine);
-
-  const chips = element('div', '', 'dm-row-chips');
-  const linkedPrs = Array.isArray(item.pull_requests) ? item.pull_requests : [];
-  const rowExternalBot = origin === 'bot' && (
-    item.is_external_bot === true
-    || (!item.is_bot_pr && linkedPrs.some(p => isExternalBotPr(p)))
-  );
-  const primaryAuthor = origin === 'human'
-    ? (linkedPrs.find(p => !p.is_bot_pr && !isExternalBotPr(p) && p.author_login)?.author_login || null)
-    : rowExternalBot
-      ? (linkedPrs.find(p => isExternalBotPr(p) && p.author_login)?.author_login || null)
-      : null;
-  const originChip = renderDeliveryOriginBadge(origin, { authorLogin: primaryAuthor, externalBot: rowExternalBot });
-  if (originChip) chips.append(originChip);
-
-  if (item.object_type === 'issue' && linkedPrs.length) {
-    const multiPr = linkedPrs.length > 1;
-    const govNum = item.governing_pr_number ?? linkedPrs[0]?.number ?? null;
-    const shownPrs = linkedPrs.slice(0, 3);
-    for (const p of shownPrs) {
-      const prLabel = p.merged ? `PR #${p.number} 已合入` : p.github_state === 'closed' ? `PR #${p.number} 已关闭` : `PR #${p.number}`;
-      const isGov = multiPr && p.number === govNum;
-      const prChip = element('a', '', `issue-pr-link dm-linked-pr-chip${isGov ? ' is-governing' : ''}`);
-      prChip.href = p.detail_url;
-      prChip.dataset.linkedPr = String(p.number);
-      const tone = prChipStatusTone(p);
-      const pExtBot = isExternalBotPr(p);
-      const tipParts = [
-        p.is_bot_pr
-          ? 'Bot PR'
-          : pExtBot
-            ? (p.author_login ? `外部 Bot (@${p.author_login})` : '外部 Bot')
-            : (p.author_login ? `人类 PR (@${p.author_login})` : '人类 PR'),
-        p.headline?.now || prLabel,
-      ];
-      if (isGov) tipParts.unshift('主线主导 PR');
-      prChip.title = tipParts.join(' · ');
-      const dot = element('span', '', `dm-pr-mini-dot is-${tone}`);
-      dot.setAttribute('aria-hidden', 'true');
-      const miniOriginClass = p.is_bot_pr ? 'is-bot' : pExtBot ? 'is-external-bot' : 'is-human';
-      const miniOrigin = element('span', (p.is_bot_pr || pExtBot) ? 'Bot' : '人', `dm-pr-mini-origin ${miniOriginClass}`);
-      prChip.append(dot, miniOrigin, element('span', prLabel));
-      chips.append(prChip);
-      if (Array.isArray(p.shared_with_issues) && p.shared_with_issues.length) {
-        chips.append(badge(`同 PR 关联 ${p.shared_with_issues.map(n => '#' + n).join('、')}`, 'neutral'));
-      }
-    }
-    if (linkedPrs.length > 3) {
-      chips.append(badge(`+${linkedPrs.length - 3} 个 PR`, ''));
-    }
-  }
-  if (item.object_type === 'issue' && item.delivery?.status === 'partial') {
-    chips.append(badge(item.delivery.declared ? '部分交付' : '完整度待确认', item.delivery.declared ? 'info' : 'warning'));
-  }
-  if (item.workflows_touched) chips.append(badge('含 CI 改动', 'warning'));
-  if (item.high_risk_stale) chips.append(highRiskStaleBadge(item));
-  else if (item.is_high_risk) chips.append(badge('高风险', 'warning'));
-  if (item.has_conflict) chips.append(badge('有合并冲突', 'danger'));
-  if (item.merged) chips.append(badge('已合入', 'success'));
-  else if (item.bucket === 'done' && item.github_state === 'closed') chips.append(badge(item.object_type === 'pr' ? '已关闭，未合入' : '已关闭', ''));
-  if (chips.childElementCount) infoCol.append(chips);
-
-  // Zone 2: 5-stage horizontal mainline pill track
-  const stageCol = element('div', '', 'dm-col dm-col-stages');
-  stageCol.append(renderDeliveryStageTrack(item.stages, { compact: true }));
-
-  // Zone 3: 3-question headline (now / blocked_on / waiting_on + duration)
-  const statusCol = element('div', '', 'dm-col dm-col-headline');
-  statusCol.append(element('p', cardText(item.headline?.now) || '—', 'dm-now-text'));
-  if (item.headline?.blocked_on) {
-    statusCol.append(element('p', `卡点：${cardText(item.headline.blocked_on)}`, 'dm-blocked-text'));
-  }
-  const waitLine = element('div', '', 'dm-wait-line');
-  const actor = item.headline?.waiting_on?.actor || 'none';
-  const [actorFallback, actorTone] = DELIVERY_ACTOR_META[actor] || ['—', ''];
-  waitLine.append(badge(item.headline?.waiting_on?.label || actorFallback, actorTone));
-  const waited = deliveryWaitText(item.headline?.waiting_on?.since);
-  if (waited) {
-    const wt = element('span', waited, 'muted dm-wait-duration');
-    wt.dataset.updatedAt = item.headline.waiting_on.since;
-    wt.title = timestamp(item.headline.waiting_on.since) || '';
-    waitLine.append(wt);
-  } else if (item.merged && item.merged_at) {
-    waitLine.append(element('span', `合入于 ${timestamp(item.merged_at) || item.merged_at}`, 'muted dm-wait-duration'));
-  } else if (item.closed_at && item.bucket === 'done') {
-    waitLine.append(element('span', `关闭于 ${timestamp(item.closed_at) || item.closed_at}`, 'muted dm-wait-duration'));
-  }
-  statusCol.append(waitLine);
-
-  // Zone 4: One primary action + expand / dedicated link
-  const actionCol = element('div', '', 'dm-col dm-col-actions');
-  const primary = renderDeliveryActionLink(item.headline?.primary_action, 'button-link btn-secondary dm-primary-action');
-  if (primary) actionCol.append(primary);
-  const subActions = element('div', '', 'dm-sub-actions');
-  const toggleBtn = button(expanded ? '收起详情' : '展开详情', () => onToggle(key, item), 'quiet issue-chain-toggle');
-  toggleBtn.setAttribute('aria-expanded', String(!!expanded));
-  toggleBtn.setAttribute('aria-label', `${expanded ? '收起' : '展开'} ${kindPrefix} #${item.number} 的交付主线详情`);
-  toggleBtn.dataset.deliveryToggle = key;
-  subActions.append(toggleBtn);
-  actionCol.append(subActions);
-
-  mainGrid.append(infoCol, stageCol, statusCol, actionCol);
-  row.append(mainGrid);
-
-  if (expanded) {
-    if (loading) {
-      const box = element('div', '', 'dm-chain-panel');
-      box.append(element('p', '正在读取完整交付主线、检查明细与过程轮次…', 'muted'));
-      row.append(box);
-    } else if (err) {
-      const box = element('div', '', 'dm-chain-panel');
-      const alertP = element('p', `主线读取失败：${readErrorText(err)}`, 'view-error');
-      alertP.setAttribute('role', 'alert');
-      box.append(alertP);
-      row.append(box);
-    } else if (detail) {
-      row.append(renderDeliveryChainPanel(detail, item.repository_id, { foldState }));
-    }
-  }
-  return row;
-}
-
 /** Fixed mainline detail page: `#/projects/:id/delivery/:type/:number` (#608 Step 2). */
 function deliveryDetailSection() {
   const id = current.id, owner = me.id;
@@ -657,8 +502,8 @@ function deliveryDetailSection() {
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'delivery' && location.hash === routeKey;
 
   const navBar = element('div', '', 'dm-detail-topbar');
-  const backLink = element('a', '← 返回交付进展', 'wb-drill-back');
-  backLink.href = `#/projects/${id}/overview/delivery-progress`;
+  const backLink = element('a', t('work.back'), 'wb-drill-back');
+  backLink.href = `#/projects/${id}/tasks`;
   const rightActions = element('div', '', 'dm-detail-top-actions');
   const refreshBtn = button('刷新主线', () => void load(), 'quiet');
   rightActions.append(refreshBtn);

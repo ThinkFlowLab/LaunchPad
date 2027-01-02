@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openTaskFromRow } from '../../helpers/project-tasks.mjs';
 import { rmSync } from 'node:fs';
 import { nextFrames } from '../../helpers/settle.mjs';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
@@ -93,13 +94,15 @@ for (const [width, height] of viewports) {
       await expect(page.locator('#page-title')).toHaveText('项目');
       const problems = [], checked = [], detail = [];
 
-      // Project overview Delivery Progress (including legacy overview/prs redirect) keeps one visible h1 and an unbroken heading order.
+      // 任务 and 项目体检 (also by their old overview addresses) keep one visible h1 and an unbroken heading order.
       await page.goto(h.admin + '/#/projects/101/overview/prs');
-      await expect(page.locator('.workspace-overview')).toBeVisible();
-      await expect(page.locator('.workbench-delivery-section')).toBeVisible();
-      const prs = await outlineProblems(page, '#/projects/101/overview/delivery-progress');
-      problems.push(...prs.problems);
-      checked.push('#/projects/101/overview/delivery-progress');
+      await expect(page.locator('.work-page')).toBeVisible();
+      await expect(page.locator('.work-rows .console-state-loading')).toHaveCount(0);
+      problems.push(...(await outlineProblems(page, '#/projects/101/tasks/all')).problems);
+      await page.goto(h.admin + '/#/projects/101/overview/health');
+      await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
+      problems.push(...(await outlineProblems(page, '#/projects/101/health')).problems);
+      checked.push('#/projects/101/tasks/all', '#/projects/101/health');
 
       // The categories come from the registry the settings shell itself uses (10 unified pages across 3 groups),
       // plus every in-page subtab and every detail page their list cards link to.
@@ -192,7 +195,7 @@ test('#756: #editor and #detail take their accessible name from their visible ti
   const event = copyGet(h.store, "SELECT id FROM deliveries WHERE delivery_id='dialog-name-1'");
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('dialog-task','101','review.issue','failed','Review from webhook',1,'complete',?, '2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
   try {
-    await page.goto(h.admin + '/#/projects/101/inbox');
+    await page.goto(h.admin + '/#/projects/101/tasks');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -211,8 +214,8 @@ test('#756: #editor and #detail take their accessible name from their visible ti
     await expect(editor).toBeHidden();
 
     // The delivery dialog names itself after the heading the reader sees: 投递详情. The task page opens that same dialog.
-    await page.goto(h.admin + '/#/projects/101/inbox');
-    await page.locator('[data-task-id="dialog-task"]').getByRole('button', { name: '查看任务', exact: true }).click();
+    await page.goto(h.admin + '/#/projects/101/tasks');
+    await openTaskFromRow(page, 'dialog-task');
     await page.locator('#task-external-bar').getByRole('button', { name: '查看投递', exact: true }).click();
     const detail = page.locator('#detail');
     await expect(detail.getByRole('heading', { name: '投递详情', exact: true })).toBeVisible();

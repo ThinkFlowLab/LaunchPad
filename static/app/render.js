@@ -133,7 +133,7 @@ async function render(quiet = false) {
     const name = taskTab ? `${row.kind === 'development.pr' ? '跟进 ' : ''}${objectLabel(row)} · ${row.full_name || '仓库 ' + row.repository_id}` : row.full_name || row.name || row.username || row.model_name || row.summary || row.route || '未知事件';
     const heading = element('strong', name); heading.title = name; heading.classList.add('row-title'); content.append(heading);
     if (tab === 'projects' && !hiddenView && row.registered !== false) {
-      content.append(consoleLink(`#/projects/${row.id}/overview`, t('projects.list.overview'), t('projects.list.overview_hint')));
+      content.append(consoleLink(`#/projects/${row.id}/tasks`, t('nav.project_tasks'), t('projects.list.overview_hint')));
       if (!installedView && typeof effectiveRoleForRepo === 'function' && typeof createProjectRoleBadge === 'function') {
         const roleInfo = effectiveRoleForRepo(row);
         const roleBadge = roleInfo ? createProjectRoleBadge(roleInfo, { short: false }) : null;
@@ -146,7 +146,7 @@ async function render(quiet = false) {
         }
       }
     }
-    // #934, #1133: a super administrator's installed list keeps 启动 in 操作; 开始接入 opens the management assistant where 项目总览 would.
+    // #934, #1133: a super administrator's installed list keeps 启动 in 操作; 开始接入 opens the management assistant where 任务 would.
     else if (tab === 'projects' && !hiddenView && row.installed) {
       const onboard = consoleLink('#/management', t('projects.list.onboard'), t('projects.list.onboard_hint'));
       onboard.addEventListener('click', event => {

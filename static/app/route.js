@@ -23,13 +23,13 @@ function unknownAddress(hash) {
   if (/^#\/projects\/./.test(path) && !projectRoute()) return true;
   return !addressTab(hash);
 }
-// The empty state #553 uses everywhere, with one primary way back. Inside a project it returns to that project's overview.
+// The empty state #553 uses everywhere, with one primary way back. Inside a project it returns to that project's tasks.
 function pageNotFoundState(project = null) {
   const box = consoleState('找不到这个页面', project ? '这个项目里没有这个页面，链接可能已过期或输入有误。' : '链接可能已过期或输入有误。');
   box.classList.add('page-not-found'); box.dataset.pageNotFound = project ? 'project' : 'console';
   const actions = element('div', '', 'actions page-not-found-actions');
-  const primary = element('a', project ? '回到项目总览' : '回到项目列表', 'button-link btn-primary');
-  primary.href = project ? `#/projects/${project}/overview` : '#/projects';
+  const primary = element('a', project ? '回到任务' : '回到项目列表', 'button-link btn-primary');
+  primary.href = project ? `#/projects/${project}/tasks` : '#/projects';
   const secondary = element('a', project ? '回到项目列表' : '查看身份与权限', 'button-link btn-secondary');
   secondary.href = project ? '#/projects' : '#/identity';
   actions.append(primary, secondary); box.append(actions); return box;
@@ -83,11 +83,11 @@ async function route() {
   if (legacyComputer?.[1]) { const id = safeDecode(legacyComputer[1]); if (id !== null) history.replaceState(null, '', `#/projects/${id}/machine`); }
   // Replace legacy scope paths in place: Back must not revisit a redirect entry.
   const oldInbox = /^#\/inbox\/([1-9]\d*)(?:\/(\d+))?$/.exec(location.hash);
-  if (oldInbox) history.replaceState(null, '', `#/projects/${oldInbox[1]}/inbox${oldInbox[2] ? '/' + oldInbox[2] : ''}`);
+  if (oldInbox) history.replaceState(null, '', `#/projects/${oldInbox[1]}/tasks${Number(oldInbox[2]) ? '?offset=' + Number(oldInbox[2]) : ''}`);
   // #1369, #50 S1, #408: the retired 更多功能 and global 效率 pages open the daily workbench home.
   if (retiredMoreAddress.test(location.hash) || retiredEfficiencyAddress.test(location.hash)) history.replaceState(null, '', '#/workbench');
   const oldMenu = /^#\/projects\/([1-9]\d*)\/menu$/.exec(location.hash);
-  if (oldMenu) history.replaceState(null, '', `#/projects/${oldMenu[1]}/overview`);
+  if (oldMenu) history.replaceState(null, '', `#/projects/${oldMenu[1]}/tasks`);
   // #1222: the legacy global console Kanban board / reviews / developments addresses redirect to the Projects list.
   // #1541: #/projects/<id>/board now hosts the project's public board settings category.
   if (/^#\/(?:board|reviews|developments)(?:\/.*)?$/.test(location.hash.split('?')[0])) history.replaceState(null, '', '#/projects');
@@ -203,7 +203,7 @@ async function route() {
   paintedAddress = location.hash;
   if (typeof tryRestoreTaskReturn === 'function') {
     const proj = projectRoute();
-    tryRestoreTaskReturn({ settle: !(proj && ['overview', 'ai'].includes(proj.section)) });
+    tryRestoreTaskReturn({ settle: !(proj && ['tasks', 'ai'].includes(proj.section)) });
   }
 }
 window.addEventListener('hashchange', () => { if (me) route().catch(error); });

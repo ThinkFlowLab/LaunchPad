@@ -62,7 +62,7 @@ test('#50 日常工作台是默认首页，三个区块独立读取且保留项�
 
     const projects = home.getByTestId('workbench-home-projects');
     await expect(projects).toContainText('fixture/project-101');
-    await expect(projects.getByRole('link', { name: 'fixture/project-101', exact: true })).toHaveAttribute('href', '#/projects/101/overview');
+    await expect(projects.getByRole('link', { name: 'fixture/project-101', exact: true })).toHaveAttribute('href', '#/projects/101/tasks');
     await expect(projects.getByRole('link', { name: '查看全部项目 →' })).toHaveAttribute('href', '#/projects');
     await expect(projects.getByTestId('workbench-headline')).toHaveCount(0);
 

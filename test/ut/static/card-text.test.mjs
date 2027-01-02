@@ -59,7 +59,7 @@ const draw = (name, ...args) => page.run(`${name}(...${JSON.stringify(args)})`);
 test('a decision card shows words only, and says what it has waited for', () => {
   const card = draw('renderWorkbenchDecisionCard', { repository_id: '101', task_id: 't1', source_type: 'task', title: 'development.issue #5', waiting_since: daysAgo(42), can_respond_directly: true, can_write_tasks: true,
     decision: { kind: 'decision', question: '按哪种方式处理？**Where:** `src/a.ts` <img src=x onerror=alert(1)>', context: '见 [说明](https://example.test) 与 **现状', resume_hint: '从 `main` 继续',
-      options: [{ id: 'A', title: '改 `a.ts`', summary: '**快**', pros: '`小`', cons: '*慢*', recommended: true }], missing_items: ['`QPS` 基线'] } }, { canWriteTasks: true, inlineReply: true });
+      options: [{ id: 'A', title: '改 `a.ts`', summary: '**快**', pros: '`小`', cons: '*慢*', recommended: true }], missing_items: ['`QPS` 基线'] } }, { canWriteTasks: true });
   const shown = text(card);
   assert.doesNotMatch(shown, internal);
   for (const words of ['开发 Issue #5', '需决定：按哪种方式处理？Where: src/a.ts', '见 说明 与 现状', '方案 A：改 a.ts', '优点：小 · 代价：慢', 'QPS 基线', '确认后：从 main 继续', '等待回复 42 天']) assert.ok(shown.includes(words), words);
@@ -73,17 +73,19 @@ test('a pull request card has one waiting time; its age and limit are in the hin
   for (const words of ['PR #7 · fix: parse all', '高风险滞留', '来源 Issue #5', '开发 Issue #5', '等待检视 42 天']) assert.ok(shown.includes(words), words);
   assert.equal(shown.match(/\d+ (?:天|小时|分钟)/g).length, 1, shown);
   assert.ok(titles(card).includes('PR 已开放 57 天 1 小时，超过高风险 PR 的 24 小时处理期限；CI 配置'));
-  assert.doesNotMatch(text(draw('renderWorkbenchPrRow', { ...pr, status: 'open', reason: '**等** `CI`', next_step: '看 `log`', last_activity: daysAgo(42) }, { expanded: false, onToggle() {} })), internal);
 });
 
-test('inbox, running and delivery rows name their work in words', () => {
+test('inbox, task and delivery rows name their work in words', () => {
   const task = { id: 't1', task_id: 't1', repository_id: '101', kind: 'development.issue', object_number: 5, summary: 'development.issue #5', status: 'needs_help', priority: 'P2', updated_at: daysAgo(2), waiting_since: daysAgo(2) };
   for (const row of [draw('consoleTaskRow', task, true), draw('renderWorkbenchBlockerRow', task)]) {
     assert.doesNotMatch(text(row), internal);
     assert.ok(text(row).includes('开发 Issue #5'), text(row));
   }
-  const row = draw('renderDeliveryProgressRow', { object_type: 'pr', number: 7, title: '**All** `a.ts`', detail_url: '#/x', bucket: 'needs_human', high_risk_stale: true, age_hours: 30.5, stages: [{ key: 'pr', title: 'PR', state: 'active', label: '进行中', detail: '`x`' }],
-    headline: { now: '看 **这里**', blocked_on: '`CI` 失败', waiting_on: { actor: 'human', label: '等待你', since: daysAgo(3) } } }, { expanded: false });
+  const item = { object_type: 'pr', number: 7, title: '**All** `a.ts`', detail_url: '#/x', bucket: 'needs_human', high_risk_stale: true, age_hours: 30.5, shared_issues: [], task: null, waiting_since: daysAgo(3),
+    stages: [{ key: 'pr', title: 'PR', state: 'active', label: '进行中', detail: '`x`' }], headline: { now: '看 **这里**', blocked_on: '`CI` 失败', waiting_on: { actor: 'human', label: '等你处理失败检查', since: daysAgo(3) } } };
+  const attention = { attention: { decisions: [], blockers: [], can_write_tasks: true } };
+  const row = page.run(`(() => { const item = ${JSON.stringify(item)}, detail = ${JSON.stringify(attention)}; return renderWorkRow(item, { open: true, detail: renderWorkDetail(item, { detail }, {}), onToggle() {} }); })()`);
   assert.doesNotMatch(text(row) + titles(row).join(' '), internal);
-  assert.ok(text(row).includes('All a.ts') && text(row).includes('已等 3 天'), text(row));
+  for (const words of ['All a.ts', '3 天', '看 这里', 'CI 失败']) assert.ok(text(row).includes(words), text(row));
+  assert.ok(titles(row).some(title => title.startsWith('PR 已开放 1 天 6 小时')), titles(row).join(' '));
 });

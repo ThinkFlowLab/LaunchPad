@@ -90,7 +90,7 @@ function projectListControls(row, { showStatus = true, showTasks = true, forceBo
   sync();
   if (showTasks) {
     const preview = element(registered ? 'a' : 'span', '', 'project-task-preview');
-    if (registered) preview.href = `#/projects/${row.id}/activity`;
+    if (registered) preview.href = `#/projects/${row.id}/tasks`;
     updateProjectTaskPreview(preview, row); features.append(preview);
   }
   group.append(features, feedback); return group;
@@ -275,7 +275,7 @@ function projectRowCells(row, integration, installed) {
   const taskCell = projectCell('tasks');
   // #544: the task cell keeps the drill-down the pre-table row had; an unstarted project has no activity page yet.
   const preview = element(registered ? 'a' : 'span', '', 'project-task-preview');
-  if (registered) preview.href = `#/projects/${row.id}/activity`;
+  if (registered) preview.href = `#/projects/${row.id}/tasks`;
   updateProjectTaskPreview(preview, row); taskCell.append(preview);
   // #544 review: the gate cell always uses the shared chip, so it carries data-integration and the first background
   // check can replace it in place; a hand-written fallback badge left the cell out of every later refresh.

@@ -233,7 +233,7 @@ test('已安装但未启动的仓库写明启动需超级管理员同意，项�
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await expect(page.getByRole('heading', { name: '已登录，尚无可管理的项目' })).toHaveCount(0);
     await expect(page.locator('#count')).toContainText('0 个项目，1 个待接入');
-    await expect(page.locator('.project-pending-group').getByRole('link', { name: '项目总览' })).toHaveCount(0);
+    await expect(page.locator('.project-pending-group').getByRole('link', { name: '任务', exact: true })).toHaveCount(0);
     const entry = pendingRow.getByRole('link', { name: '开始接入 fixture/project-101' });
     await expect(entry).toHaveAttribute('href', '#/management');
     await expect(pendingRow.getByRole('button')).toHaveCount(0);
@@ -324,7 +324,7 @@ test('身份页同时列出已启动的项目和待启动仓库，两句话不�
     await expect(page.locator('#identity-panel')).toContainText('可在项目列表中打开这些仓库。');
     const openable = page.locator('.identity-openable-repos a');
     await expect(openable).toHaveText('open-x-agents/Douya');
-    await expect(openable).toHaveAttribute('href', '#/projects/101/overview');
+    await expect(openable).toHaveAttribute('href', '#/projects/101/tasks');
     await expect(page.locator('#identity-panel')).toContainText('另有 1 个仓库已安装，等待超级管理员启动');
     const pending = page.locator('.identity-pending-repos li');
     await expect(pending).toContainText('ThinkFlowLab/FlyBot');
@@ -336,7 +336,7 @@ test('身份页同时列出已启动的项目和待启动仓库，两句话不�
       if (width === 390) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     }
     await openable.click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview/);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
   } finally { await f.close(); }
 });
 

@@ -33,10 +33,9 @@ test('computer state, real zero metrics and the same activity records stay reada
     for(const width of [320,390,768,1024,1440,1920]){await page.setViewportSize({width,height:1000});await page.evaluate(()=>scrollTo(0,0));
       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
       }
-    await page.getByRole('link',{name:'查看运行与排队任务',exact:false}).click();await expect(page).toHaveURL(/#\/projects\/101\/activity$/);
-    const queue=page.locator('#activity-status .side-card').filter({has:page.getByRole('heading',{name:'排队任务 2',exact:true})});
-    await expect(queue.getByRole('button')).toHaveCount(2);
-    await expect(page.getByRole('heading',{name:'正在执行 1／1',exact:true})).toBeVisible();expect(errors).toEqual([]);
+    await page.getByRole('link',{name:'查看运行与排队任务',exact:false}).click();await expect(page).toHaveURL(/#\/projects\/101\/tasks\/running$/);
+    await expect(page.locator('.work-row')).toHaveCount(3);
+    await expect(page.locator('.work-info')).toHaveText('正在执行 1 个，排队 2 个，最多同时执行 1 个');expect(errors).toEqual([]);
   }finally{await f.close();}
 });
 
@@ -80,8 +79,8 @@ test('status refresh preserves form drafts, expanded logs, focus and position wh
     await expect(refresh).toBeFocused();await expect(build).toHaveAttribute('open','');await expect(pkgs).toHaveValue('jq');expect(await page.evaluate(()=>scrollY)).toBe(y);
     const gate=new Promise(resolve=>{release=resolve;});await page.route('**/api/environments/101',async route=>{const response=await route.fetch();await gate;await route.fulfill({response});});
     await page.evaluate(()=>{void refreshProjectStatus(renderToken);});await page.evaluate(()=>{location.hash='#/projects/202/machine';});
-    await expect(page.locator('.project-head h1')).toHaveText('运行环境');await expect(page.locator('.project-head .project-head-scope')).toHaveText('fixture / project-202');await expect(card(page,'机器')).toContainText('8 CPU');release();await page.unrouteAll({behavior:'wait'});
-    await expect(page.locator('.project-head h1')).toHaveText('运行环境');await expect(page.locator('.project-head .project-head-scope')).toHaveText('fixture / project-202');await expect(card(page,'机器')).toContainText('8 CPU');
+    await expect(page.locator('.project-head h1')).toHaveText('运行环境');await expect(page.locator('#console-project')).toContainText('project-202');await expect(card(page,'机器')).toContainText('8 CPU');release();await page.unrouteAll({behavior:'wait'});
+    await expect(page.locator('.project-head h1')).toHaveText('运行环境');await expect(page.locator('#console-project')).toContainText('project-202');await expect(card(page,'机器')).toContainText('8 CPU');
   }finally{release();await f.close();}
 });
 

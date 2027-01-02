@@ -31,3 +31,20 @@ function rewriteGithubAppInstallUrl(url, slug) {
     return out.href;
   } catch { return fallback || url; }
 }
+// A button that opens a small panel under itself. It closes on Escape (the button gets the focus back), on a click
+// outside, and when a link inside is followed. `panel` is the content; `label` names an icon-only button.
+function consolePopover({ text = '', label = '', icon = '', className = '' }, panel) {
+  const box = element('details', '', 'console-popover' + (className ? ' ' + className : '')), toggle = element('summary', '', 'console-popover-toggle');
+  if (icon) toggle.append(consoleIcon(icon));
+  if (text) toggle.append(element('span', text));
+  if (label) { toggle.setAttribute('aria-label', label); toggle.title = label; }
+  const body = element('div', '', 'console-popover-panel'); body.append(panel); box.append(toggle, body);
+  const outside = event => { if (!box.contains(event.target)) box.open = false; };
+  const key = event => { if (event.key !== 'Escape') return; event.stopPropagation(); box.open = false; toggle.focus(); };
+  box.addEventListener('toggle', () => {
+    document[box.open ? 'addEventListener' : 'removeEventListener']('pointerdown', outside, true);
+  });
+  box.addEventListener('keydown', key);
+  body.addEventListener('click', event => { if (event.target.closest('a')) box.open = false; });
+  return box;
+}

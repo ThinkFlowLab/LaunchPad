@@ -1,5 +1,5 @@
 // Repository Overview & Daily Caretaking console view (#1564).
-// Mounted as the default tab (`#/projects/:id/overview`) inside static/workspace.js.
+// Mounted on 项目体检 (`#/projects/:id/health`) by static/workspace/health.js.
 // Strict CSP: zero inline styles/scripts; all tokens via static/shell.css + static/overview.css.
 
 const CARETAKING_SEVERITY_META = {
@@ -105,7 +105,7 @@ function createOverviewPublicBoard({ repositoryId, alive, onRevoke }) {
     } catch (err) {
       if (!alive() || onRevoke(err)) return;
       status.replaceChildren(badge('状态读取失败', 'warning'));
-      address.replaceChildren(element('span', '可用「刷新总览」重试', 'muted'));
+      address.replaceChildren(button('重新读取', () => void load(), 'btn-text linkish'));
     }
   }
 
@@ -117,9 +117,6 @@ function createCaretakingOverviewController({
   container,
   alive,
   onRevoke,
-  onLiveCapacity,
-  onSummaryBadge,
-  onPublicBoardUrl,
 }) {
   const state = {
     data: null,
@@ -173,14 +170,6 @@ function createCaretakingOverviewController({
       state.loading = false;
       state.error = null;
       state.lastKey = statusKeyOf(data);
-      if (data.live && typeof onLiveCapacity === 'function') onLiveCapacity(data.live);
-      if (typeof onSummaryBadge === 'function') {
-        const score = data.latest_run?.overall_score;
-        onSummaryBadge(typeof score === 'number' ? String(score) : '—');
-      }
-      if (typeof onPublicBoardUrl === 'function') {
-        onPublicBoardUrl(data.public_board_url || null);
-      }
       // Refresh expanded goal detail if open and goal still exists
       if (state.expandedGoalId && (data.goals || []).some(g => g.id === state.expandedGoalId)) {
         void loadGoalDetail(state.expandedGoalId, { silent: true });
@@ -209,7 +198,6 @@ function createCaretakingOverviewController({
       const st = await api(`/api/repositories/${encodeURIComponent(repositoryId)}/overview/status`);
       if (!alive()) return;
       state.statusSnapshot = st;
-      if (st.live && typeof onLiveCapacity === 'function') onLiveCapacity(st.live);
       const nextKey = statusKeyOf(st);
       const prevActiveId = state.data.active_run?.id ?? null;
       const nextActiveId = st.active_run?.id ?? null;

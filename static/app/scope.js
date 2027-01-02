@@ -1,9 +1,9 @@
 // Addresses own project scope. Pages without a project dimension retain the last resolved scope in this session.
-const projectConsolePages = ['inbox', 'costs', 'management', 'new-task'];
+const projectConsolePages = ['costs', 'management', 'new-task'];
 let consoleScopeOwner = null, consoleRetainedScope = null, consoleTaskScope = null;
 const consoleLastScopeKey = () => 'console-last-scope:' + me.id;
 function projectConsoleRoute(route) {
-  return !!route && projectConsolePages.includes(route.section) && (!route.item || route.section === 'inbox' && /^\d+$/.test(route.item));
+  return !!route && projectConsolePages.includes(route.section) && !route.item;
 }
 function consoleAddressScope(hash = location.hash) {
   const project = projectRoute(hash);
@@ -43,6 +43,7 @@ function restoreConsoleStart() {
 }
 function consolePageAddress(page, id = consoleScope()) {
   if (page === 'workbench') return '#/workbench';
-  if (id) return `#/projects/${id}/${page === 'projects' ? 'overview' : page}`;
+  // A project has no list of projects and no inbox of its own: what waits there is the first tab of 任务.
+  if (id) return `#/projects/${id}/${['projects', 'inbox'].includes(page) ? 'tasks' : page}`;
   return '#/' + page;
 }

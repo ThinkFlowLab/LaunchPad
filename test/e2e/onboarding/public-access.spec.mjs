@@ -169,7 +169,7 @@ test.describe('unstarted-project', () => {
       await page.locator('#activation-view').getByRole('button', {name: '启动', exact: true}).click();
       await expect(page.locator('#project-page .project-head h1')).toHaveText('基本与自动化');
       await expect(page).toHaveURL(/#\/projects\/501\/basic$/);
-      await expect(page.locator('#project-page .project-head .project-head-scope')).toHaveText('fixture / unstarted-501');
+      await expect(page.locator('#console-project')).toContainText('unstarted-501');
 
       // The top-level Projects list shows 设置 only for started repositories and 启动 for unstarted ones.
       await page.goto(h.admin + '/#/projects');

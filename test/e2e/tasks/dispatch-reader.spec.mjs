@@ -151,46 +151,6 @@ test('an explicitly cancelled dispatch has no manual retry action and the API ca
  try{await seed(h.store, "UPDATE dispatch_events SET state='failed',error=? WHERE id='failed'",JSON.stringify({code:'dispatch_cancelled',detail:'Explicit user stop',terminal:true}));await reader.locator('[data-dispatch-event="failed"]').getByRole('button',{name:'查看分派详情',exact:true}).click();await expect(detail(page)).toContainText('Explicit user stop');await expect(detail(page).getByRole('button',{name:'重试这条分派',exact:true})).toBeHidden();for(const width of [1440,390]){await page.setViewportSize({width,height:900});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);}expect((await admin('/api/repositories/101/dispatch/failed/retry','POST',{})).status).toBe(409);expect(copyGet(h.store, "SELECT state FROM dispatch_events WHERE id='failed'").state).toBe('failed');}finally{await h.stop();}
 });
 
-test('dispatch filter and detail query updates keep activity environment polling alive', async ({ page }) => {
-  await page.clock.install();
-  const { h, reader } = await prepared(page);
-  let release;
-  try {
-    let envCalls = 0;
-    const heldGate = new Promise(resolve => { release = resolve; });
-    let holdNext = false;
-    await page.route('**/api/environments/101', async route => {
-      envCalls++;
-      if (holdNext) {
-        holdNext = false;
-        await heldGate;
-      }
-      await route.continue();
-    });
-    // Trigger one poll, hold it in flight while opening a dispatch dialog (?dispatch=created mutates location.hash).
-    holdNext = true;
-    await page.clock.runFor(5200);
-    await expect.poll(() => envCalls).toBe(1);
-    await reader.locator('[data-dispatch-event="created"]').getByRole('button', { name: '查看分派详情', exact: true }).click();
-    await expect(page).toHaveURL(/dispatch=created/);
-    await expect(detail(page)).toContainText('Visible event created');
-    // Release the held response while ?dispatch=created is still in location.hash.
-    const heldResponse = page.waitForResponse(r => new URL(r.url()).pathname === '/api/environments/101');
-    release();
-    await heldResponse;
-    // Let refreshProjectStatus() parse JSON and schedule the next 5s projectTimer before advancing the fake clock.
-    await page.clock.runFor(100);
-    const nextPoll = page.waitForResponse(r => new URL(r.url()).pathname === '/api/environments/101');
-    await page.clock.runFor(5200);
-    await nextPoll;
-    expect(envCalls).toBeGreaterThanOrEqual(2);
-    await detail(page).getByRole('button', { name: '关闭分派详情', exact: true }).click();
-  } finally {
-    release?.();
-    await h.stop();
-  }
-});
-
 test.describe('dispatch-answer-round', () => {
   // Repeated dispatch failures remain recoverable; stopped development remains a separate event.
   test('dispatch records show retained retry evidence without a terminal attempt cap and a stopped development', async ({ page }) => {

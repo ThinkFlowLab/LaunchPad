@@ -129,16 +129,16 @@ test('access revoked during an open task clears the returned inbox instead of re
     // #481: below the phone breakpoint sign-out lives in the account menu; wide screens keep the inline button.
     if (await page.locator('#console-account').isVisible()) { await page.locator('#console-account').click(); await page.locator('#console-account-menu').getByRole('button', { name: '退出登录', exact: true }).click(); }
     else await page.getByRole('button', { name: '退出登录', exact: true }).click();
-    await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible(); await page.goto(h.admin + '/#/projects/101/inbox');
+    await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible(); await page.goto(h.admin + '/#/inbox');
     await page.getByLabel('用户名', { exact: true }).fill('inbox-member'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(page.locator('#workspace')).toBeVisible(); await page.goto(h.admin + '/#/projects/101/inbox');
+    await expect(page.locator('#workspace')).toBeVisible(); await page.goto(h.admin + '/#/inbox');
     const selected = page.locator('.console-inbox [data-task-id="inbox-0"]'); await selected.getByRole('button', { name: '查看任务', exact: true }).click();
     const member = copyGet(h.store, "SELECT id FROM users WHERE username='inbox-member'");
     await admin('/api/project-admin-assignments', 'PUT', { user_id: member.id, repository_ids: [] });
-    await page.keyboard.press('Escape'); await expect(page.getByRole('heading', { name: '没有权限打开这个项目', exact: true })).toBeVisible();
-    await expect(page.locator('.console-inbox [data-task-id]')).toHaveCount(0); await expect(page.locator('[data-project-unavailable=forbidden]')).toContainText('403');
-    await expect(page.locator('.console-scope-trigger:visible')).toHaveAttribute('data-project-id', '');
+    await page.keyboard.press('Escape'); await expect(page.locator('#task-view')).toBeHidden();
+    await expect(page.locator('.console-inbox')).toContainText('当前范围没有待处理任务');
+    await expect(page.locator('.console-inbox [data-task-id]')).toHaveCount(0);
   } finally { await h.stop(); }
 });
 
@@ -195,7 +195,7 @@ test.describe('inbox-empty-cta', () => {
     await page.getByRole('button', { name: '登录', exact: true }).click();
   }
 
-  test('待处理为空时给出项目列表/项目总览和新建任务的下一步（#690、#1222）', async ({ page }) => {
+  test('待处理为空时给出项目列表和新建任务的下一步（#690、#1222）', async ({ page }) => {
     const h = await harness(), errors = [];
     page.on('pageerror', error => errors.push(error.message));
     try {
@@ -237,10 +237,9 @@ test.describe('inbox-empty-cta', () => {
       }
       await page.setViewportSize({ width: 1440, height: 900 });
       await switchConsoleProject(page, '101');
-      await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);
-      await expect(empty.getByRole('heading', { name: '当前范围没有待处理任务', exact: true })).toBeVisible();
-      await expect(page.locator('.console-inbox-next').getByRole('link', { name: '查看项目总览', exact: true })).toHaveAttribute('href', '#/projects/101/overview');
-      const newTask = page.locator('.console-inbox-next').getByRole('link', { name: '新建任务', exact: true });
+      await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
+      await expect(page.locator('.work-rows')).toContainText('没有等你处理的任务');
+      const newTask = page.locator('.work-page').getByRole('link', { name: '新建任务', exact: true });
       await expect(newTask).toHaveAttribute('href', '#/projects/101/new-task');
       await newTask.click();
       await expect(page).toHaveURL(/#\/projects\/101\/new-task$/);

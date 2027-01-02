@@ -32,30 +32,30 @@ test('#737 标题随路由更新：列表、控制台页、全局设置、项目
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await expect(page).toHaveTitle('项目' + zh);
     // A console page and a list page name themselves, not the page the reader came from.
-    for (const [hash, title] of [['#/inbox', '待处理'], ['#/costs', '用量与成本'], ['#/settings/models', '系统设置']]) {
+    for (const [hash, title] of [['#/inbox', '待处理'], ['#/costs', '用量'], ['#/settings/models', '系统设置']]) {
       await page.evaluate(address => { location.hash = address; }, hash);
       await expect(page).toHaveTitle(title + zh);
     }
     // The owner of the page is the project and the section it shows; the record inside the section does not rename it.
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
-    await expect(page.locator('#project-page .project-head h1')).toHaveText('fixture/project-101');
-    await expect(page).toHaveTitle('fixture/project-101 · 项目总览' + zh);
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
+    await expect(page.locator('#project-page .project-head h1')).toHaveText('任务');
+    await expect(page).toHaveTitle('fixture/project-101 · 任务' + zh);
     await page.evaluate(() => { location.hash = '#/projects/101/activity'; });
-    await expect(page).toHaveTitle('fixture/project-101 · 运行状态' + zh);
+    await expect(page).toHaveTitle('fixture/project-101 · 自动化 · 运行记录' + zh);
     await page.evaluate(() => { location.hash = '#/projects/101/board-editor'; });
     await expect(page).toHaveTitle('fixture/project-101 · 公开看板' + zh);
-    // The retired directory address is replaced by the overview, including its browser title.
+    // The retired directory address is replaced by 任务, including its browser title.
     await page.evaluate(() => { location.hash = '#/projects/101/menu'; });
-    await expect(page).toHaveTitle('fixture/project-101 · 项目总览' + zh);
+    await expect(page).toHaveTitle('fixture/project-101 · 任务' + zh);
     // A shared link to a project this reader cannot reach must not keep the name of the project before it.
-    await page.evaluate(() => { location.hash = '#/projects/999/overview'; });
-    await expect(page).toHaveTitle('项目总览' + zh);
+    await page.evaluate(() => { location.hash = '#/projects/999/tasks'; });
+    await expect(page).toHaveTitle('任务' + zh);
     // An address the console does not know says so in the title, and a real page afterwards recomputes it.
     await page.evaluate(() => { location.hash = '#/nonexistent'; });
     await expect(page.locator('#console-page [data-page-not-found="console"]')).toBeVisible();
     await expect(page).toHaveTitle('找不到页面' + zh);
     await page.evaluate(() => { location.hash = '#/costs'; });
-    await expect(page).toHaveTitle('用量与成本' + zh);
+    await expect(page).toHaveTitle('用量' + zh);
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });
@@ -71,7 +71,7 @@ test('#737 英文界面下页面名与 404 前缀都是英文', async ({ page })
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await expect(page).toHaveTitle('Projects' + en);
     await page.evaluate(() => { location.hash = '#/costs'; });
-    await expect(page).toHaveTitle('Usage & costs' + en);
+    await expect(page).toHaveTitle('Usage' + en);
     await page.evaluate(() => { location.hash = '#/nonexistent'; });
     await expect(page).toHaveTitle('Page not found' + en);
     // Switching the interface language recomputes the title the route already set instead of leaving the old one.
@@ -103,7 +103,7 @@ test('#737 登录页的标题是界面名，切换语言也不冒充任何控制
     await signIn(page, password, zhLogin);
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await page.evaluate(() => { location.hash = '#/costs'; });
-    await expect(page).toHaveTitle('用量与成本' + zh);
+    await expect(page).toHaveTitle('用量' + zh);
     await page.locator('#logout').click();
     await expect(page.locator('#access')).toBeVisible();
     await expect(page).toHaveTitle('launchpad 管理');
@@ -126,12 +126,12 @@ test('#737 真实的地址变化把焦点移到新页面标题，同地址重绘
     // The page a reader opens with is not announced: signing in leaves focus where the browser put it.
     expect((await active()).id).not.toBe('page-title');
     // #50 S2: usage & costs lives in the project navigation instead of the global tabs.
-    await page.goto(h.admin + '/#/projects/101/overview');
-    await expect(page.locator('#project-page .project-head h1')).toHaveText('fixture/project-101');
-    await page.locator('.console-primary-nav').getByRole('link', { name: '用量与成本', exact: true }).click();
+    await page.goto(h.admin + '/#/projects/101/tasks');
+    await expect(page.locator('#project-page .project-head h1')).toHaveText('任务');
+    await page.locator('.console-primary-nav').getByRole('link', { name: '用量', exact: true }).click();
     await expect(page.locator('#costs-panel')).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.activeElement?.id || null)).toBe('page-title');
-    expect(await active()).toEqual({ id: 'page-title', tag: 'H1', text: '用量与成本' });
+    expect(await active()).toEqual({ id: 'page-title', tag: 'H1', text: '用量' });
     // Navigating to inbox moves focus to its heading.
     await page.evaluate(() => { location.hash = '#/inbox'; });
     await expect(page.locator('.console-inbox')).toBeVisible();
@@ -140,10 +140,10 @@ test('#737 真实的地址变化把焦点移到新页面标题，同地址重绘
     await page.locator('.console-primary-nav').getByRole('link', { name: '项目', exact: true }).focus();
     await page.evaluate(() => route());
     expect(await page.evaluate(() => document.activeElement?.dataset?.consoleNav)).toBe('projects');
-    // A project page announces its own heading, which is the project name rather than a tab caption.
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
-    await expect(page.locator('#project-page .project-head h1')).toHaveText('fixture/project-101');
-    await expect.poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() || null)).toBe('fixture/project-101');
+    // A project page announces its own heading.
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
+    await expect(page.locator('#project-page .project-head h1')).toHaveText('任务');
+    await expect.poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() || null)).toBe('任务');
     expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('H1');
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

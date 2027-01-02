@@ -19,12 +19,12 @@ async function fixture() {
   return { h, password, close: async () => { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); } };
 }
 async function login(page, f) {
-  await page.goto(f.h.admin + '/#/projects/101/inbox');
+  await page.goto(f.h.admin + '/#/projects/101/tasks/all?each=1');
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
   await page.getByLabel('密码', { exact: true }).fill(f.password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
 }
-const open = (page, id) => page.locator(`[data-task-id="${id}"]`).getByRole('button', { name: '查看任务', exact: true }).click();
+const open = (page, id) => page.locator(`.workbench-task-row[data-task-id="${id}"] [data-attention-task]`).click();
 
 test('task logs load a bounded recent page, load earlier evidence on demand and retain expanded output', async ({ page }) => {
   const f = await fixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
@@ -181,7 +181,7 @@ test.describe('task-step-io', () => {
   }
 
   async function login(page, f) {
-    await page.goto(f.h.admin + '/#/projects/101/inbox');
+    await page.goto(f.h.admin + '/#/projects/101/tasks');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();

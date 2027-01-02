@@ -154,19 +154,35 @@ function syncDispatchBacklogWatch(signedIn) {
 
 function syncConsoleInboxBadge(total) {
   consoleInboxCount = Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : 0;
-  const sideLink = $('console-inbox-link');
-  if (sideLink) {
-    if (consoleInboxCount > 0) sideLink.dataset.inboxCount = consoleInboxCount > 99 ? '99+' : String(consoleInboxCount);
-    else delete sideLink.dataset.inboxCount;
-  }
   const mobileLink = $('console-mobile-nav')?.querySelector('a[data-page="workbench"]');
   if (mobileLink) {
     if (consoleInboxCount > 0) mobileLink.dataset.unread = '1';
     else delete mobileLink.dataset.unread;
   }
 }
-// What a project is currently short of, from the installation snapshot: one read per project and page session, because the
-// navigation is redrawn on every route and must not turn a badge into a request per click.
+// The number beside 任务: how many things in the project wait for a person. The 任务 page passes the number its list came
+// with, so both always agree; elsewhere it is read from the same source, at most every 15 seconds.
+let workCountRead = null;
+function syncWorkCount(id, total = null) {
+  const nav = document.querySelector('.console-primary-nav');
+  if (!nav || !me || consoleScope() !== id) return;
+  const paint = count => {
+    const link = nav.querySelector('[data-console-nav="tasks"]');
+    if (!link) return;
+    if (count) { link.dataset.count = String(count); link.setAttribute('aria-label', t('nav.project_tasks_count', { count })); }
+    else { delete link.dataset.count; link.removeAttribute('aria-label'); }
+  };
+  const fresh = workCountRead?.id === id && workCountRead.owner === me && Date.now() - workCountRead.time < 15_000;
+  if (total === null && fresh) { paint(workCountRead.total); return; }
+  const read = workCountRead = { id, owner: me, time: Date.now(), total: total ?? (workCountRead?.id === id ? workCountRead.total : 0) };
+  paint(read.total);
+  if (total !== null) return;
+  api('/api/board/attention?repository_id=' + encodeURIComponent(id)).then(data => {
+    if (workCountRead !== read || read.owner !== me || consoleScope() !== id) return;
+    read.total = data.total; paint(data.total);
+  }).catch(() => {});
+}
+
 const consoleGaps = new Map();
 function loadConsoleGaps(id) {
   if (consoleGaps.has(id)) return;
@@ -204,11 +220,8 @@ const consoleAttention = {
   needs_replan: ['需要重新规划', '查看验收缺口和已有产物，再决定下一步。']
 };
 function consoleInboxRoute() {
-  const project = projectRoute();
-  if (project?.section === 'inbox') return [location.hash, project.id, project.item || '0'];
   return /^#\/inbox(?:\/(all|[1-9]\d*))?(?:\/(\d+))?$/.exec(location.hash);
 }
-// Return metadata stays in memory: no draft, credential or task detail is stored in a URL or browser storage.
 let consoleInboxReturn = null;
 function captureConsoleInbox(taskId) {
   return consoleInboxRoute() ? { address: location.hash, actor: me, taskId, y: scrollY } : null;
@@ -281,24 +294,16 @@ const personalPage = () => personalTabs.includes(tab);
 // single-project) and every signed-in role. Never hide or remove it when revising project navigation.
 function syncConsoleNavigation(repo) {
   const project = projectRoute(), id = repo ? String(repo.id) : null;
-  const entries = id ? projectWorkSections() : [['workbench', t('nav.workbench')], ['projects', t('nav.projects')], ['management', t('nav.assistant')]];
   const isAgentTokensPage = !project && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash);
-  const desktopProject = id && !consoleMedia.matches;
-  const aiView = desktopProject && (
-    project?.section === 'inbox' ? 'decisions'
-      : project?.section === 'roles' ? 'roles'
-      : project?.section === 'ai' ? project.item
-      : null
-  );
-  const active = tab === 'task' ? null : aiView ? 'ai-' + aiView : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
+  const active = tab === 'task' ? null : project ? projectEntryOf(project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
-  const work = desktopProject ? entries
-    .filter(([key]) => key !== 'activity' && (key !== 'release' || (current?.id === id && current.canRelease)))
-    .map(entry => entry[0] === 'inbox' ? ['ai', t('nav.ai')] : entry) : entries;
-  const rows = [...work.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
-    ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: desktopProject ? null : t('nav.project_settings_group') }] : []),
-    // #56: Feishu conversations are a page of their own for every signed-in user. The page has no project dimension, so
-    // its address stays the platform one even while the rail shows a project's work sections.
+  // A project's own pages first; the assistant and the Feishu conversations, which are not part of it, follow a divider.
+  // #56: conversations have no project dimension, so their address stays the platform one inside a project too.
+  const canRelease = current?.id === id && current.canRelease;
+  const rows = [
+    ...(id ? [...projectWorkEntries({ canRelease }), ['basic', t('nav.project_settings')]].map(([key, caption]) => ({ key, caption, href: `#/projects/${id}/${key}` }))
+      : [['workbench', t('nav.workbench')], ['projects', t('nav.projects')]].map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, null) }))),
+    { key: 'management', caption: t('nav.assistant'), href: consolePageAddress('management', id), divider: !!id },
     { key: 'conversations', caption: t('nav.conversations'), href: '#/conversations' }];
   const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
   const settingsHref = typeof defaultSettingsAddress === 'function' ? defaultSettingsAddress() : '#/settings/access';
@@ -315,29 +320,8 @@ function syncConsoleNavigation(repo) {
     if (container.dataset.entries !== signature) {
       const nodes = [];
       for (const item of items) {
-        if (item.key === 'ai') {
-          const sub = element('div', '', 'ai-sub');
-          sub.id = 'project-ai-nav';
-          const toggle = button(item.caption, () => {
-            sub.hidden = !sub.hidden;
-            toggle.setAttribute('aria-expanded', String(!sub.hidden));
-          }, 'ai-toggle');
-          const icon = consoleIcon('bot');
-          icon.classList.add('console-nav-icon');
-          toggle.prepend(icon);
-          toggle.setAttribute('aria-expanded', 'true');
-          toggle.setAttribute('aria-controls', sub.id);
-          for (const view of projectAiViews) {
-            const link = consoleLink('#/projects/' + id + '/ai/' + view, projectAiCaption(view));
-            link.dataset.consoleNav = 'ai-' + view;
-            sub.append(link);
-          }
-          nodes.push(toggle, sub);
-          continue;
-        }
-        if (item.group) nodes.push(element('p', item.group, 'console-nav-label'));
+        if (item.divider) nodes.push(element('hr', '', 'console-nav-divider'));
         const a = consoleLink(item.href, item.caption); a.dataset.consoleNav = item.key;
-        if (item.key === 'inbox') a.id = 'console-inbox-link';
         const icon = consoleIcon(item.key === 'settings' ? 'gear' : item.key === 'preferences' ? 'user' : consoleIconName(item.href)); icon.classList.add('console-nav-icon'); a.prepend(icon); nodes.push(a);
       }
       container.replaceChildren(...nodes); container.dataset.entries = signature;
@@ -347,7 +331,7 @@ function syncConsoleNavigation(repo) {
     }
   };
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
-  if (desktopProject && current?.id === id && current.repository && !current.unavailable) syncProjectAiCounts(id);
+  if (id && !consoleMedia.matches && current?.id === id && current.repository && !current.unavailable) syncWorkCount(id);
   syncConsoleInboxBadge(consoleInboxCount);
 }
 function syncConsoleHeaderHeight() {
@@ -515,13 +499,10 @@ function syncConsoleShell() {
   // Work navigation and settings categories share the sidebar's role-aware source.
   if (project && repo) {
     $('console-section-label').hidden = false;
-    const here = project.section === 'ai' && project.item
-      ? `#/projects/${project.id}/ai/${project.item}`
-      : `#/projects/${project.id}/${project.section}`;
-    const caption = project.section === 'ai'
-      ? projectAiCaption(project.item)
-      : projectSectionCaption(project.section);
-    for (const [title, items] of projectNavigationGroups()) {
+    const entry = projectEntryOf(project.section);
+    const here = `#/projects/${project.id}/${entry === 'basic' ? project.section : entry}`;
+    for (const [title, items] of [[t('nav.project_work'), [...projectWorkEntries({ canRelease: current?.id === project.id && current.canRelease }), ['management', t('nav.assistant')]]],
+      [t('nav.project_settings_group'), projectSettingsSections.map(([key, caption]) => [key, projectCaption(caption)])]]) {
       const group = document.createElement('optgroup'); group.label = title;
       for (const [key, name] of items) {
         const href = `#/projects/${project.id}/${key}`; group.append(new Option(name, href, false, href === here));
@@ -529,7 +510,7 @@ function syncConsoleShell() {
       sectionPicker.append(group);
     }
     if (![...sectionPicker.options].some(option => option.value === here)) {
-      const missing = new Option(caption || '找不到页面', here, true, true); missing.disabled = true; sectionPicker.prepend(missing);
+      const missing = new Option(projectSectionCaption(project.section) || '找不到页面', here, true, true); missing.disabled = true; sectionPicker.prepend(missing);
     }
   } else if (nav) {
     let group = null;
@@ -743,7 +724,7 @@ async function renderConsoleInbox(request) {
       body.append(consoleState('当前范围没有待处理任务', '这表示未发现待拍板、待检视 PR 或等待/失败事项，不代表服务、CI 或其他任务已经全部成功。'));
       const next = element('div', '', 'console-inbox-next');
       next.append(
-        consoleLink(effectiveRepoId ? `#/projects/${effectiveRepoId}/overview` : '#/projects', effectiveRepoId ? '查看项目总览' : '查看项目列表'),
+        consoleLink(effectiveRepoId ? `#/projects/${effectiveRepoId}/tasks` : '#/projects', effectiveRepoId ? '查看项目任务' : '查看项目列表'),
         consoleLink(consolePageAddress('new-task', effectiveRepoId || null), '新建任务'),
       );
       body.append(next);
@@ -857,6 +838,7 @@ function consoleIcon(name) {
 consoleIcon.shapes = {
   home: [['path', { d: 'M4 11.5 12 4l8 7.5' }], ['path', { d: 'M6 10.8V20a1 1 0 0 0 1 1h3.5v-6h3v6H17a1 1 0 0 0 1-1v-9.2' }]],
   board: [['rect', { x: '3.5', y: '4', width: '5', height: '16', rx: '1' }], ['rect', { x: '9.5', y: '4', width: '5', height: '10', rx: '1' }], ['rect', { x: '15.5', y: '4', width: '5', height: '13', rx: '1' }]],
+  tasks: [['path', { d: 'M4 6.5 5.5 8 8 5' }], ['path', { d: 'M4 13 5.5 14.5 8 11.5' }], ['path', { d: 'M5 19h1.5' }], ['path', { d: 'M11 6.5h9M11 13h9M11 19h9' }]],
   inbox: [['path', { d: 'M4 13h4l1.2 2.4a1 1 0 0 0 .9.6h3.8a1 1 0 0 0 .9-.6L16 13h4' }], ['path', { d: 'M5.5 13 7 20h10l1.5-7' }], ['path', { d: 'M12 4v8' }], ['path', { d: 'M8.5 8.5 12 12l3.5-3.5' }]],
   chat: [['path', { d: 'M5 6h14a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2H9l-4.5 3.2V8a2 2 0 0 1 2-2z' }]],
   messages: [['path', { d: 'M7 15.5H5.5A1.5 1.5 0 0 1 4 14V6.5A1.5 1.5 0 0 1 5.5 5h11A1.5 1.5 0 0 1 18 6.5V8' }], ['path', { d: 'M8 10h11.5A1.5 1.5 0 0 1 21 11.5V18a1.5 1.5 0 0 1-1.5 1.5H14l-3.5 2.4V19.5H9.5A1.5 1.5 0 0 1 8 18z' }]],
@@ -892,12 +874,15 @@ consoleIcon.shapes = {
   globe: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M3.6 9h16.8M3.6 15h16.8' }], ['path', { d: 'M12 3a13.5 13.5 0 0 0 0 18' }], ['path', { d: 'M12 3a13.5 13.5 0 0 1 0 18' }]],
   grid: [['rect', { x: '4', y: '4', width: '6.5', height: '6.5', rx: '1.2' }], ['rect', { x: '13.5', y: '4', width: '6.5', height: '6.5', rx: '1.2' }], ['rect', { x: '4', y: '13.5', width: '6.5', height: '6.5', rx: '1.2' }], ['rect', { x: '13.5', y: '13.5', width: '6.5', height: '6.5', rx: '1.2' }]],
   chevronDown: [['path', { d: 'M6 9l6 6 6-6' }]],
+  bolt: [['path', { d: 'M13 3 5 13.5h6L10.5 21 19 10.5h-6L13 3z' }]],
+  search: [['circle', { cx: '11', cy: '11', r: '6' }], ['path', { d: 'm15.5 15.5 4 4' }]],
   moreHorizontal: [['circle', { cx: '6', cy: '12', r: '1.3' }], ['circle', { cx: '12', cy: '12', r: '1.3' }], ['circle', { cx: '18', cy: '12', r: '1.3' }]]
 };
 function consoleIconName(href) {
   const path = String(href || '').replace(/^#/, '');
-  if (/^\/projects\/[^/]+\/overview/.test(path) || path === '/projects') return 'home';
+  if (path === '/projects') return 'home';
   if (/\/board(?:-editor)?(?:\/|\?|$)/.test(path)) return 'board';
+  if (/\/tasks(?:\/|\?|$)/.test(path)) return 'tasks';
   if (/\/new-task(?:\/|$)/.test(path)) return 'plus';
   if (/\/inbox(?:\/|$)/.test(path)) return 'inbox';
   if (/\/management(\/|$)/.test(path) || path === '/management') return 'chat';
@@ -905,7 +890,8 @@ function consoleIconName(href) {
   if (/\/costs(?:\/|$)/.test(path)) return 'chart';
   if (/feishu/.test(path)) return 'message';
   if (/github-apps/.test(path)) return 'bot';
-  if (/\/agent-tokens(?:\/|$)/.test(path)) return 'bot';
+  if (/\/agent-tokens(?:\/|$)/.test(path)) return 'plug';
+  if (/\/ai(?:\/|$)/.test(path)) return 'bot';
   if (/^\/identity/.test(path)) return 'badge';
   if (/storage/.test(path)) return 'drive';
   if (/^\/preferences/.test(path)) return 'user';
@@ -918,7 +904,7 @@ function consoleIconName(href) {
   if (/schedules/.test(path)) return 'calendar';
   if (/\/members(\/|$)/.test(path) || /\/users(\/|$)/.test(path) || /\/organizations(\/|$)/.test(path)) return 'users';
   if (/\/integrations(\/|$)/.test(path)) return 'plug';
-  if (/\/automation(\/|$)/.test(path)) return 'sliders';
+  if (/\/automation(\/|$)/.test(path)) return 'bolt';
   if (/\/assistant(\/|$)/.test(path) || /\/basic(\/|$)/.test(path) || /management-assistant|service-roles/.test(path)) return 'sliders';
   if (/\/feedback(\/|$)/.test(path)) return 'messages';
   if (/onboarding/.test(path)) return 'map';

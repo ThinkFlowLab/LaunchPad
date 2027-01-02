@@ -28,9 +28,9 @@ test('the mobile project overview keeps a compact new-task entry and carries the
   const f = await fixture();
   try {
     await login(page, f); await page.setViewportSize({ width: 390, height: 844 });
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
-    await expect(page.locator('.workspace-overview')).toBeVisible();
-    const entry = page.locator('.workspace-overview').getByRole('link', { name: '+ 新建任务', exact: true });
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
+    await expect(page.locator('.work-page')).toBeVisible();
+    const entry = page.locator('.work-page').getByRole('link', { name: '新建任务', exact: true });
     await expect(entry).toHaveAttribute('href', '#/projects/101/new-task'); await expect(entry).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await entry.click(); await expect(page.locator('#console-page h1')).toHaveText('新建任务');
@@ -97,7 +97,7 @@ test('a lost create response is reconciled with the original key across page nav
     await page.getByRole('button', { name: '提交任务', exact: true }).click();
     await expect(page.getByRole('heading', { name: '提交结果待核实', exact: true })).toBeVisible();
     await expect(page.getByLabel('原始需求', { exact: true })).toBeDisabled();
-    await page.evaluate(() => { location.hash = '#/costs'; }); await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+    await page.evaluate(() => { location.hash = '#/costs'; }); await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
     await page.evaluate(() => { location.hash = '#/projects/101/new-task'; });
     await page.getByRole('button', { name: '核对同一次提交', exact: true }).click();
     await expect(page.getByRole('heading', { name: '任务已创建', exact: true })).toBeVisible();

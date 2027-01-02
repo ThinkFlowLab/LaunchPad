@@ -31,7 +31,7 @@ function managerCards(manager, roles, refresh, notice) {
   const links = element('div', '', 'actions');
   links.append(
     consoleLink(`#/projects/${current.id}/basic`, '基本与自动化设置', '配置权限上限、自动合并与监听事件来源'),
-    consoleLink(`#/projects/${current.id}/activity`, '查看最近分派（运行状态）', '按事件筛选分派记录、查看理由或重试失败分派'),
+    consoleLink(`#/projects/${current.id}/activity`, '查看最近分派', '按事件筛选分派记录、查看理由或重试失败分派'),
     consoleLink(`#/projects/${current.id}/roles/manager`, 'Manager 角色模型、权限与任务编排', '调整 Manager 的模型、Agent 后端、技能、权限、预算与任务内编排提示词'),
   );
   behavior.append(
