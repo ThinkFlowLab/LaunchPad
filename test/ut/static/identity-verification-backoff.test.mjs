@@ -87,6 +87,13 @@ test('a read that comes back clears the failure state and the 1.5 s pace resumes
   await page.run('tick(1500)'); assert.equal(reads(page), 5);
 });
 
+test('the end of the check changes the signed-in user in place, so what waits for the same person goes on', async () => {
+  const page = load(() => [200, { id: 7, role: 'project_admin' }]); clock(page); arrange(page);
+  page.run('var before = me');
+  await page.run('tick(1500)');
+  assert.deepEqual(JSON.parse(page.run('JSON.stringify([me === before, me])')), [true, { id: 7, role: 'project_admin' }]);
+});
+
 test('an expired session still ends the watch at once, without a backoff retry', async () => {
   const page = load(() => [401, { error: 'unauthorized' }]); clock(page); arrange(page);
   await page.run('tick(1500)');

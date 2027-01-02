@@ -105,7 +105,10 @@ function identityFormBeingEdited() {
 // check any more. It used to end silently with the old list still on screen. The finished check stays finished: the line
 // says the list could not be read, beside a button that reads it again, and only that read is repeated.
 async function finishGithubVerification(next) {
-  me = next; showGithubVerification();
+  // The same person is still signed in, so `me` stays the same object: pages and pending answers compare it to notice
+  // that somebody else signed in.
+  if (me?.id === next.id) { for (const key of Object.keys(me)) if (!Object.hasOwn(next, key)) delete me[key]; Object.assign(me, next); } else me = next;
+  showGithubVerification();
   let listed;
   try { listed = (await api('/api/repositories')).repositories; }
   catch (err) {
