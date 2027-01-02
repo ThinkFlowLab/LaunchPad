@@ -5,6 +5,22 @@ ALTER TABLE merge_queue_configs
   ADD COLUMN IF NOT EXISTS build_concurrency INTEGER NOT NULL DEFAULT 5
     CHECK (build_concurrency >= 1 AND build_concurrency <= 100);
 
+-- Disable and pause any previously-enabled legacy Mode B (`pr_checks_reverify`) configs with a visible notice
+-- so repositories that have not yet added a `launchpad-queue/**` push trigger do not silently time out queued PRs.
+UPDATE merge_queue_configs
+SET
+  enabled = FALSE,
+  paused = TRUE,
+  paused_at = COALESCE(paused_at, now()),
+  paused_reason = COALESCE(
+    NULLIF(paused_reason, ''),
+    '原 PR 门禁复验模式（Mode B）已升级移除，请确认目标分支工作流已监听 launchpad-queue/** 后重新启用并恢复队列。'
+  ),
+  validation_mode = 'temp_branch',
+  reverify_workflow = NULL,
+  reverify_workflow_inputs = '{}'::jsonb
+WHERE validation_mode <> 'temp_branch' AND enabled = TRUE;
+
 UPDATE merge_queue_configs
 SET
   validation_mode = 'temp_branch',

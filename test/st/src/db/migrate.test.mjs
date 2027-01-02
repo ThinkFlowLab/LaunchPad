@@ -360,3 +360,55 @@ test('control migration 0106 upgrades legacy built-in pull-request-opened rules 
   const afterSecond = await readAll();
   assert.deepEqual(afterSecond, afterFirst);
 });
+
+test('control migration 0131 pauses legacy enabled Mode B configs with a visible reason while preserving temp_branch configs', async t => {
+  const control = loadMigrations(migrationsDir('control'));
+  const target = control.find(m => m.name === 'platform_merge_queue_speculative');
+  assert.ok(target, 'migration platform_merge_queue_speculative must exist');
+  const before = control.filter(m => m.version < target.version);
+  const upTo = control.filter(m => m.version <= target.version);
+  const { sql } = await connect(t);
+  await migrate(sql, before, () => {});
+
+  await sql`INSERT INTO accounts (id, name, type, app_id, credentials, created_at) VALUES ('acc-mq', 'App', 'github_app', '100', 'sealed', now())`;
+  await sql`INSERT INTO repositories (id, full_name, owner_id, account_id) VALUES
+    ('repo-mode-b', 'org/mode-b', '1', 'acc-mq'),
+    ('repo-mode-b-off', 'org/mode-b-off', '1', 'acc-mq'),
+    ('repo-temp', 'org/temp', '1', 'acc-mq')`;
+
+  await sql`
+    INSERT INTO merge_queue_configs (
+      repository_id, base_branch, enabled, validation_mode, merge_method, timeout_minutes,
+      reverify_workflow, reverify_workflow_inputs, paused, paused_reason
+    ) VALUES
+      ('repo-mode-b', 'main', TRUE, 'pr_checks_reverify', 'squash', 30, 'ci.yml', '{"env":"ci"}'::jsonb, FALSE, NULL),
+      ('repo-mode-b-off', 'main', FALSE, 'pr_checks_reverify', 'squash', 30, 'ci.yml', '{"env":"ci"}'::jsonb, FALSE, NULL),
+      ('repo-temp', 'main', TRUE, 'temp_branch', 'rebase', 45, NULL, '{}'::jsonb, FALSE, NULL)
+  `;
+
+  assert.deepEqual((await migrate(sql, upTo, () => {})).applied, [target.file]);
+
+  const rows = Object.fromEntries(
+    (await sql`
+      SELECT repository_id, enabled, validation_mode, build_concurrency, reverify_workflow, reverify_workflow_inputs, paused, paused_reason
+      FROM merge_queue_configs ORDER BY repository_id
+    `).map(r => [r.repository_id, r]),
+  );
+
+  assert.equal(rows['repo-mode-b'].enabled, false, 'legacy enabled Mode B config must be disabled during migration');
+  assert.equal(rows['repo-mode-b'].paused, true, 'legacy enabled Mode B config must be paused during migration');
+  assert.match(String(rows['repo-mode-b'].paused_reason || ''), /launchpad-queue\/\*\*/);
+  assert.equal(rows['repo-mode-b'].validation_mode, 'temp_branch');
+  assert.equal(rows['repo-mode-b'].build_concurrency, 5);
+  assert.equal(rows['repo-mode-b'].reverify_workflow, null);
+  assert.deepEqual(rows['repo-mode-b'].reverify_workflow_inputs, {});
+
+  assert.equal(rows['repo-mode-b-off'].enabled, false);
+  assert.equal(rows['repo-mode-b-off'].paused, false, 'already-disabled Mode B config stays unpaused');
+  assert.equal(rows['repo-mode-b-off'].validation_mode, 'temp_branch');
+  assert.equal(rows['repo-mode-b-off'].reverify_workflow, null);
+
+  assert.equal(rows['repo-temp'].enabled, true, 'existing temp_branch config stays enabled');
+  assert.equal(rows['repo-temp'].paused, false, 'existing temp_branch config stays unpaused');
+  assert.equal(rows['repo-temp'].build_concurrency, 5);
+});

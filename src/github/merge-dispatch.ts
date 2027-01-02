@@ -34,9 +34,13 @@ import type { MergeQueueConfigRow, MergeQueueEnqueueSource, MergeQueueEntryRow }
  * - Bot / automated paths (`src/github/write.ts`, `src/approval/gate/enqueue.ts`, bot-repair auto-reenqueue)
  *   ALWAYS enforce `verifyPullRequestNoWorkflowChanges`: PRs touching `.github/workflows/` (or whose file list
  *   cannot be verified / exceeds 3000 files) are never merged or enqueued automatically by bots.
- * - Verified human maintainer explicit enqueues (GitHub `/enqueue` comment, console merge-queue / task merge,
- *   interactive Feishu personal delegate) are allowed through without workflow/3000-file refusal — GitHub native
- *   queue repos forward directly to `enqueuePullRequest`, and platform queue repos run CI and auto-merge on pass.
+ * - Verified human maintainer explicit merge/enqueue paths are NOT blocked by `.github/workflows/` or the
+ *   3000-file check: unified cross-repo merge entries (`src/roles/merge.ts` console task merge and
+ *   `src/personal-delegates/github-client.ts` interactive Feishu merge) forward directly to GitHub native
+ *   `enqueuePullRequest` on native-queue branches or into the platform queue on platform-queue branches;
+ *   platform-queue-only entries (GitHub `/enqueue` comments and console `POST /merge-queue/entries`) target
+ *   platform-queue branches (directing native-queue branches to GitHub's native Merge when ready) and run CI
+ *   to auto-merge on pass.
  * - Base branch native merge queue state `unknown` ALWAYS fails closed (`merge_queue_unknown`) across every path
  *   — never silently falling back to a direct merge.
  * - Routing order:
@@ -192,7 +196,7 @@ export type PlatformEnqueueDispatchResult =
 
 /**
  * Enforces PR eligibility (open, non-draft, non-conflicting, Fork maintainer approval) and enqueues into
- * the LaunchPad PostgreSQL serial merge queue, then wakes the background worker immediately.
+ * the LaunchPad PostgreSQL platform merge queue, then wakes the background worker immediately.
  */
 export async function enqueuePlatformMergeQueue(
   input: PlatformEnqueueDispatchInput,
@@ -268,7 +272,7 @@ export async function enqueuePlatformMergeQueue(
     input.repositoryId,
   );
 
-  // Immediately wake the serial queue worker if registered in this process.
+  // Immediately wake the platform queue worker if registered in this process.
   getPlatformMergeQueue(input.store)?.wake(input.repositoryId, input.baseBranch);
 
   return enqueued;

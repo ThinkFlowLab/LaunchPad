@@ -46,6 +46,8 @@ import {
   removeActiveQueueEntry,
   settleMergedQueueEntry,
   updateQueueEntry,
+  type ExpectedSpeculativeParent,
+  type QueueEntryMutationGuard,
 } from './storage.js';
 import {
   evaluateRequiredChecks,
@@ -55,9 +57,11 @@ import {
 } from './validation.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
+const DEFAULT_VERIFY_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_ORPHAN_SWEEP_MS = 15 * 60_000;
 const MAX_BASE_ADVANCE_ATTEMPTS = 20;
 const DEFAULT_TREE_READ_RETRY_DELAYS_MS = [250, 750];
+const DEFAULT_MERGE_405_RETRY_DELAYS_MS = [2_000, 4_000, 8_000];
 const PASSING_CHECK_WEBHOOK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const REPAIRABLE_QUEUE_FAILURE_CODES = new Set([
   'required_checks_failed',
@@ -134,8 +138,12 @@ export function getPlatformMergeQueue(store: Store): PlatformMergeQueueService |
 export interface PlatformMergeQueueOptions {
   githubUrl?: string;
   pollIntervalMs?: number;
+  /** Fallback poll interval for `verifying` entries awaiting CI checks (webhooks wake the matching entry immediately). */
+  verifyPollIntervalMs?: number;
   orphanSweepMs?: number;
   treeReadRetryDelaysMs?: number[];
+  /** Bounded backoff delays (ms) for transient back-to-back HTTP 405 `Base branch was modified` merge retries. */
+  merge405RetryDelaysMs?: number[];
   /** When false (used by isolated tests), disables background timer and `wake()` auto-processing; callers drive ticks explicitly. */
   automatic?: boolean;
   now?: () => number;
@@ -150,6 +158,11 @@ export interface PlatformMergeQueueOptions {
 
 function encodeRef(branch: string): string {
   return branch.split('/').map(encodeURIComponent).join('/');
+}
+
+function errorDetailText(error: unknown): string {
+  if (error instanceof TaskError && error.detail) return error.detail;
+  return error instanceof Error ? error.message : String(error);
 }
 
 function isTransientGithubError(error: unknown): boolean {
@@ -179,8 +192,10 @@ function isTransientGithubError(error: unknown): boolean {
 export class PlatformMergeQueueService {
   private readonly githubUrl: string;
   private readonly pollIntervalMs: number;
+  private readonly verifyPollIntervalMs: number;
   private readonly orphanSweepMs: number;
   private readonly treeReadRetryDelaysMs: number[];
+  private readonly merge405RetryDelaysMs: number[];
   private readonly automatic: boolean;
   private readonly now: () => number;
   private readonly log: (entry: Record<string, unknown>) => void;
@@ -193,12 +208,19 @@ export class PlatformMergeQueueService {
   private readonly pendingRewake = new Set<string>();
   private readonly activeWork = new Map<string, Set<Promise<void>>>();
   private readonly handledCommentKeys = new Set<string>();
+  private readonly merge405Retries = new Map<string, number>();
 
   constructor(readonly store: Store, options: PlatformMergeQueueOptions = {}) {
     this.githubUrl = options.githubUrl || 'https://api.github.com';
     this.pollIntervalMs = Math.max(250, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+    this.verifyPollIntervalMs = Math.max(
+      250,
+      options.verifyPollIntervalMs
+        ?? (options.pollIntervalMs !== undefined ? options.pollIntervalMs : DEFAULT_VERIFY_POLL_INTERVAL_MS),
+    );
     this.orphanSweepMs = Math.max(10_000, options.orphanSweepMs ?? DEFAULT_ORPHAN_SWEEP_MS);
     this.treeReadRetryDelaysMs = options.treeReadRetryDelaysMs ?? DEFAULT_TREE_READ_RETRY_DELAYS_MS;
+    this.merge405RetryDelaysMs = options.merge405RetryDelaysMs ?? DEFAULT_MERGE_405_RETRY_DELAYS_MS;
     this.automatic = options.automatic !== false;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (entry => console.log(JSON.stringify({ scope: 'merge_queue', ...entry })));
@@ -247,7 +269,12 @@ export class PlatformMergeQueueService {
   }
 
   /** Serializes all in-process runners for a given `(repositoryId, baseBranch)` so `wake`/`tick`/`recoverOnStartup` never race. */
-  private async runBranchSingleFlight(repositoryId: string, baseBranch: string, waitForNextPass: boolean): Promise<void> {
+  private async runBranchSingleFlight(
+    repositoryId: string,
+    baseBranch: string,
+    waitForNextPass: boolean,
+    options: { forcePoll?: boolean } = {},
+  ): Promise<void> {
     if (this.closed || this.store.isClosed) return;
     const key = `${repositoryId}:${baseBranch}`;
     const existing = this.inFlightQueues.get(key);
@@ -265,7 +292,7 @@ export class PlatformMergeQueueService {
         return existing;
       }
     }
-    const run = this.processBranchQueue(repositoryId, baseBranch)
+    const run = this.processBranchQueue(repositoryId, baseBranch, options)
       .catch(error => {
         this.log({ event: 'branch_queue_error', repository_id: repositoryId, base_branch: baseBranch, error: String(error) });
       })
@@ -292,7 +319,7 @@ export class PlatformMergeQueueService {
     if (this.closed || this.store.isClosed) return;
     const branches = await listPendingQueueBranches(this.store, { includeAllActive: true });
     for (const { repository_id, base_branch } of branches) {
-      await this.runBranchSingleFlight(repository_id, base_branch, true);
+      await this.runBranchSingleFlight(repository_id, base_branch, true, { forcePoll: true });
     }
   }
 
@@ -380,29 +407,38 @@ export class PlatformMergeQueueService {
       } else if (event === 'check_run' || event === 'check_suite' || event === 'status' || event === 'workflow_run') {
         let sha = '';
         let branch: string | null = null;
+        let isTerminalCheck = false;
         let isGreenCompletion = false;
         if (event === 'status') {
           sha = typeof payload.sha === 'string' ? payload.sha.toLowerCase() : '';
-          isGreenCompletion = String(payload.state || '').toLowerCase() === 'success';
+          const statusState = String(payload.state || '').toLowerCase();
+          isTerminalCheck = statusState === 'success' || statusState === 'failure' || statusState === 'error';
+          isGreenCompletion = statusState === 'success';
         } else if (event === 'check_run') {
           const cr = payload.check_run as any;
           sha = typeof cr?.head_sha === 'string' ? cr.head_sha.toLowerCase() : '';
           branch = typeof cr?.check_suite?.head_branch === 'string' ? cr.check_suite.head_branch : null;
-          isGreenCompletion = String(payload.action || '').toLowerCase() === 'completed'
+          isTerminalCheck = String(payload.action || '').toLowerCase() === 'completed';
+          isGreenCompletion = isTerminalCheck
             && PASSING_CHECK_WEBHOOK_CONCLUSIONS.has(String(cr?.conclusion || '').toLowerCase());
         } else if (event === 'check_suite') {
           const cs = payload.check_suite as any;
           sha = typeof cs?.head_sha === 'string' ? cs.head_sha.toLowerCase() : '';
           branch = typeof cs?.head_branch === 'string' ? cs.head_branch : null;
-          isGreenCompletion = String(payload.action || '').toLowerCase() === 'completed'
+          isTerminalCheck = String(payload.action || '').toLowerCase() === 'completed';
+          isGreenCompletion = isTerminalCheck
             && PASSING_CHECK_WEBHOOK_CONCLUSIONS.has(String(cs?.conclusion || '').toLowerCase());
         } else if (event === 'workflow_run') {
           const wf = payload.workflow_run as any;
           sha = typeof wf?.head_sha === 'string' ? wf.head_sha.toLowerCase() : '';
           branch = typeof wf?.head_branch === 'string' ? wf.head_branch : null;
-          isGreenCompletion = String(payload.action || '').toLowerCase() === 'completed'
+          isTerminalCheck = String(payload.action || '').toLowerCase() === 'completed';
+          isGreenCompletion = isTerminalCheck
             && PASSING_CHECK_WEBHOOK_CONCLUSIONS.has(String(wf?.conclusion || '').toLowerCase());
         }
+        // Ignore non-terminal check/status notifications (`created`, `in_progress`, `queued`, `pending`) so
+        // in-flight CI startup bursts do not trigger wasted GitHub polling calls.
+        if (!isTerminalCheck) return;
         const parsedBranch = parseMergeQueueBranch(branch);
         if (parsedBranch) {
           if (branch) {
@@ -852,12 +888,23 @@ export class PlatformMergeQueueService {
     return { scannedRepos: repoIds.length, deletedBranches };
   }
 
+  private isEntryDue(entry: Pick<MergeQueueEntryRow, 'next_poll_at'>, forcePoll: boolean): boolean {
+    if (forcePoll) return true;
+    const dueMs = Date.parse(entry.next_poll_at);
+    return !Number.isFinite(dueMs) || dueMs <= this.now();
+  }
+
   /** Processes a single `(repositoryId, baseBranch)` speculative parallel queue until all window slots are waiting on CI or empty/paused. */
-  async processBranchQueue(repositoryId: string, baseBranch: string): Promise<void> {
+  async processBranchQueue(
+    repositoryId: string,
+    baseBranch: string,
+    options: { forcePoll?: boolean } = {},
+  ): Promise<void> {
     const repo = await readRepository(this.store, repositoryId);
     if (!repo) return;
     const policy = await readPolicy(this.store, repositoryId);
     if (!policy?.enabled) return;
+    const forcePoll = Boolean(options.forcePoll);
 
     // Loop within the branch so merging/removing an entry immediately promotes ready downstream PRs and refills the concurrency window.
     for (let step = 0; step < 32; step++) {
@@ -869,6 +916,7 @@ export class PlatformMergeQueueService {
       // Phase A: Settle any already-`merging` head first (runs even while disabled/paused so in-flight merges reconcile).
       const head = active[0]!;
       if (head.state === 'merging') {
+        if (!this.isEntryDue(head, forcePoll)) return;
         const progressed = await this.runEntryGuard(repo, head, () => this.stepMerge(repo, head, config));
         if (progressed) continue;
         return;
@@ -881,12 +929,156 @@ export class PlatformMergeQueueService {
         continue;
       }
 
-      // Read live target branch head SHA once for this pass (detects external pushes and anchors new temp branches).
+      // Phase B0 (DB-only invariant check): verify every verifying entry's speculative parent matches its live predecessor
+      // (and head has detached lineage `speculative_parent_entry_id === null`). Any broken suffix is invalidated immediately.
+      let brokenFromIdx = -1;
+      for (let i = 0; i < active.length; i++) {
+        const entry = active[i]!;
+        if (entry.state !== 'verifying') continue;
+        if (i === 0) {
+          if (entry.speculative_parent_entry_id !== null) {
+            brokenFromIdx = 0;
+            break;
+          }
+        } else {
+          const prev = active[i - 1]!;
+          if (
+            prev.state !== 'verifying'
+            || entry.speculative_parent_entry_id !== prev.id
+            || !prev.verified_tree_sha
+            || entry.base_tree_sha !== prev.verified_tree_sha
+          ) {
+            brokenFromIdx = i;
+            break;
+          }
+        }
+      }
+      if (brokenFromIdx >= 0) {
+        const brokenIds = active
+          .slice(brokenFromIdx)
+          .filter(e => e.state === 'preparing' || e.state === 'verifying')
+          .map(e => e.id);
+        if (brokenIds.length) {
+          await this.invalidateAndCleanup(repositoryId, baseBranch, { entryIds: brokenIds });
+          continue;
+        }
+      }
+
+      // Phase C0 (DB-only fast-path): head already passed speculative checks with detached lineage -> promote straight
+      // to `merging` with zero extra GitHub calls (`stepMerge` re-verifies live base SHA right before `PUT /merge`).
+      if (head.state === 'verifying' && head.checks_passed && head.speculative_parent_entry_id === null) {
+        const promoted = await promoteHeadToMerging(this.store, head.id, repositoryId, baseBranch);
+        if (promoted) continue;
+      }
+
+      // Idle gate (DB-only): avoid minting any GitHub installation token or calling GitHub when no verifying entry is
+      // due for polling and no concurrency window slot is ready to prepare.
+      const windowLimit = Math.min(active.length, Math.max(1, config.build_concurrency));
+      const dueVerifyIndexes = new Set<number>();
+      for (let i = 0; i < active.length; i++) {
+        const e = active[i]!;
+        if (e.state === 'verifying' && !e.checks_passed && this.isEntryDue(e, forcePoll)) {
+          dueVerifyIndexes.add(i);
+        }
+      }
+      let hasPreparableSlot = false;
+      for (let i = 0; i < windowLimit; i++) {
+        const e = active[i]!;
+        if (e.state === 'verifying') continue;
+        if (e.state !== 'queued' && e.state !== 'preparing') break;
+        if (i > 0) {
+          const prev = active[i - 1]!;
+          if (prev.state !== 'verifying' || !prev.temp_commit_sha || !prev.verified_tree_sha) break;
+          const ancestorsPassed = active.slice(0, i).every(a => a.checks_passed);
+          if (
+            !ancestorsPassed
+            && e.state === 'queued'
+            && e.speculative_parent_entry_id === prev.id
+            && e.base_tree_sha === prev.verified_tree_sha
+          ) {
+            break;
+          }
+        }
+        if (this.isEntryDue(e, forcePoll)) {
+          hasPreparableSlot = true;
+        }
+        break;
+      }
+      if (!dueVerifyIndexes.size && !hasPreparableSlot) {
+        return;
+      }
+
+      // Reuse ONE scoped GitHub client across `liveBaseSha` check, Phase B external-push invalidation, and all due
+      // Phase C `stepVerify` evaluations in this pass to keep installation quota consumption minimal.
       let liveBaseSha = '';
+      let progressed = false;
+      const readPerms: Record<string, string> = {
+        contents: 'write',
+        pull_requests: 'read',
+        checks: 'read',
+        statuses: 'read',
+        metadata: 'read',
+      };
       try {
-        liveBaseSha = await this.withGithub(repo, { contents: 'read', metadata: 'read' }, async github => {
-          const baseRefObj = await github.request('GET', github.path(`/git/ref/heads/${encodeRef(baseBranch)}`));
-          return String(baseRefObj?.object?.sha || '').toLowerCase();
+        await this.withGithub(repo, readPerms, async sharedGh => {
+          const baseRefObj = await sharedGh.request('GET', sharedGh.path(`/git/ref/heads/${encodeRef(baseBranch)}`));
+          liveBaseSha = String(baseRefObj?.object?.sha || '').toLowerCase();
+          if (!/^[a-f0-9]{40}$/.test(liveBaseSha)) {
+            await this.failAndRemove(repo, head, 'base_branch_missing', `无法解析目标分支 ${baseBranch} 的最新提交。`, sharedGh);
+            progressed = true;
+            return;
+          }
+
+          // Phase B: Detect external target-branch advancement (direct push/merge outside the queue).
+          // When the base moved externally, invalidate the entire speculative chain and rebuild cleanly on `liveBaseSha`.
+          if (active.some(e => e.state === 'verifying' && e.candidate_base_sha && e.candidate_base_sha !== liveBaseSha)) {
+            await this.invalidateAndCleanup(repositoryId, baseBranch, {}, sharedGh);
+            progressed = true;
+            return;
+          }
+
+          // Phase C: Evaluate ONLY due `verifying` entries in strict FIFO order using the shared client.
+          let allAncestorsPassed = true;
+          for (let i = 0; i < active.length; i++) {
+            if (this.closed || this.store.isClosed) return;
+            const entry = active[i]!;
+            if (entry.state !== 'verifying') {
+              allAncestorsPassed = false;
+              continue;
+            }
+            if (entry.checks_passed) {
+              if (i === 0 && entry.speculative_parent_entry_id === null) {
+                const promoted = await promoteHeadToMerging(this.store, entry.id, repositoryId, baseBranch);
+                if (promoted) {
+                  progressed = true;
+                  return;
+                }
+              }
+              continue;
+            }
+            if (!dueVerifyIndexes.has(i)) {
+              allAncestorsPassed = false;
+              continue;
+            }
+
+            const verifyOutcome = await this.runEntryGuard(repo, entry, () =>
+              this.stepVerify(repo, entry, config, requiredChecks, {
+                isHead: i === 0,
+                allAncestorsPassed,
+                liveBaseSha,
+                github: sharedGh,
+              }),
+            );
+            if (verifyOutcome === 'progressed' || verifyOutcome === true) {
+              progressed = true;
+              return;
+            }
+            if (verifyOutcome === 'passed_waiting_ancestor') {
+              active[i] = { ...entry, checks_passed: true };
+            } else {
+              allAncestorsPassed = false;
+            }
+          }
         });
       } catch (error) {
         if (isTransientGithubError(error)) {
@@ -895,6 +1087,7 @@ export class PlatformMergeQueueService {
             : 30_000;
           await updateQueueEntry(this.store, head.id, repositoryId, baseBranch, {
             nextPollAt: new Date(this.now() + retryMs).toISOString(),
+            guard: { expectedState: head.state, expectedAttempt: head.attempt },
           });
           this.log({
             event: 'transient_retry',
@@ -916,74 +1109,30 @@ export class PlatformMergeQueueService {
           state: head.state,
           error: reason,
         });
-        await this.failAndRemove(repo, head, 'queue_execution_error', `合并队列处理失败：${reason}`);
-        continue;
-      }
-
-      if (!/^[a-f0-9]{40}$/.test(liveBaseSha)) {
-        await this.failAndRemove(repo, head, 'base_branch_missing', `无法解析目标分支 ${baseBranch} 的最新提交。`);
-        continue;
-      }
-
-      // Phase B: Detect external target-branch advancement (direct push/merge outside the queue).
-      // When the base moved externally, invalidate the entire speculative chain and rebuild cleanly on `liveBaseSha`.
-      if (active.some(e => e.state === 'verifying' && e.candidate_base_sha && e.candidate_base_sha !== liveBaseSha)) {
-        await this.invalidateAndCleanup(repositoryId, baseBranch, {});
-        continue;
-      }
-
-      // Phase C: Evaluate all currently verifying entries in strict FIFO order.
-      let progressed = false;
-      let allAncestorsPassed = true;
-      for (let i = 0; i < active.length; i++) {
-        if (this.closed || this.store.isClosed) return;
-        const entry = active[i]!;
-        if (entry.state !== 'verifying') {
-          allAncestorsPassed = false;
-          continue;
-        }
-
-        // Fast-path: head already passed speculative checks -> promote straight to `merging` with zero re-run!
-        if (entry.checks_passed) {
-          if (i === 0) {
-            const promoted = await promoteHeadToMerging(this.store, entry.id, repositoryId, baseBranch);
-            if (promoted) {
-              progressed = true;
-              break;
-            }
-          }
-          continue;
-        }
-
-        const verifyOutcome = await this.runEntryGuard(repo, entry, () =>
-          this.stepVerify(repo, entry, config, requiredChecks, {
-            isHead: i === 0,
-            allAncestorsPassed,
-            liveBaseSha,
-          }),
+        await this.failAndRemove(
+          repo,
+          head,
+          'queue_execution_error',
+          `合并队列处理失败：${reason}`,
+          undefined,
+          { expectedState: head.state, expectedAttempt: head.attempt },
         );
-        if (verifyOutcome === 'progressed' || verifyOutcome === true) {
-          progressed = true;
-          break;
-        }
-        if (verifyOutcome === 'passed_waiting_ancestor') {
-          active[i] = { ...entry, checks_passed: true };
-          // Keep `allAncestorsPassed` unchanged (an earlier entry is still unverified).
-        } else {
-          allAncestorsPassed = false;
-        }
+        continue;
       }
+
       if (progressed) continue;
+      if (!hasPreparableSlot || !/^[a-f0-9]{40}$/.test(liveBaseSha)) return;
 
       // Phase D: Fill the speculative concurrency window up to `config.build_concurrency` (`temp_1 -> temp_2 -> ... -> temp_N`).
-      const windowLimit = Math.min(active.length, Math.max(1, config.build_concurrency));
       for (let i = 0; i < windowLimit; i++) {
         if (this.closed || this.store.isClosed) return;
         const entry = active[i]!;
         if (entry.state === 'verifying') continue;
         if (entry.state !== 'queued' && entry.state !== 'preparing') break;
+        if (!this.isEntryDue(entry, forcePoll)) break;
 
         let parentEntry: MergeQueueEntryRow | null = null;
+        let expectedParent: ExpectedSpeculativeParent | null = null;
         let stackBaseSha = liveBaseSha;
         let baseTreeSha: string | null = null;
         let candidateBaseSha = liveBaseSha;
@@ -991,15 +1140,19 @@ export class PlatformMergeQueueService {
         if (i > 0) {
           const prev = active[i - 1]!;
           if (prev.state !== 'verifying' || !prev.temp_commit_sha || !prev.verified_tree_sha) {
-            // Do not stack behind a predecessor that is not yet verifying (e.g. waiting on an unverified conflict).
             break;
           }
           parentEntry = prev;
+          expectedParent = {
+            id: prev.id,
+            tempCommitSha: prev.temp_commit_sha,
+            verifiedTreeSha: prev.verified_tree_sha,
+          };
           stackBaseSha = prev.temp_commit_sha;
           baseTreeSha = prev.verified_tree_sha;
           candidateBaseSha = prev.candidate_base_sha || liveBaseSha;
           ancestorsPassed = active.slice(0, i).every(a => a.checks_passed);
-          // Avoid re-running POST /merges every poll when this queued PR already conflicted with the same unverified ancestor.
+          // Avoid re-running POST /merges when this queued PR already conflicted with the same unverified ancestor.
           if (
             !ancestorsPassed
             && entry.state === 'queued'
@@ -1010,8 +1163,12 @@ export class PlatformMergeQueueService {
           }
         }
 
-        const claimed = await claimEntryForPrepare(this.store, entry.id, repositoryId, baseBranch);
-        if (!claimed) break;
+        const claimed = await claimEntryForPrepare(this.store, entry.id, repositoryId, baseBranch, expectedParent);
+        if (!claimed) {
+          // Concurrent eviction/invalidation/reorder changed the live queue; immediately re-loop with a fresh snapshot.
+          progressed = true;
+          break;
+        }
 
         const prepResult = await this.runEntryGuard(repo, claimed, () =>
           this.stepPrepare(repo, claimed, config, requiredChecks, {
@@ -1044,6 +1201,11 @@ export class PlatformMergeQueueService {
     entry: MergeQueueEntryRow,
     fn: () => Promise<T>,
   ): Promise<T | boolean> {
+    const entryGuard: QueueEntryMutationGuard = {
+      expectedState: entry.state,
+      expectedAttempt: entry.attempt,
+      ...(entry.state === 'verifying' ? { expectedTempCommitSha: entry.temp_commit_sha } : {}),
+    };
     try {
       return await fn();
     } catch (error) {
@@ -1053,6 +1215,7 @@ export class PlatformMergeQueueService {
           : 30_000;
         await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
           nextPollAt: new Date(this.now() + retryMs).toISOString(),
+          guard: entryGuard,
         });
         this.log({
           event: 'transient_retry',
@@ -1074,7 +1237,7 @@ export class PlatformMergeQueueService {
         state: entry.state,
         error: reason,
       });
-      await this.failAndRemove(repo, entry, 'queue_execution_error', `合并队列处理失败：${reason}`);
+      await this.failAndRemove(repo, entry, 'queue_execution_error', `合并队列处理失败：${reason}`, undefined, entryGuard);
       return true;
     }
   }
@@ -1093,12 +1256,19 @@ export class PlatformMergeQueueService {
       allAncestorsPassed: boolean;
     },
   ): Promise<{ outcome: 'prepared'; entry: MergeQueueEntryRow } | { outcome: 'evicted' | 'reloop' | 'conflict_wait_ancestor' }> {
+    const prepareGuard: QueueEntryMutationGuard = {
+      expectedState: 'preparing',
+      expectedAttempt: entry.attempt,
+      requireParentActiveId: ctx.parentEntry?.id ?? null,
+      requireParentTempCommitSha: ctx.parentEntry?.temp_commit_sha ?? null,
+      requireParentTreeSha: ctx.baseTreeSha,
+    };
     if (!requiredChecks.length) {
-      await this.failAndRemove(repo, entry, 'required_checks_empty', `目标分支 ${entry.base_branch} 未配置任何必需检查，已移出队列。`);
+      await this.failAndRemove(repo, entry, 'required_checks_empty', `目标分支 ${entry.base_branch} 未配置任何必需检查，已移出队列。`, undefined, { expectedState: 'preparing', expectedAttempt: entry.attempt });
       return { outcome: 'evicted' };
     }
     if (entry.attempt > MAX_BASE_ADVANCE_ATTEMPTS) {
-      await this.failAndRemove(repo, entry, 'max_reverify_attempts', `PR #${entry.pr_number} 因主干连续前进重验超过 ${MAX_BASE_ADVANCE_ATTEMPTS} 次上限，已移出队列。`);
+      await this.failAndRemove(repo, entry, 'max_reverify_attempts', `PR #${entry.pr_number} 因主干连续前进重验超过 ${MAX_BASE_ADVANCE_ATTEMPTS} 次上限，已移出队列。`, undefined, { expectedState: 'preparing', expectedAttempt: entry.attempt });
       return { outcome: 'evicted' };
     }
 
@@ -1119,7 +1289,7 @@ export class PlatformMergeQueueService {
         if (checkPr.alreadyMerged) {
           await this.settleExternalMerge(entry, checkPr.mergeCommitSha ?? null, github);
         } else {
-          await this.failAndRemove(repo, entry, checkPr.code, checkPr.reason, github);
+          await this.failAndRemove(repo, entry, checkPr.code, checkPr.reason, github, { expectedState: 'preparing', expectedAttempt: entry.attempt });
         }
         return { outcome: 'evicted' };
       }
@@ -1132,11 +1302,13 @@ export class PlatformMergeQueueService {
       await this.deleteTempBranch(github, tempBranch);
 
       // Persist ownership of `tempBranch` BEFORE creating the Git ref so a concurrent orphan sweep cannot delete it.
+      // Transactional CAS refuses to touch GitHub refs if this entry or its parent changed concurrently.
       const claimedRef = await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
         candidateBaseSha: ctx.candidateBaseSha,
         speculativeParentEntryId: ctx.parentEntry?.id ?? null,
         baseTreeSha: ctx.baseTreeSha,
         tempBranch,
+        guard: prepareGuard,
       });
       if (!claimedRef || claimedRef.state !== 'preparing') {
         return { outcome: 'reloop' };
@@ -1169,7 +1341,7 @@ export class PlatformMergeQueueService {
           if (!ctx.allAncestorsPassed && ctx.parentEntry) {
             // An unverified ancestor may fail and be evicted; do not falsely blame this PR for conflicting with it yet.
             // Keep parent id + tree SHA on the queued row so subsequent polls do not thrash POST /merges until parent settles.
-            await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
+            const deferred = await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
               state: 'queued',
               candidateBaseSha: null,
               speculativeParentEntryId: ctx.parentEntry.id,
@@ -1179,15 +1351,23 @@ export class PlatformMergeQueueService {
               verifiedTreeSha: null,
               checksPassed: false,
               verificationStartedAt: null,
-              nextPollAt: new Date(this.now() + this.pollIntervalMs).toISOString(),
+              nextPollAt: new Date(this.now() + this.verifyPollIntervalMs).toISOString(),
+              guard: { ...prepareGuard, expectedTempBranch: tempBranch },
             });
-            return { outcome: 'conflict_wait_ancestor' };
+            return deferred ? { outcome: 'conflict_wait_ancestor' } : { outcome: 'reloop' };
           }
           const targetDesc = ctx.parentEntry
             ? `队列前项 PR #${ctx.parentEntry.pr_number} 与最新 ${entry.base_branch}（${ctx.candidateBaseSha.slice(0, 12)}）`
             : `最新 ${entry.base_branch}（${ctx.candidateBaseSha.slice(0, 12)}）`;
-          await this.failAndRemove(repo, entry, 'merge_conflict', `PR #${entry.pr_number} 与${targetDesc}存在合并冲突，已移出队列。`, github);
-          return { outcome: 'evicted' };
+          const removed = await this.failAndRemove(
+            repo,
+            entry,
+            'merge_conflict',
+            `PR #${entry.pr_number} 与${targetDesc}存在合并冲突，已移出队列。`,
+            github,
+            { ...prepareGuard, expectedTempBranch: tempBranch },
+          );
+          return removed ? { outcome: 'evicted' } : { outcome: 'reloop' };
         }
         throw error;
       }
@@ -1198,11 +1378,20 @@ export class PlatformMergeQueueService {
       }
       if (!verifiedTreeSha || !/^[a-f0-9]{40}$/.test(verifiedTreeSha)) {
         await this.deleteTempBranch(github, tempBranch).catch(() => {});
-        await this.failAndRemove(repo, entry, 'verified_tree_unavailable', `无法读取 PR #${entry.pr_number} 临时组合提交的树哈希，按一致性策略已移出队列。`, github);
-        return { outcome: 'evicted' };
+        const removed = await this.failAndRemove(
+          repo,
+          entry,
+          'verified_tree_unavailable',
+          `无法读取 PR #${entry.pr_number} 临时组合提交的树哈希，按一致性策略已移出队列。`,
+          github,
+          { ...prepareGuard, expectedTempBranch: tempBranch },
+        );
+        return removed ? { outcome: 'evicted' } : { outcome: 'reloop' };
       }
 
       const nowIso = new Date(this.now()).toISOString();
+      // Atomic CAS transition `preparing -> verifying`: refuses to overwrite a concurrent reset/cancel or attach to
+      // an ancestor that left the queue while GitHub network calls were in flight.
       const updated = await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
         state: 'verifying',
         candidateBaseSha: ctx.candidateBaseSha,
@@ -1213,7 +1402,8 @@ export class PlatformMergeQueueService {
         verifiedTreeSha,
         checksPassed: false,
         verificationStartedAt: nowIso,
-        nextPollAt: new Date(this.now() + this.pollIntervalMs).toISOString(),
+        nextPollAt: new Date(this.now() + this.verifyPollIntervalMs).toISOString(),
+        guard: { ...prepareGuard, expectedTempBranch: tempBranch },
       });
       if (!updated || updated.state !== 'verifying') {
         await this.deleteTempBranch(github, tempBranch).catch(() => {});
@@ -1228,111 +1418,120 @@ export class PlatformMergeQueueService {
     entry: MergeQueueEntryRow,
     config: MergeQueueConfigRow,
     requiredChecks: RequiredCheckRow[],
-    ctx: { isHead: boolean; allAncestorsPassed: boolean; liveBaseSha: string },
+    ctx: { isHead: boolean; allAncestorsPassed: boolean; liveBaseSha: string; github: GitHub },
   ): Promise<'progressed' | 'passed_waiting_ancestor' | 'pending' | 'waiting_ancestor_failure'> {
+    const github = ctx.github;
+    const verifyBaseGuard: QueueEntryMutationGuard = {
+      expectedState: 'verifying',
+      expectedAttempt: entry.attempt,
+    };
     if (!requiredChecks.length) {
-      await this.failAndRemove(repo, entry, 'required_checks_empty', `目标分支 ${entry.base_branch} 未配置必需检查，已移出队列。`);
+      await this.failAndRemove(repo, entry, 'required_checks_empty', `目标分支 ${entry.base_branch} 未配置必需检查，已移出队列。`, github, verifyBaseGuard);
       return 'progressed';
     }
 
-    const permissions: Record<string, string> = {
-      contents: 'write',
-      pull_requests: 'read',
-      checks: 'read',
-      statuses: 'read',
-      metadata: 'read',
+    const checkPr = await this.preflightLivePr(github, entry);
+    if (!checkPr.ok) {
+      if (checkPr.alreadyMerged) {
+        await this.settleExternalMerge(entry, checkPr.mergeCommitSha ?? null, github);
+      } else {
+        await this.failAndRemove(repo, entry, checkPr.code, checkPr.reason, github, verifyBaseGuard);
+      }
+      return 'progressed';
+    }
+
+    if (ctx.liveBaseSha && entry.candidate_base_sha && ctx.liveBaseSha !== entry.candidate_base_sha) {
+      await this.invalidateAndCleanup(entry.repository_id, entry.base_branch, {}, github);
+      return 'progressed';
+    }
+
+    const targetSha = entry.temp_commit_sha || '';
+    if (!/^[a-f0-9]{40}$/.test(targetSha)) {
+      await this.invalidateAndCleanup(entry.repository_id, entry.base_branch, { entryIds: [entry.id] }, github);
+      return 'progressed';
+    }
+    const verifyCommitGuard: QueueEntryMutationGuard = {
+      expectedState: 'verifying',
+      expectedAttempt: entry.attempt,
+      expectedTempCommitSha: targetSha,
+      requireParentActiveId: entry.speculative_parent_entry_id,
+      requireParentTreeSha: entry.base_tree_sha,
     };
 
-    return this.withGithub(repo, permissions, async github => {
-      const checkPr = await this.preflightLivePr(github, entry);
-      if (!checkPr.ok) {
-        if (checkPr.alreadyMerged) {
-          await this.settleExternalMerge(entry, checkPr.mergeCommitSha ?? null, github);
-        } else {
-          await this.failAndRemove(repo, entry, checkPr.code, checkPr.reason, github);
-        }
-        return 'progressed';
-      }
+    const { runs, statuses } = await this.fetchCommitChecks(github, entry.repository_id, targetSha);
+    const evalResult = evaluateRequiredChecks(requiredChecks, runs, statuses);
 
-      if (ctx.liveBaseSha && entry.candidate_base_sha && ctx.liveBaseSha !== entry.candidate_base_sha) {
-        await this.invalidateAndCleanup(entry.repository_id, entry.base_branch, {}, github);
-        return 'progressed';
-      }
-
-      const targetSha = entry.temp_commit_sha || '';
-      if (!/^[a-f0-9]{40}$/.test(targetSha)) {
-        await this.invalidateAndCleanup(entry.repository_id, entry.base_branch, { entryIds: [entry.id] }, github);
-        return 'progressed';
-      }
-
-      const { runs, statuses } = await this.fetchCommitChecks(github, entry.repository_id, targetSha);
-      const evalResult = evaluateRequiredChecks(requiredChecks, runs, statuses);
-
-      if (evalResult.overall === 'failed') {
-        if (!ctx.allAncestorsPassed) {
-          // Never falsely evict a speculative entry while an earlier entry in its stack has not passed checks yet.
-          await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
-            nextPollAt: new Date(this.now() + this.pollIntervalMs).toISOString(),
-          });
-          return 'waiting_ancestor_failure';
-        }
-        const failedNames = evalResult.failed.map(i => `${i.display_name}（${i.raw_conclusion || 'failure'}）`).join('、');
-        await this.failAndRemove(
-          repo,
-          entry,
-          'required_checks_failed',
-          `必需检查未通过：${failedNames}，PR #${entry.pr_number} 已移出合并队列。`,
-          github,
-        );
-        return 'progressed';
-      }
-
-      if (evalResult.overall === 'passed') {
-        if (!entry.verified_tree_sha || !/^[a-f0-9]{40}$/i.test(entry.verified_tree_sha)) {
-          await this.failAndRemove(
-            repo,
-            entry,
-            'verified_tree_unavailable',
-            `PR #${entry.pr_number} 必需检查已通过，但缺少可核验的合并树哈希，已按一致性策略移出队列。`,
-            github,
-          );
-          return 'progressed';
-        }
-        await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
-          checksPassed: true,
-          nextPollAt: new Date(this.now() + this.pollIntervalMs).toISOString(),
+    if (evalResult.overall === 'failed') {
+      if (!ctx.allAncestorsPassed) {
+        // Never falsely evict a speculative entry while an earlier entry in its stack has not passed checks yet.
+        const touched = await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
+          nextPollAt: new Date(this.now() + this.verifyPollIntervalMs).toISOString(),
+          guard: verifyCommitGuard,
         });
-        if (ctx.isHead) {
-          const promoted = await promoteHeadToMerging(this.store, entry.id, entry.repository_id, entry.base_branch);
-          if (promoted) return 'progressed';
-        }
-        return 'passed_waiting_ancestor';
+        return touched ? 'waiting_ancestor_failure' : 'progressed';
       }
+      const failedNames = evalResult.failed.map(i => `${i.display_name}（${i.raw_conclusion || 'failure'}）`).join('、');
+      await this.failAndRemove(
+        repo,
+        entry,
+        'required_checks_failed',
+        `必需检查未通过：${failedNames}，PR #${entry.pr_number} 已移出合并队列。`,
+        github,
+        verifyCommitGuard,
+      );
+      return 'progressed';
+    }
 
-      // Still pending or missing required checks -> enforce configured timeout (missing NEVER treated as passed).
-      const startedMs = entry.verification_started_at ? Date.parse(entry.verification_started_at) : Date.parse(entry.created_at);
-      const timeoutMs = config.timeout_minutes * 60_000;
-      if (Number.isFinite(startedMs) && this.now() - startedMs >= timeoutMs && ctx.allAncestorsPassed) {
-        const missingNames = evalResult.missing.map(i => i.display_name);
-        const pendingNames = evalResult.pending.map(i => i.display_name);
-        const parts: string[] = [];
-        if (missingNames.length) parts.push(`未上报：${missingNames.join('、')}`);
-        if (pendingNames.length) parts.push(`未完成：${pendingNames.join('、')}`);
+    if (evalResult.overall === 'passed') {
+      if (!entry.verified_tree_sha || !/^[a-f0-9]{40}$/i.test(entry.verified_tree_sha)) {
         await this.failAndRemove(
           repo,
           entry,
-          'verification_timeout',
-          `PR #${entry.pr_number} 队列验证超过 ${config.timeout_minutes} 分钟未完成（${parts.join('；') || '检查未就绪'}），已移出合并队列。`,
+          'verified_tree_unavailable',
+          `PR #${entry.pr_number} 必需检查已通过，但缺少可核验的合并树哈希，已按一致性策略移出队列。`,
           github,
+          verifyCommitGuard,
         );
         return 'progressed';
       }
-
-      await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
-        nextPollAt: new Date(this.now() + this.pollIntervalMs).toISOString(),
+      const markedPassed = await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
+        checksPassed: true,
+        nextPollAt: new Date(this.now() + this.verifyPollIntervalMs).toISOString(),
+        guard: verifyCommitGuard,
       });
-      return 'pending';
+      if (!markedPassed) return 'progressed';
+      if (ctx.isHead && markedPassed.speculative_parent_entry_id === null) {
+        const promoted = await promoteHeadToMerging(this.store, entry.id, entry.repository_id, entry.base_branch);
+        if (promoted) return 'progressed';
+      }
+      return 'passed_waiting_ancestor';
+    }
+
+    // Still pending or missing required checks -> enforce configured timeout (missing NEVER treated as passed).
+    const startedMs = entry.verification_started_at ? Date.parse(entry.verification_started_at) : Date.parse(entry.created_at);
+    const timeoutMs = config.timeout_minutes * 60_000;
+    if (Number.isFinite(startedMs) && this.now() - startedMs >= timeoutMs && ctx.allAncestorsPassed) {
+      const missingNames = evalResult.missing.map(i => i.display_name);
+      const pendingNames = evalResult.pending.map(i => i.display_name);
+      const parts: string[] = [];
+      if (missingNames.length) parts.push(`未上报：${missingNames.join('、')}`);
+      if (pendingNames.length) parts.push(`未完成：${pendingNames.join('、')}`);
+      await this.failAndRemove(
+        repo,
+        entry,
+        'verification_timeout',
+        `PR #${entry.pr_number} 队列验证超过 ${config.timeout_minutes} 分钟未完成（${parts.join('；') || '检查未就绪'}），已移出合并队列。`,
+        github,
+        verifyCommitGuard,
+      );
+      return 'progressed';
+    }
+
+    const touched = await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
+      nextPollAt: new Date(this.now() + this.verifyPollIntervalMs).toISOString(),
+      guard: verifyCommitGuard,
     });
+    return touched ? 'pending' : 'progressed';
   }
 
   private async stepMerge(
@@ -1439,11 +1638,48 @@ export class PlatformMergeQueueService {
           await this.invalidateAndCleanup(entry.repository_id, entry.base_branch, {}, github);
           return true;
         }
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = errorDetailText(error);
+        // Back-to-back zero-rerun merges can transiently receive HTTP 405 "Base branch was modified" while GitHub
+        // finishes updating its mergeability view for the newly landed base commit. Keep the entry in `merging` and
+        // retry with bounded backoff when PR state, head SHA, and base SHA are all unchanged.
+        const freshHeadSha = typeof freshPr?.head?.sha === 'string' ? freshPr.head.sha.toLowerCase() : '';
+        const isTransientBaseModified405 = error instanceof TaskError
+          && error.code === 'github_http_405'
+          && (/base branch was modified/i.test(reason) || freshPr?.mergeable === null)
+          && freshPr?.state === 'open'
+          && freshPr?.merged !== true
+          && freshPr?.draft !== true
+          && freshPr?.mergeable !== false
+          && freshHeadSha === entry.locked_head_sha
+          && (!entry.candidate_base_sha || !freshBaseSha || freshBaseSha === entry.candidate_base_sha);
+        if (isTransientBaseModified405) {
+          const retryKey = `${entry.id}:${entry.candidate_base_sha || ''}`;
+          const retriesUsed = this.merge405Retries.get(retryKey) ?? 0;
+          if (retriesUsed < this.merge405RetryDelaysMs.length) {
+            const delayMs = this.merge405RetryDelaysMs[retriesUsed]!;
+            this.merge405Retries.set(retryKey, retriesUsed + 1);
+            await updateQueueEntry(this.store, entry.id, entry.repository_id, entry.base_branch, {
+              nextPollAt: new Date(this.now() + delayMs).toISOString(),
+              guard: { expectedState: 'merging', expectedAttempt: entry.attempt },
+            });
+            this.log({
+              event: 'merge_405_retry',
+              repository_id: entry.repository_id,
+              base_branch: entry.base_branch,
+              pr_number: entry.pr_number,
+              retry: retriesUsed + 1,
+              delay_ms: delayMs,
+              error: reason,
+            });
+            return false;
+          }
+          this.merge405Retries.delete(retryKey);
+        }
         await this.failAndRemove(repo, entry, 'merge_rejected', `合入 PR #${entry.pr_number} 被 GitHub 拒绝：${reason}`, github);
         return true;
       }
 
+      this.merge405Retries.delete(`${entry.id}:${entry.candidate_base_sha || ''}`);
       await this.verifyTreeAndSettleMerge(repo, entry, mergeCommitSha, github);
       return true;
     }, optionalPermissions);
@@ -1672,9 +1908,10 @@ export class PlatformMergeQueueService {
     code: string,
     reason: string,
     github?: GitHub,
-  ): Promise<void> {
+    guard?: QueueEntryMutationGuard,
+  ): Promise<boolean> {
     // Only emit audits, bot-repair wakes, and PR notices when THIS call performed the terminal transition
-    // (never overwrite or contradict an entry already settled by `/dequeue`, webhook eviction, or merge).
+    // (never overwrite or contradict an entry already settled/invalidated by `/dequeue`, webhook eviction, or merge).
     const updated = await removeActiveQueueEntry(
       this.store,
       entry.repository_id,
@@ -1682,9 +1919,10 @@ export class PlatformMergeQueueService {
       'removed',
       code,
       reason,
-      { allowMerging: true },
+      { allowMerging: true, guard },
     );
-    if (!updated) return;
+    if (!updated) return false;
+    this.merge405Retries.delete(`${entry.id}:${entry.candidate_base_sha || ''}`);
     this.store.audit('system', 'merge_queue.removed', `${repo.id}#${entry.pr_number}:${code}`, String(repo.id));
     await this.settleUnmergedTaskMergeRequests(updated, 'removed', code);
     if (REPAIRABLE_QUEUE_FAILURE_CODES.has(code)) {
@@ -1721,6 +1959,7 @@ export class PlatformMergeQueueService {
       github,
     );
     await this.postCommentEnqueuedEvictionNotice(repo, updated, code, reason);
+    return true;
   }
 
   private async preflightLivePr(
