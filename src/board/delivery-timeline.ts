@@ -100,6 +100,14 @@ export interface HumanReviewSnapshot {
   updated_at: string | null;
 }
 
+/** The task a mainline's state comes from: the working or stopped one, otherwise the newest. */
+export interface DeliveryTaskRef {
+  id: string;
+  status: string;
+  /** This stopped task is why the thing waits for a person. */
+  blocking: boolean;
+}
+
 export interface DeliveryPrMainline {
   number: number;
   title: string | null;
@@ -138,6 +146,7 @@ export interface DeliveryPrMainline {
   };
   merge_queue: PrMergeQueueStateRow | null;
   active_task_id: string | null;
+  task: DeliveryTaskRef | null;
   last_activity: string;
 }
 
@@ -176,6 +185,9 @@ export interface DeliveryMainline {
   merged_at: string | null;
   closed_at: string | null;
   github_state: string;
+  task: DeliveryTaskRef | null;
+  /** Further Issues the same PR delivers; the list shows them on this row instead of repeating the PR. */
+  shared_issues: Array<{ number: number; title: string | null; url: string | null; detail_url: string }>;
 }
 
 export interface PrMainlineInput {
@@ -216,6 +228,7 @@ export const BLOCKED_STATUS_LABELS: Record<string, string> = {
   retry_wait: '等待重试',
 };
 
+
 export function blockedStatusCaption(status: string): string {
   return BLOCKED_STATUS_LABELS[status] || '';
 }
@@ -245,7 +258,10 @@ const BLOCKED_TASK_STATUSES = new Set([
   'waiting_publication', 'needs_replan', 'needs_help',
 ]);
 /** Someone paused or cancelled this task: it waits for a decision, and nothing about it is broken. */
-const stoppedByPerson = (task: Json | null): boolean => !!task?.error_code && failureCause(String(task.error_code), String(task.status)) === 'person';
+export const stoppedByPerson = (task: Json | null): boolean => !!task?.error_code && failureCause(String(task.error_code), String(task.status)) === 'person';
+/** What a stopped task waits for: a question it asked, a decision to go on, or somebody who looks at why it stopped. */
+const stoppedLabel = (task: Json | null): string => stoppedByPerson(task) ? '等你决定是否继续'
+  : ['needs_help', 'needs_replan'].includes(String(task?.status)) ? '等你决定' : '等你处理任务故障';
 const DONE_TASK_STATUSES = new Set(['succeeded', 'completed', 'pr_opened', 'reviewed']);
 const AUTO_STOP_ERROR_CODES = new Set([
   'object_closed_or_draft', 'obsolete_closed', 'obsolete_superseded', 'obsolete_expired',
@@ -256,6 +272,11 @@ function isMergeQueueEntryStale(mq: PrMergeQueueStateRow | null | undefined, cur
   if (!mq || !currentHeadSha || !mq.locked_head_sha) return false;
   if (mq.state !== 'removed' && mq.state !== 'cancelled') return false;
   return mq.locked_head_sha.toLowerCase() !== currentHeadSha.toLowerCase();
+}
+
+function taskRef(dev: Record<string, any> | null, rev: Record<string, any> | null, chosen: Record<string, any> | null, blocking: boolean): DeliveryTaskRef | null {
+  const row = chosen ?? (dev && rev ? (String(rev.updated_at || '') > String(dev.updated_at || '') ? rev : dev) : dev ?? rev);
+  return row?.task_id ? { id: String(row.task_id), status: String(row.status || ''), blocking } : null;
 }
 
 function clip(value: unknown, limit = 180): string {
@@ -937,7 +958,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
     bucket = 'bot_working';
     nowText = devActive ? (pr.reason ? clip(pr.reason, 140) : 'bot 正在跟进修改 PR') : 'bot 正在检视 PR';
     waitingActor = 'bot';
-    waitingLabel = devActive ? 'bot 修改中' : 'bot 检视中';
+    waitingLabel = devActive ? '正在修改' : '正在检视';
     waitingSince = (devActive ? dev?.updated_at : rev?.updated_at) || pr.last_activity || null;
     primaryAction = activeTaskId
       ? { label: '查看执行过程', href: `#/tasks/${activeTaskId}`, kind: 'task' }
@@ -948,7 +969,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
     nowText = paused ? `${work}已由人工暂停` : `${work}受阻`;
     blockedOn = paused ? null : pr.reason ? clip(pr.reason, 160) : nowText;
     waitingActor = 'human';
-    waitingLabel = paused ? '等你决定是否继续' : '等你处理任务故障';
+    waitingLabel = stoppedLabel(devBlocked ? dev : rev);
     waitingSince = (devBlocked ? dev?.updated_at : rev?.updated_at) || pr.last_activity || null;
     primaryAction = activeTaskId
       ? { label: paused ? '打开已暂停的任务' : '打开受阻任务', href: `#/tasks/${activeTaskId}`, kind: 'task' }
@@ -988,7 +1009,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
     nowText = isHumanBlock ? reviewDerived.human.label : reviewDerived.ai.label;
     blockedOn = (isHumanBlock ? reviewDerived.human.detail : reviewDerived.ai.detail) || nowText;
     waitingActor = 'human';
-    waitingLabel = isHumanBlock ? '等你修改并回应评审' : '等你拍板或回复';
+    waitingLabel = isHumanBlock ? '等你修改并回应评审' : '等你决定';
     waitingSince = reviewStage.updated_at || pr.last_activity || null;
     primaryAction = prUrl ? { label: '去 GitHub 处理', href: prUrl, kind: 'github' } : { label: '查看主线', href: detailUrl, kind: 'console' };
   } else if (activeInQueue) {
@@ -1106,6 +1127,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
     review: { ai: reviewDerived.ai, human: reviewDerived.human },
     merge_queue: input.mergeQueue,
     active_task_id: activeTaskId,
+    task: taskRef(dev, rev, devActive ? dev : revActive ? rev : devBlocked ? dev : revBlocked ? rev : null, !merged && !closed && !devActive && !revActive && (devBlocked || revBlocked)),
     last_activity: String(pr.last_activity || ''),
   };
 }
@@ -1386,6 +1408,7 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
   let waitingSince: string | null = null;
   let primaryAction: DeliveryPrimaryAction = { label: '查看主线', href: detailUrl, kind: 'console' };
   let countKey = `issue:${repoId}:${num}`;
+  let task = taskRef(dev, rev, devActive ? dev : revActive ? rev : null, false);
 
   const allPrsClosedAndMerged = linkedPrs.length > 0 && openPrs.length === 0 && mergedPrs.length > 0;
   const completeClosedIssue = issueClosed && openPrs.length === 0;
@@ -1410,7 +1433,7 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     bucket = 'bot_working';
     nowText = devActive ? (issue.reason ? clip(issue.reason, 140) : 'bot 正在开发 Issue') : 'bot 正在评估 Issue';
     waitingActor = 'bot';
-    waitingLabel = devActive ? 'bot 开发中' : 'bot 评估中';
+    waitingLabel = devActive ? '正在开发' : '正在评估';
     waitingSince = (devActive ? dev?.updated_at : rev?.updated_at) || issue.last_activity || null;
     const taskId = devActive ? dev?.task_id : rev?.task_id;
     primaryAction = taskId
@@ -1425,6 +1448,7 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     waitingLabel = governingPr.headline.waiting_on.label;
     waitingSince = governingPr.headline.waiting_on.since;
     primaryAction = governingPr.headline.primary_action;
+    task = governingPr.task ?? task;
     if (missingClosingKeyword) {
       // Never override an active blocker (conflict / failed CI / queue removal / bot working / waiting CI/queue)
       // with a contradictory waiting_on label; only promote missing closing keyword to headline when it is the sole blocker.
@@ -1471,20 +1495,20 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     nowText = legacyStatus === 'needs_information' ? '需要补充信息后才能开发' : '需要人工决定方案';
     blockedOn = issue.reason ? clip(issue.reason, 160) : nowText;
     waitingActor = 'human';
-    waitingLabel = legacyStatus === 'needs_information' ? '等你补充信息' : '等你拍板决策';
+    waitingLabel = legacyStatus === 'needs_information' ? '等你补充信息' : '等你决定';
     waitingSince = rev?.updated_at || issue.last_activity || null;
     primaryAction = issueUrl ? { label: '去 GitHub 回复', href: issueUrl, kind: 'github' } : { label: '查看主线', href: detailUrl, kind: 'console' };
   } else if (devBlocked || revBlocked || legacyStatus === 'blocked') {
     bucket = 'needs_human';
-    const paused = stoppedByPerson(devBlocked ? dev : revBlocked ? rev : null);
+    const stopped = devBlocked ? dev : revBlocked ? rev : dev ?? rev, paused = stoppedByPerson(stopped);
     nowText = paused ? `${devBlocked ? '开发' : '评估'}已由人工暂停` : '开发或评估受阻';
     blockedOn = paused ? null : issue.reason ? clip(issue.reason, 160) : '任务受阻，请查看原因';
     waitingActor = 'human';
-    waitingLabel = paused ? '等你决定是否继续' : '等你处理阻塞';
-    waitingSince = dev?.updated_at || rev?.updated_at || issue.last_activity || null;
-    const taskId = dev?.task_id || rev?.task_id;
-    primaryAction = taskId
-      ? { label: paused ? '打开已暂停的任务' : '打开受阻任务', href: `#/tasks/${taskId}`, kind: 'task' }
+    waitingLabel = stoppedLabel(stopped);
+    waitingSince = stopped?.updated_at || issue.last_activity || null;
+    task = taskRef(dev, rev, stopped, true);
+    primaryAction = stopped?.task_id
+      ? { label: paused ? '打开已暂停的任务' : '打开受阻任务', href: `#/tasks/${stopped.task_id}`, kind: 'task' }
       : { label: '查看主线', href: detailUrl, kind: 'console' };
   } else if (isReadyForDev) {
     if (legacyStatus === 'pending') {
@@ -1588,6 +1612,8 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     merged_at: mergedPrs[0]?.merged_at ?? null,
     closed_at: issueClosed ? lastActivity : null,
     github_state: issueClosed ? 'closed' : 'open',
+    task,
+    shared_issues: [],
   };
 }
 
@@ -1627,6 +1653,8 @@ export function standalonePrAsMainline(
     merged_at: pr.merged_at,
     closed_at: pr.closed_at,
     github_state: pr.github_state,
+    task: pr.task,
+    shared_issues: [],
   };
 }
 

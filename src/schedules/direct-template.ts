@@ -209,7 +209,7 @@ export function directTemplateEventUrl(
   }
   if (eventType && PLATFORM_GOVERNANCE_EVENT_TYPES.has(eventType)) {
     if (base && cleanProjectId) {
-      return `${base}/#/projects/${encodeURIComponent(cleanProjectId)}/overview`;
+      return `${base}/#/projects/${encodeURIComponent(cleanProjectId)}/tasks`;
     }
     return '';
   }

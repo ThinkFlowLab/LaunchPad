@@ -417,7 +417,7 @@ test('ManagementService exposes 4 read queries & 5 write commands, enforces RBAC
   // 1. Read overview & get initial revision
   const ov0 = await mgmt.query(collabActor, { operation: 'get_repo_overview', target: { project_id: '101' }, arguments: {} });
   assert.equal(ov0.project_id, '101');
-  assert.equal(ov0.console_path, '#/projects/101/overview');
+  assert.equal(ov0.console_path, '#/projects/101/health');
   assert.ok(ov0.revision);
 
   // Viewer can read, but cannot execute any of the 5 write commands

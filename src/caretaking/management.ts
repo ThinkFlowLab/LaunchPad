@@ -63,7 +63,7 @@ export const CARETAKING_METADATA_COMMAND_SET = new Set<string>([
 ]);
 
 export function overviewConsolePath(projectId: string): string {
-  return `#/projects/${projectId}/overview`;
+  return `#/projects/${projectId}/health`;
 }
 
 const goalKindSet = new Set<string>(CARETAKING_GOAL_KINDS);

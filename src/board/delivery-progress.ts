@@ -1,3 +1,4 @@
+import type { PendingQuery, Row as PgRow } from 'postgres';
 import type { Queryable } from '../db/database.js';
 import type { Row, Store } from '../storage/database.js';
 import { pgScope, repository, type Actor } from '../app/auth.js';
@@ -20,21 +21,19 @@ import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { loadMergeQueueStates, type PrMergeQueueStateRow } from './merge-queue-state.js';
 import { loadRequiredChecksByRepo, resolveRequiredChecksForBranch, type RequiredCheckEntry } from './required-checks.js';
 import {
-  DELIVERY_BUCKET_PRIORITY,
   deriveIssueMainline,
   derivePrMainline,
   groupHistoryByStage,
   standalonePrAsMainline,
   type ApprovalEvaluationSnapshot,
   type CompletingReviewOverride,
-  type DeliveryBucket,
   type DeliveryMainline,
   type DeliveryPrMainline,
   type HumanReviewSnapshot,
 } from './delivery-timeline.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 
-const VALID_BUCKETS = new Set(['all', 'needs_human', 'bot_working', 'waiting_ci_or_queue', 'done']);
+type Fragment = PendingQuery<PgRow[]>;
 
 interface PrEnrichmentContext {
   requiredByRepo: Map<string, Map<string, RequiredCheckEntry[]>>;
@@ -77,7 +76,7 @@ async function loadApprovalPolicyModes(sql: Queryable, repoIds: string[]): Promi
   return out;
 }
 
-async function loadDefaultBranches(sql: Queryable, repoIds: string[]): Promise<Map<string, string>> {
+export async function loadDefaultBranches(sql: Queryable, repoIds: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const unique = [...new Set(repoIds.filter(Boolean))];
   if (!unique.length) return out;
@@ -481,106 +480,92 @@ async function loadIssuePrEdges(
   return [...seen.values()];
 }
 
-const VALID_OBJECT_TYPES = new Set(['all', 'issue', 'pr']);
-const VALID_ORIGINS = new Set(['all', 'bot', 'human', 'no_pr']);
-const VALID_SORTS = new Set(['priority', 'updated', 'waiting', 'number']);
-const ACTIVE_QUEUE_STATES = new Set(['queued', 'preparing', 'verifying', 'merging']);
-
-function hasFailedGate(item: DeliveryMainline): boolean {
-  if (item.stages[2]?.state === 'failed') return true;
-  return item.pull_requests.some(p => !p.merged && p.github_state !== 'closed' && p.stages[2]?.state === 'failed');
-}
-
-function isInMergeQueue(item: DeliveryMainline): boolean {
-  return item.pull_requests.some(
-    p => !p.merged && p.github_state !== 'closed' && p.merge_queue && ACTIVE_QUEUE_STATES.has(p.merge_queue.state),
-  );
-}
-
-function matchesOrigin(item: DeliveryMainline, origin: string): boolean {
-  if (origin === 'all') return true;
-  if (origin === 'bot') return item.pr_origin === 'bot' || item.pr_origin === 'mixed';
-  if (origin === 'human') return item.pr_origin === 'human' || item.pr_origin === 'mixed';
-  if (origin === 'no_pr') return item.pr_origin === 'none';
-  return true;
-}
-
-function matchesSearchQuery(item: DeliveryMainline, q: string): boolean {
-  if (!q) return true;
-  const numMatch = /^#?([1-9]\d*)$/.exec(q);
-  const lower = q.toLowerCase();
-  const handle = lower.startsWith('@') ? lower.slice(1) : lower;
-  if (numMatch) {
-    const n = Number(numMatch[1]);
-    if (item.number === n) return true;
-    if (item.pull_requests.some(p => p.number === n)) return true;
-    if (item.linked_issues.some(i => i.number === n)) return true;
+/**
+ * The objects linked to an open one. `openOnly` starts from open Issues and PRs and from the numbers in `also`; a closed
+ * Issue with an open PR, or the merged PRs of an open Issue, still decide how that thing is classified, so each linked
+ * group is loaded whole. Groups without an open object are always `done`, so leaving them out changes no other bucket.
+ */
+async function addLinkedClosedObjects(sql: Queryable, loaded: {
+  issueObjects: Row[]; prObjects: Row[]; metricRows: Row[]; loadMetrics: (where: Fragment) => Promise<Row[]>;
+}, also: string[]): Promise<void> {
+  const keyOf = (repo: unknown, number: unknown) => `${repo}:${number}`;
+  // `also` does not say which are Issues and which PRs; a number of the other kind finds no row below.
+  const issues = new Set([...loaded.issueObjects.map(o => keyOf(o.repository_id, o.object_number)), ...also]);
+  const prs = new Set([...also, ...loaded.prObjects.map(o => keyOf(o.repository_id, o.object_number)), ...loaded.metricRows.map(m => keyOf(m.repository_id, m.pr_number))]);
+  const boardPrs = new Set(loaded.prObjects.map(o => keyOf(o.repository_id, o.object_number)));
+  const repos = [...new Set([...issues, ...prs].map(key => key.slice(0, key.indexOf(':'))))];
+  const edges = await loadIssuePrEdges(sql, repos);
+  for (let grown = true; grown;) {
+    grown = false;
+    for (const edge of edges) {
+      const issue = keyOf(edge.repoId, edge.issueNumber), pr = keyOf(edge.repoId, edge.prNumber);
+      if (issues.has(issue) === prs.has(pr)) continue;
+      issues.add(issue); prs.add(pr); grown = true;
+    }
   }
-  if (item.title && item.title.toLowerCase().includes(lower)) return true;
-  if (item.pull_requests.some(p => p.title && p.title.toLowerCase().includes(lower))) return true;
-  if (handle && item.pull_requests.some(p => p.author_login && p.author_login.toLowerCase().includes(handle))) return true;
-  if (item.linked_issues.some(i => i.title && i.title.toLowerCase().includes(lower))) return true;
-  return false;
+  const known = new Set(loaded.issueObjects.map(o => keyOf(o.repository_id, o.object_number)));
+  const split = (keys: string[]) => ({ repos: keys.map(key => key.slice(0, key.indexOf(':'))), numbers: keys.map(key => Number(key.slice(key.indexOf(':') + 1))) });
+  const read = async (type: 'issue' | 'pr', keys: string[]) => {
+    if (!keys.length) return [];
+    const { repos: ids, numbers } = split(keys);
+    return oldRows(await sql`SELECT o.repository_id, o.object_number, o.title, o.github_state, o.draft, o.last_seen, r.full_name
+      FROM unnest(${ids}::text[], ${numbers}::bigint[]) AS k(repo, n)
+      JOIN board_objects o ON o.repository_id=k.repo AND o.object_type=${type} AND o.object_number=k.n
+      JOIN repositories r ON r.id=o.repository_id`) as Row[];
+  };
+  const openMetrics = new Set(loaded.metricRows.map(m => keyOf(m.repository_id, m.pr_number)));
+  const metricKeys = split([...prs].filter(key => !openMetrics.has(key)));
+  const [moreIssues, morePrs, moreMetrics] = await Promise.all([
+    read('issue', [...issues].filter(key => !known.has(key))),
+    read('pr', [...prs].filter(key => !boardPrs.has(key))),
+    metricKeys.repos.length ? loaded.loadMetrics(sql`EXISTS (SELECT 1 FROM unnest(${metricKeys.repos}::text[], ${metricKeys.numbers}::bigint[]) AS k(repo, n)
+      WHERE k.repo=m.repository_id AND k.n=m.pr_number)`) : [],
+  ]);
+  loaded.issueObjects.push(...moreIssues); loaded.prObjects.push(...morePrs); loaded.metricRows.push(...moreMetrics);
+}
+
+/** One row per thing: Issues that share a PR (same `count_key`) become one row that names the others. */
+function mergeSharedIssues(items: DeliveryMainline[]): DeliveryMainline[] {
+  const groups = new Map<string, DeliveryMainline[]>();
+  for (const item of items) {
+    const group = groups.get(item.count_key);
+    if (group) group.push(item); else groups.set(item.count_key, [item]);
+  }
+  return [...groups.values()].map(group => {
+    if (group.length === 1) return group[0]!;
+    const [head, ...rest] = [...group].sort((a, b) => Number(a.github_state === 'closed') - Number(b.github_state === 'closed') || a.number - b.number);
+    return { ...head!, shared_issues: rest.map(({ number, title, url, detail_url }) => ({ number, title, url, detail_url })) };
+  });
 }
 
 /**
- * Unified Delivery Progress list endpoint: `GET /api/board/delivery-progress`.
- *
- * One thing per row: Issues fold all their linked PRs; unlinked PRs stand alone.
- * Bucket counts deduplicate shared multi-Issue PRs; pagination uses a stable deterministic sort order.
+ * Every Issue and PR of the visible projects as one row per thing: Issues fold all their linked PRs, unlinked PRs stand
+ * alone. `openOnly` leaves out what is finished, except the things that `also` names (`<repository id>:<number>`); the
+ * rows it does return are the same as without it.
  */
-export async function listDeliveryProgress(store: Store, user: Actor, url: URL): Promise<Json> {
-  const repoId = url.searchParams.get('repository_id')?.trim() || '';
-  if (repoId) repository(store, user, repoId);
-
-  const bucketFilter = url.searchParams.get('bucket')?.trim() || 'all';
-  if (!VALID_BUCKETS.has(bucketFilter)) fail(400, 'invalid_delivery_bucket');
-
-  const objectTypeFilter = url.searchParams.get('object_type')?.trim() || 'all';
-  if (!VALID_OBJECT_TYPES.has(objectTypeFilter)) fail(400, 'invalid_object_type');
-
-  const includeDoneParam = parseBoolParam(url, 'include_done', 'invalid_include_done');
-  const includeDone = includeDoneParam || bucketFilter === 'done';
-  const onlyBot = parseBoolParam(url, 'only_bot', 'invalid_only_bot');
-  const rawOrigin = url.searchParams.get('origin')?.trim() || '';
-  const originFilter = rawOrigin || (onlyBot ? 'bot' : 'all');
-  if (!VALID_ORIGINS.has(originFilter)) fail(400, 'invalid_origin');
-  const highRiskOnly = parseBoolParam(url, 'high_risk', 'invalid_high_risk');
-  const conflictedOnly = parseBoolParam(url, 'conflicted', 'invalid_conflicted');
-  const gateFailedOnly = parseBoolParam(url, 'gate_failed', 'invalid_gate_failed');
-  const inQueueOnly = parseBoolParam(url, 'in_queue', 'invalid_in_queue');
-  const sortMode = url.searchParams.get('sort')?.trim() || 'priority';
-  if (!VALID_SORTS.has(sortMode)) fail(400, 'invalid_sort');
-  const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
-
-  const limit = Number(url.searchParams.get('limit') || 20);
-  const offset = Number(url.searchParams.get('offset') || 0);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) {
-    fail(400, 'invalid_pagination');
-  }
-
+export async function loadDeliveryItems(store: Store, user: Actor, { repoId, openOnly = false, also = [] }: { repoId: string; openOnly?: boolean; also?: string[] }): Promise<DeliveryMainline[]> {
   const sql = store.pg.sql;
   const nowMs = Date.now();
 
-  // Load both Issues and PRs (including closed/merged so `counts.done` is accurate and closed-Issue PRs always fold cleanly)
-  // without filtering by `q` at SQL level so searching a PR number still finds the owning Issue row and vice versa.
-  const [issueObjects, prObjectsRaw, metricRows] = await Promise.all([
-    boardObjects(store, user, 'issue', { repoId, includeClosed: true, q: '' }),
-    boardObjects(store, user, 'pr', { repoId, includeClosed: true, q: '' }),
-    sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.is_bot_pr AS metric_is_bot_pr, m.author_login, m.base_ref, m.updated_at,
+  const loadMetrics = (where: Fragment) => sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.is_bot_pr AS metric_is_bot_pr, m.author_login, m.base_ref, m.updated_at,
         m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
         m.target_is_default_branch, m.formal_non_author_approved, m.human_approvals_count, m.first_approved_at,
         m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name
       FROM pr_lifecycle_metrics m
       JOIN repositories r ON r.id=m.repository_id
       LEFT JOIN repository_delivery_health h ON h.repository_id=m.repository_id
-      WHERE ${pgScope(sql, user, 'm.repository_id')} AND ${repoId ? sql`m.repository_id=${repoId}` : sql`true`}`,
+      WHERE ${pgScope(sql, user, 'm.repository_id')} AND ${repoId ? sql`m.repository_id=${repoId}` : sql`true`} AND ${where}`.then(oldRows);
+  const [issueObjects, prObjectsRaw, metricRows] = await Promise.all([
+    boardObjects(store, user, 'issue', { repoId, includeClosed: !openOnly, q: '' }),
+    boardObjects(store, user, 'pr', { repoId, includeClosed: !openOnly, q: '' }),
+    loadMetrics(openOnly ? sql`m.state='open'` : sql`true`),
   ]);
+  if (openOnly) await addLinkedClosedObjects(sql, { issueObjects, prObjects: prObjectsRaw, metricRows, loadMetrics }, also);
 
   const metricByPr = new Map<string, Row>();
   const prObjects: Row[] = [...prObjectsRaw];
   const seenPrKeys = new Set(prObjects.map(o => `${o.repository_id}:${o.object_number}`));
-  for (const m of oldRows(metricRows)) {
+  for (const m of metricRows) {
     const key = `${m.repository_id}:${m.pr_number}`;
     metricByPr.set(key, m as Row);
     if (!seenPrKeys.has(key)) {
@@ -746,142 +731,7 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
     }));
     allItems.push(standalonePrAsMainline(rId, fullName, pr, linkedIssues));
   }
-
-  // Apply search + secondary filters, and compute cross-facet deduplicated counts so every quick-filter badge is accurate.
-  const searched = q ? allItems.filter(item => matchesSearchQuery(item, q)) : allItems;
-  const matchesFocus = (item: DeliveryMainline) => {
-    if (highRiskOnly && !item.high_risk_stale) return false;
-    if (conflictedOnly && !item.has_conflict) return false;
-    if (gateFailedOnly && !hasFailedGate(item)) return false;
-    if (inQueueOnly && !isInMergeQueue(item)) return false;
-    return true;
-  };
-  const matchesBucketVisibility = (item: DeliveryMainline) => (
-    bucketFilter === 'all' ? (includeDone || item.bucket !== 'done') : item.bucket === bucketFilter
-  );
-  const matchesType = (item: DeliveryMainline) => objectTypeFilter === 'all' || item.object_type === objectTypeFilter;
-  const matchesOriginWithLegacy = (item: DeliveryMainline) => (
-    matchesOrigin(item, originFilter) && (!onlyBot || matchesOrigin(item, 'bot'))
-  );
-
-  const scoped = searched.filter(item => matchesType(item) && matchesOriginWithLegacy(item) && matchesFocus(item));
-
-  // Deduplicated counts by canonical `count_key` so one PR linked to multiple Issues is never double-counted in top pills.
-  const dedupCount = (items: DeliveryMainline[], predicate: (item: DeliveryMainline) => boolean = () => true) => {
-    const keys = new Set<string>();
-    for (const item of items) {
-      if (predicate(item)) keys.add(item.count_key);
-    }
-    return keys.size;
-  };
-
-  const seenKeysByBucket: Record<DeliveryBucket, Set<string>> = {
-    needs_human: new Set(),
-    bot_working: new Set(),
-    waiting_ci_or_queue: new Set(),
-    done: new Set(),
-  };
-  const activeDedupKeys = new Set<string>();
-  const allDedupKeys = new Set<string>();
-  for (const item of scoped) {
-    seenKeysByBucket[item.bucket].add(item.count_key);
-    allDedupKeys.add(item.count_key);
-    if (item.bucket !== 'done') activeDedupKeys.add(item.count_key);
-  }
-
-  const visibleInBucket = searched.filter(matchesBucketVisibility);
-  const forTypeFacet = visibleInBucket.filter(item => matchesOriginWithLegacy(item) && matchesFocus(item));
-  const forOriginFacet = visibleInBucket.filter(item => matchesType(item) && matchesFocus(item));
-  const forFocusFacet = visibleInBucket.filter(item => matchesType(item) && matchesOriginWithLegacy(item));
-
-  const originBotCount = dedupCount(forOriginFacet, item => matchesOrigin(item, 'bot'));
-  const counts = {
-    all: includeDone ? allDedupKeys.size : activeDedupKeys.size,
-    needs_human: seenKeysByBucket.needs_human.size,
-    bot_working: seenKeysByBucket.bot_working.size,
-    waiting_ci_or_queue: seenKeysByBucket.waiting_ci_or_queue.size,
-    done: seenKeysByBucket.done.size,
-    high_risk_stale: dedupCount(forFocusFacet, item => item.high_risk_stale),
-    conflicted: dedupCount(forFocusFacet, item => item.has_conflict),
-    gate_failed: dedupCount(forFocusFacet, hasFailedGate),
-    in_queue: dedupCount(forFocusFacet, isInMergeQueue),
-    only_bot: originBotCount,
-    type_all: dedupCount(forTypeFacet),
-    type_issue: dedupCount(forTypeFacet, item => item.object_type === 'issue'),
-    type_pr: dedupCount(forTypeFacet, item => item.object_type === 'pr'),
-    origin_all: dedupCount(forOriginFacet),
-    origin_bot: originBotCount,
-    origin_human: dedupCount(forOriginFacet, item => matchesOrigin(item, 'human')),
-    origin_no_pr: dedupCount(forOriginFacet, item => matchesOrigin(item, 'no_pr')),
-  };
-
-  const filtered = scoped.filter(matchesBucketVisibility);
-
-  // Deterministic non-overlapping pagination sort across all supported sort modes.
-  filtered.sort((a, b) => {
-    if (sortMode === 'updated') {
-      const lc = String(b.last_activity || '').localeCompare(String(a.last_activity || ''));
-      if (lc !== 0) return lc;
-    } else if (sortMode === 'waiting') {
-      const wa = a.waiting_since;
-      const wb = b.waiting_since;
-      if (wa && wb && wa !== wb) return wa.localeCompare(wb);
-      if (wa && !wb) return -1;
-      if (!wa && wb) return 1;
-      const pa = DELIVERY_BUCKET_PRIORITY[a.bucket];
-      const pb = DELIVERY_BUCKET_PRIORITY[b.bucket];
-      if (pa !== pb) return pa - pb;
-    } else if (sortMode === 'number') {
-      if (a.number !== b.number) return b.number - a.number;
-    } else {
-      const pa = DELIVERY_BUCKET_PRIORITY[a.bucket];
-      const pb = DELIVERY_BUCKET_PRIORITY[b.bucket];
-      if (pa !== pb) return pa - pb;
-      if (a.bucket === 'done' && b.bucket === 'done') {
-        const lc = String(b.last_activity || '').localeCompare(String(a.last_activity || ''));
-        if (lc !== 0) return lc;
-      } else {
-        const wa = a.waiting_since;
-        const wb = b.waiting_since;
-        if (wa && wb && wa !== wb) return wa.localeCompare(wb);
-        if (wa && !wb) return -1;
-        if (!wa && wb) return 1;
-      }
-    }
-    const rc = a.repository_id.localeCompare(b.repository_id);
-    if (rc !== 0) return rc;
-    if (a.object_type !== b.object_type) return a.object_type.localeCompare(b.object_type);
-    return b.number - a.number;
-  });
-
-  const page = filtered.slice(offset, offset + limit);
-
-  // Include repository required-checks status hint when scoped to a single repository.
-  let requiredChecksConfigured: boolean | null = null;
-  let requiredChecksSource: string | null = null;
-  if (repoId) {
-    const [reqMap, branchMap] = await Promise.all([
-      loadRequiredChecksByRepo(sql, [repoId]),
-      loadDefaultBranches(sql, [repoId]),
-    ]);
-    const defBranch = branchMap.get(repoId) || 'main';
-    const resolved = resolveRequiredChecksForBranch(reqMap.get(repoId), defBranch, defBranch);
-    requiredChecksConfigured = resolved.configured;
-    requiredChecksSource = resolved.source;
-  }
-
-  return {
-    items: page as unknown as Json[],
-    counts,
-    total: filtered.length,
-    has_more: offset + page.length < filtered.length,
-    limit,
-    offset,
-    sort: sortMode,
-    required_checks_configured: requiredChecksConfigured,
-    required_checks_source: requiredChecksSource,
-    sampled_at: new Date().toISOString(),
-  };
+  return mergeSharedIssues(allItems);
 }
 
 async function loadSingleDeliveryObject(
@@ -1114,8 +964,7 @@ async function loadSingleDeliveryObject(
 
 /**
  * Loads the canonical `DeliveryMainline` for a single Issue or PR without loading task/dispatch history.
- * Shared by Task Detail (`GET /api/tasks/:id`), Personal AI Decisions (`work=decisions`), and GitHub progress
- * cards so every surface renders the exact same 5-stage state as Delivery Progress without duplicating logic.
+ * Shared by Task Detail (`GET /api/tasks/:id`) and GitHub progress cards so every surface renders the exact same 5-stage state as Delivery Progress without duplicating logic.
  */
 export async function loadDeliveryMainlineForObject(
   store: Store,

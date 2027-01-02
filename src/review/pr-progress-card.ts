@@ -356,7 +356,7 @@ export function renderMainlineSummaryLines(
   const headline = mainline.headline;
   if (headline) {
     const metaParts: string[] = [];
-    // During active bot work without a blocker, prefer the stable waiting label (`bot 开发中` / `bot 评估中`)
+    // During active bot work without a blocker, prefer the stable waiting label (`正在开发` / `正在评估`)
     // over transient internal sub-states (`queued` / `retry_wait`) so GitHub comments stay throttled and idempotent.
     if (mainline.bucket === 'bot_working' && !headline.blocked_on) {
       const stableLabel = headline.waiting_on?.label || headline.now;
