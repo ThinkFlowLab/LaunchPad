@@ -4,6 +4,8 @@ import { actionStatusList } from '../app/task-states.js';
 import { activeStatusList, statusIn } from '../app/project-activity.js';
 import { explainFailure } from '../agent/failures.js';
 import { fail, type Json } from '../core/security.js';
+import { onboardingRepository } from '../management/onboarding.js';
+import { requestLapseReason } from '../management/onboarding-requests.js';
 import { liveRoleConfiguration } from '../roles/definition.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { loadDefaultBranches, loadDeliveryItems } from './delivery-progress.js';
@@ -17,14 +19,15 @@ import { loadRequiredChecksByRepo, resolveRequiredChecksForBranch } from './requ
  * done. 「等我处理」 has one definition, and it is the `needs_human` rows of this list: a thing waits for a person when the
  * five-stage mainline says so, or when a task of it stopped (`actionStatusList`), however many did. That holds for a
  * closed Issue or PR too: `ObsoleteSweep` clears the stops that closing made pointless, and what it leaves, such as a
- * person's own pause, waits until someone continues or cancels it.
+ * person's own pause, waits until someone continues or cancels it. A request to start a repository waits for a super
+ * administrator; the repository is no project yet, so its row exists only in the list of all projects.
  * The sidebar number, the tab number, the rows and each project's subtotal all come from `loadWorkItems`.
  */
 
 /** Why a row waits for a person: a question or a go-ahead, a PR to review or merge, or a task that stopped. */
 export type AttentionKind = 'decide' | 'review' | 'stopped';
 export type WorkItem = Omit<DeliveryMainline, 'object_type' | 'number' | 'task'> & {
-  object_type: 'issue' | 'pr' | 'task';
+  object_type: 'issue' | 'pr' | 'task' | 'request';
   /** The Issue or PR number; for a task, the number it works on, if any. */
   number: number | null;
   attention: AttentionKind | null;
@@ -45,7 +48,14 @@ const workingLabels: Record<string, string> = {
 const finishedStatuses = ['succeeded', 'completed', 'pr_opened', 'cancelled', 'superseded'];
 const finishedLabels: Record<string, string> = { cancelled: '已取消', superseded: '已被新任务取代' };
 
-/** A row for a task of its own. It has no Issue or PR, so it has no delivery stages either. */
+/** What a row has that is neither an Issue nor a PR: no delivery stages, and nothing on GitHub. */
+const withoutDelivery = () => ({
+  url: null, stages: [], pull_requests: [], linked_issues: [], shared_issues: [], delivery: null,
+  is_bot_pr: false, is_external_bot: false, pr_origin: 'none' as const, governing_pr_number: null,
+  is_high_risk: false, high_risk_stale: false, has_conflict: false, workflows_touched: false, merged: false, merged_at: null, closed_at: null,
+});
+
+/** A row for a task of its own. */
 function taskItem(row: Row): WorkItem {
   const id = String(row.id), status = String(row.status), repositoryId = String(row.repository_id);
   const stopped = stoppedStatuses.has(status), finished = finishedStatuses.includes(status);
@@ -55,23 +65,39 @@ function taskItem(row: Row): WorkItem {
   const updated = String(row.updated_at || row.created_at), href = `#/tasks/${encodeURIComponent(id)}`;
   const cause = stopped && !paused && row.error_code ? explainFailure(String(row.error_code), status) : null;
   return {
+    ...withoutDelivery(),
     object_type: 'task', repository_id: repositoryId, full_name: String(row.full_name || ''),
     number: row.object_number == null ? null : Number(row.object_number),
-    title: row.summary ? String(row.summary) : null, url: null, detail_url: href, bucket, stages: [],
+    title: row.summary ? String(row.summary) : null, detail_url: href, bucket,
     headline: {
       now: label, blocked_on: cause?.label ?? null,
       waiting_on: { actor: stopped ? 'human' : finished ? 'none' : 'bot', label, since: finished ? null : updated },
       primary_action: { label: '打开任务', href, kind: 'task' },
     },
-    count_key: `task:${id}`, waiting_since: finished ? null : updated, last_activity: updated,
-    pull_requests: [], linked_issues: [], shared_issues: [], delivery: null,
-    is_bot_pr: false, is_external_bot: false, pr_origin: 'none', governing_pr_number: null,
-    is_high_risk: false, high_risk_stale: false, has_conflict: false, workflows_touched: false,
-    merged: false, merged_at: null, closed_at: null, github_state: finished ? 'closed' : 'open',
+    count_key: `task:${id}`, waiting_since: finished ? null : updated, last_activity: updated, github_state: finished ? 'closed' : 'open',
     attention: stopped ? (decisionStatuses.has(status) ? 'decide' : 'stopped') : null,
     task: { id, status, blocking: stopped, priority: String(row.priority || 'P2') },
     working_task_id: bucket === 'bot_working' ? id : null, task_ids: [id],
   };
+}
+
+/** The open requests to start a repository, which only a super administrator without a tenant may decide. */
+async function requestItems(store: Store, user: Actor): Promise<WorkItem[]> {
+  if (user.role !== 'super_admin' || user.context?.tenant_id) return [];
+  const items: WorkItem[] = [];
+  for (const row of oldRows(await store.pg.sql`SELECT id, repository_id, requested_at FROM onboarding_requests WHERE state='pending'`)) {
+    const repositoryId = String(row.repository_id), found = await onboardingRepository(store, repositoryId);
+    // A request that needs no decision any more is closed when the requests are read next; until then it does not count.
+    if (!found || await requestLapseReason(store, repositoryId, found)) continue;
+    const key = `request:${row.id}`, since = String(row.requested_at), href = `#/inbox?item=${encodeURIComponent(key)}`, name = String(found.full_name);
+    items.push({
+      ...withoutDelivery(),
+      object_type: 'request', repository_id: repositoryId, full_name: name, number: null, title: null, detail_url: href, bucket: 'needs_human',
+      headline: { now: '申请启动', blocked_on: null, waiting_on: { actor: 'human', label: '等你同意启动', since }, primary_action: { label: '打开申请', href, kind: 'console' } },
+      count_key: key, waiting_since: since, last_activity: since, github_state: 'open', attention: 'decide', task: null, working_task_id: null, task_ids: [],
+    });
+  }
+  return items;
 }
 
 function attentionOf(item: DeliveryMainline): AttentionKind | null {
@@ -138,31 +164,41 @@ export async function loadWorkItems(store: Store, user: Actor, { repoId, openOnl
     // The board has not seen this Issue or PR: its first task stands for it.
     if (own.number != null) owners.set(key, [own]);
   }
-  return items;
+  return repoId ? items : [...items, ...await requestItems(store, user)];
 }
 
 const buckets = ['needs_human', 'bot_working', 'waiting_ci_or_queue', 'done'] as const;
 const attentionKinds = ['decide', 'review', 'stopped'] as const;
 
-/** `GET /api/board/attention`: how many things wait for a person, in total and for each visible project. */
+/**
+ * How many things wait for a person, in total and for each visible project. `requests` are the start requests within
+ * `decide`; they belong to no project, so the projects add up to `total` without them.
+ */
+function summarizeAttention(items: WorkItem[]): Json {
+  const projects = new Map<string, { id: string; full_name: string; total: number; decide: number; review: number; stopped: number }>();
+  const waiting = items.filter(item => item.attention), requests = waiting.filter(item => item.object_type === 'request').length;
+  for (const item of waiting) {
+    if (item.object_type === 'request') continue;
+    let project = projects.get(item.repository_id);
+    if (!project) projects.set(item.repository_id, project = { id: item.repository_id, full_name: item.full_name, total: 0, decide: 0, review: 0, stopped: 0 });
+    project.total++; project[item.attention!]++;
+  }
+  const repositories = [...projects.values()].sort((a, b) => b.total - a.total || a.full_name.localeCompare(b.full_name));
+  const kinds = Object.fromEntries(attentionKinds.map(kind => [kind, waiting.filter(item => item.attention === kind).length]));
+  return { total: waiting.length, ...kinds, requests, repositories };
+}
+
+/** `GET /api/board/attention`: the numbers of one project, or of every visible one. */
 export async function attentionSummary(store: Store, user: Actor, url: URL): Promise<Json> {
   const repoId = url.searchParams.get('repository_id')?.trim() || '';
   if (repoId) repository(store, user, repoId);
   const items = await store.pg.transaction(async () => loadWorkItems(store, user, { repoId, openOnly: true }), { isolation: 'repeatable read', readOnly: true });
-  const projects = new Map<string, { id: string; full_name: string; total: number; decide: number; review: number; stopped: number }>();
-  for (const item of items) {
-    if (!item.attention) continue;
-    let project = projects.get(item.repository_id);
-    if (!project) projects.set(item.repository_id, project = { id: item.repository_id, full_name: item.full_name, total: 0, decide: 0, review: 0, stopped: 0 });
-    project.total++; project[item.attention]++;
-  }
-  const repositories = [...projects.values()].sort((a, b) => b.total - a.total || a.full_name.localeCompare(b.full_name));
-  const sum = (key: 'total' | AttentionKind) => repositories.reduce((n, row) => n + row[key], 0);
-  return { total: sum('total'), ...Object.fromEntries(attentionKinds.map(kind => [kind, sum(kind)])), repositories, sampled_at: new Date().toISOString() };
+  return { ...summarizeAttention(items), sampled_at: new Date().toISOString() };
 }
 
 const validBuckets = new Set<string>(['all', ...buckets]);
 const validTypes = new Set(['all', 'issue', 'pr', 'task']);
+const validAttention = new Set<string>(['all', ...attentionKinds]);
 const validOrigins = new Set(['all', 'bot', 'human', 'no_pr']);
 const validSorts = new Set(['priority', 'updated', 'waiting', 'number']);
 const activeQueueStates = new Set(['queued', 'preparing', 'verifying', 'merging']);
@@ -179,7 +215,7 @@ function matchesSearch(item: WorkItem, q: string): boolean {
   const number = /^#?([1-9]\d*)$/.exec(q)?.[1];
   if (number && [item.number, ...item.pull_requests.map(pr => pr.number), ...issues.map(issue => issue.number)].includes(Number(number))) return true;
   if (item.task_ids.some(id => id.toLowerCase().startsWith(lower))) return true;
-  return [item.title, ...item.pull_requests.map(pr => pr.title), ...issues.map(issue => issue.title)].some(title => title?.toLowerCase().includes(lower))
+  return [item.title, ...(item.object_type === 'request' ? [item.full_name] : []), ...item.pull_requests.map(pr => pr.title), ...issues.map(issue => issue.title)].some(title => title?.toLowerCase().includes(lower))
     || (!!handle && item.pull_requests.some(pr => pr.author_login?.toLowerCase().includes(handle)));
 }
 
@@ -236,16 +272,19 @@ async function withOwners(store: Store, items: WorkItem[]): Promise<Json[]> {
 }
 
 /**
- * `GET /api/board/delivery-progress`: the project's work, one row per thing.
+ * `GET /api/board/delivery-progress`: the work of one project, or of every visible one, one row per thing.
  *
  * `totals` are the tab numbers and never depend on a filter, so `totals.needs_human` equals `attentionSummary`.
  * `counts` describe the filters: what each one would leave within the others.
+ * Without a project, what is finished is read only when it is asked for, and its numbers are null otherwise; `attention`
+ * are then the numbers of `attentionSummary`, from the same reading as the rows.
  */
 export async function listWorkItems(store: Store, user: Actor, url: URL): Promise<Json> {
   const repoId = url.searchParams.get('repository_id')?.trim() || '';
   if (repoId) repository(store, user, repoId);
   const bucket = choice(url, 'bucket', validBuckets, 'all', 'invalid_delivery_bucket');
   const type = choice(url, 'object_type', validTypes, 'all', 'invalid_object_type');
+  const attention = choice(url, 'attention', validAttention, 'all', 'invalid_attention');
   const onlyBot = flag(url, 'only_bot');
   const origin = choice(url, 'origin', validOrigins, onlyBot ? 'bot' : 'all', 'invalid_origin');
   const sort = choice(url, 'sort', validSorts, 'priority', 'invalid_sort');
@@ -255,15 +294,17 @@ export async function listWorkItems(store: Store, user: Actor, url: URL): Promis
   const limit = Number(url.searchParams.get('limit') || 20), offset = Number(url.searchParams.get('offset') || 0);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) fail(400, 'invalid_pagination');
 
+  const openOnly = !repoId && !includeDone;
   return store.pg.transaction(async () => {
-    const all = await loadWorkItems(store, user, { repoId });
+    const all = await loadWorkItems(store, user, { repoId, openOnly });
     const tally = (items: WorkItem[]) => ({ ...Object.fromEntries(buckets.map(name => [name, items.filter(item => item.bucket === name).length])) as Record<DeliveryBucket, number>, all: items.length });
     const started = mine ? await startedBy(store, user, all.flatMap(item => item.task_ids)) : null;
     const searched = all.filter(item => matchesSearch(item, q) && (!started || item.task_ids.some(id => started.has(id))));
     const inType = (item: WorkItem) => type === 'all' || item.object_type === type;
     const inOrigin = (item: WorkItem) => matchesOrigin(item, origin) && (!onlyBot || matchesOrigin(item, 'bot'));
     const inFocus = (item: WorkItem) => (!highRisk || item.high_risk_stale) && (!conflicted || item.has_conflict) && (!gateFailed || hasFailedGate(item)) && (!inQueue || isInMergeQueue(item));
-    const inBucket = (item: WorkItem) => bucket === 'all' ? includeDone || item.bucket !== 'done' : item.bucket === bucket;
+    const inAttention = (item: WorkItem) => attention === 'all' || item.attention === attention;
+    const inBucket = (item: WorkItem) => inAttention(item) && (bucket === 'all' ? includeDone || item.bucket !== 'done' : item.bucket === bucket);
     const scoped = searched.filter(item => inType(item) && inOrigin(item) && inFocus(item)), visible = searched.filter(inBucket);
     const forType = visible.filter(item => inOrigin(item) && inFocus(item)), forOrigin = visible.filter(item => inType(item) && inFocus(item));
     const forFocus = visible.filter(item => inType(item) && inOrigin(item));
@@ -271,6 +312,7 @@ export async function listWorkItems(store: Store, user: Actor, url: URL): Promis
     const perBucket = tally(scoped), botCount = count(forOrigin, item => matchesOrigin(item, 'bot'));
     const filtered = scoped.filter(inBucket).sort((a, b) => compare(a, b, sort)), page = filtered.slice(offset, offset + limit);
 
+    const unread = openOnly ? { done: null, all: null } : {};
     let required: { configured: boolean | null; source: string | null } = { configured: null, source: null };
     if (repoId) {
       const [checks, branches] = await Promise.all([loadRequiredChecksByRepo(store.pg.sql, [repoId]), loadDefaultBranches(store.pg.sql, [repoId])]);
@@ -279,9 +321,9 @@ export async function listWorkItems(store: Store, user: Actor, url: URL): Promis
     }
     return {
       items: await withOwners(store, page),
-      totals: tally(all),
+      totals: { ...tally(all), ...unread },
       counts: {
-        ...perBucket, all: includeDone ? perBucket.all : perBucket.all - perBucket.done,
+        ...perBucket, ...(openOnly ? { done: null } : {}), all: includeDone ? perBucket.all : perBucket.all - perBucket.done,
         high_risk_stale: count(forFocus, item => item.high_risk_stale), conflicted: count(forFocus, item => item.has_conflict),
         gate_failed: count(forFocus, hasFailedGate), in_queue: count(forFocus, isInMergeQueue), only_bot: botCount,
         type_all: forType.length, type_issue: count(forType, item => item.object_type === 'issue'),
@@ -289,6 +331,7 @@ export async function listWorkItems(store: Store, user: Actor, url: URL): Promis
         origin_all: forOrigin.length, origin_bot: botCount, origin_human: count(forOrigin, item => matchesOrigin(item, 'human')),
         origin_no_pr: count(forOrigin, item => matchesOrigin(item, 'no_pr')),
       },
+      ...(repoId ? {} : { attention: summarizeAttention(all) }),
       total: filtered.length, has_more: offset + page.length < filtered.length, limit, offset, sort,
       required_checks_configured: required.configured, required_checks_source: required.source,
       sampled_at: new Date().toISOString(),

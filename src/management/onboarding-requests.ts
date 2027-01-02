@@ -23,6 +23,16 @@ import type { ManagementService } from './service.js';
  */
 export type RequestState = 'pending' | 'approved' | 'rejected' | 'withdrawn' | 'lapsed';
 
+/**
+ * Why nobody needs to decide an open request any more, or null while someone does. The one rule for closing requests and
+ * for counting them in 待处理, where a request that nobody has read since it became pointless must not wait either.
+ */
+export async function requestLapseReason(store: Store, repositoryId: string, repository: Row | undefined): Promise<'project_started' | 'repository_not_installed' | 'organization_trusted' | null> {
+  if (store.directory.project(repositoryId)) return 'project_started';
+  if (!repository) return 'repository_not_installed';
+  return await trustedOrganization(store, String(repository.owner_id)) ? 'organization_trusted' : null;
+}
+
 /** What the requests need from the onboarding: the repository, the applying engine and the notifications. */
 export interface RequestHost {
   store: Store; service: ManagementService;
@@ -217,8 +227,7 @@ export class OnboardingRequests {
     const sql = this.sql;
     for (const request of oldRows(await sql`SELECT * FROM onboarding_requests WHERE state='pending'${repositoryId ? sql` AND repository_id=${repositoryId}` : sql``}`)) {
       const repository = await this.host.repository(String(request.repository_id));
-      const reason = this.store.directory.project(String(request.repository_id)) ? 'project_started' : !repository ? 'repository_not_installed'
-        : await trustedOrganization(this.store, String(repository.owner_id)) ? 'organization_trusted' : null;
+      const reason = await requestLapseReason(this.store, String(request.repository_id), repository);
       if (!reason) continue;
       // Another reader may lapse it first: then this one has nothing left to do.
       try { await this.decide(request, 'lapsed', null, { reason }); }
