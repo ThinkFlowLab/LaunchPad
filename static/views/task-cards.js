@@ -82,9 +82,11 @@ function renderTaskProgress(progress) {
       list.append(row);
     }
     verifyBox.append(list);
-  } else verifyBox.append(element('p', '尚无本地验证命令记录。', 'muted'));
+  } else verifyBox.append(element('p', noVerificationText, 'muted'));
   host.append(verifyBox);
 }
+// Said the same way in the progress panel and the delivery summary: only these commands count as verification.
+const noVerificationText = '没有测试、类型检查、lint 或构建命令的运行记录。';
 function progressElapsedSummary(v) {
   const parts = [];
   if (v.passed) parts.push(`通过 ${v.passed}`);
@@ -185,7 +187,8 @@ function deliverySummarySections(summary) {
   const verification = data.verification || {};
   const verifyWrap = element('div');
   if (verification.total || verification.commands?.length || verification.reported_tests?.length) {
-    if (verification.total) verifyWrap.append(element('p', `通过 ${verification.passed || 0} · 失败 ${verification.failed || 0} · 运行中 ${verification.running || 0}`, 'muted'));
+    if (!verification.total) verifyWrap.append(muted(noVerificationText));
+    else verifyWrap.append(element('p', `通过 ${verification.passed || 0} · 失败 ${verification.failed || 0} · 运行中 ${verification.running || 0}`, 'muted'));
     if (verification.commands?.length) {
       const ul = element('ul', '', 'task-delivery-verify-list');
       for (const item of verification.commands) {
@@ -201,7 +204,7 @@ function deliverySummarySections(summary) {
     }
     if (verification.reported_tests?.length) verifyWrap.append(labeled('已汇报测试', element('span', verification.reported_tests.join('；'))));
     section('验证证据', 'delivery-summary-verification', verifyWrap);
-  } else section('验证证据', 'delivery-summary-verification', muted('暂无验证证据记录。'));
+  } else section('验证证据', 'delivery-summary-verification', muted(noVerificationText));
 
   if (data.risks_and_assumptions?.length) section('已知风险与假设', 'delivery-summary-risks', list(data.risks_and_assumptions));
   else section('已知风险与假设', 'delivery-summary-risks', muted('暂无已知风险与假设记录。'));

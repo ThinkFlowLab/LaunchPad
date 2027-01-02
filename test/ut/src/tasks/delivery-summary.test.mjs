@@ -113,6 +113,10 @@ test('renders the same delivery summary sections in Chinese and English and omit
   assert.match(en, /\*\*Process milestones\*\*:/);
   assert.match(en, /\*\*Verification evidence\*\*: passed 1 \/ failed 0 \/ running 0/);
   assert.match(en, /\*\*Known risks and assumptions\*\*: 需要人工确认; 只读/);
+  // No check on record is said in words, also when the task reported tests of its own; it is never a count of zero passed.
+  const unchecked = { ...summary.delivery_summary, verification: { total: 0, passed: 0, failed: 0, running: 0, commands: [], reported_tests: ['npm test'] } };
+  assert.match(renderDeliverySummaryMarkdown(unchecked, 'zh').join('\n'), /\*\*验证证据\*\*：没有测试、类型检查、lint 或构建命令的运行记录；已汇报测试：npm test/);
+  assert.match(renderDeliverySummaryMarkdown(unchecked, 'en').join('\n'), /\*\*Verification evidence\*\*: no test, type check, lint or build command on record; Reported tests: npm test/);
   // A task with no recorded facts appends nothing.
   const empty = deriveTaskDeliverySummary({ task: { id: 't-empty' }, now });
   assert.deepEqual(renderDeliverySummaryMarkdown(empty.delivery_summary, 'zh'), []);

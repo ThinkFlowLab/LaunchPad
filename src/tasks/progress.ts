@@ -1,6 +1,7 @@
 import type { Store } from '../storage/database.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { maskCommandCredentials } from '../harness/service-progress.js';
+import { isVerificationCommand } from './verification-commands.js';
 
 /**
  * Read-only progress for a task (#49 S1): the console reads what already exists (milestones, tool records, commands,
@@ -206,7 +207,7 @@ export function deriveTaskProgress(input: ProgressInput, redactor?: Redactor): T
       } else if (commandTools.has(name)) {
         const command = commandTarget(clean, args.command);
         const state: Verify['state'] = error || (exit !== null && exit !== 0) ? 'failed' : 'passed';
-        addVerification(command, state, exit, at);
+        if (isVerificationCommand(args.command)) addVerification(command, state, exit, at);
         addAction({ kind: 'command', text: toolText(name, command, false), at, severity: state === 'failed' ? 1 : 0 });
       } else if (readTools.has(name)) {
         addAction({ kind: 'reading', text: toolText(name, path || (name === 'grep' || name === 'find' ? clean(args.pattern ?? args.query, 80) : ''), false), at, severity: 0 });
@@ -221,7 +222,7 @@ export function deriveTaskProgress(input: ProgressInput, redactor?: Redactor): T
       const error = !!value.error || !!value.timed_out;
       if (commandTools.size) {
         const state: Verify['state'] = error || (exit !== null && exit !== 0) ? 'failed' : 'passed';
-        addVerification(command, state, exit, at);
+        if (isVerificationCommand(value.command)) addVerification(command, state, exit, at);
         addAction({ kind: 'command', text: `运行命令：${command}`, at, severity: state === 'failed' ? 1 : 0 });
       }
     } else if (value.type === 'phase') {
@@ -262,14 +263,15 @@ export function deriveTaskProgress(input: ProgressInput, redactor?: Redactor): T
       if (failed) propose(path); else if (observed) markChanged(path); else propose(path);
       addAction({ kind: 'editing', text: toolText(name, path || '', active), at, severity: failed ? 1 : 0, active });
     } else if (commandTools.has(name)) {
-      const command = commandTarget(clean, args.command);
+      // Reading a file or listing a directory is an ordinary action: it neither passes nor starts the verify stage.
+      const command = commandTarget(clean, args.command), verifies = isVerificationCommand(args.command);
       if (!observation) {
-        if (running) addVerification(command, 'running', null, at);
+        if (running && verifies) addVerification(command, 'running', null, at);
         addAction({ kind: 'command', text: toolText(name, command, active), at, severity: 0, active });
       } else {
         const state: Verify['state'] = failed || (exit !== null && exit !== 0) ? 'failed' : 'passed';
-        addVerification(command, state, exit, iso(observation.at) ?? at);
-        addAction({ kind: state === 'failed' ? 'command' : 'verifying', text: `${state === 'failed' ? '运行命令失败' : '运行命令通过'}：${command}`, at, severity: state === 'failed' ? 1 : 0 });
+        if (verifies) addVerification(command, state, exit, iso(observation.at) ?? at);
+        addAction({ kind: state === 'passed' && verifies ? 'verifying' : 'command', text: `${state === 'failed' ? '运行命令失败' : verifies ? '运行命令通过' : '运行命令'}：${command}`, at, severity: state === 'failed' ? 1 : 0 });
       }
     } else if (readTools.has(name)) {
       const target = path || (name === 'grep' || name === 'find' ? clean(args.pattern ?? args.query, 80) : '');

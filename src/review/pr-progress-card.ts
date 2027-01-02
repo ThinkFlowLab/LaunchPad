@@ -51,7 +51,7 @@ const words = {
     openedMissing: (n: number, i: number) => `已开出 PR #${n}（待补齐 Closes #${i}）`, updatedMissing: (n: number, i: number) => `已更新 PR #${n}（待补齐 Closes #${i}）`,
     stopped: '已停止', paused: '已暂停', ended: '已结束', done: '完成', stage: '阶段', elapsed: '已耗时', plan: '方案要点', conclusion: '结论',
     decisions: '自动做的决定', changes: '主要改动', acceptance: '验收', scope: '已改范围', changed: '已改', proposed: '拟改', none: '暂无',
-    verification: '验证态', passed: '通过', failed: '失败', running: '运行中', tests: '测试', stoppedReason: '停止原因', action: '需要人做的',
+    verification: '验证态', unverified: '没有测试、类型检查、lint 或构建命令的运行记录', passed: '通过', failed: '失败', running: '运行中', tests: '测试', stoppedReason: '停止原因', action: '需要人做的',
     pr: 'PR', delivery: '交付状态', deliveryComplete: '完整交付（合入关单）', deliveryCompleteMissing: '完整交付（待补齐关单关键词）', deliveryPartial: '部分交付（分步开发中）', deliveryUndeclared: '未声明交付完整度（按不完整处理）', remaining: '剩余项', blockedBy: '阻塞依赖', nextStep: '下一步',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `缺少 Closes #${i}`,
     chain: '已开出 / 已合入 PR 链', chainState: { open: '开放中', merged: '已合入', closed: '已关闭' }, chainPartial: '部分交付', chainComplete: '完整交付', chainUndeclared: '未声明交付完整度',
@@ -64,7 +64,7 @@ const words = {
     openedMissing: (n: number, i: number) => `Pull request #${n} opened (missing Closes #${i})`, updatedMissing: (n: number, i: number) => `Pull request #${n} updated (missing Closes #${i})`,
     stopped: 'Stopped', paused: 'Paused', ended: 'Ended', done: 'Completed', stage: 'Stage', elapsed: 'Elapsed', plan: 'Plan', conclusion: 'Conclusion',
     decisions: 'Decisions made on its own', changes: 'Main changes', acceptance: 'Acceptance', scope: 'Changed scope', changed: 'changed', proposed: 'planned', none: 'None yet',
-    verification: 'Verification', passed: 'passed', failed: 'failed', running: 'running', tests: 'Tests', stoppedReason: 'Reason', action: 'What a person needs to do',
+    verification: 'Verification', unverified: 'no test, type check, lint or build command on record', passed: 'passed', failed: 'failed', running: 'running', tests: 'Tests', stoppedReason: 'Reason', action: 'What a person needs to do',
     pr: 'Pull request', delivery: 'Delivery', deliveryComplete: 'Complete delivery (closes the Issue on merge)', deliveryCompleteMissing: 'Complete delivery (closing keyword missing)', deliveryPartial: 'Partial delivery (in progress)', deliveryUndeclared: 'Delivery declaration missing (treated as incomplete)', remaining: 'Remaining', blockedBy: 'Blocked by', nextStep: 'Next step',
     closes: (i: number) => `Closes #${i}`, refs: (i: number) => `Refs #${i}`, missingClosing: (i: number) => `Missing Closes #${i}`,
     chain: 'Opened / merged pull requests', chainState: { open: 'open', merged: 'merged', closed: 'closed' }, chainPartial: 'partial', chainComplete: 'complete', chainUndeclared: 'undeclared',
@@ -491,9 +491,7 @@ export function renderProgressCard(input: ProgressCardInput): string {
 
   const verification = progress?.verification;
   const verifyParts: string[] = [];
-  if (verification && (verification.total || verification.passed || verification.failed || verification.running)) {
-    verifyParts.push(`${w.passed} ${verification.passed} / ${w.failed} ${verification.failed} / ${w.running} ${verification.running}`);
-  }
+  if (verification) verifyParts.push(verification.total ? `${w.passed} ${verification.passed} / ${w.failed} ${verification.failed} / ${w.running} ${verification.running}` : w.unverified);
   const latest = Array.isArray(verification?.latest) ? verification!.latest.slice(-MAX_COMMANDS) : [];
   for (const item of latest) {
     const command = clip(item.command, 160, redactor).replace(/`/g, "'");
@@ -637,7 +635,7 @@ export function renderProgressSnapshot(input: { language: CardLanguage; taskId: 
     parts.push(`**${w.scope}**${colon}${[...changed, ...proposed].length ? [...changed, ...proposed].join(', ') : w.none}`);
     const v = progress.verification;
     const latest = v.latest.slice(-MAX_COMMANDS).map(item => `${clip(item.command, 120, redactor).replace(/`/g, "'")} (${item.state === 'passed' ? w.passed : item.state === 'failed' ? w.failed : w.running})`);
-    parts.push(`**${w.verification}**${colon}${[`${w.passed} ${v.passed} / ${w.failed} ${v.failed} / ${w.running} ${v.running}`, ...latest].join(language === 'zh' ? '；' : '; ')}`);
+    parts.push(`**${w.verification}**${colon}${v.total ? [`${w.passed} ${v.passed} / ${w.failed} ${v.failed} / ${w.running} ${v.running}`, ...latest].join(language === 'zh' ? '；' : '; ') : w.unverified}`);
   }
   const origin = typeof input.origin === 'string' ? input.origin.replace(/\/+$/, '') : '';
   if (origin) {
