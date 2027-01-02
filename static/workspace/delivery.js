@@ -25,6 +25,64 @@ const CHECK_KIND_LABELS = {
   other: 'Check',
 };
 
+function bindDeliveryFold(fold, foldKey, foldState, defaultOpen = false) {
+  fold.dataset.dmFold = foldKey;
+  if (defaultOpen) fold.dataset.dmFoldDefaultOpen = '1';
+  const initialOpen = foldState?.has(foldKey) ? Boolean(foldState.get(foldKey)) : Boolean(defaultOpen);
+  if (initialOpen) fold.open = true;
+  if (foldState) {
+    fold.addEventListener('toggle', () => {
+      const isOpen = Boolean(fold.open);
+      if (!foldState.has(foldKey) && isOpen === Boolean(defaultOpen)) return;
+      foldState.set(foldKey, isOpen);
+    });
+  }
+  return fold;
+}
+
+function snapshotDeliveryFoldState(container, foldState) {
+  if (!container?.querySelectorAll || !foldState) return;
+  for (const el of container.querySelectorAll('details[data-dm-fold]')) {
+    const key = el.dataset?.dmFold;
+    if (!key) continue;
+    const isOpen = Boolean(el.open);
+    const defaultOpen = el.dataset?.dmFoldDefaultOpen === '1';
+    if (foldState.has(key) || isOpen !== defaultOpen) {
+      foldState.set(key, isOpen);
+    }
+  }
+}
+
+function captureDeliveryFocus(container) {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!active || !container?.contains?.(active)) return null;
+  if (active.dataset?.deliveryToggle) return { kind: 'toggle', value: active.dataset.deliveryToggle };
+  if (active.dataset?.attentionTask) return { kind: 'task', value: active.dataset.attentionTask };
+  const fold = active.tagName === 'SUMMARY' ? active.parentElement : active.closest?.('details[data-dm-fold]');
+  if (fold?.dataset?.dmFold) {
+    const row = fold.closest?.('[data-delivery-row]');
+    return { kind: 'fold', value: fold.dataset.dmFold, row: row?.dataset?.deliveryRow || '' };
+  }
+  return null;
+}
+
+function restoreDeliveryFocus(container, saved) {
+  if (!saved || !container?.querySelectorAll) return;
+  let target = null;
+  if (saved.kind === 'toggle') {
+    target = [...container.querySelectorAll('[data-delivery-toggle]')].find(el => el.dataset?.deliveryToggle === saved.value) || null;
+  } else if (saved.kind === 'task') {
+    target = [...container.querySelectorAll('[data-attention-task]')].find(el => el.dataset?.attentionTask === saved.value) || null;
+  } else if (saved.kind === 'fold') {
+    const scope = saved.row
+      ? ([...container.querySelectorAll('[data-delivery-row]')].find(el => el.dataset?.deliveryRow === saved.row) || container)
+      : container;
+    const fold = [...scope.querySelectorAll('details[data-dm-fold]')].find(el => el.dataset?.dmFold === saved.value) || null;
+    target = fold?.querySelector?.('summary') || fold;
+  }
+  target?.focus?.({ preventScroll: true });
+}
+
 function renderGateCheckRow(item) {
   const row = element('li', '', `dm-check-item is-${item.outcome}`);
   const [outLabel, outTone] = GATE_OUTCOME_META[item.outcome] || [item.outcome, ''];
@@ -65,7 +123,7 @@ function prChipStatusTone(pr) {
   return 'waiting';
 }
 
-function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning = false } = {}) {
+function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning = false, foldState = null } = {}) {
   const card = element('section', '', `dm-pr-card${isGoverning ? ' is-governing' : ''}`);
   card.dataset.deliveryPrNumber = String(pr.number);
 
@@ -158,8 +216,13 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
 
   const otherItems = g.other?.items || [];
   if (otherItems.length) {
-    const fold = element('details', '', 'dm-other-checks-fold');
-    if (!g.configured && g.all_failed > 0) fold.open = true;
+    const fold = bindDeliveryFold(
+      element('details', '', 'dm-other-checks-fold'),
+      `other-checks:${pr.number}`,
+      foldState,
+      !g.configured && g.all_failed > 0,
+    );
+    fold.dataset.otherChecksFold = String(pr.number);
     const o = g.other;
     const parts = [`${g.configured ? '其他检查' : '当前全部检查'}（${o.total} 项`];
     const counts = [];
@@ -277,7 +340,7 @@ function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning =
   return card;
 }
 
-function renderDeliveryChainPanel(detail, repoId) {
+function renderDeliveryChainPanel(detail, repoId, { foldState = null } = {}) {
   const item = detail.item;
   const panel = element('div', '', 'dm-chain-panel');
   panel.dataset.deliveryChain = `${item.object_type}:${item.number}`;
@@ -320,6 +383,7 @@ function renderDeliveryChainPanel(detail, repoId) {
         prStack.append(renderDeliveryPrCard(pr, repoId, {
           showMiniTrack: multiPr,
           isGoverning: multiPr && pr.number === govNum,
+          foldState,
         }));
       }
       prsSec.append(prStack);
@@ -329,7 +393,7 @@ function renderDeliveryChainPanel(detail, repoId) {
     const prObj = item.pull_requests?.[0];
     if (prObj) {
       const prSec = element('div', '', 'dm-chain-section');
-      prSec.append(element('h3', '门禁、检视与队列详情', 'issue-chain-heading'), renderDeliveryPrCard(prObj, repoId));
+      prSec.append(element('h3', '门禁、检视与队列详情', 'issue-chain-heading'), renderDeliveryPrCard(prObj, repoId, { foldState }));
       panel.append(prSec);
     }
     if (Array.isArray(item.linked_issues) && item.linked_issues.length) {
@@ -363,7 +427,12 @@ function renderDeliveryChainPanel(detail, repoId) {
   } else {
     const foldWrap = element('div', '', 'dm-stage-history-folds');
     for (const grp of nonEmptyGroups) {
-      const fold = element('details', '', 'dm-stage-fold');
+      const fold = bindDeliveryFold(
+        element('details', '', 'dm-stage-fold'),
+        `stage:${grp.key}`,
+        foldState,
+        false,
+      );
       fold.dataset.stageHistory = grp.key;
       const tCount = grp.tasks?.length || 0;
       const eCount = grp.dispatch_events?.length || 0;
@@ -421,7 +490,7 @@ function renderDeliveryActionLink(action, className = 'button-link btn-secondary
   return a;
 }
 
-function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onToggle }) {
+function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onToggle, foldState = null }) {
   const key = `${item.object_type}:${item.number}`;
   const origin = deriveDeliveryPrOrigin(item);
   const row = element('article', '', `dm-row is-bucket-${item.bucket} is-kind-${item.object_type}${expanded ? ' is-expanded' : ''}`);
@@ -568,7 +637,7 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
       box.append(alertP);
       row.append(box);
     } else if (detail) {
-      row.append(renderDeliveryChainPanel(detail, item.repository_id));
+      row.append(renderDeliveryChainPanel(detail, item.repository_id, { foldState }));
     }
   }
   return row;
@@ -603,6 +672,8 @@ function deliveryDetailSection() {
 
   let loading = false;
   let lastBucket = null;
+  let lastDetailSig = '';
+  const foldState = new Map();
 
   async function load() {
     if (!alive() || loading) return;
@@ -614,7 +685,24 @@ function deliveryDetailSection() {
       const item = detail.item;
       lastBucket = item.bucket;
       statusLine.classList.remove('view-error');
+      statusLine.setAttribute('role', 'status');
       statusLine.textContent = `${objType === 'pr' ? 'PR' : 'Issue'} #${objNum} · 更新于 ${timestamp(item.last_activity || new Date().toISOString())}`;
+
+      const nextSig = JSON.stringify(detail);
+      if (nextSig === lastDetailSig && bodyHost.childElementCount) {
+        const waitNode = heroHost.querySelector?.('[data-delivery-wait-since]');
+        if (waitNode) {
+          const waitLabel = waitNode.dataset?.deliveryWaitActor || '无需等待';
+          const waitDur = deliveryWaitText(waitNode.dataset?.deliveryWaitSince);
+          waitNode.textContent = waitDur ? `${waitLabel}（${waitDur}）` : waitLabel;
+        }
+        if (typeof refreshWorkbenchTimes === 'function') refreshWorkbenchTimes(root);
+        return;
+      }
+
+      snapshotDeliveryFoldState(bodyHost, foldState);
+      const savedFocus = captureDeliveryFocus(bodyHost);
+      lastDetailSig = nextSig;
 
       // Hero 3-question answer card
       const hero = element('section', '', `dm-hero-card is-bucket-${item.bucket}`);
@@ -644,24 +732,32 @@ function deliveryDetailSection() {
       heroTitleRow.append(heroLeft, heroActions);
 
       const qGrid = element('div', '', 'dm-hero-questions');
-      const makeQ = (label, value, tone = '') => {
+      const makeQ = (label, value, tone = '', extra = null) => {
         const box = element('div', '', 'dm-hero-q' + (tone ? ' is-' + tone : ''));
-        box.append(element('span', label, 'dm-hero-q-label'), element('strong', value || '—', 'dm-hero-q-value'));
+        const valNode = element('strong', value || '—', 'dm-hero-q-value');
+        if (extra?.waitSince) {
+          valNode.dataset.deliveryWaitActor = extra.waitActor || '无需等待';
+          valNode.dataset.deliveryWaitSince = extra.waitSince;
+        }
+        box.append(element('span', label, 'dm-hero-q-label'), valNode);
         return box;
       };
       const waitActorLabel = item.headline?.waiting_on?.label || '无需等待';
-      const waitDuration = deliveryWaitText(item.headline?.waiting_on?.since);
+      const waitSince = item.headline?.waiting_on?.since || '';
+      const waitDuration = deliveryWaitText(waitSince);
       qGrid.append(
         makeQ('现在在做什么', item.headline?.now || '—'),
         makeQ('卡在哪', item.headline?.blocked_on || '当前无阻塞卡点', item.headline?.blocked_on ? 'danger' : 'ok'),
-        makeQ('轮到谁', waitDuration ? `${waitActorLabel}（${waitDuration}）` : waitActorLabel, item.headline?.waiting_on?.actor === 'human' ? 'warning' : ''),
+        makeQ('轮到谁', waitDuration ? `${waitActorLabel}（${waitDuration}）` : waitActorLabel, item.headline?.waiting_on?.actor === 'human' ? 'warning' : '', waitSince ? { waitActor: waitActorLabel, waitSince } : null),
       );
       hero.append(heroTitleRow, qGrid);
       heroHost.replaceChildren(hero);
-      bodyHost.replaceChildren(renderDeliveryChainPanel(detail, id));
+      bodyHost.replaceChildren(renderDeliveryChainPanel(detail, id, { foldState }));
+      restoreDeliveryFocus(bodyHost, savedFocus);
     } catch (err) {
       if (!alive()) return;
       if (err?.status === 404) {
+        lastDetailSig = '';
         statusLine.textContent = '';
         heroHost.replaceChildren();
         bodyHost.replaceChildren(consoleState('找不到这条交付主线', '该 Issue 或 PR 尚未同步到本项目的交付记录，或链接编号有误。', { tone: 'error' }));

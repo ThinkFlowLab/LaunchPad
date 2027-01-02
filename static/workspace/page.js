@@ -599,6 +599,12 @@ function workspaceOverview() {
   const deliveryDetails = new Map();
   const deliveryDetailLoading = new Set();
   const deliveryDetailErrors = new Map();
+  const deliveryFoldStates = new Map();
+  const getDeliveryFoldState = key => {
+    let state = deliveryFoldStates.get(key);
+    if (!state) deliveryFoldStates.set(key, state = new Map());
+    return state;
+  };
 
   const rowKey = row => JSON.stringify([row.id, row.repository_id, row.kind, row.object_number, row.target, row.status, row.priority, row.summary, row.error_code, row.updated_at, row.external, row.role_flow]);
 
@@ -739,7 +745,13 @@ function workspaceOverview() {
   }
 
   function renderDeliveryListNodes() {
-    const focusedToggle = deliveryRows.contains(document.activeElement) ? document.activeElement.dataset?.deliveryToggle : null;
+    const savedFocus = captureDeliveryFocus(deliveryRows);
+    for (const node of [...deliveryRows.children]) {
+      const rowKeyId = node.dataset?.deliveryRow;
+      if (rowKeyId && expandedDelivery.has(rowKeyId)) {
+        snapshotDeliveryFoldState(node, getDeliveryFoldState(rowKeyId));
+      }
+    }
     if (!latestDeliveryList.length) {
       const hasFilter = Boolean(hasSecondaryDeliveryFilters() || group !== 'all');
       deliveryRows.replaceChildren(consoleState(
@@ -748,22 +760,39 @@ function workspaceOverview() {
       ));
       return;
     }
-    deliveryRows.replaceChildren(...latestDeliveryList.map(item => {
+    const old = new Map([...deliveryRows.children].filter(node => node.dataset?.deliveryRow).map(node => [node.dataset.deliveryRow, node]));
+    const wanted = latestDeliveryList.map(item => {
       const key = `${item.object_type}:${item.number}`;
-      return renderDeliveryProgressRow(item, {
-        expanded: expandedDelivery.has(key),
-        detail: deliveryDetails.get(key) || null,
-        loading: deliveryDetailLoading.has(key),
-        err: deliveryDetailErrors.get(key) || null,
+      const expanded = expandedDelivery.has(key);
+      const detail = expanded ? (deliveryDetails.get(key) || null) : null;
+      const loading = expanded && deliveryDetailLoading.has(key);
+      const err = expanded ? (deliveryDetailErrors.get(key) || null) : null;
+      const rowSig = JSON.stringify([item, expanded, detail, loading, err ? readErrorText(err) : '']);
+      const existing = old.get(key);
+      if (existing?.deliveryRowSignature === rowSig) return existing;
+      const node = renderDeliveryProgressRow(item, {
+        expanded,
+        detail,
+        loading,
+        err,
         onToggle: toggleDeliveryChain,
+        foldState: expanded ? getDeliveryFoldState(key) : null,
       });
-    }));
-    if (focusedToggle) deliveryRows.querySelector(`[data-delivery-toggle="${CSS.escape(focusedToggle)}"]`)?.focus({ preventScroll: true });
+      node.deliveryRowSignature = rowSig;
+      return node;
+    });
+    wanted.forEach((node, index) => {
+      if (deliveryRows.children[index] !== node) deliveryRows.insertBefore(node, deliveryRows.children[index] || null);
+    });
+    [...deliveryRows.children].filter(node => !wanted.includes(node)).forEach(node => node.remove());
+    refreshWorkbenchTimes(deliveryRows);
+    restoreDeliveryFocus(deliveryRows, savedFocus);
   }
 
   async function toggleDeliveryChain(key, item) {
     if (expandedDelivery.has(key)) {
       expandedDelivery.delete(key);
+      deliveryFoldStates.delete(key);
       renderDeliveryListNodes();
       return;
     }

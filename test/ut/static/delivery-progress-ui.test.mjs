@@ -385,3 +385,190 @@ test('workspaceOverview on overview/delivery-progress collapses flow stats by de
   await settle();
   assert.equal(clearBtn.hidden, true, 'clear button hides after resetting filters');
 });
+
+test('deliveryDetailSection skips redundant DOM replacement on unchanged 5s polls and preserves stage/checks fold state across data updates', async t => {
+  let titleVersion = 1;
+  let unconfiguredOtherChecks = false;
+  const baseItem = makeSampleMainline({
+    bucket: 'needs_human',
+    pull_requests: [
+      {
+        ...makeSampleMainline().pull_requests[0],
+        gate: {
+          ...makeSampleMainline().pull_requests[0].gate,
+          configured: false,
+          config_source: 'unconfigured',
+          all_failed: 1,
+        },
+      },
+    ],
+  });
+  const makeDetail = () => ({
+    item: {
+      ...baseItem,
+      title: `Support incremental batcher v${titleVersion}`,
+      pull_requests: [
+        {
+          ...baseItem.pull_requests[0],
+          gate: {
+            ...baseItem.pull_requests[0].gate,
+            configured: !unconfiguredOtherChecks,
+            config_source: unconfiguredOtherChecks ? 'unconfigured' : 'manual',
+            all_failed: 1,
+          },
+        },
+      ],
+    },
+    stage_history: [
+      { key: 'issue', title: 'Issue 分诊与讨论', tasks: [{ id: 't-i1', kind: 'review.issue', role_kind: 'review', status: 'succeeded', summary: 'review.issue #9124', updated_at: '2026-12-10T08:05:00Z' }], dispatch_events: [] },
+      { key: 'pr', title: 'PR 开发与修订', tasks: [{ id: 't-p1', kind: 'development.issue', role_kind: 'development', status: 'pr_opened', summary: `开发 Issue #9124 v${titleVersion}`, updated_at: '2026-12-10T08:30:00Z' }], dispatch_events: [] },
+    ],
+    tasks_total: 2,
+    dispatch_events_total: 0,
+  });
+
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workspace.js'], (_method, url) => {
+    if (url === '/api/board/delivery-progress/101/issue/9124') return [200, makeDetail()];
+    return [200, {}];
+  });
+  page.run(`
+    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
+    document.createTextNode = text => Object.assign(document.createElement('#text'), { textContent: String(text) });
+    window.__capturePoll = fn => { window.__polls.push(fn); return window.__polls.length; };
+    window.__polls = [];
+    setTimeout = (fn, ms) => (ms === 5000 ? window.__capturePoll(fn) : 0);
+  `);
+  t.after(() => page.run('current = null;'));
+
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  const [root] = page.run(`(() => {
+    me = { id: 'u1' };
+    current = { id: '101', section: 'delivery', item: 'issue/9124' };
+    location.hash = '#/projects/101/delivery/issue/9124';
+    return deliveryDetailSection();
+  })()`);
+  await settle();
+
+  const prFoldBefore = findAll(root, n => n.dataset?.stageHistory === 'pr')[0];
+  const otherFoldBefore = findAll(root, n => n.dataset?.otherChecksFold === '9125')[0];
+  assert.ok(prFoldBefore && otherFoldBefore, 'renders stage-history and other-checks folds');
+  assert.equal(Boolean(prFoldBefore.open), false);
+  assert.equal(Boolean(otherFoldBefore.open), false);
+
+  // User opens the PR stage-history fold and the other-checks fold.
+  prFoldBefore.open = true;
+  for (const fn of prFoldBefore.listeners.toggle || []) fn({ type: 'toggle', target: prFoldBefore });
+  otherFoldBefore.open = true;
+  for (const fn of otherFoldBefore.listeners.toggle || []) fn({ type: 'toggle', target: otherFoldBefore });
+
+  // Poll 1: unchanged payload -> MUST keep the exact same DOM node open without rebuilding bodyHost.
+  assert.equal(page.run('window.__polls.length'), 1, 'schedules 5s background poll');
+  page.run('window.__polls.shift()()');
+  await settle();
+  const prFoldAfterUnchanged = findAll(root, n => n.dataset?.stageHistory === 'pr')[0];
+  assert.equal(prFoldAfterUnchanged, prFoldBefore, 'unchanged poll keeps exact same stage-history DOM node');
+  assert.equal(Boolean(prFoldAfterUnchanged.open), true, 'stage-history fold stays open after unchanged poll');
+
+  // Poll 2: payload changes (new title + task summary) -> re-renders fresh content while preserving open folds!
+  titleVersion = 2;
+  unconfiguredOtherChecks = true;
+  page.run('window.__polls.shift()()');
+  await settle();
+  assert.match(textOf(root), /Support incremental batcher v2/, 'renders updated detail title');
+  const prFoldAfterUpdate = findAll(root, n => n.dataset?.stageHistory === 'pr')[0];
+  const otherFoldAfterUpdate = findAll(root, n => n.dataset?.otherChecksFold === '9125')[0];
+  assert.equal(Boolean(prFoldAfterUpdate.open), true, 'stage-history fold stays open after data-changed poll');
+  assert.equal(Boolean(otherFoldAfterUpdate.open), true, 'other-checks fold stays open after data-changed poll');
+
+  // User explicitly closes the default-open other-checks fold; a subsequent update keeps it closed!
+  otherFoldAfterUpdate.open = false;
+  for (const fn of otherFoldAfterUpdate.listeners.toggle || []) fn({ type: 'toggle', target: otherFoldAfterUpdate });
+  titleVersion = 3;
+  page.run('window.__polls.shift()()');
+  await settle();
+  assert.match(textOf(root), /Support incremental batcher v3/);
+  assert.equal(Boolean(findAll(root, n => n.dataset?.otherChecksFold === '9125')[0].open), false, 'explicitly closed default-open fold stays closed across updates');
+  assert.equal(Boolean(findAll(root, n => n.dataset?.stageHistory === 'pr')[0].open), true, 'stage-history fold remains open');
+});
+
+test('workspaceOverview delivery list preserves unaffected expanded rows and inner stage-history folds across sibling toggles and updates', async t => {
+  let row1Title = 'First delivery item v1';
+  let row2Title = 'Second delivery item v1';
+  const base = makeSampleMainline();
+  const makeItems = () => [
+    { ...base, number: 9124, title: row1Title, detail_url: '#/projects/101/delivery/issue/9124', count_key: 'issue:101:9124' },
+    { ...base, number: 9125, title: row2Title, detail_url: '#/projects/101/delivery/issue/9125', count_key: 'issue:101:9125' },
+  ];
+  const makeDetail = (num, title) => ({
+    item: { ...base, number: num, title, detail_url: `#/projects/101/delivery/issue/${num}`, count_key: `issue:101:${num}` },
+    stage_history: [
+      { key: 'pr', title: 'PR 开发与修订', tasks: [{ id: `t-p-${num}`, kind: 'development.issue', role_kind: 'development', status: 'pr_opened', summary: `开发 Issue #${num}`, updated_at: '2026-12-10T08:30:00Z' }], dispatch_events: [] },
+    ],
+    tasks_total: 1,
+    dispatch_events_total: 0,
+  });
+
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workbench.js', 'static/overview.js', 'static/workspace.js'], (_method, url) => {
+    if (url.startsWith('/api/board/delivery-progress?')) {
+      return [200, {
+        items: makeItems(),
+        counts: { all: 2, needs_human: 2, bot_working: 0, waiting_ci_or_queue: 0, done: 0, high_risk_stale: 0, conflicted: 0, gate_failed: 2, in_queue: 0, only_bot: 2, type_all: 2, type_issue: 2, type_pr: 0, origin_all: 2, origin_bot: 2, origin_human: 0, origin_no_pr: 0 },
+        total: 2, has_more: false, limit: 20, offset: 0, sort: 'priority',
+        required_checks_configured: true, required_checks_source: 'manual', sampled_at: '2026-12-10T10:00:00.000Z',
+      }];
+    }
+    if (url === '/api/board/delivery-progress/101/issue/9124') return [200, makeDetail(9124, row1Title)];
+    if (url === '/api/board/delivery-progress/101/issue/9125') return [200, makeDetail(9125, row2Title)];
+    if (url.startsWith('/api/repositories/101/role-board')) return [200, { roles: [], project: {} }];
+    if (url.startsWith('/api/environments/101')) return [200, { environment: { state: 'ready' } }];
+    if (url.startsWith('/api/repositories/101')) return [200, { policy: { enabled: true } }];
+    return [200, {}];
+  });
+  page.run(`
+    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
+    document.createTextNode = text => Object.assign(document.createElement('#text'), { textContent: String(text) });
+    window.__polls = [];
+    setTimeout = (fn, ms) => (ms === 5000 ? window.__polls.push(fn) : 0);
+  `);
+  t.after(() => page.run('current = null;'));
+
+  const settle = () => new Promise(r => setTimeout(r, 25));
+  const [root] = page.run(`(() => {
+    me = { id: 'u1' };
+    current = { id: '101', section: 'overview', item: 'delivery-progress' };
+    location.hash = '#/projects/101/overview/delivery-progress';
+    return workspaceOverview();
+  })()`);
+  await settle();
+
+  // Expand Row #9124 and open its inner PR stage-history fold.
+  findAll(root, n => n.dataset?.deliveryToggle === 'issue:9124')[0].click();
+  await settle();
+  const row1Before = findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0];
+  const row1FoldBefore = findAll(row1Before, n => n.dataset?.stageHistory === 'pr')[0];
+  assert.ok(row1FoldBefore, 'renders inner stage-history fold in expanded row');
+  row1FoldBefore.open = true;
+  for (const fn of row1FoldBefore.listeners.toggle || []) fn({ type: 'toggle', target: row1FoldBefore });
+
+  // Expanding sibling Row #9125 must reuse Row #9124 DOM node intact!
+  findAll(root, n => n.dataset?.deliveryToggle === 'issue:9125')[0].click();
+  await settle();
+  assert.equal(findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0], row1Before, 'toggling sibling row keeps Row #9124 DOM node untouched');
+  assert.equal(Boolean(findAll(row1Before, n => n.dataset?.stageHistory === 'pr')[0].open), true);
+
+  // Background poll where only Row #9125 changed must STILL reuse Row #9124 DOM node untouched!
+  row2Title = 'Second delivery item v2';
+  page.run('window.__polls.shift()()');
+  await settle();
+  assert.match(textOf(root), /Second delivery item v2/);
+  assert.equal(findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0], row1Before, 'sibling update keeps Row #9124 DOM node untouched');
+  assert.equal(Boolean(findAll(row1Before, n => n.dataset?.stageHistory === 'pr')[0].open), true);
+
+  // Background poll where Row #9124 itself changed re-renders Row #9124 while preserving its open stage-history fold!
+  row1Title = 'First delivery item v2';
+  page.run('window.__polls.shift()()');
+  await settle();
+  const row1After = findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0];
+  assert.match(textOf(row1After), /First delivery item v2/);
+  assert.equal(Boolean(findAll(row1After, n => n.dataset?.stageHistory === 'pr')[0].open), true, 'Row #9124 stage-history fold stays open after self-update');
+});
