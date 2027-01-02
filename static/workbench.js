@@ -46,11 +46,12 @@ function buildDecisionAssistantPrompt(item) {
   return lines.join('\n');
 }
 
-function formatWorkbenchWaited(iso) {
+// The one waiting time a card shows, with what it waits for.
+function formatWorkbenchWaited(iso, waiting = '已等') {
   if (!iso) return '';
   if (typeof waitedFor === 'function') {
     const w = waitedFor(iso);
-    if (w) return `已等 ${w}`;
+    if (w) return `${waiting} ${w}`;
   }
   return typeof timestamp === 'function' ? (timestamp(iso) || '') : '';
 }
@@ -88,7 +89,7 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
   const card = element('article', '', 'wb-item-card wb-decision-card');
   card.dataset.decisionId = item.id;
   if (item.task_id) card.dataset.taskId = item.task_id;
-  const decision = item.decision || {};
+  const decision = item.decision || {}, question = cardText(decision.question), title = cardText(item.title);
 
   const meta = element('div', '', 'wb-card-meta');
   const badgeTone = decision.kind === 'missing_info' ? 'warning' : decision.kind === 'escalation' ? 'danger' : 'warning';
@@ -105,23 +106,23 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
   if (item.priority && item.priority !== 'P2') {
     meta.append(badge(item.priority, item.priority === 'P0' ? 'danger' : item.priority === 'P1' ? 'warning' : ''));
   }
-  const waited = formatWorkbenchWaited(item.waiting_since || item.updated_at);
+  const waited = formatWorkbenchWaited(item.waiting_since || item.updated_at, '等待回复');
   if (waited) {
     const timeEl = element('span', waited, 'wb-card-time');
-    timeEl.title = typeof timestamp === 'function' ? (timestamp(item.waiting_since || item.updated_at) || '') : '';
+    timeEl.title = typeof timestamp === 'function' ? `从 ${timestamp(item.waiting_since || item.updated_at) || '未知时间'} 最近一次更新算起` : '';
     meta.append(timeEl);
   }
   card.append(meta);
 
-  if (item.title && item.title !== decision.question) {
-    card.append(element(headingTag, item.title, 'wb-card-title'));
-    card.append(element('p', `需决定：${decision.question || '请确认处理方向'}`, 'wb-card-question'));
+  if (title && title !== question) {
+    card.append(element(headingTag, title, 'wb-card-title'));
+    card.append(element('p', `需决定：${question || '请确认处理方向'}`, 'wb-card-question'));
   } else {
-    card.append(element(headingTag, decision.question || item.title || '需要人工决策', 'wb-card-title'));
+    card.append(element(headingTag, question || '需要人工决策', 'wb-card-title'));
   }
 
   if (decision.context) {
-    card.append(element('p', decision.context, 'wb-card-context'));
+    card.append(element('p', cardText(decision.context), 'wb-card-context'));
   }
   if (item.origin && typeof taskOriginCaption === 'function') {
     card.append(element('p', taskOriginCaption(item.origin), 'muted wb-card-context'));
@@ -139,11 +140,11 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
       const box = element('div', '', 'wb-option-box' + (opt.recommended ? ' is-recommended' : ''));
       box.dataset.optionId = opt.id;
       const head = element('div', '', 'wb-option-head');
-      head.append(element('span', `方案 ${opt.id}`, 'wb-option-id'), element('span', opt.title, 'wb-option-title'));
+      head.append(element('span', `方案 ${opt.id}`, 'wb-option-id'), element('span', cardText(opt.title), 'wb-option-title'));
       if (opt.recommended) head.append(badge('AI 推荐', 'info'));
       box.append(head);
-      if (opt.summary) box.append(element('p', opt.summary, 'wb-option-detail'));
-      const tradeOffs = [opt.pros ? `优点：${opt.pros}` : '', opt.cons ? `代价：${opt.cons}` : ''].filter(Boolean).join(' · ');
+      if (opt.summary) box.append(element('p', cardText(opt.summary), 'wb-option-detail'));
+      const tradeOffs = [opt.pros ? `优点：${cardText(opt.pros)}` : '', opt.cons ? `代价：${cardText(opt.cons)}` : ''].filter(Boolean).join(' · ');
       if (tradeOffs) box.append(element('p', tradeOffs, 'wb-option-detail'));
       optList.append(box);
     }
@@ -153,12 +154,12 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
   const missingItems = Array.isArray(decision.missing_items) ? decision.missing_items : [];
   if (missingItems.length) {
     const ul = element('ul', '', 'wb-missing-list');
-    for (const m of missingItems) ul.append(element('li', m));
+    for (const m of missingItems) ul.append(element('li', cardText(m)));
     card.append(ul);
   }
 
   if (decision.resume_hint) {
-    card.append(element('p', `确认后：${decision.resume_hint}`, 'wb-card-context'));
+    card.append(element('p', `确认后：${cardText(decision.resume_hint)}`, 'wb-card-context'));
   }
 
   const actions = element('div', '', 'wb-card-actions');
@@ -183,7 +184,7 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
         radio.value = opt.id;
         radio.checked = opt.id === selectedOptId;
         radio.addEventListener('change', () => { if (radio.checked) selectedOptId = opt.id; });
-        lbl.append(radio, document.createTextNode(`方案 ${opt.id}：${opt.title}`));
+        lbl.append(radio, document.createTextNode(`方案 ${opt.id}：${cardText(opt.title)}`));
         optRow.append(lbl);
       }
       replyForm.append(optRow);
@@ -301,9 +302,7 @@ function renderWorkbenchReviewCard(item, { showProject = false, headingTag = 'h3
 
   const meta = element('div', '', 'wb-card-meta');
   if (item.high_risk_stale) {
-    const hrBadge = badge(`高风险滞留 >${item.high_risk_sla_hours || 24}h (${item.age_hours ?? ''}h)`, 'danger');
-    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
-    meta.append(hrBadge);
+    meta.append(highRiskStaleBadge(item));
   } else if (item.is_high_risk) {
     const hrBadge = badge('高风险敏感', 'warning');
     if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
@@ -357,15 +356,15 @@ function renderWorkbenchReviewCard(item, { showProject = false, headingTag = 'h3
     meta.append(ciBadge);
   }
 
-  const waited = formatWorkbenchWaited(item.waiting_since || item.delivered_at || item.reviewed_at);
+  const waited = formatWorkbenchWaited(item.waiting_since || item.delivered_at || item.reviewed_at, '等待检视');
   if (waited) {
     const timeEl = element('span', waited, 'wb-card-time');
-    timeEl.title = typeof timestamp === 'function' ? (timestamp(item.waiting_since || item.delivered_at || item.reviewed_at) || '') : '';
+    timeEl.title = typeof timestamp === 'function' ? `从 ${timestamp(item.waiting_since || item.delivered_at || item.reviewed_at) || '未知时间'} 最近一次交付或检视算起` : '';
     meta.append(timeEl);
   }
   card.append(meta);
 
-  card.append(element(headingTag, `PR #${item.number} · ${item.title || `Pull Request #${item.number}`}`, 'wb-card-title'));
+  card.append(element(headingTag, `PR #${item.number} · ${cardText(item.title) || `Pull Request #${item.number}`}`, 'wb-card-title'));
 
   const subParts = [];
   if (item.source_issue_number) subParts.push(`来源 Issue #${item.source_issue_number}`);
@@ -390,8 +389,8 @@ function renderWorkbenchReviewCard(item, { showProject = false, headingTag = 'h3
   const summaryText = item.is_bot_pr
     ? (isCiFailed && item.checks?.failed_names?.length
         ? `失败检查：${item.checks.failed_names.slice(0, 4).join('、')}${item.checks.failed_names.length > 4 ? ' 等' : ''}`
-        : (item.summary || item.reason || ''))
-    : (item.recommendation || item.reason || '');
+        : cardText(item.summary || item.reason))
+    : cardText(item.recommendation || item.reason);
   if (summaryText) {
     card.append(element('p', summaryText, 'wb-card-context'));
   }
@@ -439,11 +438,11 @@ function renderWorkbenchBlockerRow(item, { showProject = false, headingTag = 'h3
       : item.priority;
     meta.append(badge(level, item.priority === 'P0' ? 'danger' : item.priority === 'P1' ? 'warning' : ''));
   }
-  const waited = formatWorkbenchWaited(item.waiting_since || item.updated_at);
+  const waited = formatWorkbenchWaited(item.waiting_since || item.updated_at, '已停');
   if (waited) meta.append(element('span', waited, 'wb-card-time'));
   copy.append(meta);
 
-  copy.append(element(headingTag, item.summary || item.task_id, 'wb-card-title'));
+  copy.append(element(headingTag, humanTaskTitle(item), 'wb-card-title'));
   const causeText = taskStopText(item) || [item.error_cause?.label, item.error_cause?.action].filter(Boolean).join('：');
   if (causeText) copy.append(element('p', causeText, 'wb-card-context'));
   else if (item.error_code) copy.append(element('p', `原因代码：${item.error_code}`, 'wb-card-context'));
@@ -633,7 +632,7 @@ function createCollaborationWorkbenchController({
 
       const ciTone = mc.breached ? 'is-danger' : mc.status === 'broken' ? 'is-warning' : mc.status === 'healthy' ? 'is-success' : '';
       const ciVal = mc.status === 'broken'
-        ? `红灯 ${mc.red_duration_hours}h${mc.breached ? ` (>${mc.sla_hours}h)` : ''}`
+        ? `红灯 ${hoursText(mc.red_duration_hours)}${mc.breached ? `（超过 ${mc.sla_hours} 小时）` : ''}`
         : mc.status === 'healthy' ? '绿灯正常' : '暂无记录';
       const hrTone = hr.breached ? 'is-danger' : '';
       const hrVal = hr.breached ? `${hr.count} 个滞留告警` : '0 个';
@@ -774,7 +773,7 @@ function createCollaborationWorkbenchController({
           pulse,
           refEl,
           badge(roleLabel, 'info'),
-          element('span', item.summary, 'wb-running-summary'),
+          element('span', humanTaskTitle(item), 'wb-running-summary'),
           elapsedEl,
         );
         if (typeof openTask === 'function') {
@@ -784,7 +783,7 @@ function createCollaborationWorkbenchController({
         }
         row.append(headLine);
         if (item.live_operation) {
-          row.append(element('p', item.live_operation, 'wb-live-op'));
+          row.append(element('p', cardText(item.live_operation), 'wb-live-op'));
         }
         if (Array.isArray(item.steps) && item.steps.length) {
           row.append(renderWorkbenchStepBar(item.steps));
@@ -815,7 +814,7 @@ function createCollaborationWorkbenchController({
           element('span', `#${q.position}`, 'wb-queued-pos'),
           badge(q.priority || 'P2', q.priority === 'P0' ? 'danger' : q.priority === 'P1' ? 'warning' : ''),
           qRefEl,
-          element('span', q.summary, 'wb-queued-title'),
+          element('span', humanTaskTitle(q), 'wb-queued-title'),
           badge(q.wait_reason || '排队中', q.wait_reason_code === 'role_capacity' || q.wait_reason_code === 'rate_limit' ? 'warning' : ''),
         );
         if (typeof openTask === 'function') {
@@ -879,9 +878,9 @@ function createCollaborationWorkbenchController({
         const catBadge = badge(catLabel, catTone);
 
         const body = element('div', '', 'wb-activity-body');
-        body.append(element('p', item.headline, 'wb-activity-headline'));
+        body.append(element('p', humanTaskTitle({ summary: item.headline }), 'wb-activity-headline'));
         const detailParts = [];
-        if (item.detail) detailParts.push(item.detail);
+        if (item.detail) detailParts.push(cardText(item.detail));
         if (item.duration_ms != null) {
           const dur = formatWorkbenchDuration(item.duration_ms);
           if (dur) detailParts.push(`耗时 ${dur}`);
@@ -1104,9 +1103,11 @@ async function renderConsoleWorkbench(request) {
         const updated = typeof timestamp === 'function' ? timestamp(task.updated_at) : '';
         if (updated) meta.append(element('span', `更新于 ${updated}`, 'wb-card-time'));
         row.append(meta);
-        row.append(element('h3', task.summary || refText, 'wb-card-title'));
+        const title = task.summary ? humanTaskTitle(task) : refText;
+        row.append(element('h3', title, 'wb-card-title'));
         const context = [];
-        if (typeof projectTaskLabel === 'function') context.push(projectTaskLabel(task));
+        // A task nobody named is titled by its work already.
+        if (typeof projectTaskLabel === 'function' && projectTaskLabel(task) !== title) context.push(projectTaskLabel(task));
         if (task.origin && typeof taskOriginCaption === 'function') context.push(taskOriginCaption(task.origin));
         if (context.length) row.append(element('p', context.join(' · '), 'wb-card-context'));
         const actions = element('div', '', 'wb-card-actions');
@@ -1175,7 +1176,7 @@ async function renderConsoleWorkbench(request) {
         cardHead.append(name, badge(label, tone));
         card.append(cardHead);
         const ci = row.main_ci_status === 'broken'
-          ? `红灯 ${Number(row.main_ci_red_hours || 0)}h`
+          ? `红灯 ${hoursText(row.main_ci_red_hours)}`
           : row.main_ci_status === 'healthy' ? '正常' : '暂无记录';
         card.append(element('p', `7 天合入 ${Number(row.merged_7d ?? 0)} · 回滚 ${Number(row.reverts_7d_count ?? 0)} · 高风险滞留 ${Number(row.high_risk_stale_count ?? 0)} · 冲突 ${Number(row.conflicted_count ?? 0)}/${Number(row.open_non_draft_count ?? 0)} · 主干 CI ${ci}`, 'wb-card-context'));
         const breaches = Array.isArray(row.breaches) ? row.breaches.filter(b => b && b.severity === 'breach') : [];

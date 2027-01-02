@@ -148,7 +148,7 @@ function renderDeliveryStageTrack(stages, { compact = false } = {}) {
     li.dataset.stageKey = st.key;
     li.dataset.stageState = stateKey;
     const tipParts = [`${st.title}：${st.label}`];
-    if (st.detail) tipParts.push(st.detail);
+    if (st.detail) tipParts.push(cardText(st.detail));
     li.title = tipParts.join(' · ');
 
     if (compact) {
@@ -175,7 +175,7 @@ function renderDeliveryStageTrack(stages, { compact = false } = {}) {
       if (st.stale) top.append(badge('旧版本结论', 'neutral'));
       li.append(top);
       li.append(element('p', st.label || '—', 'dm-stage-label'));
-      if (st.detail) li.append(element('p', st.detail, 'muted dm-stage-detail'));
+      if (st.detail) li.append(element('p', cardText(st.detail), 'muted dm-stage-detail'));
       if (st.updated_at) li.append(element('span', timestamp(st.updated_at) || st.updated_at, 'muted dm-stage-time'));
     }
     list.append(li);
@@ -344,10 +344,10 @@ function renderDeliveryMainlineStrip(mainline, { variant = 'card', scopeNote = '
   if (headline.now || headline.blocked_on) {
     const footer = element('div', '', 'dm-inline-summary');
     if (headline.now) {
-      footer.append(element('span', `${variant === 'task-header' ? '主线进展：' : '当前进展：'}${headline.now}`, 'dm-inline-now'));
+      footer.append(element('span', `${variant === 'task-header' ? '主线进展：' : '当前进展：'}${cardText(headline.now)}`, 'dm-inline-now'));
     }
     if (headline.blocked_on && headline.blocked_on !== headline.now) {
-      footer.append(element('span', `卡点：${headline.blocked_on}`, 'dm-inline-blocked'));
+      footer.append(element('span', `卡点：${cardText(headline.blocked_on)}`, 'dm-inline-blocked'));
     }
     wrap.append(footer);
   }
