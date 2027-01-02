@@ -25,7 +25,7 @@
 - [GitHub 自动化：检视、开发、Actions 与 CI 改动](features/github-automation.md)
 - [角色配置、规则、能力上限与自动合并](features/roles-and-rules.md)
 - [功能地图与项目活认知](features/feature-map-and-cognition.md)
-- [控制台、项目总览、知识库、发版本与公开看板](features/console-and-workspace.md)
+- [控制台、任务页、知识库、发版本与公开看板](features/console-and-workspace.md)
 - [管理助手、飞书应用机器人与群聊助手](features/assistants-and-channels.md)
 - [定时任务与事件通知订阅](features/schedules-and-notifications.md)
 - [模型连接与用量成本](features/models-and-costs.md)

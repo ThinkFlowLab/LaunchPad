@@ -39,7 +39,7 @@ LaunchPad 是自托管的 GitHub 自动化与 AI 协作平台（Apache-2.0）。
 | 发版 | 控制台「发版本」完成预检、打标签、跟踪 Release 工作流并基于真实提交与 PR 生成发行说明草稿——最后由人点击发布。 |
 | 公开看板 | `/dashboard/` 与单仓 `/boards/<owner>/<repo>/`，无需配置 GitHub Pages，实时呈现 Issue、PR、贡献者与 Actions 趋势。 |
 
-**在 Web 控制台上：** 单项目总览按**角色视图 / 任务视图 / Issue 进展 / PR 进展**实时追踪全部自动化；点开任意任务可查看每一步工具调用、命令输出与故障原因。检视/开发规则、Manager 流程、角色池（可按角色选用 Pi、Claude Code、Codex、iCode、WorkSwarm 执行器与独立模型）、项目知识库与机器规格全部可视化配置——也可以直接用管理助手以自然语言改。管理会话支持图片与语音附件（部署配置转写服务后，语音转写为文字交给模型）。
+**在 Web 控制台上：** 每个项目的**「任务」页**把 Issue、PR 和任务合成一件事一行，写明在等谁、卡在哪；点开任意任务可查看每一步工具调用、命令输出与故障原因。检视/开发规则、Manager 流程、角色池（可按角色选用 Pi、Claude Code、Codex、iCode、WorkSwarm 执行器与独立模型）、项目知识库与机器规格全部可视化配置——也可以直接用管理助手以自然语言改。管理会话支持图片与语音附件（部署配置转写服务后，语音转写为文字交给模型）。
 
 **在飞书里：** 私聊是你的个人管理助手（严格使用你自己的项目权限）：跨项目问答排障、接入新仓库、对话式调整流程、创建与重试任务。把机器人拉进项目群即得群聊助手，按群独立配置发言模式与三维权限（GitHub 档位 / 项目任务权限 / 平台能力），群成员无需各自配置即可 `@` 助手查代码、问进展、派任务。定时任务与 `task.failed`、`ci.failed` 等事件订阅把告警推送到指定私聊或群。
 
@@ -121,7 +121,7 @@ npm run test:e2e  # 500+ Playwright 浏览器测试
 | 登录、初始化与接入第一个仓库 | [登录、系统初始化与仓库接入](docs/features/onboarding-and-access.md) |
 | 了解 GitHub 自动化全貌 | [GitHub 自动化：检视、开发、Actions 与 CI 改动](docs/features/github-automation.md) |
 | 调整权限、规则与自动合并 | [角色配置、规则、能力上限与自动合并](docs/features/roles-and-rules.md) |
-| 玩转控制台、知识库与看板 | [控制台、项目总览、知识库、发版本与公开看板](docs/features/console-and-workspace.md) |
+| 玩转控制台、知识库与看板 | [控制台、任务页、知识库、发版本与公开看板](docs/features/console-and-workspace.md) |
 | 连接飞书私聊与群聊 | [管理助手、飞书应用机器人与群聊助手](docs/features/assistants-and-channels.md) |
 | 配置定时任务与事件通知 | [定时任务与事件通知订阅](docs/features/schedules-and-notifications.md) |
 | 接入模型、查看用量成本 | [模型连接与用量成本](docs/features/models-and-costs.md) |

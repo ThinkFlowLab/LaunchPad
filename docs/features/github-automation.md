@@ -87,7 +87,7 @@
 
 ## 4. Actions 失败排查与提报
 
-在「项目设置 → 自动化规则」（事件来源开关）启用「接收默认分支和版本标签的 Actions 失败事件」（前提：GitHub App 拥有 Actions 读权限且订阅了 `workflow_run` 事件；经 App 首次以 `issue`（可提 Issue）及以上启动的项目默认开启；能力上限低于 `issue` 时不扫描也不处理，因为重跑和提报 Issue 都需要这一档）：
+在「自动化 → 规则」（事件来源开关）启用「接收默认分支和版本标签的 Actions 失败事件」（前提：GitHub App 拥有 Actions 读权限且订阅了 `workflow_run` 事件；经 App 首次以 `issue`（可提 Issue）及以上启动的项目默认开启；能力上限低于 `issue` 时不扫描也不处理，因为重跑和提报 Issue 都需要这一档）：
 
 - **覆盖范围与统一规则单次匹配**：监控默认分支以及指向默认分支历史提交的版本标签上结论为 `failure` 的运行（忽略 PR 运行、取消与跳过）。开关 `actions_failures_enabled` 投影为统一自动化规则引擎中的内置规则 `actions-run-failed`：`workflow_run` Webhook 到达时先按优先级进入统一规则引擎，若已被更高优先级自定义规则（如确定性脚本或自定义分析任务）单次匹配结算，则不再重复扇出到 `ActionsFailures`；未命中高优自定义规则且内置规则启用时才进入失败排查。后台仍保留每 10 分钟一次的 `ActionsFailures` 补扫器作为漏收 Webhook 的补漏事件源，补扫发现的失败运行同样先核对统一规则引擎防重复后再投递分析，同一 `(仓库, run_id, attempt)` 去重。
 - **调查与处理**：自动化规则与 AI 分派创建通用任务检出失败提交并读取失败 job 日志与相关代码：

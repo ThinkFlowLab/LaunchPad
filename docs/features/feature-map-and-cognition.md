@@ -70,7 +70,7 @@
    - 在控制台或飞书私聊管理助手中直接说明“确认 `feature-map.md` 中某节点为预期功能”或“将某方向记入 `product-profile.md` 不做清单与 `decisions-and-lessons.md`”，由助手在你的权限范围内代为落盘。
 3. **内置 Skill 启用与仓库级定制**（完整角色与技能配置说明见 [角色配置、规则、能力上限与自动合并](roles-and-rules.md#4-项目角色池与默认配置)）：
    - **默认项目（`follows_default`）**：开箱自动绑定 `project-cognition`、`issue-feature-review`、`issue-bug-triage`、`scenario-acceptance-and-refactor`（`Independent QA` 默认保持空绑定以维持轻闸门定位），并自动跟随新版内置 Skill；
-   - **存量自定义项目**：不会被强制改写配置；可在「AI 团队 → 角色池」使用「一键勾选推荐技能」按需启用，新版镜像带来内置升级时页面会提示一键升级；未绑定相关 Skill 时，内置提示词底座仍提供精简降级指引；
+   - **存量自定义项目**：不会被强制改写配置；可在「AI 团队 → 角色配置」使用「一键勾选推荐技能」按需启用，新版镜像带来内置升级时页面会提示一键升级；未绑定相关 Skill 时，内置提示词底座仍提供精简降级指引；
    - **按仓库定制方法论**：若某个仓库需要专属检视或建图规则，只需在可信基准分支放入 `.agents/skills/<slug>/SKILL.md` 即可同名覆写内置版本（优先级 `内置 < 仓库 < 控制台`，绝不从未合入外部 PR 检出加载）。
 4. **卫生与安全红线**：所有写入入口均自动脱敏已登记凭据，并拦截明显的一次性过程产物（如 `pr-*-body.md`、`issue-*-pr-body*.md`、`comment-patch.json`、原始日志、临时脚本与二进制图片），保持项目知识长期干净可用。
 
@@ -93,5 +93,5 @@
 - [功能地图与项目活认知架构设计](../design/feature-map-and-cognition.md)
 - [GitHub 自动化：检视、开发、Actions 与 CI 改动](github-automation.md)
 - [角色配置、规则、能力上限与自动合并](roles-and-rules.md)
-- [控制台、项目总览、知识库、发版本与公开看板](console-and-workspace.md)
+- [控制台、任务页、知识库、发版本与公开看板](console-and-workspace.md)
 - [评测任务银行与 RSI](evaluation-and-rsi.md)
