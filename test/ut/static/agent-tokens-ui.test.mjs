@@ -139,7 +139,14 @@ test('#/identity/agent-tokens displays repositories and scopes when creating and
     tab = 'identity';
     location.hash = '#/identity/agent-tokens';
     confirm = () => true;
+    navigator.clipboard = { writeText: async text => { globalThis.copied = text; } };
   `);
+  const secretReads = () => page.requests.filter(request => request.endsWith('/secret'));
+  const preview = () => page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
+  const copyPrompt = async () => {
+    await page.run(`$('identity-panel').querySelector('[data-testid=agent-copy-prompt]').listeners.click[0]()`);
+    return page.run('globalThis.copied');
+  };
 
   await page.run('renderIdentity()');
   const layout = page.$('identity-panel').querySelector('.agent-tokens-layout');
@@ -175,12 +182,17 @@ test('#/identity/agent-tokens displays repositories and scopes when creating and
   assert.match(tok2RowText, /owner\/alpha/);
   assert.match(tok2RowText, /已过期/);
 
-  // 4. Auto-selects the first active viewable token (tok1) and populates the one-click prompt
-  assert.ok(page.requests.includes('GET /api/identity/tokens/tok1/secret'));
-  const initialPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
-  assert.ok(initialPrompt.includes(token1Secret), 'prompt auto-fills first active viewable token');
+  // 4. Auto-selects the first active viewable token (tok1); its full value stays on the server until it is asked for
+  assert.deepEqual(secretReads(), [], 'opening the page reads no token');
+  const initialPrompt = preview();
+  assert.ok(initialPrompt.includes('bpat_111122223333.••••••••'), 'the preview names the first active viewable token, masked');
   assert.match(initialPrompt, /https:\/\/bot\.example\.test\/docs\/agent-bootstrap\.md/);
   assert.match(initialPrompt, /https:\/\/bot\.example\.test\/api\/agent\/v1\/whoami/);
+
+  // Copying is what reads it: the copied text is the preview with the full token in place of the masked one.
+  assert.equal(await copyPrompt(), initialPrompt.replace('bpat_111122223333.••••••••', token1Secret));
+  assert.deepEqual(secretReads(), ['GET /api/identity/tokens/tok1/secret']);
+  assert.equal(preview(), initialPrompt, 'the preview stays masked after a copy');
 
   // 5. Repeatable inline view/hide on existing token
   page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok1').querySelectorAll('button').find(b => b.dataset.tokenAction === 'toggle').click()`);
@@ -206,10 +218,11 @@ test('#/identity/agent-tokens displays repositories and scopes when creating and
   assert.equal(lastPostBody.name, 'Read-Only Beta Watcher');
   assert.deepEqual(lastPostBody.scopes, ['read']);
   assert.deepEqual(lastPostBody.project_ids, ['102']);
-  const tok3Prompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
-  assert.ok(tok3Prompt.includes(token3Secret), 'newly created token fills prompt automatically');
+  const tok3Prompt = preview();
+  assert.ok(tok3Prompt.includes('bpat_aaaabbbbcccc.••••••••'), 'newly created token fills prompt automatically');
   assert.match(tok3Prompt, /授权范围：read；项目范围：owner\/beta/);
-  assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline').textContent`), token3Secret);
+  assert.ok(!textOf(page.$('identity-panel')).includes(token3Secret), 'a new token is not shown until its owner asks');
+  assert.ok((await copyPrompt()).includes(token3Secret));
 
   // 7. Editing tok3 inline: add `tasks` scope, switch to all authorized projects, and extend by 30 days
   page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok3').querySelectorAll('button').find(b => b.dataset.tokenAction === 'edit').click()`);
@@ -255,7 +268,8 @@ test('#/identity/agent-tokens displays repositories and scopes when creating and
   page.run(`$('identity-panel').querySelectorAll('.agent-prompt-lang button').find(b => b.dataset.promptLang === 'en').click()`);
   const enPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
   assert.match(enPrompt, /Please connect to and operate my Launchpad instance at https:\/\/bot\.example\.test/);
-  assert.ok(enPrompt.includes(token3Secret));
+  assert.ok(enPrompt.includes('bpat_aaaabbbbcccc.••••••••'));
+  assert.ok((await copyPrompt()).includes(token3Secret));
   page.run(`$('identity-panel').querySelectorAll('.agent-prompt-lang button').find(b => b.dataset.promptLang === 'zh').click()`);
 
   // Unchecking include-token strips plaintext token to placeholder
@@ -264,9 +278,9 @@ test('#/identity/agent-tokens displays repositories and scopes when creating and
     cb.checked = false;
     cb.listeners.change[0]();
   })()`);
-  const redactedPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
-  assert.ok(!redactedPrompt.includes(token3Secret));
+  const redactedPrompt = preview();
   assert.match(redactedPrompt, /<请替换为你的 bpat_\.\.\. 个人令牌>/);
+  assert.equal(await copyPrompt(), redactedPrompt);
 
   // 9. Manual docs section at bottom keeps doc links & snippets
   const manualText = textOf(layout.children[3]);
@@ -281,6 +295,22 @@ test('#/identity/agent-tokens displays repositories and scopes when creating and
   assert.ok(page.requests.includes('DELETE /api/identity/tokens/tok3'));
   assert.equal(page.run(`$('identity-panel').querySelectorAll('.agent-token-row').some(r => r.dataset.tokenId === 'tok3')`), false);
   assert.doesNotMatch(textOf(page.$('identity-panel')), /已撤销/);
+  assert.match(textOf(page.$('identity-panel').querySelector('.agent-prompt-selected')), /bpat_111122223333/);
+
+  // Nothing above but the first copy and the first reveal of tok1 read a token, and both used one read.
+  assert.deepEqual(secretReads(), ['GET /api/identity/tokens/tok1/secret']);
+
+  // 11. Choosing another token reads nothing; when the browser refuses the clipboard, a second click copies it.
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok2').querySelectorAll('button').find(b => b.dataset.tokenAction === 'select').click()`);
+  assert.ok(preview().includes('bpat_444455556666.••••••••'));
+  assert.equal(secretReads().length, 1);
+  page.run(`navigator.clipboard.writeText = async text => { globalThis.copied = null; navigator.clipboard.writeText = async text => { globalThis.copied = text; }; throw new Error('NotAllowedError'); }`);
+  assert.equal(await copyPrompt(), null);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(page.run(`$('identity-panel').querySelector('[data-testid=agent-copy-prompt]').textContent`), '已取到令牌，请再点一次');
+  assert.ok((await copyPrompt()).includes(token2Secret));
+  assert.deepEqual(secretReads(), ['GET /api/identity/tokens/tok1/secret', 'GET /api/identity/tokens/tok2/secret']);
+  assert.ok(!textOf(page.$('identity-panel')).includes(token2Secret), 'the page itself never shows the token that was copied');
 });
 
 test('Agent API & Skill stays permanently pinned in the desktop sidebar footer across all scopes, roles, and locales, and highlights exclusively on #/identity/agent-tokens', () => {
