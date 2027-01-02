@@ -83,7 +83,7 @@ function readProjectHealth(view) {
 function retryProjectHealth(view) { view.healthFailed = ''; const asking = readProjectHealth(view); view.draw(); return asking; }
 /** The figures of 30 days. Those of an earlier read stay until the new ones are there. */
 async function readProjectMonth(view, id) {
-  const state = view.months.get(id) || { data: null, failed: '' }; view.months.set(id, state);
+  const state = view.months.get(id) || { data: null, failed: '' }; view.months.set(id, state); state.failed = '';
   try { state.data = await api(`/api/repositories/${id}/pr-metrics/overview?window=30d`); state.failed = ''; } catch (err) { state.data = null; state.failed = readErrorText(err); }
   if (projectList === view) view.draw();
 }
@@ -243,11 +243,14 @@ function projectFigures(row, view) {
   const head = element('div', '', 'project-figures-head'), ranges = element('div', '', 'dm-segment-group');
   ranges.setAttribute('role', 'group'); ranges.setAttribute('aria-label', t('projects.range'));
   for (const [range, on] of [['7d', !month], ['30d', !!month]]) {
-    const pick = button(t('projects.range_' + range), () => { if (on) return; if (range === '7d') view.months.delete(id); else void readProjectMonth(view, id); view.draw(); }, 'quiet dm-segment-btn');
+    const pick = button(t('projects.range_' + range), () => { if (on && !month?.failed) return; if (range === '7d') view.months.delete(id); else void readProjectMonth(view, id); view.draw(); }, 'quiet dm-segment-btn');
     pick.setAttribute('aria-pressed', String(on)); pick.dataset.part = 'range-' + range; ranges.append(pick);
   }
   head.append(ranges, Object.assign(element('a', t('projects.open_health')), { href: `#/projects/${id}/health` }));
-  if (month?.failed) { const failed = element('p', t('projects.month_failed', { error: month.failed }), 'view-error'); failed.setAttribute('role', 'alert'); nodes.push(failed); }
+  if (month?.failed) {
+    const failed = element('p', t('projects.month_failed', { error: month.failed }), 'view-error'); failed.setAttribute('role', 'alert');
+    const again = button(t('projects.health_retry'), () => { void readProjectMonth(view, id); view.draw(); }, 'btn-text'); again.dataset.part = 'month-retry'; failed.append(' ', again); nodes.push(failed);
+  }
   // Only what follows the chosen range is read again; the other figures name their own span.
   const velocity = data ? { merged: data.velocity.merged_window_count, half: data.velocity.merge_time_window_p50_hours, most: data.velocity.merge_time_window_p90_hours }
     : { merged: health.merged_7d, half: health.merge_p50_hours, most: health.merge_p90_hours };

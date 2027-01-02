@@ -177,6 +177,18 @@ test('an opened line lists the figures, and 30 days are read from the project it
   row('1').querySelector('[data-part="range-7d"]').click(); assert.match(figure('merged'), /合入的 PR 3 /);
 });
 
+test('30 days that could not be read can be asked for again, from the message and from the range', async t => {
+  const window = '/api/repositories/1/pr-metrics/overview?window=30d', overview = { velocity: { merged_window_count: 21 }, formal_approval: {} }; let status = 503;
+  const { row, reads, settle } = await open(t, { health: [figures('1')], respond: (method, url) => url === window ? [status, status === 200 ? overview : { error: 'unavailable' }] : null });
+  const merged = () => textOf(row('1').querySelector('[data-figure="merged"]')), part = name => row('1').querySelector(`[data-part="${name}"]`);
+  part('toggle').click(); part('range-30d').click(); await settle();
+  assert.match(textOf(row('1').querySelector('.view-error')), /^近 30 天的数字读取失败：.*下面是近 7 天的。 重新读取$/); assert.match(merged(), /合入的 PR 3 /);
+  part('range-30d').click(); await settle(); assert.equal(reads(window), 2, 'the range that is already chosen asks again after a failure');
+  status = 200; part('month-retry').click(); assert.equal(row('1').querySelector('.view-error'), null, 'the message goes while it is read'); await settle();
+  assert.equal(reads(window), 3); assert.match(merged(), /合入的 PR 21/);
+  part('range-30d').click(); await settle(); assert.equal(reads(window), 3, 'nothing to ask for when it is there');
+});
+
 test('the checks of the branch lead to the public board when there is one, and a gate nobody set up is said', async t => {
   const { row, cell } = await open(t, { health: [figures('1', { public_board_url: 'https://boards.example.test/boards/acme/one/' }), figures('2', { main_ci_status: 'unknown' })], integrations: [{ repository_id: '2', gate_state: 'none', stale: false }] });
   assert.equal(row('1').querySelector('[data-part="branch"]').href, 'https://boards.example.test/boards/acme/one/#ci');
