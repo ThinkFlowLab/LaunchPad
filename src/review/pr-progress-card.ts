@@ -35,6 +35,7 @@ const mainlineStageIcons: Record<string, string> = {
   failed: '✕',
   waiting: '◷',
   skipped: '–',
+  not_started: '○',
   unknown: '?',
 };
 const mainlineStageTitles: Record<string, { zh: string; en: string }> = {
@@ -178,13 +179,14 @@ function englishStageLabel(mainline: DeliveryMainline, st: DeliveryStage): strin
     if (st.state === 'active') return mainline.pull_requests?.length ? 'developing next PR' : 'developing';
     if (st.state === 'blocked') return mainline.has_conflict ? 'merge conflict' : 'blocked';
     if (st.state === 'skipped') return mainline.github_state === 'closed' ? 'closed' : 'not required';
-    if (st.state === 'waiting') return 'not opened';
+    if (st.state === 'waiting' || st.state === 'not_started') return 'not opened';
     if ((mainline.pull_requests?.length ?? 0) > 1) return `${mainline.pull_requests.length} PRs`;
     if (primaryPr) return `PR #${primaryPr.number}`;
     return 'opened';
   }
   if (st.key === 'gate') {
     if (st.state === 'skipped') return '—';
+    if (st.state === 'not_started') return 'not started';
     const gate = primaryPr?.gate ?? null;
     if (gate) {
       if (gate.configured) {
@@ -208,6 +210,7 @@ function englishStageLabel(mainline: DeliveryMainline, st: DeliveryStage): strin
   }
   if (st.key === 'review') {
     if (st.state === 'skipped') return mainline.github_state === 'closed' ? 'closed' : '—';
+    if (st.state === 'not_started') return 'not started';
     const rev = primaryPr?.review ?? null;
     if (st.state === 'done') {
       if (mainline.merged) return 'merged';
@@ -235,6 +238,7 @@ function englishStageLabel(mainline: DeliveryMainline, st: DeliveryStage): strin
   // merge
   if (st.state === 'done') return mainline.merged ? 'merged' : 'closed';
   if (st.state === 'skipped') return mainline.object_type === 'pr' ? 'closed unmerged' : 'not required';
+  if (st.state === 'not_started') return 'not started';
   const mq = primaryPr?.merge_queue ?? null;
   const mqStale = Boolean(mq?.locked_head_sha && primaryPr?.head_sha && mq.locked_head_sha.toLowerCase() !== primaryPr.head_sha.toLowerCase());
   if (mq && !mqStale) {

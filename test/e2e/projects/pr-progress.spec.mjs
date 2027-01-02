@@ -153,12 +153,15 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(page.locator('[data-delivery-bucket="all"] strong')).toHaveText('6');
     await expect(page.locator('a[data-delivery-bucket="done"] strong')).toHaveText('2');
     await expect(page.locator('.dm-row')).toHaveCount(6);
-    // Bot PRs #201 & #202 fold cleanly into their source Issues (#101 & #102) on the unified mainline
+    // Bot PRs #201 & #202 fold cleanly into their source Issues (#101 & #102) on the unified mainline;
+    // standalone human PRs explicitly display `人类 PR`, and draft PR #205 grays out unreached stages as `not_started`.
     await expect(page.locator('.dm-row[data-issue-number="101"]')).toContainText('PR #201');
     await expect(page.locator('.dm-row[data-issue-number="101"]')).toContainText('Bot PR');
     await expect(page.locator('.dm-row[data-issue-number="102"]')).toContainText('PR #202');
     await expect(page.locator('.dm-row[data-issue-number="102"]')).toContainText('Bot PR');
+    await expect(page.locator('.dm-row[data-pr-number="204"]')).toContainText('人类 PR');
     await expect(page.locator('.dm-row[data-pr-number="204"]')).toContainText('待人工检视');
+    await expect(page.locator('.dm-row[data-pr-number="205"] [data-stage-state="not_started"]')).toHaveCount(3);
 
     // 3. Expand PR #204 inline mainline drawer: no bogus Issue "关联 PR（0）", shows collapsed stage history
     await page.locator('[data-delivery-toggle="pr:204"]').click();
@@ -185,11 +188,16 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
 
     await page.locator('[data-delivery-bucket="all"]').click();
     await expect(page.locator('.dm-row')).toHaveCount(6);
-    await page.getByLabel('仅 Bot PR').check();
+    await page.locator('[data-delivery-origin="bot"]').click();
     await expect(page.locator('.dm-row')).toHaveCount(2);
     await expect(page.locator('.dm-row[data-issue-number="101"]')).toBeVisible();
     await expect(page.locator('.dm-row[data-issue-number="102"]')).toBeVisible();
-    await page.getByLabel('仅 Bot PR').uncheck();
+    await page.locator('[data-delivery-origin="human"]').click();
+    await expect(page.locator('.dm-row')).toHaveCount(4);
+    await expect(page.locator('.dm-row[data-pr-number="204"]')).toBeVisible();
+    await page.locator('[data-delivery-type="issue"]').click();
+    await expect(page.locator('.dm-row')).toHaveCount(0);
+    await page.locator('[data-delivery-clear]').click();
     await expect(page.locator('.dm-row')).toHaveCount(6);
 
     const search = page.getByLabel('搜索交付事项');

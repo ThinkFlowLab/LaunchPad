@@ -3,15 +3,13 @@ import assert from 'node:assert/strict';
 import { loadConsole } from '../../fixtures/console-page.mjs';
 
 const textOf = node => [node.textContent, ...(node.children || []).flatMap(textOf)].join(' ');
-const findByTestId = (node, id) => {
-  if (!node) return null;
-  if (node.dataset?.testid === id) return node;
-  for (const child of node.children || []) {
-    const found = findByTestId(child, id);
-    if (found) return found;
-  }
-  return null;
+const findAll = (node, pred, out = []) => {
+  if (!node) return out;
+  if (pred(node)) out.push(node);
+  for (const child of node.children || []) findAll(child, pred, out);
+  return out;
 };
+const findByTestId = (node, id) => findAll(node, n => n.dataset?.testid === id)[0] || null;
 
 function makeSampleMainline(overrides = {}) {
   return {
@@ -229,6 +227,55 @@ test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, re
   assert.match(mergedText, /旧提交曾移出队列/);
   assert.match(mergedText, /队列必需检查未通过/);
   assert.doesNotMatch(mergedText, /CI_FAILURE/);
+
+  // Multi-PR Issue with Bot + Human PR shows `Bot + 人类 PR`, marks governing PR, and renders per-PR 5-stage mini tracks on expand
+  const multiPrItem = makeSampleMainline({
+    pr_origin: 'mixed',
+    governing_pr_number: 9125,
+    pull_requests: [
+      { ...item.pull_requests[0], stages: item.stages },
+      {
+        ...item.pull_requests[0],
+        number: 9128,
+        title: 'fix: maintainer polish',
+        url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/9128',
+        detail_url: '#/projects/101/delivery/pr/9128',
+        is_bot_pr: false,
+        author_login: 'alice',
+        linked_by: 'closing_keyword',
+        shared_with_issues: [],
+        stages: item.stages.map(s => ({ ...s, state: s.key === 'merge' ? 'not_started' : 'done', label: s.key === 'merge' ? '待合入' : '已完成' })),
+      },
+    ],
+  });
+  const multiRow = page.run(`renderDeliveryProgressRow(${JSON.stringify(multiPrItem)}, { expanded: true, detail: ${JSON.stringify({ ...detail, item: multiPrItem })}, loading: false, err: null, onToggle: () => {} })`);
+  const multiText = textOf(multiRow);
+  assert.match(multiText, /Bot \+ 人类 PR/);
+  assert.match(multiText, /人类 PR · @alice/);
+  assert.match(multiText, /当前主线主导/);
+  assert.equal(findAll(multiRow, n => n.dataset?.testid === 'dm-pr-mini-track').length, 2, 'multi-PR cards each display a compact 5-stage track');
+  assert.equal(findAll(multiRow, n => n.classList?.contains('dm-linked-pr-chip') && n.classList?.contains('is-governing')).length, 1, 'governing PR chip is highlighted');
+
+  // Standalone human PR shows purple PR chip, `人类 PR · @alice`, and gray `not_started` stage
+  const humanPrRow = page.run(`renderDeliveryProgressRow(${JSON.stringify(makeSampleMainline({
+    object_type: 'pr',
+    number: 9200,
+    detail_url: '#/projects/101/delivery/pr/9200',
+    is_bot_pr: false,
+    pr_origin: 'human',
+    governing_pr_number: 9200,
+    stages: [
+      { key: 'issue', title: 'Issue', state: 'skipped', label: '无关联 Issue', detail: null, stale: false, updated_at: null },
+      { key: 'pr', title: 'PR', state: 'done', label: 'PR #9200 已提交', detail: null, stale: false, updated_at: null },
+      { key: 'gate', title: '门禁', state: 'not_started', label: '草稿待触发', detail: null, stale: false, updated_at: null },
+      { key: 'review', title: '检视', state: 'not_started', label: '草稿待转正', detail: null, stale: false, updated_at: null },
+      { key: 'merge', title: '合入', state: 'not_started', label: '草稿待转正', detail: null, stale: false, updated_at: null },
+    ],
+    pull_requests: [{ ...item.pull_requests[0], number: 9200, is_bot_pr: false, author_login: 'alice' }],
+  }))}, { expanded: false, detail: null, loading: false, err: null, onToggle: () => {} })`);
+  assert.equal(humanPrRow.dataset.prOrigin, 'human');
+  assert.match(textOf(humanPrRow), /人类 PR · @alice/);
+  assert.equal(findAll(humanPrRow, n => n.dataset?.stageState === 'not_started').length, 3);
 });
 
 test('workspaceOverview on overview/delivery-progress collapses flow stats by default, shows required-checks hint, and paginates', async t => {
@@ -241,11 +288,17 @@ test('workspaceOverview on overview/delivery-progress collapses flow stats by de
       const off = Number(qs.get('offset') || 0);
       return [200, {
         items: [{ ...sampleItem, number: 9124 - off }],
-        counts: { all: 25, needs_human: 10, bot_working: 5, waiting_ci_or_queue: 10, done: 3, high_risk_stale: 1, conflicted: 2, only_bot: 4 },
+        counts: {
+          all: 25, needs_human: 10, bot_working: 5, waiting_ci_or_queue: 10, done: 3,
+          high_risk_stale: 1, conflicted: 2, gate_failed: 3, in_queue: 1, only_bot: 4,
+          type_all: 25, type_issue: 18, type_pr: 7,
+          origin_all: 25, origin_bot: 4, origin_human: 11, origin_no_pr: 10,
+        },
         total: 25,
         has_more: off + 20 < 25,
         limit: 20,
         offset: off,
+        sort: 'priority',
         required_checks_configured: false,
         required_checks_source: 'unconfigured',
         sampled_at: '2026-12-10T10:00:00.000Z',
@@ -284,4 +337,21 @@ test('workspaceOverview on overview/delivery-progress collapses flow stats by de
 
   const pageLinks = root.querySelectorAll('nav.console-inbox-paging a').map(a => ({ text: textOf(a).trim(), href: a.href }));
   assert.deepEqual(pageLinks, [{ text: '下一页', href: '#/projects/101/overview/delivery-progress.all.20' }]);
+
+  // Verify quick-filter segmented controls (type + origin), focus pills, and sort control exist and trigger API query params
+  assert.equal(findAll(root, n => Boolean(n.dataset?.deliveryType)).length, 3);
+  assert.equal(findAll(root, n => Boolean(n.dataset?.deliveryOrigin)).length, 4);
+  assert.ok(findAll(root, n => n.dataset?.deliveryFilter === 'gate_failed')[0]);
+  assert.ok(findAll(root, n => n.dataset?.deliveryFilter === 'in_queue')[0]);
+  assert.ok(findAll(root, n => Boolean(n.dataset?.deliverySort))[0]);
+  const clearBtn = findAll(root, n => Boolean(n.dataset?.deliveryClear))[0];
+  assert.ok(clearBtn && clearBtn.hidden, 'clear button stays hidden when no secondary filter is active');
+
+  findAll(root, n => n.dataset?.deliveryOrigin === 'human')[0].click();
+  await settle();
+  assert.ok(seenUrls.some(u => u.includes('origin=human')), 'origin=human forwarded to API');
+  assert.equal(clearBtn.hidden, false, 'clear button appears once secondary filter is active');
+  clearBtn.click();
+  await settle();
+  assert.equal(clearBtn.hidden, true, 'clear button hides after resetting filters');
 });

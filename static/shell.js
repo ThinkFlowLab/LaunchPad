@@ -878,6 +878,8 @@ consoleIcon.shapes = {
   cpu: [['rect', { x: '7', y: '7', width: '10', height: '10', rx: '1.5' }], ['path', { d: 'M12 3.5v3.5M12 17v3.5M3.5 12H7M17 12h3.5M6.2 6.2l2 2M15.8 15.8l2 2M17.8 6.2l-2 2M8.2 15.8l-2 2' }]],
   map: [['path', { d: 'M9 4.5 3.5 7v13L9 17.5 15 20.5 20.5 18V5L15 7.5z' }], ['path', { d: 'M9 4.5v13M15 7.5v13' }]],
   bot: [['rect', { x: '5', y: '8', width: '14', height: '11', rx: '2.5' }], ['path', { d: 'M12 8V4.5M9.5 4.5h5' }], ['circle', { cx: '9.2', cy: '13', r: '1' }], ['circle', { cx: '14.8', cy: '13', r: '1' }]],
+  issue: [['circle', { cx: '12', cy: '12', r: '8.5' }], ['circle', { cx: '12', cy: '12', r: '2', fill: 'currentColor', stroke: 'none' }]],
+  pr: [['circle', { cx: '6.5', cy: '6.5', r: '2.3' }], ['circle', { cx: '6.5', cy: '17.5', r: '2.3' }], ['circle', { cx: '17.5', cy: '17.5', r: '2.3' }], ['path', { d: 'M6.5 8.8v6.4' }], ['path', { d: 'M13 6.5h2.5a2 2 0 0 1 2 2v6.7' }], ['path', { d: 'M15 4.5 13 6.5l2 2' }]],
   download: [['path', { d: 'M12 4v11' }], ['path', { d: 'M8 11.5 12 15.5 16 11.5' }], ['path', { d: 'M5 19h14' }]],
   folder: [['path', { d: 'M3.5 7.5A1.5 1.5 0 0 1 5 6h5l2 2.5h7A1.5 1.5 0 0 1 20.5 10v7.5a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z' }]],
   file: [['path', { d: 'M6 4h8l4 4v12H6zM14 4v4h4M9 12h6M9 16h6' }]],

@@ -257,7 +257,7 @@ export async function loadPrMainlineContext(
   }
 
   const [missingMetrics, requiredByRepo, defaultBranchByRepo, checksByRepoSha, mergeQueueByPr, policyModeByRepo, approvalEvalByPrSha] = await Promise.all([
-    missingRepos.length ? sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.base_ref, m.updated_at,
+    missingRepos.length ? sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.author_login, m.base_ref, m.updated_at,
         m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
         m.target_is_default_branch, m.formal_non_author_approved, m.human_approvals_count, m.first_approved_at,
         m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name
@@ -294,6 +294,7 @@ export async function loadPrMainlineContext(
 function enrichPrRowWithMetrics(derived: Record<string, any>, metric: Row | undefined, nowMs: number): Record<string, any> {
   if (!metric) {
     return {
+      author_login: null,
       is_high_risk: false,
       high_risk_stale: false,
       high_risk_sla_hours: null,
@@ -323,8 +324,10 @@ function enrichPrRowWithMetrics(derived: Record<string, any>, metric: Row | unde
   const mergeableState = String(metric.mergeable_state || 'unknown');
   const hasConflict = isOpenNonDraft && mergeableState === 'dirty';
   const highRiskStale = isOpenNonDraft && isHighRisk && ageHours > slaHours;
+  const authorLogin = typeof metric.author_login === 'string' && metric.author_login.trim() ? metric.author_login.trim() : null;
   return {
     ...derived,
+    author_login: authorLogin,
     is_high_risk: isHighRisk,
     high_risk_stale: highRiskStale,
     high_risk_sla_hours: slaHours,
@@ -475,10 +478,35 @@ async function loadIssuePrEdges(
   return [...seen.values()];
 }
 
+const VALID_OBJECT_TYPES = new Set(['all', 'issue', 'pr']);
+const VALID_ORIGINS = new Set(['all', 'bot', 'human', 'no_pr']);
+const VALID_SORTS = new Set(['priority', 'updated', 'waiting', 'number']);
+const ACTIVE_QUEUE_STATES = new Set(['queued', 'preparing', 'verifying', 'merging']);
+
+function hasFailedGate(item: DeliveryMainline): boolean {
+  if (item.stages[2]?.state === 'failed') return true;
+  return item.pull_requests.some(p => !p.merged && p.github_state !== 'closed' && p.stages[2]?.state === 'failed');
+}
+
+function isInMergeQueue(item: DeliveryMainline): boolean {
+  return item.pull_requests.some(
+    p => !p.merged && p.github_state !== 'closed' && p.merge_queue && ACTIVE_QUEUE_STATES.has(p.merge_queue.state),
+  );
+}
+
+function matchesOrigin(item: DeliveryMainline, origin: string): boolean {
+  if (origin === 'all') return true;
+  if (origin === 'bot') return item.pr_origin === 'bot' || item.pr_origin === 'mixed';
+  if (origin === 'human') return item.pr_origin === 'human' || item.pr_origin === 'mixed';
+  if (origin === 'no_pr') return item.pr_origin === 'none';
+  return true;
+}
+
 function matchesSearchQuery(item: DeliveryMainline, q: string): boolean {
   if (!q) return true;
   const numMatch = /^#?([1-9]\d*)$/.exec(q);
   const lower = q.toLowerCase();
+  const handle = lower.startsWith('@') ? lower.slice(1) : lower;
   if (numMatch) {
     const n = Number(numMatch[1]);
     if (item.number === n) return true;
@@ -487,6 +515,7 @@ function matchesSearchQuery(item: DeliveryMainline, q: string): boolean {
   }
   if (item.title && item.title.toLowerCase().includes(lower)) return true;
   if (item.pull_requests.some(p => p.title && p.title.toLowerCase().includes(lower))) return true;
+  if (handle && item.pull_requests.some(p => p.author_login && p.author_login.toLowerCase().includes(handle))) return true;
   if (item.linked_issues.some(i => i.title && i.title.toLowerCase().includes(lower))) return true;
   return false;
 }
@@ -504,11 +533,21 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
   const bucketFilter = url.searchParams.get('bucket')?.trim() || 'all';
   if (!VALID_BUCKETS.has(bucketFilter)) fail(400, 'invalid_delivery_bucket');
 
+  const objectTypeFilter = url.searchParams.get('object_type')?.trim() || 'all';
+  if (!VALID_OBJECT_TYPES.has(objectTypeFilter)) fail(400, 'invalid_object_type');
+
   const includeDoneParam = parseBoolParam(url, 'include_done', 'invalid_include_done');
   const includeDone = includeDoneParam || bucketFilter === 'done';
   const onlyBot = parseBoolParam(url, 'only_bot', 'invalid_only_bot');
+  const rawOrigin = url.searchParams.get('origin')?.trim() || '';
+  const originFilter = rawOrigin || (onlyBot ? 'bot' : 'all');
+  if (!VALID_ORIGINS.has(originFilter)) fail(400, 'invalid_origin');
   const highRiskOnly = parseBoolParam(url, 'high_risk', 'invalid_high_risk');
   const conflictedOnly = parseBoolParam(url, 'conflicted', 'invalid_conflicted');
+  const gateFailedOnly = parseBoolParam(url, 'gate_failed', 'invalid_gate_failed');
+  const inQueueOnly = parseBoolParam(url, 'in_queue', 'invalid_in_queue');
+  const sortMode = url.searchParams.get('sort')?.trim() || 'priority';
+  if (!VALID_SORTS.has(sortMode)) fail(400, 'invalid_sort');
   const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
 
   const limit = Number(url.searchParams.get('limit') || 20);
@@ -525,7 +564,7 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
   const [issueObjects, prObjectsRaw, metricRows] = await Promise.all([
     boardObjects(store, user, 'issue', { repoId, includeClosed: true, q: '' }),
     boardObjects(store, user, 'pr', { repoId, includeClosed: true, q: '' }),
-    sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.base_ref, m.updated_at,
+    sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.author_login, m.base_ref, m.updated_at,
         m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
         m.target_is_default_branch, m.formal_non_author_approved, m.human_approvals_count, m.first_approved_at,
         m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name
@@ -705,16 +744,34 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
     allItems.push(standalonePrAsMainline(rId, fullName, pr, linkedIssues));
   }
 
-  // Apply search + secondary filters first, then compute deduplicated bucket counts.
+  // Apply search + secondary filters, and compute cross-facet deduplicated counts so every quick-filter badge is accurate.
   const searched = q ? allItems.filter(item => matchesSearchQuery(item, q)) : allItems;
-  const scoped = searched.filter(item => {
-    if (onlyBot && !item.is_bot_pr) return false;
+  const matchesFocus = (item: DeliveryMainline) => {
     if (highRiskOnly && !item.high_risk_stale) return false;
     if (conflictedOnly && !item.has_conflict) return false;
+    if (gateFailedOnly && !hasFailedGate(item)) return false;
+    if (inQueueOnly && !isInMergeQueue(item)) return false;
     return true;
-  });
+  };
+  const matchesBucketVisibility = (item: DeliveryMainline) => (
+    bucketFilter === 'all' ? (includeDone || item.bucket !== 'done') : item.bucket === bucketFilter
+  );
+  const matchesType = (item: DeliveryMainline) => objectTypeFilter === 'all' || item.object_type === objectTypeFilter;
+  const matchesOriginWithLegacy = (item: DeliveryMainline) => (
+    matchesOrigin(item, originFilter) && (!onlyBot || item.is_bot_pr)
+  );
+
+  const scoped = searched.filter(item => matchesType(item) && matchesOriginWithLegacy(item) && matchesFocus(item));
 
   // Deduplicated counts by canonical `count_key` so one PR linked to multiple Issues is never double-counted in top pills.
+  const dedupCount = (items: DeliveryMainline[], predicate: (item: DeliveryMainline) => boolean = () => true) => {
+    const keys = new Set<string>();
+    for (const item of items) {
+      if (predicate(item)) keys.add(item.count_key);
+    }
+    return keys.size;
+  };
+
   const seenKeysByBucket: Record<DeliveryBucket, Set<string>> = {
     needs_human: new Set(),
     bot_working: new Set(),
@@ -723,58 +780,70 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
   };
   const activeDedupKeys = new Set<string>();
   const allDedupKeys = new Set<string>();
-  let highRiskStaleCount = 0;
-  let conflictedCount = 0;
-  let botCount = 0;
-  const seenHighRisk = new Set<string>();
-  const seenConflicted = new Set<string>();
-  const seenBot = new Set<string>();
-
-  for (const item of searched) {
-    if (item.bucket !== 'done' || includeDone) {
-      if (item.high_risk_stale && !seenHighRisk.has(item.count_key)) { seenHighRisk.add(item.count_key); highRiskStaleCount++; }
-      if (item.has_conflict && !seenConflicted.has(item.count_key)) { seenConflicted.add(item.count_key); conflictedCount++; }
-      if (item.is_bot_pr && !seenBot.has(item.count_key)) { seenBot.add(item.count_key); botCount++; }
-    }
-  }
-
   for (const item of scoped) {
     seenKeysByBucket[item.bucket].add(item.count_key);
     allDedupKeys.add(item.count_key);
     if (item.bucket !== 'done') activeDedupKeys.add(item.count_key);
   }
 
+  const visibleInBucket = searched.filter(matchesBucketVisibility);
+  const forTypeFacet = visibleInBucket.filter(item => matchesOriginWithLegacy(item) && matchesFocus(item));
+  const forOriginFacet = visibleInBucket.filter(item => matchesType(item) && matchesFocus(item));
+  const forFocusFacet = visibleInBucket.filter(item => matchesType(item) && matchesOriginWithLegacy(item));
+
+  const originBotCount = dedupCount(forOriginFacet, item => matchesOrigin(item, 'bot'));
   const counts = {
     all: includeDone ? allDedupKeys.size : activeDedupKeys.size,
     needs_human: seenKeysByBucket.needs_human.size,
     bot_working: seenKeysByBucket.bot_working.size,
     waiting_ci_or_queue: seenKeysByBucket.waiting_ci_or_queue.size,
     done: seenKeysByBucket.done.size,
-    high_risk_stale: highRiskStaleCount,
-    conflicted: conflictedCount,
-    only_bot: botCount,
+    high_risk_stale: dedupCount(forFocusFacet, item => item.high_risk_stale),
+    conflicted: dedupCount(forFocusFacet, item => item.has_conflict),
+    gate_failed: dedupCount(forFocusFacet, hasFailedGate),
+    in_queue: dedupCount(forFocusFacet, isInMergeQueue),
+    only_bot: originBotCount,
+    type_all: dedupCount(forTypeFacet),
+    type_issue: dedupCount(forTypeFacet, item => item.object_type === 'issue'),
+    type_pr: dedupCount(forTypeFacet, item => item.object_type === 'pr'),
+    origin_all: dedupCount(forOriginFacet),
+    origin_bot: originBotCount,
+    origin_human: dedupCount(forOriginFacet, item => matchesOrigin(item, 'human')),
+    origin_no_pr: dedupCount(forOriginFacet, item => matchesOrigin(item, 'no_pr')),
   };
 
-  const filtered = scoped.filter(item => {
-    if (bucketFilter === 'all') return includeDone ? true : item.bucket !== 'done';
-    return item.bucket === bucketFilter;
-  });
+  const filtered = scoped.filter(matchesBucketVisibility);
 
-  // Deterministic non-overlapping pagination sort:
-  // bucket_priority ASC, waiting_since ASC NULLS LAST (or last_activity DESC for done), repository_id ASC, object_type ASC, object_number DESC
+  // Deterministic non-overlapping pagination sort across all supported sort modes.
   filtered.sort((a, b) => {
-    const pa = DELIVERY_BUCKET_PRIORITY[a.bucket];
-    const pb = DELIVERY_BUCKET_PRIORITY[b.bucket];
-    if (pa !== pb) return pa - pb;
-    if (a.bucket === 'done' && b.bucket === 'done') {
+    if (sortMode === 'updated') {
       const lc = String(b.last_activity || '').localeCompare(String(a.last_activity || ''));
       if (lc !== 0) return lc;
-    } else {
+    } else if (sortMode === 'waiting') {
       const wa = a.waiting_since;
       const wb = b.waiting_since;
       if (wa && wb && wa !== wb) return wa.localeCompare(wb);
       if (wa && !wb) return -1;
       if (!wa && wb) return 1;
+      const pa = DELIVERY_BUCKET_PRIORITY[a.bucket];
+      const pb = DELIVERY_BUCKET_PRIORITY[b.bucket];
+      if (pa !== pb) return pa - pb;
+    } else if (sortMode === 'number') {
+      if (a.number !== b.number) return b.number - a.number;
+    } else {
+      const pa = DELIVERY_BUCKET_PRIORITY[a.bucket];
+      const pb = DELIVERY_BUCKET_PRIORITY[b.bucket];
+      if (pa !== pb) return pa - pb;
+      if (a.bucket === 'done' && b.bucket === 'done') {
+        const lc = String(b.last_activity || '').localeCompare(String(a.last_activity || ''));
+        if (lc !== 0) return lc;
+      } else {
+        const wa = a.waiting_since;
+        const wb = b.waiting_since;
+        if (wa && wb && wa !== wb) return wa.localeCompare(wb);
+        if (wa && !wb) return -1;
+        if (!wa && wb) return 1;
+      }
     }
     const rc = a.repository_id.localeCompare(b.repository_id);
     if (rc !== 0) return rc;
@@ -805,6 +874,7 @@ export async function listDeliveryProgress(store: Store, user: Actor, url: URL):
     has_more: offset + page.length < filtered.length,
     limit,
     offset,
+    sort: sortMode,
     required_checks_configured: requiredChecksConfigured,
     required_checks_source: requiredChecksSource,
     sampled_at: new Date().toISOString(),
@@ -1000,7 +1070,22 @@ async function loadSingleDeliveryObject(
       const enriched = enrichPrRowWithMetrics(derivedMap.get(pk)!, ctx.metricByPr.get(pk), nowMs);
       const edge = issueEdges.find(e => e.prNumber === pNum);
       const sharedWith = edges.filter(e => e.prNumber === pNum && e.issueNumber !== objectNumber).map(e => e.issueNumber);
+      const linkedIssuesForPr = [
+        {
+          number: objectNumber,
+          title: issueRow.title ? String(issueRow.title) : null,
+          url: /^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/issues/${objectNumber}` : null,
+          linked_by: edge?.linkedBy ?? ('closing_keyword' as const),
+        },
+        ...sharedWith.map(n => ({
+          number: n,
+          title: null,
+          url: /^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/issues/${n}` : null,
+          linked_by: edges.find(e => e.prNumber === pNum && e.issueNumber === n)?.linkedBy ?? ('closing_keyword' as const),
+        })),
+      ];
       return buildPrMainlineFromContext(repoId, fullName, enriched, ctx, {
+        linkedIssues: linkedIssuesForPr,
         linkedBy: edge?.linkedBy ?? null,
         sharedWithIssues: sharedWith,
       });
@@ -1222,7 +1307,7 @@ export async function attachMainlineToIssueRows(
         JOIN unnest(${list.map(p => p.repoId)}::text[], ${list.map(p => p.prNumber)}::bigint[]) AS k(r, n)
           ON o.repository_id=k.r AND o.object_number=k.n
         WHERE o.object_type='pr'`,
-      sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.base_ref, m.updated_at,
+      sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.author_login, m.base_ref, m.updated_at,
           m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
           m.target_is_default_branch, m.formal_non_author_approved, m.human_approvals_count, m.first_approved_at,
           m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name
@@ -1288,9 +1373,25 @@ export async function attachMainlineToIssueRows(
         derivedMap.set(pk, enrichPrRowWithMetrics(raw, metricByPr.get(pk), nowMs));
       }
       const ctx = await loadPrMainlineContext(store, prObjs, derivedMap, metricByPr);
+      const issueTitleByKey = new Map(issueRows.map(r => [`${r.repository_id}:${r.number}`, r.title ? String(r.title) : null]));
+      const issuesByPrKey = new Map<string, Array<{ issueNumber: number; linkedBy: 'closing_keyword' | 'bot_source_issue' }>>();
+      for (const e of edges) {
+        const pk = `${e.repoId}:${e.prNumber}`;
+        let list = issuesByPrKey.get(pk);
+        if (!list) issuesByPrKey.set(pk, list = []);
+        list.push({ issueNumber: e.issueNumber, linkedBy: e.linkedBy });
+      }
       for (const pObj of prObjs) {
-        const pk = `${pObj.repository_id}:${pObj.object_number}`;
-        prMainlineByKey.set(pk, buildPrMainlineFromContext(String(pObj.repository_id), String(pObj.full_name || ''), derivedMap.get(pk)!, ctx));
+        const rId = String(pObj.repository_id);
+        const fn = String(pObj.full_name || '');
+        const pk = `${rId}:${pObj.object_number}`;
+        const linkedIssues = (issuesByPrKey.get(pk) ?? []).map(e => ({
+          number: e.issueNumber,
+          title: issueTitleByKey.get(`${rId}:${e.issueNumber}`) ?? null,
+          url: /^[\w.-]+\/[\w.-]+$/.test(fn) ? `https://github.com/${fn}/issues/${e.issueNumber}` : null,
+          linked_by: e.linkedBy,
+        }));
+        prMainlineByKey.set(pk, buildPrMainlineFromContext(rId, fn, derivedMap.get(pk)!, ctx, { linkedIssues }));
       }
     }
   }

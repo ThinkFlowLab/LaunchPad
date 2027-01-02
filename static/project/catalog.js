@@ -102,7 +102,7 @@ function normalizeProjectHash(hash = location.hash) {
       const f = params.get('filter') || '';
       if (f === 'high_risk_stale' || params.get('high_risk') === '1') nextParams.set('high_risk', '1');
       if (f === 'conflicted' || params.get('conflicted') === '1') nextParams.set('conflicted', '1');
-      if (params.get('only_bot') === '1') nextParams.set('only_bot', '1');
+      if (params.get('only_bot') === '1') nextParams.set('origin', 'bot');
       return { hash: `#/projects/${id}/overview/delivery-progress${nextParams.size ? '?' + nextParams : ''}` };
     }
     const issueLegacy = /^issues\.(all|pr_opened|developing|needs_human|needs_information|human_decision_required|blocked|skipped|pending)(?:\.(\d+))?$/.exec(item);

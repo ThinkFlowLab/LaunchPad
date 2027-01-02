@@ -410,6 +410,49 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
     assert.equal(searchRes.status, 200);
     assert.deepEqual(searchRes.value.items.map(i => i.number).sort((a, b) => a - b), [9124, 9125]);
 
+    // 2b. Quick-filter query params: object_type, origin (bot/human/no_pr), gate_failed, in_queue, sort & validation
+    const typeIssueRes = await admin('/api/board/delivery-progress?repository_id=101&object_type=issue');
+    assert.equal(typeIssueRes.status, 200);
+    assert.ok(typeIssueRes.value.items.every(i => i.object_type === 'issue'));
+    assert.equal(typeIssueRes.value.counts.type_issue, 2);
+    assert.equal(typeIssueRes.value.counts.type_pr, 1);
+
+    const typePrRes = await admin('/api/board/delivery-progress?repository_id=101&object_type=pr');
+    assert.equal(typePrRes.status, 200);
+    assert.deepEqual(typePrRes.value.items.map(i => i.number), [9300]);
+    assert.equal(typePrRes.value.items[0].pr_origin, 'human');
+
+    const originHumanRes = await admin('/api/board/delivery-progress?repository_id=101&origin=human');
+    assert.equal(originHumanRes.status, 200);
+    assert.deepEqual(originHumanRes.value.items.map(i => i.number), [9300]);
+
+    const originBotRes = await admin('/api/board/delivery-progress?repository_id=101&origin=bot');
+    assert.equal(originBotRes.status, 200);
+    assert.ok(originBotRes.value.items.length >= 2 && originBotRes.value.items.every(i => i.is_bot_pr));
+
+    const gateFailedRes = await admin('/api/board/delivery-progress?repository_id=101&gate_failed=1');
+    assert.equal(gateFailedRes.status, 200);
+    assert.deepEqual(gateFailedRes.value.items.map(i => i.number).sort((a, b) => a - b), [9124, 9125]);
+
+    const inQueueRes = await admin('/api/board/delivery-progress?repository_id=101&in_queue=1');
+    assert.equal(inQueueRes.status, 200);
+    assert.deepEqual(inQueueRes.value.items.map(i => i.number), [9300]);
+
+    const sortNumRes = await admin('/api/board/delivery-progress?repository_id=101&sort=number');
+    assert.equal(sortNumRes.status, 200);
+    assert.equal(sortNumRes.value.sort, 'number');
+    assert.equal(sortNumRes.value.items[0].number, 9300);
+
+    const badType = await admin('/api/board/delivery-progress?repository_id=101&object_type=bogus');
+    assert.equal(badType.status, 400);
+    assert.equal(badType.value.error, 'invalid_object_type');
+    const badOrigin = await admin('/api/board/delivery-progress?repository_id=101&origin=alien');
+    assert.equal(badOrigin.status, 400);
+    assert.equal(badOrigin.value.error, 'invalid_origin');
+    const badSort = await admin('/api/board/delivery-progress?repository_id=101&sort=random');
+    assert.equal(badSort.status, 400);
+    assert.equal(badSort.value.error, 'invalid_sort');
+
     // 3. Deterministic non-overlapping pagination across page 1 and page 2
     const p1 = await admin('/api/board/delivery-progress?repository_id=101&limit=2&offset=0');
     const p2 = await admin('/api/board/delivery-progress?repository_id=101&limit=2&offset=2');
@@ -425,6 +468,8 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
     assert.equal(detailIssue.status, 200);
     assert.equal(detailIssue.value.item.number, 9124);
     assert.equal(detailIssue.value.stage_history.length, 5);
+    assert.equal(detailIssue.value.item.pull_requests[0].stages[0].state, 'done', 'linked PR card inside Issue detail must reflect its linked Issue(s), not 无关联 Issue');
+    assert.match(detailIssue.value.item.pull_requests[0].stages[0].label, /关联/);
     const detailBotPr = await admin('/api/board/delivery-progress/101/pr/9205');
     assert.equal(detailBotPr.status, 200);
     assert.equal(detailBotPr.value.item.number, 9205);
@@ -754,6 +799,8 @@ test('Step 3: cross-surface consistency across Delivery Progress, Workbench, Inb
       assert.equal(ml.bucket, 'bot_working', `${label}: merged partial PR + active continuation dev must NEVER be done`);
       assert.equal(ml.stages[0].label, '分步交付中', `${label}: Issue stage reflects partial delivery`);
       assert.equal(ml.stages[1].state, 'active', `${label}: PR stage reflects active continuation dev`);
+      assert.equal(ml.stages[2].state, 'not_started', `${label}: Gate stage grays out while next PR is not opened yet`);
+      assert.equal(ml.stages[3].state, 'not_started', `${label}: Review stage grays out while next PR is not opened yet`);
       assert.equal(ml.stages[4].state, 'waiting', `${label}: Merge stage must NOT claim done while continuation dev is active`);
       assert.match(ml.stages[4].label, /部分 PR 已合入/);
     }
