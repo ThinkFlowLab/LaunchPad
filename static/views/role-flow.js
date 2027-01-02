@@ -8,13 +8,12 @@ function formatDurationMs(ms) {
   return remMins ? `${hours}h ${remMins}m` : `${hours}h`;
 }
 
+// The runtime clock the progress panel and the usage card read: time a role was running, without queueing, waiting or a
+// pause. Time since creation would keep growing while nobody works on the task.
 function taskElapsedLabel(task) {
-  if (!task?.created_at) return '';
-  const start = Date.parse(task.created_at);
-  if (!Number.isFinite(start)) return '';
-  const end = terminalStates.includes(task.status) && task.updated_at ? Date.parse(task.updated_at) : Date.now();
-  if (!Number.isFinite(end) || end < start) return '';
-  return (terminalStates.includes(task.status) ? '耗时 ' : '已运行 ') + formatDurationMs(end - start);
+  const metrics = task?.metrics, elapsed = formatDurationMs(metrics?.runtime_ms);
+  if (!elapsed || !metrics.complete && !metrics.runtime_ms) return '';
+  return '已耗时 ' + (metrics.complete ? '' : '至少 ') + elapsed;
 }
 
 function renderFlowNode(node, options = {}) {

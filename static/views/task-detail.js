@@ -26,7 +26,11 @@ function renderTaskHeader(task, detail = null) {
   badges.append(badge(prio, prio === 'P0' ? 'danger' : prio === 'P1' ? 'warning' : ''));
   badges.append(element('code', '#' + shortId(task.id), 'task-id-chip'));
   const elapsed = typeof taskElapsedLabel === 'function' ? taskElapsedLabel(task) : '';
-  if (elapsed) badges.append(element('span', elapsed, 'muted task-elapsed-chip'));
+  if (elapsed) {
+    const chip = element('span', elapsed, 'muted task-elapsed-chip');
+    chip.title = '实际运行时间，不含排队、等待和暂停。';
+    badges.append(chip);
+  }
   if (task.repository_id) {
     const repoLink = element('a', task.full_name || '仓库 ' + task.repository_id, 'muted task-repo-link');
     repoLink.href = `#/projects/${task.repository_id}/overview`;
