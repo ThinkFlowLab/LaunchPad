@@ -24,6 +24,7 @@ import { rejectedArchiveState } from './delivery-audit.js';
 import { listBrowserEvidence } from '../browser/evidence.js';
 import { attachExternalLinks, externalLinkFacts } from '../tasks/external-links.js';
 import { attachTaskStops } from '../tasks/stops.js';
+import { taskActivity } from '../tasks/activity.js';
 import { automaticAuditActor, routineAuditActions } from './audit-routine.js';
 import { taskRoleTrace, taskRunSteps } from '../roles/flow.js';
 import { readTaskProgress } from '../tasks/progress.js';
@@ -329,6 +330,8 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
     const canManage = (() => { try { if (user.context) authorize(user.context, 'tasks.write', { project_id: row.repository_id }); return true; } catch { return false; } })();
     const publications=(await store.pg.sql`SELECT kind,state,response FROM github_effects WHERE task_id=${String(row.id)}`).map(p=>({...p,response:p.response?JSON.parse(p.response):null}));
     return { task: taskWithLinks, delivery_mainline: deliveryMainline as unknown as Json, delivery_task_stage: deliveryMainline ? deliveryTaskStage : null, can_manage: canManage, ...roleTrace, ...await detailHistory(store,row.id),publications,
+      // What people, the Manager and outside events did to it and where it stopped, for the page's time line.
+      activity:await taskActivity(store,user,{id:String(row.id),repository_id:String(row.repository_id)}) as unknown as Json,
       // Why the Manager created or continued this task, with the events behind it.
       dispatch:await taskDispatch(store,row.id),
       // Active and recent webhook event subscriptions registered by this task (#1168).
