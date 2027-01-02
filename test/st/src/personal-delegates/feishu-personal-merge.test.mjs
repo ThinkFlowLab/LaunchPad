@@ -336,11 +336,9 @@ test('Feishu interactive personal PR merge obeys source personal_github_permissi
     repositoryId: repo.id,
     baseBranch: 'main',
     enabled: true,
-    validationMode: 'temp_branch',
     mergeMethod: 'squash',
+    buildConcurrency: 5,
     timeoutMinutes: 60,
-    reverifyWorkflow: null,
-    reverifyWorkflowInputs: {},
     updatedBy: 'admin',
   });
   await saveRequiredChecks(h.store, repo.id, 'main', [{ check_key: 'check:unit', display_name: 'unit' }], 'admin');

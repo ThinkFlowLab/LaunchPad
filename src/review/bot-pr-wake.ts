@@ -4583,7 +4583,7 @@ export async function deliverCarriedTaskUpdates(store: Store, action: Extract<Di
 
 /**
  * Wakes an owned open bot PR's Manager when LaunchPad's platform serial merge queue evicts it due to a
- * repairable failure (`required_checks_failed`, `merge_conflict`, `verification_timeout`, `unverified_status_origin`).
+ * repairable failure (`required_checks_failed`, `merge_conflict`, `verification_timeout`).
  * Reuses the exact same deduplication, conflict suppression, and dispatch event pipeline as GitHub native
  * Merge Queue `merge_group` / `pull_request.dequeued` failures (#609 Step 2).
  */
@@ -4640,7 +4640,7 @@ export async function notifyPlatformMergeQueueFailure(
   const tempCommitNorm = normSha(input.tempCommitSha);
   // When a temporary commit SHA exists (Mode A `temp_branch`), deduplicate strictly against that temp commit SHA
   // (via `hasRecordedCheckFailure` below) so a later queue attempt on a new temp commit still wakes normally;
-  // when no temp commit exists (Mode B `pr_checks_reverify`), fall back to recent-window dedup on the PR head.
+  // When no temp commit exists yet (e.g. conflict before temp commit), fall back to recent-window dedup on the PR head.
   if (!tempCommitNorm && await hasRecentMergeGroupCheckFailure(store, repositoryId, input.prNumber, target.headSha)) {
     return { recorded: false };
   }

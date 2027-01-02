@@ -49,9 +49,13 @@ function wirePrivateRepoRoutes(state) {
       send({ data: { repository: { mergeQueue: null } } });
       return true;
     }
-    if (path === '/repos/fixture/project-101/contents/.github/workflows/pr-operations.yml') {
-      const yaml = Buffer.from('name: PR Reverify\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\njobs: {}\n').toString('base64');
-      send({ name: 'pr-operations.yml', content: yaml });
+    if (path === '/repos/fixture/project-101/contents/.github/workflows') {
+      send([{ type: 'file', name: 'ci.yml', path: '.github/workflows/ci.yml' }]);
+      return true;
+    }
+    if (path === '/repos/fixture/project-101/contents/.github/workflows/ci.yml') {
+      const yaml = Buffer.from('name: CI\non:\n  push:\n    branches:\n      - main\n      - "launchpad-queue/**"\njobs: {}\n').toString('base64');
+      send({ name: 'ci.yml', content: yaml });
       return true;
     }
     return false;
@@ -80,7 +84,7 @@ test('platform merge queue settings card configures checks, validates compatibil
     const card = page.getByTestId('project-merge-queue-card');
     await expect(reqCard).toBeVisible();
     await expect(card).toBeVisible();
-    await expect(card.getByTestId('mq-boundary-notice')).toContainText('GitHub Free 私有仓无法阻止有权限者在 GitHub 上直接合入或推送');
+    await expect(card.getByTestId('mq-boundary-notice')).toContainText('GitHub Free 私有仓无法阻止有权限者在 GitHub 直接合入');
     await expect(reqCard).toContainText('Gate / Merge');
     await expect(reqCard).toContainText('unit');
 
@@ -89,11 +93,9 @@ test('platform merge queue settings card configures checks, validates compatibil
     await expect(card.getByTestId('mq-probe-result')).toContainText('未启用 GitHub 原生队列');
     await expect(card.getByTestId('mq-probe-result')).toContainText('压缩合并（Squash）');
 
-    // Switch to pr_checks_reverify mode and draft reverify workflow in the queue card.
-    await card.getByTestId('mq-mode-pr_checks_reverify').check();
-    await expect(card.getByTestId('mq-reverify-panel')).toBeVisible();
-    await card.getByTestId('mq-reverify-workflow').fill('pr-operations.yml');
-    await card.getByTestId('mq-reverify-input-key').fill('pr_number');
+    // Default build_concurrency is 5 (GitHub native default); edit it to 8 and toggle enabled before saving required checks.
+    await expect(card.getByTestId('mq-build-concurrency')).toHaveValue('5');
+    await card.getByTestId('mq-build-concurrency').fill('8');
     await card.getByTestId('mq-enabled-checkbox').check();
 
     // Configure required checks in the single unified Required Checks card above -> queue card mirrors them live and preserves its unsaved draft!
@@ -103,17 +105,18 @@ test('platform merge queue settings card configures checks, validates compatibil
     await expect(reqCard).toContainText('已保存 2 项手动必需检查');
     await expect(card.getByTestId('mq-selected-checks')).toContainText('Gate / Merge');
     await expect(card.getByTestId('mq-selected-checks')).toContainText('unit');
-    await expect(card.getByTestId('mq-reverify-workflow')).toHaveValue('pr-operations.yml');
+    await expect(card.getByTestId('mq-build-concurrency')).toHaveValue('8');
 
     // Attempt forbidden merge method (rebase) -> backend rejects clearly.
     await card.getByTestId('mq-merge-method').selectOption('rebase');
     await card.getByTestId('mq-save-btn').click();
     await expect(card.getByTestId('mq-error')).toContainText('未启用 rebase 合入方式');
 
-    // Select allowed squash method -> save succeeds and preserves required checks.
+    // Select allowed squash method -> save succeeds with concurrency=8 and preserves required checks.
     await card.getByTestId('mq-merge-method').selectOption('squash');
     await card.getByTestId('mq-save-btn').click();
-    await expect(card.getByTestId('mq-flash')).toContainText('已保存并启用 main 平台合并队列');
+    await expect(card.getByTestId('mq-flash')).toContainText('已保存并启用 main 平台合并队列（并发验证数 8）');
+    await expect(card).toContainText('已启用 · 并发 8');
     await expect(card.getByTestId('mq-selected-checks')).toContainText('Gate / Merge');
     await expect(card.getByTestId('mq-selected-checks')).toContainText('unit');
 
@@ -144,6 +147,25 @@ test('platform merge queue settings card configures checks, validates compatibil
     expect(enq1.ok).toBe(true);
     if (enq1.ok) {
       await updateQueueEntry(f.h.store, enq1.entry.id, '101', 'main', { state: 'verifying' });
+    }
+    const enq1b = await enqueuePlatformQueueEntry(f.h.store, {
+      repositoryId: '101',
+      baseBranch: 'main',
+      prNumber: 715,
+      prTitle: 'Speculative stacked PR already green',
+      prUrl: 'https://github.invalid/fixture/project-101/pull/715',
+      isFork: false,
+      lockedHeadSha: 'e'.repeat(40),
+      enqueuedBy: 'user:admin',
+      enqueuedSource: 'api',
+    });
+    expect(enq1b.ok).toBe(true);
+    if (enq1.ok && enq1b.ok) {
+      await updateQueueEntry(f.h.store, enq1b.entry.id, '101', 'main', {
+        state: 'verifying',
+        speculativeParentEntryId: enq1.entry.id,
+        checksPassed: true,
+      });
     }
     const enq2 = await enqueuePlatformQueueEntry(f.h.store, {
       repositoryId: '101',
@@ -217,12 +239,14 @@ test('platform merge queue settings card configures checks, validates compatibil
     await expect(card.getByTestId('mq-pause-btn')).toBeVisible();
     await expect(card.getByTestId('mq-entry-72')).toContainText('GitHub 评论入队');
     await expect(card.getByTestId('mq-entry-73')).toContainText('Bot 修复重入队');
+    await expect(card.getByTestId('mq-entry-715')).toContainText('检查已通过 · 待合入');
+    await expect(card.getByTestId('mq-entry-715')).toContainText('并行叠加验证');
 
-    // Reorder #73 to top of queued slice (right behind verifying #71) and verify DOM order updates.
+    // Reorder #73 to top of queued slice (right behind verifying #71 and #715) and verify DOM order updates.
     await card.getByTestId('mq-reorder-top-73').click();
     await expect(card.getByTestId('mq-flash')).toContainText('已调整 PR #73 排队顺序');
     const orderedIds = await card.getByTestId('mq-active-list').locator(':scope > li').evaluateAll(els => els.map(el => el.dataset.testid));
-    expect(orderedIds).toEqual(['mq-entry-71', 'mq-entry-73', 'mq-entry-72']);
+    expect(orderedIds).toEqual(['mq-entry-71', 'mq-entry-715', 'mq-entry-73', 'mq-entry-72']);
 
     // Manual pause button pauses queue cleanly.
     await card.getByTestId('mq-pause-btn').click();

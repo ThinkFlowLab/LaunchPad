@@ -30,9 +30,13 @@ import type { MergeQueueConfigRow, MergeQueueEnqueueSource, MergeQueueEntryRow }
  * 3. `src/personal-delegates/github-client.ts` (interactive personal GitHub merge)
  * 4. `src/approval/gate/enqueue.ts` (approval-gate automatic enqueue)
  *
- * Shared hard invariants enforced for every caller:
- * - Pull requests touching `.github/workflows/` (or whose file list cannot be verified / exceeds 3000 files)
- *   are ALWAYS refused: never enqueued (native or platform) and never auto-merged.
+ * Shared hard invariants enforced across callers:
+ * - Bot / automated paths (`src/github/write.ts`, `src/approval/gate/enqueue.ts`, bot-repair auto-reenqueue)
+ *   ALWAYS enforce `verifyPullRequestNoWorkflowChanges`: PRs touching `.github/workflows/` (or whose file list
+ *   cannot be verified / exceeds 3000 files) are never merged or enqueued automatically by bots.
+ * - Verified human maintainer explicit enqueues (GitHub `/enqueue` comment, console merge-queue / task merge,
+ *   interactive Feishu personal delegate) are allowed through without workflow/3000-file refusal — GitHub native
+ *   queue repos forward directly to `enqueuePullRequest`, and platform queue repos run CI and auto-merge on pass.
  * - Base branch native merge queue state `unknown` ALWAYS fails closed (`merge_queue_unknown`) across every path
  *   — never silently falling back to a direct merge.
  * - Routing order:

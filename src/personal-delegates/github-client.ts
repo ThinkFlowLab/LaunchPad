@@ -8,7 +8,6 @@ import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import {
   enqueuePlatformMergeQueue,
   resolveMergeRoute,
-  verifyPullRequestNoWorkflowChanges,
 } from '../github/merge-dispatch.js';
 import { githubMaintainer } from '../github/merge-policy.js';
 import { upsertPrMergeQueueState } from '../merge-queue/storage.js';
@@ -340,9 +339,6 @@ export class PersonalDelegateGitHubClient {
     if (livePr.mergeable === false) fail(409, 'pr_has_conflicts', `Pull request #${params.pullNumber} has merge conflicts.`);
     const liveHead = typeof livePr.head?.sha === 'string' ? livePr.head.sha.toLowerCase() : '';
     if (liveHead && liveHead !== sha) fail(409, 'head_sha_mismatch', `Pull request #${params.pullNumber} head moved to ${liveHead.slice(0, 12)}.`);
-
-    const wfCheck = await verifyPullRequestNoWorkflowChanges(reader, params.pullNumber);
-    if (!wfCheck.ok) return fail(409, wfCheck.code, wfCheck.detail);
 
     const baseBranch = String(livePr.base?.ref || 'main');
     const routeResult = await resolveMergeRoute(this.store, reader, params.repositoryId, baseBranch);

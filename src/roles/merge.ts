@@ -16,11 +16,10 @@ import {
  enqueueNativeMergeQueue,
  enqueuePlatformMergeQueue,
  resolveMergeRoute,
- verifyPullRequestNoWorkflowChanges,
 } from '../github/merge-dispatch.js';
 import { githubMaintainer } from '../github/merge-policy.js';
 import { resolvePersonalIdentityByPrincipal } from '../identity/personal-identity.js';
-import { readActiveEntryForPr, readActiveEntryRank, readLatestFinishedEntryForPrHead, readQueueEntryById, removeActiveQueueEntry } from '../merge-queue/storage.js';
+import { invalidateSpeculativeEntries, readActiveEntryForPr, readActiveEntryRank, readLatestFinishedEntryForPrHead, readQueueEntryById, removeActiveQueueEntry } from '../merge-queue/storage.js';
 import { getPlatformMergeQueue } from '../merge-queue/worker.js';
 import {recordRetryFailure,resolveRetry} from '../tasks/retries.js';
 import {covers,projectCeiling} from '../projects/ceiling.js';
@@ -95,6 +94,9 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
     const removed=mqSvc
      ? await mqSvc.evictEntry(activePlatform,'cancelled_by_user','由控制台用户取消合入请求。','cancelled')
      : await removeActiveQueueEntry(s,String(task!.repository_id),{entryId:activePlatform.id},'cancelled','cancelled_by_user','由控制台用户取消合入请求。');
+    if(removed&&!mqSvc){
+     await invalidateSpeculativeEntries(s,String(task!.repository_id),removed.base_branch,{afterPosition:removed.position,afterCreatedAt:removed.created_at});
+    }
     if(!removed){
      const latest=await readQueueEntryById(s,String(task!.repository_id),activePlatform.id);
      if(latest?.state==='merging'){
@@ -138,7 +140,7 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
  const policy=await readPolicy(s,task!.repository_id);
  if(!policy?.enabled||!covers(projectCeiling(s,task!.repository_id,policy),'merge'))fail(409,'merge_policy_changed');
  const [owned]=Number.isSafeInteger(Number(result.pr_number))?await s.pg.sql`SELECT sha FROM bot_pull_requests WHERE repository_id=${task!.repository_id} AND number=${Number(result.pr_number)}`:[];if(!owned||owned.sha!==head)fail(409,'merge_requires_owned_head');
- const github=new GitHub(s,(await readRepository(s,task!.repository_id))!,new Redactor(),async()=>{},githubUrl);await github.connect(true,undefined,{contents:'write',pull_requests:'write',checks:'read',statuses:'read'},false);
+ const github=new GitHub(s,(await readRepository(s,task!.repository_id))!,new Redactor(),async()=>{},githubUrl);await github.connect(true,undefined,{contents:'write',pull_requests:'write',checks:'read',statuses:'read',workflows:'write'},false);
  let pr:any;
  const validate=async()=>{
   const current=await new TaskRecords(s).get(String(task!.id));if(!['pr_opened','completed'].includes(current.progress.status)||current.revision!==record.revision||current.candidate?.id!==record.candidate?.id||current.acceptance?.candidate_id!==accepted.candidate_id)fail(409,'merge_context_changed');
@@ -147,9 +149,6 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
  };
  await validate();await authorizeMerge(s,task!,user,head,String(input.merge_method));
  if(pr.merged)return evolved(s,task!,head,{merged:true,sha:pr.merge_commit_sha,pr_number:pr.number},user);
- // Unified hard gate (#609): never enqueue or auto-merge workflow-modifying PRs.
- const wfCheck=await verifyPullRequestNoWorkflowChanges(github,pr.number);
- if(!wfCheck.ok)return fail(409,wfCheck.code,wfCheck.detail);
  const baseBranch=String(pr.base?.ref??github.defaultBranch);
  const routeResult=await resolveMergeRoute(s,github,String(task!.repository_id),baseBranch);
  // Fail closed when native merge queue state is unknown (never fall back to direct merge).

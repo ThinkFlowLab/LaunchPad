@@ -3,13 +3,13 @@ import type { Store } from '../storage/database.js';
 import { randomId } from '../core/security.js';
 import { schedulePrProgressCardRefreshSql } from '../review/progress-refresh.js';
 import {
+  DEFAULT_BUILD_CONCURRENCY,
   type CommitCheckCandidate,
   type MergeQueueConfigRow,
   type MergeQueueEnqueueSource,
   type MergeQueueEntryRow,
   type MergeQueueEntryState,
   type MergeQueueMethod,
-  type MergeQueueValidationMode,
   type PrMergeQueueStateRow,
   type PrMergeQueueStateValue,
   type RequiredCheckInput,
@@ -27,31 +27,16 @@ function toNullableIso(value: unknown): string | null {
   return toIso(value);
 }
 
-function parseJsonRecord(raw: unknown): Record<string, string> {
-  let obj: unknown = raw;
-  if (typeof raw === 'string') {
-    try { obj = JSON.parse(raw); } catch { return {}; }
-  }
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    if (typeof k === 'string' && k.trim() && v != null) {
-      out[k.trim()] = String(v);
-    }
-  }
-  return out;
-}
-
 function mapConfig(row: Record<string, unknown>): MergeQueueConfigRow {
+  const rawConcurrency = Number(row.build_concurrency);
   return {
     repository_id: String(row.repository_id),
     base_branch: String(row.base_branch),
     enabled: Boolean(row.enabled),
-    validation_mode: String(row.validation_mode) as MergeQueueValidationMode,
+    validation_mode: 'temp_branch',
     merge_method: String(row.merge_method) as MergeQueueMethod,
+    build_concurrency: Number.isSafeInteger(rawConcurrency) && rawConcurrency >= 1 ? rawConcurrency : DEFAULT_BUILD_CONCURRENCY,
     timeout_minutes: Number(row.timeout_minutes),
-    reverify_workflow: row.reverify_workflow == null ? null : String(row.reverify_workflow),
-    reverify_workflow_inputs: parseJsonRecord(row.reverify_workflow_inputs),
     paused: Boolean(row.paused),
     paused_reason: row.paused_reason == null ? null : String(row.paused_reason),
     paused_at: toNullableIso(row.paused_at),
@@ -74,11 +59,14 @@ function mapEntry(row: Record<string, unknown>): MergeQueueEntryRow {
     fork_approved_by: row.fork_approved_by == null ? null : String(row.fork_approved_by),
     locked_head_sha: String(row.locked_head_sha),
     candidate_base_sha: row.candidate_base_sha == null ? null : String(row.candidate_base_sha),
+    speculative_parent_entry_id: row.speculative_parent_entry_id == null ? null : String(row.speculative_parent_entry_id),
+    base_tree_sha: row.base_tree_sha == null ? null : String(row.base_tree_sha),
     temp_branch: row.temp_branch == null ? null : String(row.temp_branch),
     temp_commit_sha: row.temp_commit_sha == null ? null : String(row.temp_commit_sha),
     verified_tree_sha: row.verified_tree_sha == null ? null : String(row.verified_tree_sha),
+    checks_passed: Boolean(row.checks_passed),
     merge_method: String(row.merge_method) as MergeQueueMethod,
-    validation_mode: String(row.validation_mode) as MergeQueueValidationMode,
+    validation_mode: 'temp_branch',
     state: String(row.state) as MergeQueueEntryState,
     position: Number(row.position),
     attempt: Number(row.attempt),
@@ -86,8 +74,6 @@ function mapEntry(row: Record<string, unknown>): MergeQueueEntryRow {
     enqueued_source: String(row.enqueued_source) as MergeQueueEnqueueSource,
     merge_request_ref: row.merge_request_ref == null ? null : String(row.merge_request_ref),
     merge_commit_sha: row.merge_commit_sha == null ? null : String(row.merge_commit_sha),
-    reverify_dispatched_base_sha: row.reverify_dispatched_base_sha == null ? null : String(row.reverify_dispatched_base_sha),
-    reverify_dispatched_at: toNullableIso(row.reverify_dispatched_at),
     verification_started_at: toNullableIso(row.verification_started_at),
     last_checked_at: toNullableIso(row.last_checked_at),
     next_poll_at: toIso(row.next_poll_at),
@@ -180,7 +166,7 @@ export async function listTempBranchSweepRepoIds(
       SELECT c.repository_id
       FROM merge_queue_configs c
       JOIN policies p ON p.repository_id = c.repository_id
-      WHERE c.validation_mode = 'temp_branch' AND p.enabled = 1
+      WHERE p.enabled = 1
       UNION
       SELECT e.repository_id
       FROM merge_queue_entries e
@@ -198,33 +184,33 @@ export async function upsertMergeQueueConfig(
     repositoryId: string;
     baseBranch: string;
     enabled: boolean;
-    validationMode: MergeQueueValidationMode;
     mergeMethod: MergeQueueMethod;
+    buildConcurrency?: number;
     timeoutMinutes: number;
-    reverifyWorkflow: string | null;
-    reverifyWorkflowInputs: Record<string, string>;
     updatedBy: string;
   },
   sql: Queryable = store.pg.sql,
 ): Promise<MergeQueueConfigRow> {
+  const concurrency = input.buildConcurrency ?? DEFAULT_BUILD_CONCURRENCY;
   const [row] = await sql`
     INSERT INTO merge_queue_configs (
       repository_id, base_branch, enabled, validation_mode, merge_method,
-      timeout_minutes, reverify_workflow, reverify_workflow_inputs,
+      build_concurrency, timeout_minutes, reverify_workflow, reverify_workflow_inputs,
       updated_by, created_at, updated_at
     ) VALUES (
       ${input.repositoryId}, ${input.baseBranch}, ${input.enabled},
-      ${input.validationMode}, ${input.mergeMethod}, ${input.timeoutMinutes},
-      ${input.reverifyWorkflow}, ${JSON.stringify(input.reverifyWorkflowInputs)}::text::jsonb,
+      'temp_branch', ${input.mergeMethod}, ${concurrency}, ${input.timeoutMinutes},
+      NULL, '{}'::jsonb,
       ${input.updatedBy}, now(), now()
     )
     ON CONFLICT (repository_id, base_branch) DO UPDATE SET
       enabled = excluded.enabled,
-      validation_mode = excluded.validation_mode,
+      validation_mode = 'temp_branch',
       merge_method = excluded.merge_method,
+      build_concurrency = excluded.build_concurrency,
       timeout_minutes = excluded.timeout_minutes,
-      reverify_workflow = excluded.reverify_workflow,
-      reverify_workflow_inputs = excluded.reverify_workflow_inputs,
+      reverify_workflow = NULL,
+      reverify_workflow_inputs = '{}'::jsonb,
       updated_by = excluded.updated_by,
       updated_at = now()
     RETURNING *
@@ -462,7 +448,7 @@ async function syncQueueRankProjections(sql: Queryable, repositoryId: string, ba
     WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
       AND state IN ('queued', 'preparing', 'verifying', 'merging')
     ORDER BY
-      CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+      CASE WHEN state = 'merging' THEN 0 WHEN state IN ('preparing', 'verifying') THEN 1 ELSE 2 END ASC,
       position ASC,
       created_at ASC
   `;
@@ -687,16 +673,16 @@ export async function reorderQueueEntry(
         ? Math.max(0, idx - 1)
         : Math.min(ids.length - 1, idx + 1);
 
-    const hasInflight = (await sql`
-      SELECT 1 FROM merge_queue_entries
+    const [inflightCountRow] = await sql`
+      SELECT count(*)::int AS n FROM merge_queue_entries
       WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
         AND state IN ('preparing', 'verifying', 'merging')
-      LIMIT 1
-    `).length > 0;
+    `;
+    const inflightCount = Number(inflightCountRow?.n ?? 0);
 
     if (targetIdx === idx) {
       await syncQueueRankProjections(sql, repositoryId, baseBranch);
-      return { ok: true, moved: false, baseBranch, newRank: idx + 1 + (hasInflight ? 1 : 0) };
+      return { ok: true, moved: false, baseBranch, newRank: idx + 1 + inflightCount };
     }
 
     // Build strictly ascending position slots from existing positions so relative order is deterministic.
@@ -720,7 +706,7 @@ export async function reorderQueueEntry(
     }
 
     await syncQueueRankProjections(sql, repositoryId, baseBranch);
-    return { ok: true, moved: true, baseBranch, newRank: targetIdx + 1 + (hasInflight ? 1 : 0) };
+    return { ok: true, moved: true, baseBranch, newRank: targetIdx + 1 + inflightCount };
   });
 }
 
@@ -748,7 +734,7 @@ export async function readActiveEntryRank(
     WHERE repository_id = ${entry.repository_id} AND base_branch = ${entry.base_branch}
       AND state IN ('queued', 'preparing', 'verifying', 'merging')
     ORDER BY
-      CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+      CASE WHEN state = 'merging' THEN 0 WHEN state IN ('preparing', 'verifying') THEN 1 ELSE 2 END ASC,
       position ASC,
       created_at ASC
   `;
@@ -782,7 +768,7 @@ export async function listQueueEntries(
         WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
           AND state IN ('queued', 'preparing', 'verifying', 'merging')
         ORDER BY
-          CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+          CASE WHEN state = 'merging' THEN 0 WHEN state IN ('preparing', 'verifying') THEN 1 ELSE 2 END ASC,
           position ASC,
           created_at ASC
       `
@@ -791,7 +777,7 @@ export async function listQueueEntries(
         WHERE repository_id = ${repositoryId}
           AND state IN ('queued', 'preparing', 'verifying', 'merging')
         ORDER BY base_branch ASC,
-          CASE WHEN state IN ('preparing', 'verifying', 'merging') THEN 0 ELSE 1 END ASC,
+          CASE WHEN state = 'merging' THEN 0 WHEN state IN ('preparing', 'verifying') THEN 1 ELSE 2 END ASC,
           position ASC,
           created_at ASC
       `;
@@ -842,7 +828,7 @@ export async function listPendingQueueBranches(
         JOIN merge_queue_configs c ON c.repository_id = e.repository_id AND c.base_branch = e.base_branch
         JOIN policies p ON p.repository_id = e.repository_id
         WHERE e.state IN ('queued', 'preparing', 'verifying', 'merging')
-          AND (e.state = 'queued' OR e.next_poll_at <= ${nowIso}::timestamptz)
+          AND (e.state IN ('queued', 'merging') OR e.checks_passed = TRUE OR e.next_poll_at <= ${nowIso}::timestamptz)
           AND p.enabled = 1
           AND ((c.enabled = TRUE AND c.paused = FALSE) OR e.state = 'merging')
         ORDER BY e.repository_id ASC, e.base_branch ASC
@@ -851,60 +837,233 @@ export async function listPendingQueueBranches(
 }
 
 /**
- * Atomically retrieves the single in-flight entry for `(repositoryId, baseBranch)`, or promotes the head `queued`
- * entry to `preparing` if none is in flight and the queue is enabled & not paused.
+ * Reads a consistent snapshot of `(config, requiredChecks, activeEntries)` in queue order (`merging` head first,
+ * then speculative `preparing`/`verifying` window, then waiting `queued` entries by `position ASC, created_at ASC`).
  */
-export async function claimQueueHead(
+export async function readBranchQueueSnapshot(
   store: Pick<Store, 'pg'>,
   repositoryId: string,
   baseBranch: string,
-): Promise<{ entry: MergeQueueEntryRow; config: MergeQueueConfigRow; requiredChecks: RequiredCheckRow[] } | null> {
+): Promise<{ config: MergeQueueConfigRow; requiredChecks: RequiredCheckRow[]; active: MergeQueueEntryRow[] } | null> {
   return store.pg.transaction(async sql => {
     await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
     const config = await readMergeQueueConfig(store, repositoryId, baseBranch, sql);
     if (!config) return null;
     const requiredChecks = await listRequiredChecks(store, repositoryId, baseBranch, sql);
-
-    const [inflight] = await sql`
+    const activeRows = await sql`
       SELECT * FROM merge_queue_entries
       WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
-        AND state IN ('preparing', 'verifying', 'merging')
-      LIMIT 1
+        AND state IN ('queued', 'preparing', 'verifying', 'merging')
+      ORDER BY
+        CASE WHEN state = 'merging' THEN 0 WHEN state IN ('preparing', 'verifying') THEN 1 ELSE 2 END ASC,
+        position ASC,
+        created_at ASC
     `;
-    if (inflight) {
-      const mapped = mapEntry(inflight as Record<string, unknown>);
-      // While disabled or paused, only an already-merging entry is allowed to settle/reconcile (never start new verification/merge).
-      if ((!config.enabled || config.paused) && mapped.state !== 'merging') return null;
-      return { entry: mapped, config, requiredChecks };
-    }
-
-    if (!config.enabled || config.paused) return null;
-
-    const [head] = await sql`
-      SELECT * FROM merge_queue_entries
-      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
-        AND state = 'queued'
-      ORDER BY position ASC, created_at ASC
-      LIMIT 1
-      FOR UPDATE
-    `;
-    if (!head) return null;
-    const [claimed] = await sql`
-      UPDATE merge_queue_entries
-      SET state = 'preparing', attempt = attempt + 1, updated_at = now(), last_checked_at = now()
-      WHERE id = ${String(head.id)} AND state = 'queued'
-      RETURNING *
-    `;
-    if (!claimed) return null;
-    await syncQueueRankProjections(sql, repositoryId, baseBranch);
-    return { entry: mapEntry(claimed as Record<string, unknown>), config, requiredChecks };
+    return {
+      config,
+      requiredChecks,
+      active: activeRows.map(r => mapEntry(r as Record<string, unknown>)),
+    };
   });
 }
 
 /**
- * Atomically settles a merged queue entry and, when post-merge tree verification failed or was unverifiable,
- * pauses the branch queue inside the SAME PostgreSQL transaction BEFORE any best-effort GitHub cleanup.
- * This guarantees that a 502 during temp-branch deletion or a process crash can never skip pausing the queue.
+ * Atomically claims a `queued` (or crash-interrupted `preparing`) entry into `preparing` while verifying the queue is
+ * enabled, unpaused, and within `config.build_concurrency`.
+ */
+export async function claimEntryForPrepare(
+  store: Pick<Store, 'pg'>,
+  entryId: string,
+  repositoryId: string,
+  baseBranch: string,
+): Promise<MergeQueueEntryRow | null> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const config = await readMergeQueueConfig(store, repositoryId, baseBranch, sql);
+    if (!config || !config.enabled || config.paused) return null;
+
+    const [row] = await sql`
+      SELECT * FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch} AND id = ${entryId}
+      FOR UPDATE
+    `;
+    if (!row) return null;
+    const st = String(row.state);
+    if (st === 'preparing') return mapEntry(row as Record<string, unknown>);
+    if (st !== 'queued') return null;
+
+    const [inflightRow] = await sql`
+      SELECT count(*)::int AS n FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+        AND state IN ('preparing', 'verifying', 'merging')
+    `;
+    if (Number(inflightRow?.n ?? 0) >= config.build_concurrency) return null;
+
+    const [claimed] = await sql`
+      UPDATE merge_queue_entries
+      SET state = 'preparing', attempt = attempt + 1, updated_at = now(), last_checked_at = now()
+      WHERE id = ${entryId} AND state = 'queued'
+      RETURNING *
+    `;
+    if (!claimed) return null;
+    await syncQueueRankProjections(sql, repositoryId, baseBranch);
+    return mapEntry(claimed as Record<string, unknown>);
+  });
+}
+
+/**
+ * Atomically promotes the #1 head entry from `verifying` (with `checks_passed = TRUE`) into `merging`.
+ * Enforces head-of-line FIFO order and at most one `merging` entry per branch.
+ */
+export async function promoteHeadToMerging(
+  store: Pick<Store, 'pg'>,
+  entryId: string,
+  repositoryId: string,
+  baseBranch: string,
+): Promise<MergeQueueEntryRow | null> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const config = await readMergeQueueConfig(store, repositoryId, baseBranch, sql);
+    if (!config || !config.enabled || config.paused) return null;
+
+    const [head] = await sql`
+      SELECT * FROM merge_queue_entries
+      WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+        AND state IN ('queued', 'preparing', 'verifying', 'merging')
+      ORDER BY
+        CASE WHEN state = 'merging' THEN 0 WHEN state IN ('preparing', 'verifying') THEN 1 ELSE 2 END ASC,
+        position ASC,
+        created_at ASC
+      LIMIT 1
+      FOR UPDATE
+    `;
+    if (!head || String(head.id) !== entryId) return null;
+    if (String(head.state) !== 'verifying' || !head.checks_passed) return null;
+
+    const [promoted] = await sql`
+      UPDATE merge_queue_entries
+      SET state = 'merging', next_poll_at = '1970-01-01T00:00:00Z'::timestamptz, updated_at = now(), last_checked_at = now()
+      WHERE id = ${entryId} AND state = 'verifying'
+      RETURNING *
+    `;
+    if (!promoted) return null;
+    await syncQueueRankProjections(sql, repositoryId, baseBranch);
+    return mapEntry(promoted as Record<string, unknown>);
+  });
+}
+
+export interface InvalidatedSpeculativeEntry {
+  id: string;
+  pr_number: number;
+  prev_temp_branch: string | null;
+}
+
+/**
+ * Atomically resets speculative `preparing` / `verifying` entries back to `queued` (clearing their speculative
+ * lineage, temp commit, and `checks_passed`) whenever an upstream entry is evicted/conflicts or `main` advances
+ * externally. Returns each reset entry's previous `temp_branch` so the worker can clean up stale refs best-effort.
+ */
+export async function invalidateSpeculativeEntries(
+  store: Pick<Store, 'pg'>,
+  repositoryId: string,
+  baseBranch: string,
+  options: {
+    afterPosition?: number;
+    afterCreatedAt?: string;
+    entryIds?: readonly string[];
+  } = {},
+): Promise<InvalidatedSpeculativeEntry[]> {
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLockKey(repositoryId, baseBranch)}, 0))`;
+    const targets = options.entryIds?.length
+      ? await sql`
+          SELECT id, pr_number, temp_branch FROM merge_queue_entries
+          WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+            AND state IN ('preparing', 'verifying')
+            AND id = ANY(${options.entryIds as string[]}::text[])
+          ORDER BY position ASC, created_at ASC
+          FOR UPDATE
+        `
+      : options.afterPosition !== undefined
+        ? await sql`
+            SELECT id, pr_number, temp_branch FROM merge_queue_entries
+            WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+              AND state IN ('preparing', 'verifying')
+              AND (
+                position > ${options.afterPosition}
+                OR (position = ${options.afterPosition} AND created_at > ${options.afterCreatedAt ?? '1970-01-01T00:00:00Z'}::timestamptz)
+              )
+            ORDER BY position ASC, created_at ASC
+            FOR UPDATE
+          `
+        : await sql`
+            SELECT id, pr_number, temp_branch FROM merge_queue_entries
+            WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+              AND state IN ('preparing', 'verifying')
+            ORDER BY position ASC, created_at ASC
+            FOR UPDATE
+          `;
+    if (targets.length) {
+      const ids = targets.map(r => String(r.id));
+      await sql`
+        UPDATE merge_queue_entries
+        SET
+          state = 'queued',
+          candidate_base_sha = NULL,
+          speculative_parent_entry_id = NULL,
+          base_tree_sha = NULL,
+          temp_branch = NULL,
+          temp_commit_sha = NULL,
+          verified_tree_sha = NULL,
+          checks_passed = FALSE,
+          verification_started_at = NULL,
+          next_poll_at = '1970-01-01T00:00:00Z'::timestamptz,
+          updated_at = now()
+        WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+          AND id = ANY(${ids}::text[])
+          AND state IN ('preparing', 'verifying')
+      `;
+    }
+    // Also clear any deferred ancestor-conflict markers on queued entries so they re-evaluate against the new stack.
+    if (!options.entryIds?.length) {
+      if (options.afterPosition !== undefined) {
+        await sql`
+          UPDATE merge_queue_entries
+          SET speculative_parent_entry_id = NULL, base_tree_sha = NULL, updated_at = now()
+          WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+            AND state = 'queued'
+            AND speculative_parent_entry_id IS NOT NULL
+            AND (
+              position > ${options.afterPosition}
+              OR (position = ${options.afterPosition} AND created_at > ${options.afterCreatedAt ?? '1970-01-01T00:00:00Z'}::timestamptz)
+            )
+        `;
+      } else {
+        await sql`
+          UPDATE merge_queue_entries
+          SET speculative_parent_entry_id = NULL, base_tree_sha = NULL, updated_at = now()
+          WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
+            AND state = 'queued'
+            AND speculative_parent_entry_id IS NOT NULL
+        `;
+      }
+    }
+    if (!targets.length) return [];
+    await syncQueueRankProjections(sql, repositoryId, baseBranch);
+    return targets.map(r => ({
+      id: String(r.id),
+      pr_number: Number(r.pr_number),
+      prev_temp_branch: r.temp_branch == null ? null : String(r.temp_branch),
+    }));
+  });
+}
+
+/**
+ * Atomically settles a merged queue entry and:
+ * - On `treeMismatch`: pauses the branch queue inside the SAME PostgreSQL transaction BEFORE any GitHub cleanup.
+ * - On clean merge (`!treeMismatch`): promotes the direct speculative child to head (`speculative_parent_entry_id = NULL`)
+ *   and advances `candidate_base_sha` across remaining entries in the same speculative chain so already-verified
+ *   downstream PRs merge immediately with zero re-runs!
  */
 export async function settleMergedQueueEntry(
   store: Pick<Store, 'pg'>,
@@ -949,6 +1108,33 @@ export async function settleMergedQueueEntry(
         SET paused = TRUE, paused_reason = ${reasonText.slice(0, 500)}, paused_at = now(), updated_by = 'system', updated_at = now()
         WHERE repository_id = ${repositoryId} AND base_branch = ${baseBranch}
       `;
+    } else if (!params.treeMismatch && params.mergeCommitSha && /^[a-f0-9]{40}$/i.test(params.mergeCommitSha)) {
+      const mergedSha = params.mergeCommitSha.toLowerCase();
+      // Detach direct speculative child so it becomes the new head anchored on the real merged commit.
+      await sql`
+        UPDATE merge_queue_entries
+        SET
+          speculative_parent_entry_id = NULL,
+          candidate_base_sha = ${mergedSha},
+          next_poll_at = '1970-01-01T00:00:00Z'::timestamptz,
+          updated_at = now()
+        WHERE repository_id = ${repositoryId}
+          AND base_branch = ${baseBranch}
+          AND speculative_parent_entry_id = ${entryId}
+          AND state IN ('preparing', 'verifying')
+      `;
+      // Advance `candidate_base_sha` on all remaining speculative entries sharing the same chain root base.
+      if (mappedCur.candidate_base_sha) {
+        await sql`
+          UPDATE merge_queue_entries
+          SET candidate_base_sha = ${mergedSha}, updated_at = now()
+          WHERE repository_id = ${repositoryId}
+            AND base_branch = ${baseBranch}
+            AND id <> ${entryId}
+            AND candidate_base_sha = ${mappedCur.candidate_base_sha}
+            AND state IN ('preparing', 'verifying')
+        `;
+      }
     }
 
     await upsertPrMergeQueueState(sql, {
@@ -975,12 +1161,13 @@ export async function updateQueueEntry(
   patch: {
     state?: MergeQueueEntryState;
     candidateBaseSha?: string | null;
+    speculativeParentEntryId?: string | null;
+    baseTreeSha?: string | null;
     tempBranch?: string | null;
     tempCommitSha?: string | null;
     verifiedTreeSha?: string | null;
+    checksPassed?: boolean;
     mergeCommitSha?: string | null;
-    reverifyDispatchedBaseSha?: string | null;
-    reverifyDispatchedAt?: string | null;
     verificationStartedAt?: string | null;
     nextPollAt?: string;
     incrementAttempt?: boolean;
@@ -1003,12 +1190,13 @@ export async function updateQueueEntry(
 
     const nextState = patch.state ?? mappedCur.state;
     const nextBaseSha = patch.candidateBaseSha !== undefined ? patch.candidateBaseSha : mappedCur.candidate_base_sha;
+    const nextParentId = patch.speculativeParentEntryId !== undefined ? patch.speculativeParentEntryId : mappedCur.speculative_parent_entry_id;
+    const nextBaseTreeSha = patch.baseTreeSha !== undefined ? patch.baseTreeSha : mappedCur.base_tree_sha;
     const nextTempBranch = patch.tempBranch !== undefined ? patch.tempBranch : mappedCur.temp_branch;
     const nextTempCommitSha = patch.tempCommitSha !== undefined ? patch.tempCommitSha : mappedCur.temp_commit_sha;
     const nextTreeSha = patch.verifiedTreeSha !== undefined ? patch.verifiedTreeSha : mappedCur.verified_tree_sha;
+    const nextChecksPassed = patch.checksPassed !== undefined ? patch.checksPassed : mappedCur.checks_passed;
     const nextMergeCommitSha = patch.mergeCommitSha !== undefined ? patch.mergeCommitSha : mappedCur.merge_commit_sha;
-    const nextReverifyBase = patch.reverifyDispatchedBaseSha !== undefined ? patch.reverifyDispatchedBaseSha : mappedCur.reverify_dispatched_base_sha;
-    const nextReverifyAt = patch.reverifyDispatchedAt !== undefined ? patch.reverifyDispatchedAt : mappedCur.reverify_dispatched_at;
     const nextVerifyStart = patch.verificationStartedAt !== undefined ? patch.verificationStartedAt : mappedCur.verification_started_at;
     const nextPollAt = patch.nextPollAt ?? mappedCur.next_poll_at;
     const nextAttempt = patch.incrementAttempt ? mappedCur.attempt + 1 : mappedCur.attempt;
@@ -1023,12 +1211,13 @@ export async function updateQueueEntry(
       SET
         state = ${nextState},
         candidate_base_sha = ${nextBaseSha},
+        speculative_parent_entry_id = ${nextParentId},
+        base_tree_sha = ${nextBaseTreeSha},
         temp_branch = ${nextTempBranch},
         temp_commit_sha = ${nextTempCommitSha},
         verified_tree_sha = ${nextTreeSha},
+        checks_passed = ${nextChecksPassed},
         merge_commit_sha = ${nextMergeCommitSha},
-        reverify_dispatched_base_sha = ${nextReverifyBase},
-        reverify_dispatched_at = ${nextReverifyAt ? sql`${nextReverifyAt}::timestamptz` : null},
         verification_started_at = ${nextVerifyStart ? sql`${nextVerifyStart}::timestamptz` : null},
         last_checked_at = now(),
         next_poll_at = ${nextPollAt}::timestamptz,

@@ -1,4 +1,4 @@
-/* Platform-managed serial merge queue settings & live status panel (#609).
+/* Platform-managed speculative parallel merge queue settings & live status panel (#609 / #622).
    Uses shared console design tokens from shell.css (never declares its own :root). */
 .project-settings-layout > .mq-card,
 .project-settings-layout > [data-testid="basic-automation-rules-callout"] {
@@ -89,72 +89,16 @@
   gap: var(--space-4);
   align-items: end;
 }
+.mq-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-4);
+  align-items: end;
+}
 .mq-toggle-row {
   display: flex;
   align-items: center;
   min-height: var(--control-desktop);
-}
-.mq-mode-fieldset {
-  border: 0;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.mq-mode-fieldset legend {
-  font-weight: 600;
-  font-size: var(--font-size-label);
-  color: var(--color-text);
-  padding: 0;
-  margin-bottom: var(--space-1);
-}
-.mq-mode-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
-}
-.mq-mode-option {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: var(--space-2);
-  align-items: start;
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--color-surface);
-  cursor: pointer;
-  transition: border-color var(--motion-fast), background-color var(--motion-fast);
-}
-.mq-mode-option:has(input:checked) {
-  border-color: var(--color-brand);
-  background: var(--color-brand-weak);
-}
-.mq-mode-option input[type="radio"] {
-  margin-top: 3px;
-}
-.mq-mode-copy {
-  display: grid;
-  gap: var(--space-1);
-  min-width: 0;
-}
-.mq-mode-title {
-  font-weight: 600;
-  font-size: var(--font-size-row);
-  color: var(--color-text);
-}
-.mq-mode-desc {
-  font-size: var(--font-size-1);
-  color: var(--color-text-muted);
-  line-height: 1.5;
-}
-.mq-reverify-panel {
-  display: grid;
-  gap: var(--space-3);
-  padding: var(--space-4);
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--radius-control);
-  background: var(--color-surface-alt);
 }
 .mq-checks-box {
   display: grid;
@@ -390,7 +334,7 @@
 
 @media (max-width: 840px) {
   .mq-grid-2,
-  .mq-mode-grid {
+  .mq-grid-3 {
     grid-template-columns: minmax(0, 1fr);
   }
   .mq-toggle-row {

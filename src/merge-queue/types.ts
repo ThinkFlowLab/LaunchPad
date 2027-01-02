@@ -1,5 +1,9 @@
-export const MERGE_QUEUE_VALIDATION_MODES = ['temp_branch', 'pr_checks_reverify'] as const;
+export const MERGE_QUEUE_VALIDATION_MODES = ['temp_branch'] as const;
 export type MergeQueueValidationMode = typeof MERGE_QUEUE_VALIDATION_MODES[number];
+
+export const DEFAULT_BUILD_CONCURRENCY = 5;
+export const MIN_BUILD_CONCURRENCY = 1;
+export const MAX_BUILD_CONCURRENCY = 100;
 
 export const MERGE_QUEUE_METHODS = ['merge', 'squash', 'rebase'] as const;
 export type MergeQueueMethod = typeof MERGE_QUEUE_METHODS[number];
@@ -70,9 +74,8 @@ export interface MergeQueueConfigRow {
   enabled: boolean;
   validation_mode: MergeQueueValidationMode;
   merge_method: MergeQueueMethod;
+  build_concurrency: number;
   timeout_minutes: number;
-  reverify_workflow: string | null;
-  reverify_workflow_inputs: Record<string, string>;
   paused: boolean;
   paused_reason: string | null;
   paused_at: string | null;
@@ -93,9 +96,12 @@ export interface MergeQueueEntryRow {
   fork_approved_by: string | null;
   locked_head_sha: string;
   candidate_base_sha: string | null;
+  speculative_parent_entry_id: string | null;
+  base_tree_sha: string | null;
   temp_branch: string | null;
   temp_commit_sha: string | null;
   verified_tree_sha: string | null;
+  checks_passed: boolean;
   merge_method: MergeQueueMethod;
   validation_mode: MergeQueueValidationMode;
   state: MergeQueueEntryState;
@@ -105,8 +111,6 @@ export interface MergeQueueEntryRow {
   enqueued_source: MergeQueueEnqueueSource;
   merge_request_ref: string | null;
   merge_commit_sha: string | null;
-  reverify_dispatched_base_sha: string | null;
-  reverify_dispatched_at: string | null;
   verification_started_at: string | null;
   last_checked_at: string | null;
   next_poll_at: string;

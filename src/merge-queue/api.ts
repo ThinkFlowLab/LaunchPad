@@ -6,7 +6,6 @@ import { baseMergeQueueState } from '../github/merge-enqueue.js';
 import {
   enqueuePlatformMergeQueue,
   resolveMergeRoute,
-  verifyPullRequestNoWorkflowChanges,
 } from '../github/merge-dispatch.js';
 import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import { githubMaintainer } from '../github/merge-policy.js';
@@ -17,17 +16,19 @@ import { readPolicy } from '../projects/repo/configuration.js';
 import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import type { Store, Row } from '../storage/database.js';
 import {
+  DEFAULT_BUILD_CONCURRENCY,
+  MAX_BUILD_CONCURRENCY,
+  MIN_BUILD_CONCURRENCY,
   isMergeQueueMethod,
-  isValidationMode,
   normalizeBaseBranch,
   normalizeRequiredCheckInput,
   type MergeQueueConfigRow,
   type MergeQueueMethod,
-  type MergeQueueValidationMode,
   type RequiredCheckInput,
 } from './types.js';
 import {
   cancelNonMergingBranchEntries,
+  invalidateSpeculativeEntries,
   listMergeQueueConfigs,
   listQueueEntries,
   listRecentCommitCheckCandidates,
@@ -82,9 +83,8 @@ function defaultConfigView(repositoryId: string, baseBranch: string): MergeQueue
     enabled: false,
     validation_mode: 'temp_branch',
     merge_method: 'squash',
+    build_concurrency: DEFAULT_BUILD_CONCURRENCY,
     timeout_minutes: 60,
-    reverify_workflow: null,
-    reverify_workflow_inputs: {},
     paused: false,
     paused_reason: null,
     paused_at: null,
@@ -92,37 +92,6 @@ function defaultConfigView(repositoryId: string, baseBranch: string): MergeQueue
     created_at: '',
     updated_at: '',
   };
-}
-
-function parseWorkflowInputs(raw: unknown): Record<string, string> {
-  if (raw === undefined || raw === null) return {};
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    return fail(400, 'merge_queue_invalid_input', 'reverify_workflow_inputs');
-  }
-  const entries = Object.entries(raw as Record<string, unknown>);
-  if (entries.length > 20) {
-    return fail(400, 'merge_queue_invalid_input', 'reverify_workflow_inputs');
-  }
-  const out: Record<string, string> = {};
-  for (const [k, v] of entries) {
-    const key = k.trim();
-    if (!key || key.length > 80 || key.includes('\0') || typeof v !== 'string' || v.length > 200 || v.includes('\0')) {
-      return fail(400, 'merge_queue_invalid_input', `reverify_workflow_inputs.${k}`);
-    }
-    out[key] = v;
-  }
-  return out;
-}
-
-function parseReverifyWorkflow(raw: unknown): string | null {
-  if (raw === undefined || raw === null || raw === '') return null;
-  if (typeof raw !== 'string') return fail(400, 'merge_queue_invalid_input', 'reverify_workflow');
-  const trimmed = raw.trim().replace(/^\.github\/workflows\//, '');
-  if (!trimmed) return null;
-  if (trimmed.length > 200 || trimmed.includes('..') || trimmed.includes('\0') || /[\\?&#]/.test(trimmed)) {
-    return fail(400, 'merge_queue_invalid_input', 'reverify_workflow');
-  }
-  return trimmed;
 }
 
 function parseRequiredChecks(raw: unknown): RequiredCheckInput[] {
@@ -248,32 +217,29 @@ export async function mergeQueueApi(
     fields(input, [
       'base_branch',
       'enabled',
-      'validation_mode',
       'merge_method',
+      'build_concurrency',
       'timeout_minutes',
-      'reverify_workflow',
-      'reverify_workflow_inputs',
       'required_checks',
     ]);
     const baseBranch = normalizeBaseBranch(input.base_branch ?? defaultBase);
     if (!baseBranch) return fail(400, 'merge_queue_invalid_input', 'base_branch');
     if (typeof input.enabled !== 'boolean') return fail(400, 'merge_queue_invalid_input', 'enabled');
-    const validationMode: MergeQueueValidationMode = input.validation_mode === undefined
-      ? 'temp_branch'
-      : isValidationMode(input.validation_mode)
-        ? input.validation_mode
-        : fail(400, 'merge_queue_invalid_input', 'validation_mode');
     const mergeMethod: MergeQueueMethod = input.merge_method === undefined
       ? 'squash'
       : isMergeQueueMethod(input.merge_method)
         ? input.merge_method
         : fail(400, 'merge_queue_invalid_input', 'merge_method');
+    const buildConcurrency = input.build_concurrency === undefined
+      ? DEFAULT_BUILD_CONCURRENCY
+      : Number(input.build_concurrency);
+    if (!Number.isSafeInteger(buildConcurrency) || buildConcurrency < MIN_BUILD_CONCURRENCY || buildConcurrency > MAX_BUILD_CONCURRENCY) {
+      return fail(400, 'merge_queue_invalid_input', 'build_concurrency');
+    }
     const timeoutMinutes = input.timeout_minutes === undefined ? 60 : Number(input.timeout_minutes);
     if (!Number.isSafeInteger(timeoutMinutes) || timeoutMinutes < 1 || timeoutMinutes > 480) {
       return fail(400, 'merge_queue_invalid_input', 'timeout_minutes');
     }
-    const reverifyWorkflow = parseReverifyWorkflow(input.reverify_workflow);
-    const reverifyWorkflowInputs = parseWorkflowInputs(input.reverify_workflow_inputs);
     const existingChecks = await listRequiredChecks(store, repoId, baseBranch);
     const parsedManualChecks = input.required_checks !== undefined
       ? parseRequiredChecks(input.required_checks).map(item => ({ ...item, source: 'manual' as const }))
@@ -296,10 +262,8 @@ export async function mergeQueueApi(
       const check = await withRepoGithub(store, repoRow, githubUrl, { contents: 'read', metadata: 'read' }, github =>
         validateMergeQueueEnablement(github, {
           baseBranch,
-          validationMode,
           mergeMethod,
           requiredChecks: effectiveRequiredChecks,
-          reverifyWorkflow,
         }),
       );
       if (!check.ok) {
@@ -318,11 +282,9 @@ export async function mergeQueueApi(
         repositoryId: repoId,
         baseBranch,
         enabled: input.enabled as boolean,
-        validationMode,
         mergeMethod,
+        buildConcurrency,
         timeoutMinutes,
-        reverifyWorkflow,
-        reverifyWorkflowInputs,
         updatedBy: actorId,
       }, sql);
       if (parsedManualChecks !== null) {
@@ -330,7 +292,7 @@ export async function mergeQueueApi(
       }
     });
 
-    store.audit(user.id, 'repository.merge_queue.updated', `${repoId}:${baseBranch}:enabled=${input.enabled}:mode=${validationMode}`, repoId);
+    store.audit(user.id, 'repository.merge_queue.updated', `${repoId}:${baseBranch}:enabled=${input.enabled}:concurrency=${buildConcurrency}`, repoId);
     const mqSvc = getPlatformMergeQueue(store);
     if (input.enabled) {
       mqSvc?.wake(repoId, baseBranch);
@@ -422,9 +384,6 @@ export async function mergeQueueApi(
         return fail(409, 'head_sha_mismatch', `PR #${prNumber} 最新提交为 ${headSha.slice(0, 12)}，与预期 ${expectedHead.slice(0, 12)} 不一致。`);
       }
 
-      const wfCheck = await verifyPullRequestNoWorkflowChanges(github, prNumber);
-      if (!wfCheck.ok) return fail(409, wfCheck.code, wfCheck.detail);
-
       const baseBranch = String(pr.base?.ref || defaultBase);
       const routeResult = await resolveMergeRoute(store, github, repoId, baseBranch);
       if (!routeResult.ok) return fail(409, 'merge_queue_unknown', routeResult.detail);
@@ -506,6 +465,12 @@ export async function mergeQueueApi(
       ? await svc.evictEntry(existing, 'cancelled_by_user', `已由管理员（${user.username || actorId}）从队列移出。`, 'cancelled')
       : await removeActiveQueueEntry(store, repoId, { entryId }, 'cancelled', 'cancelled_by_user', `已由管理员（${user.username || actorId}）从队列移出。`);
     if (!removed) return fail(409, 'merge_queue_entry_already_finished');
+    if (!svc) {
+      await invalidateSpeculativeEntries(store, repoId, removed.base_branch, {
+        afterPosition: removed.position,
+        afterCreatedAt: removed.created_at,
+      });
+    }
     return { removed: true, entry: removed };
   }
 

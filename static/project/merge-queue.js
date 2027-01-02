@@ -1,10 +1,11 @@
-// Platform-managed serial merge queue configuration & live queue status panel (#609).
+// Platform-managed speculative parallel merge queue configuration & live queue status panel (#609 / #622).
 // Mounted inside project Basic & Automation settings without affecting the unified policy save bar.
 
 const mqStateBadges = {
   queued: ['排队等待', 'neutral'],
   preparing: ['准备验证', 'info'],
   verifying: ['检查验证中', 'info'],
+  verified_waiting: ['检查已通过 · 待合入', 'success'],
   merging: ['正在合入', 'info'],
   merged: ['已合入', 'success'],
   removed: ['已移出', 'danger'],
@@ -16,11 +17,6 @@ const mqMethodLabels = {
   squash: '压缩合并（Squash）',
   merge: '合并提交（Merge commit）',
   rebase: '变基合并（Rebase）',
-};
-
-const mqModeLabels = {
-  temp_branch: '临时分支组合验证',
-  pr_checks_reverify: 'PR 门禁复验模式',
 };
 
 const mqSourceLabels = {
@@ -55,17 +51,14 @@ function mqErrorMessage(err) {
   const map = {
     required_checks_empty: '开启平台合并队列前，请先在上方「必需检查（门禁配置）」卡片中至少选择 1 个必需检查（支持 Commit Status、Check Run 与 GitHub 同步检查）。',
     merge_method_not_allowed: detail || '当前 GitHub 仓库未允许所选的合入方式，请改选仓库允许的方式。',
-    temp_branch_workflow_trigger_missing: detail || '未检测到监听 launchpad-queue/** 的 push 工作流，请先补充工作流触发或改用「PR 门禁复验模式」。',
-    reverify_workflow_not_found: detail || '目标分支上找不到指定的复验工作流文件。',
-    reverify_workflow_missing_dispatch: detail || '指定的复验工作流未配置 workflow_dispatch 触发器。',
+    temp_branch_workflow_trigger_missing: detail || '未检测到监听 launchpad-queue/** 的 push 工作流，请先在目标分支 CI 工作流的 on.push.branches 中补充 launchpad-queue/**。',
     native_merge_queue_enabled: detail || '目标分支已启用 GitHub 原生合并队列，无需使用平台队列。',
     merge_queue_unknown: detail || '无法读取目标分支的 GitHub 合并队列状态，已按安全策略拒绝操作。',
     merge_queue_paused: detail || '当前分支的平台合并队列处于暂停状态，请先核查并恢复队列。',
     merge_queue_entry_merging: detail || '该 PR 正在执行合入，暂不可取消或移出队列。',
     merge_queue_entry_in_flight: detail || '进行中或已结束的条目不可调整排队顺序，仅支持调整等待中（queued）的 PR。',
-    unverified_status_origin: detail || '复验后的 Commit Status 缺少可核验的主干提交或新派发的 Actions 运行链接（target_url），已按安全策略移出队列。',
     capability_ceiling_insufficient: detail || '当前项目权限上限低于「可合并」（或项目已停用），请先调高权限上限。',
-    github_workflow_write_forbidden: detail || '修改 .github/workflows/ 的 PR 严禁进入自动合并队列，请由维护者在 GitHub 亲自合入。',
+    github_workflow_write_forbidden: detail || '修改 .github/workflows/ 的 PR 严禁由机器人自动合入或自动入队；维护者检视确认后可直接通过 /enqueue、控制台或飞书显式入队。',
     fork_pr_maintainer_approval_required: detail || 'Fork PR 需要具备写权限的人类维护者对精确提交批准或显式入队。',
     pr_is_draft: '草稿 PR 不能进入合并队列，请先标记为 Ready for review。',
     pr_has_conflicts: '该 PR 存在合并冲突，请先解决冲突后再入队。',
@@ -92,14 +85,11 @@ function projectMergeQueueCard(requiredChecksBridge) {
 
   const syncDraftFromState = data => {
     const cfg = data?.config || {};
-    const prInputKey = Object.keys(cfg.reverify_workflow_inputs || {})[0] || '';
     draft = {
       enabled: Boolean(cfg.enabled),
-      validation_mode: cfg.validation_mode === 'pr_checks_reverify' ? 'pr_checks_reverify' : 'temp_branch',
       merge_method: cfg.merge_method || 'squash',
+      build_concurrency: String(cfg.build_concurrency || 5),
       timeout_minutes: String(cfg.timeout_minutes || 60),
-      reverify_workflow: cfg.reverify_workflow || '',
-      reverify_pr_input_key: prInputKey,
     };
   };
 
@@ -147,11 +137,9 @@ function projectMergeQueueCard(requiredChecksBridge) {
     const cfg = state?.config || {
       base_branch: selectedBranch,
       enabled: false,
-      validation_mode: 'temp_branch',
       merge_method: 'squash',
+      build_concurrency: 5,
       timeout_minutes: 60,
-      reverify_workflow: '',
-      reverify_workflow_inputs: {},
       paused: false,
       paused_reason: null,
     };
@@ -163,7 +151,8 @@ function projectMergeQueueCard(requiredChecksBridge) {
     if (cfg.paused) {
       titleGroup.append(badge('已暂停', 'warning'));
     } else if (cfg.enabled) {
-      titleGroup.append(badge('已启用 · 串行', 'info'));
+      const conc = Number(cfg.build_concurrency) || 5;
+      titleGroup.append(badge(conc > 1 ? `已启用 · 并发 ${conc}` : '已启用 · 串行', 'info'));
     } else {
       titleGroup.append(badge('未启用', 'neutral'));
     }
@@ -183,13 +172,13 @@ function projectMergeQueueCard(requiredChecksBridge) {
     notice.dataset.testid = 'mq-boundary-notice';
     const p1 = element('p', '');
     p1.append(
-      element('strong', '适用场景与入队方式：'),
-      '当私有仓没有 GitHub 原生 Merge Queue 时，默认由维护者控制是否入队（支持 PR 评论 /enqueue 与 /dequeue、飞书确认卡、或本页手动加入），入队后平台按序自动跑门禁并在通过后自动合入；若目标分支已启用 GitHub 原生队列则自动优先走原生队列。',
+      element('strong', '适用场景与并行验证：'),
+      '当私有仓没有 GitHub 原生 Merge Queue 时，维护者可通过 PR 评论 /enqueue、飞书确认卡或本页加入队列。平台对齐 GitHub 原生机制，默认最多 5 个 PR 叠加到 launchpad-queue/** 临时分支并行跑门禁，头部验证通过即按序自动合入且后续绿灯 PR 免重跑；若目标分支已启用 GitHub 原生队列则自动优先走原生队列。',
     );
     const p2 = element('p', '');
     p2.append(
       element('strong', '边界提醒：'),
-      'GitHub Free 私有仓无法阻止有权限者在 GitHub 上直接合入或推送，但平台队列会在合入前检测主干变化并自动重验；修改 .github/workflows/ 的 PR 永不入队；Fork PR 必须先由人类维护者对当前精确提交批准或显式入队。',
+      'GitHub Free 私有仓无法阻止有权限者在 GitHub 直接合入，但平台队列会在合入前检测主干变化并自动重建验证；修改 .github/workflows/ 的 PR 禁止机器人自动入队/合入（维护者检视后显式入队并跑过门禁即可自动合入）；Fork PR 必须先由人类维护者对当前精确提交批准或显式入队。',
     );
     notice.append(p1, p2);
     host.append(notice);
@@ -235,7 +224,7 @@ function projectMergeQueueCard(requiredChecksBridge) {
         element('strong', '注意：检测到不限分支的 push 工作流（临时分支验证时会一并触发）'),
         element(
           'span',
-          `以下工作流未限定 push 分支过滤：${unrestrictedPushWorkflows.join('、')}。若包含自动部署或发布步骤，建议在工作流中限定 branches 或添加 branches-ignore: ['launchpad-queue/**']，或改用「PR 门禁复验模式」。`,
+          `以下工作流未限定 push 分支过滤：${unrestrictedPushWorkflows.join('、')}。若包含自动部署或发布步骤，建议在工作流中限定 branches 或添加 branches-ignore: ['launchpad-queue/**']。`,
         ),
       );
       warnBar.append(copy);
@@ -280,11 +269,9 @@ function projectMergeQueueCard(requiredChecksBridge) {
     form.dataset.testid = 'mq-config-form';
     const d = draft || {
       enabled: Boolean(cfg.enabled),
-      validation_mode: cfg.validation_mode === 'pr_checks_reverify' ? 'pr_checks_reverify' : 'temp_branch',
       merge_method: cfg.merge_method || 'squash',
+      build_concurrency: String(cfg.build_concurrency || 5),
       timeout_minutes: String(cfg.timeout_minutes || 60),
-      reverify_workflow: cfg.reverify_workflow || '',
-      reverify_pr_input_key: Object.keys(cfg.reverify_workflow_inputs || {})[0] || '',
     };
 
     const topRow = element('div', '', 'mq-grid-2');
@@ -308,42 +295,8 @@ function projectMergeQueueCard(requiredChecksBridge) {
     topRow.append(field('目标分支', branchInput), toggleWrap);
     form.append(topRow);
 
-    // Validation mode radio cards
-    const modeFieldset = element('fieldset', '', 'mq-mode-fieldset');
-    modeFieldset.append(element('legend', '验证模式'));
-    const modeGrid = element('div', '', 'mq-mode-grid');
-    const currentMode = d.validation_mode === 'pr_checks_reverify' ? 'pr_checks_reverify' : 'temp_branch';
-    const modeOptions = [
-      [
-        'temp_branch',
-        '临时分支组合验证（通用私有仓）',
-        '将最新主干与 PR 合成提交推送到 launchpad-queue/<分支>/pr-<编号>-<提交> 触发 push 检查，不改动 PR 原分支；合入或移出后自动清理临时分支。',
-      ],
-      [
-        'pr_checks_reverify',
-        'PR 门禁复验模式（适配重 PR 上下文仓）',
-        '不改 PR 分支，直接校验原 PR head_sha 上的必需检查（支持 Commit Status 如 Gate / Merge 与 Check Run）；主干前进后自动触发复验工作流待通过再合入。',
-      ],
-    ];
-    for (const [val, title, desc] of modeOptions) {
-      const label = element('label', '', 'mq-mode-option');
-      const radio = document.createElement('input');
-      radio.type = 'radio';
-      radio.name = 'validation_mode';
-      radio.value = val;
-      radio.checked = currentMode === val;
-      radio.disabled = !editable || busy;
-      radio.dataset.testid = `mq-mode-${val}`;
-      const copy = element('div', '', 'mq-mode-copy');
-      copy.append(element('span', title, 'mq-mode-title'), element('span', desc, 'mq-mode-desc'));
-      label.append(radio, copy);
-      modeGrid.append(label);
-    }
-    modeFieldset.append(modeGrid);
-    form.append(modeFieldset);
-
-    // Merge method + timeout
-    const secondRow = element('div', '', 'mq-grid-2');
+    // Merge method + build concurrency + timeout
+    const secondRow = element('div', '', 'mq-grid-3');
     const methodSelect = document.createElement('select');
     methodSelect.name = 'merge_method';
     methodSelect.dataset.testid = 'mq-merge-method';
@@ -356,6 +309,17 @@ function projectMergeQueueCard(requiredChecksBridge) {
       methodSelect.append(opt);
     }
     methodSelect.addEventListener('change', () => { d.merge_method = methodSelect.value; });
+
+    const concurrencyInput = document.createElement('input');
+    concurrencyInput.type = 'number';
+    concurrencyInput.name = 'build_concurrency';
+    concurrencyInput.min = '1';
+    concurrencyInput.max = '100';
+    concurrencyInput.value = String(d.build_concurrency || 5);
+    concurrencyInput.dataset.testid = 'mq-build-concurrency';
+    concurrencyInput.disabled = !editable || busy;
+    concurrencyInput.addEventListener('input', () => { d.build_concurrency = concurrencyInput.value; });
+
     const timeoutInput = document.createElement('input');
     timeoutInput.type = 'number';
     timeoutInput.name = 'timeout_minutes';
@@ -365,50 +329,17 @@ function projectMergeQueueCard(requiredChecksBridge) {
     timeoutInput.dataset.testid = 'mq-timeout-minutes';
     timeoutInput.disabled = !editable || busy;
     timeoutInput.addEventListener('input', () => { d.timeout_minutes = timeoutInput.value; });
+
     secondRow.append(
       field('合入方式（核验仓库允许项）', methodSelect),
+      field('并发验证数（1–100，默认 5）', concurrencyInput),
       field('单条验证超时（分钟，1–480）', timeoutInput),
     );
     form.append(secondRow);
 
-    // Mode-specific helper panel
-    const reverifyPanel = element('div', '', 'mq-reverify-panel');
-    reverifyPanel.dataset.testid = 'mq-reverify-panel';
-    const reverifyWfInput = input('reverify_workflow', d.reverify_workflow || '', {
-      maxLength: 200,
-      placeholder: '例如 pr-operations.yml（需含 workflow_dispatch）',
-    });
-    reverifyWfInput.dataset.testid = 'mq-reverify-workflow';
-    reverifyWfInput.disabled = !editable || busy;
-    reverifyWfInput.addEventListener('input', () => { d.reverify_workflow = reverifyWfInput.value; });
-    const reverifyInputName = input('reverify_pr_input_key', d.reverify_pr_input_key || '', {
-      maxLength: 80,
-      placeholder: '如 pr_number（自动填入 {{pr_number}}）',
-    });
-    reverifyInputName.dataset.testid = 'mq-reverify-input-key';
-    reverifyInputName.disabled = !editable || busy;
-    reverifyInputName.addEventListener('input', () => { d.reverify_pr_input_key = reverifyInputName.value; });
-    const reverifyGrid = element('div', '', 'mq-grid-2');
-    reverifyGrid.append(
-      field('主干前进后的复验工作流（可选）', reverifyWfInput),
-      field('复验工作流 PR 参数名（可选）', reverifyInputName),
+    form.append(
+      note('开启前会自动检查目标分支 .github/workflows/ 是否存在监听 launchpad-queue/** 的 push 工作流。队列将按并发验证数把队首与后续 PR 叠加到临时分支并行跑门禁（不改 PR 原分支），头部验证通过即按序合入并自动清理临时分支。'),
     );
-    reverifyPanel.append(
-      reverifyGrid,
-      note('主干未前进且原 PR 必需检查已绿灯时可直接按设定方式合入；主干前进后将自动派发上述工作流并等待新基线下的必需检查刷新通过（复验工作流须将结果回写到原 PR 的 head_sha，且 Commit Status 须经 target_url 关联新 Actions 运行或在 description/target_url 包含新主干 SHA）。'),
-    );
-    reverifyPanel.hidden = currentMode !== 'pr_checks_reverify';
-
-    const tempBranchHint = note('临时分支模式开启前会自动检查目标分支 .github/workflows/ 是否存在监听 launchpad-queue/** 的 push 工作流，确保组合提交会被 CI 验证。');
-    tempBranchHint.hidden = currentMode !== 'temp_branch';
-
-    form.append(reverifyPanel, tempBranchHint);
-    modeGrid.addEventListener('change', () => {
-      const val = form.elements.validation_mode.value;
-      d.validation_mode = val;
-      reverifyPanel.hidden = val !== 'pr_checks_reverify';
-      tempBranchHint.hidden = val !== 'temp_branch';
-    });
 
     // Required checks box (read-only mirror of the unified Required Checks card above; never sent on queue config saves)
     const activeChecks = Array.isArray(state?.required_checks) ? state.required_checks : [];
@@ -510,30 +441,26 @@ function projectMergeQueueCard(requiredChecksBridge) {
       if (!editable || busy) return;
       const nextBranch = form.elements.base_branch.value.trim() || selectedBranch;
       const nextEnabled = form.elements.mq_enabled.checked;
-      const nextMode = form.elements.validation_mode.value === 'pr_checks_reverify' ? 'pr_checks_reverify' : 'temp_branch';
       const nextMethod = form.elements.merge_method.value || 'squash';
+      const nextConcurrency = Number(form.elements.build_concurrency.value || 5);
       const nextTimeout = Number(form.elements.timeout_minutes.value || 60);
-      const nextReverifyWf = form.elements.reverify_workflow.value.trim() || null;
-      const nextInputKey = form.elements.reverify_pr_input_key.value.trim();
-      const nextInputs = nextInputKey ? { [nextInputKey]: '{{pr_number}}' } : {};
 
       busy = true; errorMsg = ''; flashMsg = ''; draw();
       try {
         const res = await api(`/api/repositories/${id}/merge-queue/config`, 'PUT', {
           base_branch: nextBranch,
           enabled: nextEnabled,
-          validation_mode: nextMode,
           merge_method: nextMethod,
+          build_concurrency: nextConcurrency,
           timeout_minutes: nextTimeout,
-          reverify_workflow: nextReverifyWf,
-          reverify_workflow_inputs: nextInputs,
         });
         if (!live()) return;
         state = res;
         selectedBranch = res.base_branch || nextBranch;
         syncDraftFromState(res);
+        const savedConc = Number(res.config?.build_concurrency) || nextConcurrency;
         flashMsg = nextEnabled
-          ? `已保存并启用 ${selectedBranch} 平台合并队列（${mqModeLabels[nextMode]}）。`
+          ? `已保存并启用 ${selectedBranch} 平台合并队列（并发验证数 ${savedConc}）。`
           : `已保存 ${selectedBranch} 平台合并队列配置（当前未启用）。`;
       } catch (err) {
         errorMsg = mqErrorMessage(err);
@@ -631,17 +558,24 @@ function projectMergeQueueCard(requiredChecksBridge) {
         meta.append(
           element('span', '锁定提交 '),
           element('code', String(entry.locked_head_sha || '').slice(0, 12)),
-          element('span', `· ${mqModeLabels[entry.validation_mode] || entry.validation_mode}`),
           element('span', `· ${mqMethodLabels[entry.merge_method] || entry.merge_method}`),
           element('span', `· ${mqEntrySourceLabel(entry)}`),
         );
+        if (entry.speculative_parent_entry_id) {
+          meta.append(element('span', '· 并行叠加验证'));
+        }
         if (entry.temp_branch) {
           meta.append(element('span', '· 临时分支 '), element('code', entry.temp_branch));
         }
         main.append(meta);
 
         const side = element('div', '', 'mq-entry-side');
-        const [stLabel, stTone] = mqStateBadges[cfg.paused && entry.state !== 'merging' ? 'paused' : entry.state] || [entry.state, 'neutral'];
+        const badgeKey = cfg.paused && entry.state !== 'merging'
+          ? 'paused'
+          : entry.state === 'verifying' && entry.checks_passed
+            ? 'verified_waiting'
+            : entry.state;
+        const [stLabel, stTone] = mqStateBadges[badgeKey] || [entry.state, 'neutral'];
         side.append(badge(stLabel, stTone));
         if (editable) {
           if (entry.state === 'queued' && queuedEntries.length >= 2) {
