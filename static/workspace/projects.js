@@ -12,6 +12,8 @@ function projectsQuery() {
   if (me.role === 'super_admin') { keep('account', value => /^[\w-]{1,64}$/.test(value)); keep('hidden', value => value === '1'); }
   for (const [name, values] of Object.entries(PROJECT_CHOICES)) if (name !== 'role' || me.role !== 'super_admin') keep(name, value => values.includes(value));
   keep('offset', value => /^[1-9]\d{0,4}$/.test(value));
+  // A hidden repository has no health.
+  if (query.has('hidden')) query.delete('health');
   return query;
 }
 
@@ -21,7 +23,8 @@ let projectList = null;
 function projectListView() {
   const account = me ? `${me.id ?? me.username ?? ''}:${me.role}` : '';
   if (projectList?.account !== account) projectList = { account, rows: null, hidden: null, unread: null, syncs: [], pending: [], pendingError: null,
-    waiting: null, waitingAt: 0, waitingFailed: '', gates: new Map(), health: null, healthAt: 0, healthFailed: '', healthRead: null, months: new Map(),
+    waiting: null, waitingAt: 0, waitingReadAt: 0, waitingFailed: '', gates: new Map(),
+    health: null, healthAt: 0, healthReadAt: 0, healthFailed: '', healthRead: null, healthAgain: false, months: new Map(),
     checks: { integrations: { running: false, failed: '' }, permissions: { running: false, failed: '' } },
     activity: { delay: 0, nextAt: 0, stopped: false, failed: '' }, open: new Set(), folded: new Set(), draw: () => {} };
   return projectList;
@@ -51,27 +54,37 @@ async function checkProjects(view, name) {
   state.running = false;
   if (projectList === view) view.draw();
 }
-/** How many things wait for a person in each project. */
+/** How many things wait for a person in each project. `…At` is when it was asked for, `…ReadAt` when it last answered. */
 async function readProjectWaiting(view) {
   view.waitingAt = Date.now();
   try {
     const data = await api('/api/board/attention');
     if (projectList !== view) return;
-    view.waiting = new Map(data.repositories.map(row => [String(row.id), row.total])); view.waitingFailed = '';
+    view.waiting = new Map(data.repositories.map(row => [String(row.id), row.total])); view.waitingFailed = ''; view.waitingReadAt = Date.now();
     syncWorkCount('', data.total);
   } catch (err) { view.waitingFailed = readErrorText(err); }
   if (projectList === view) view.draw();
 }
-/** The figures of every running project. The server works them out project by project, so this is the slowest read. */
+/** The figures of every running project. The server works them out project by project, so this is the slowest read and only
+ *  one is under way. `healthAt` is 0 when what it will answer is outdated already: another one follows it then. */
 function readProjectHealth(view) {
+  if (view.healthRead) view.healthAgain ||= !view.healthAt;
   view.healthAt = Date.now();
   return view.healthRead ||= api('/api/pr-metrics/cross-repo-snapshot?window=7d').then(data => {
-    view.health = { totals: data.totals, rows: new Map(data.repositories.map(row => [String(row.repository_id), row])) }; view.healthFailed = '';
-  }, err => { view.healthFailed = readErrorText(err); }).then(() => { view.healthRead = null; if (projectList === view) view.draw(); });
+    view.health = { totals: data.totals, rows: new Map(data.repositories.map(row => [String(row.repository_id), row])) }; view.healthFailed = ''; view.healthReadAt = Date.now();
+    for (const id of view.months.keys()) if (view.health.rows.has(id)) void readProjectMonth(view, id); else view.months.delete(id);
+  }, err => { view.healthFailed = readErrorText(err); }).then(() => {
+    const again = view.healthAgain; view.healthRead = null; view.healthAgain = false;
+    if (projectList !== view) return;
+    if (again) void readProjectHealth(view);
+    view.draw();
+  });
 }
+function retryProjectHealth(view) { view.healthFailed = ''; const asking = readProjectHealth(view); view.draw(); return asking; }
+/** The figures of 30 days. Those of an earlier read stay until the new ones are there. */
 async function readProjectMonth(view, id) {
-  const state = { data: null, failed: '' }; view.months.set(id, state);
-  try { state.data = await api(`/api/repositories/${id}/pr-metrics/overview?window=30d`); } catch (err) { state.failed = readErrorText(err); }
+  const state = view.months.get(id) || { data: null, failed: '' }; view.months.set(id, state);
+  try { state.data = await api(`/api/repositories/${id}/pr-metrics/overview?window=30d`); state.failed = ''; } catch (err) { state.data = null; state.failed = readErrorText(err); }
   if (projectList === view) view.draw();
 }
 // The counts of running tasks are asked for every five seconds. 401, 403 and 404 will answer the same way however often
@@ -166,7 +179,8 @@ function projectColumns(row, view) {
   if (row.queued_tasks) running.append(element('span', t('projects.queued', { count: row.queued_tasks }), 'muted'));
   const busy = row.running_tasks || row.queued_tasks, activity = busy ? projectColumnLink('running', `#/projects/${id}/tasks/running`, '') : running;
   if (busy) activity.append(running);
-  const figures = (name, draw) => projectColumn(name, health ? draw() : !row.enabled || view.health ? off() : projectUnknown(view.healthFailed));
+  // A project started a moment ago is not in the last answer; the read under way brings it.
+  const figures = (name, draw) => projectColumn(name, health ? draw() : !row.enabled || view.health && !view.healthRead && !view.healthFailed ? off() : projectUnknown(view.healthFailed));
   return [
     projectColumn('waiting', !view.waiting ? projectUnknown(view.waitingFailed) : waiting ? projectColumnLink('waiting', `#/projects/${id}/tasks`, String(waiting), 'project-count') : element('span', '0', 'muted')),
     projectColumn('running', activity),
@@ -222,8 +236,8 @@ function projectMenu(row, view) {
 function projectFigures(row, view) {
   const id = String(row.id), health = projectHealthOf(view, row), nodes = [];
   if (!health) {
-    if (view.healthFailed) nodes.push(consoleState(t('projects.health_failed'), view.healthFailed, { tone: 'error', retry: () => { view.healthFailed = ''; view.draw(); void readProjectHealth(view); } }));
-    return nodes.length ? nodes : [element('p', t(view.health ? 'projects.health_missing' : 'projects.reading'), 'muted')];
+    if (view.healthFailed) nodes.push(consoleState(t('projects.health_failed'), view.healthFailed, { tone: 'error', retry: () => retryProjectHealth(view) }));
+    return nodes.length ? nodes : [element('p', t(view.health && !view.healthRead ? 'projects.health_missing' : 'projects.reading'), 'muted')];
   }
   const month = view.months.get(id), data = month?.data, span = hours => hours == null ? '—' : workSpan(Math.round(hours * 60)), percent = value => value == null ? '—' : Math.round(value) + '%';
   const head = element('div', '', 'project-figures-head'), ranges = element('div', '', 'dm-segment-group');
@@ -384,7 +398,7 @@ async function renderProjects() {
         ...(accountList.length > 1 || query.has('account') ? [select('account', t('projects.account'), t('projects.account_all'), accountList)] : []),
         ...segments.map(name => workSegment(name === 'role' ? t('role.filter.label') : t('projects.' + (name === 'sort' ? 'sort' : 'col_health')), name, choices[name](), value => apply({ [name]: value }))));
       if (everyone) {
-        const only = element('div', '', 'work-filter-field'), flags = element('div', '', 'work-filter-flags'), flag = button(t('projects.hidden'), () => apply({ hidden: hidden() ? '' : '1' }), 'quiet workbench-filter-pill');
+        const only = element('div', '', 'work-filter-field'), flags = element('div', '', 'work-filter-flags'), flag = button(t('projects.hidden'), () => apply({ hidden: hidden() ? '' : '1', health: '' }), 'quiet workbench-filter-pill');
         flag.dataset.projectFilter = 'hidden'; flags.append(flag); only.append(element('span', t('work.filter_only'), 'work-filter-label'), flags); filter.append(only);
       }
     }
@@ -398,6 +412,8 @@ async function renderProjects() {
 
   // An empty list says "0 projects" only when its last read came back, and not while the permission check still runs.
   const unknown = () => !rows() || !rows().length && !!(failed || !everyone && (view.unread != null || me.github_verification));
+  /** Which projects a filter by health leaves is not known before the health was read. */
+  const unsorted = () => query.has('health') && !view.health;
   /** One line of numbers over all projects. What is zero is not written, and the two kinds of trouble filter the list. */
   function drawSummary() {
     synced.textContent = everyone && !hidden() && rows() ? projectSyncText(view.syncs) : ''; synced.title = syncSummary(view.syncs);
@@ -415,8 +431,9 @@ async function renderProjects() {
         say(t('projects.total_merged', { count: totals.merged_7d }));
         if (totals.reverts_7d || totals.reverts_30d) say(t('projects.total_reverts', { week: totals.reverts_7d, month: totals.reverts_30d }));
         for (const [key, count] of [['risky', totals.high_risk_stale_total], ['branch', totals.main_ci_red_repos], ['nightly', totals.nightly_breached_repos]]) if (count) say(t('projects.total_' + key, { count }));
+      } else if (unsorted()) { /* The list says it. */
       } else if (view.healthFailed) {
-        const again = button(t('projects.health_retry'), () => { view.healthFailed = ''; draw(); void readProjectHealth(view); }, 'btn-text'); again.dataset.part = 'health-retry';
+        const again = button(t('projects.health_retry'), () => retryProjectHealth(view), 'btn-text'); again.dataset.part = 'health-retry';
         nodes.push(element('span', t('projects.health_failed_line', { error: view.healthFailed }), 'project-failed'), again);
       } else if (started) say(t('projects.health_reading'));
     }
@@ -439,6 +456,9 @@ async function renderProjects() {
     if (!hidden() && view.rows) {
       const { failed: stopped, stopped: final, delay } = view.activity;
       if (stopped) add('activity', final ? t('projects.activity_stopped', { error: stopped }) : t('projects.activity_retry', { error: stopped, seconds: Math.ceil(delay / 1000) }), 'warning', final && t('projects.activity_reread'), () => readProjectActivity(view, true));
+      // Numbers of an earlier read stay in their columns; what was never read says so there.
+      for (const [name, read] of [['waiting', () => readProjectWaiting(view)], ['health', () => retryProjectHealth(view)]])
+        if (view[name] && view[name + 'Failed']) add(name, t('projects.stale_' + name, { error: view[name + 'Failed'], time: timestamp(new Date(view[name + 'ReadAt']).toISOString()) }), 'warning', t('projects.health_retry'), read);
       if (everyone) {
         for (const sync of view.syncs.filter(row => row.error)) add('sync-' + sync.account_name, t('projects.sync_failed', { account: sync.account_name, error: sync.error }), 'warning');
         for (const app of projectAppGaps(view.rows)) add('app-' + app.rows[0].account_id, projectAppGapText(app), app.urgent ? 'warning' : 'info', t('projects.app_gap_fix'), () => openAppGaps(projectAppGaps(view.rows).find(one => one.rows[0].account_id === app.rows[0].account_id) || app));
@@ -465,7 +485,7 @@ async function renderProjects() {
   }
   function rowNode(row, options) {
     const id = String(row.id), old = nodes.get(id), open = view.open.has(id);
-    const signature = JSON.stringify([row, options, hidden(), open, view.waiting ? view.waiting.get(id) || 0 : view.waitingFailed, view.health ? view.health.rows.get(id) || 0 : view.healthFailed, view.gates.get(id), open && view.months.get(id), open && !!view.healthRead, currentLocale()]);
+    const signature = JSON.stringify([row, options, hidden(), open, view.waiting ? view.waiting.get(id) || 0 : view.waitingFailed, view.health ? view.health.rows.get(id) || 0 : view.healthFailed, view.gates.get(id), open && view.months.get(id), !view.health?.rows.has(id) && !!view.healthRead, currentLocale()]);
     // A row whose menu is open waits with its update until the menu is closed, and every row waits for an open dialog:
     // it gives the focus back to the button of the row it was opened from.
     if (old && (old.signature === signature || old.querySelector('.project-menu')?.open || document.querySelector('dialog[open]'))) return old;
@@ -487,6 +507,14 @@ async function renderProjects() {
   function drawRows() {
     const held = captureProjectFocus(list);
     if (!rows() || failed && !rows().length) { list.replaceChildren(failed ? consoleState(t('projects.failed'), t('projects.failed_text', { error: failed }), { tone: 'error', retry: () => load() }) : consoleState(t('projects.loading'), '', { tone: 'loading' })); columns.hidden = true; paging.hidden = true; return; }
+    if (unsorted() && rows().length) {
+      // Drawn once for each state: a new node would be read out again at every poll.
+      if (list.firstElementChild?.dataset.health !== view.healthFailed) {
+        const box = view.healthFailed ? consoleState(t('projects.health_failed'), view.healthFailed, { tone: 'error', retry: () => retryProjectHealth(view) }) : consoleState(t('projects.health_reading'), '', { tone: 'loading' });
+        box.dataset.health = view.healthFailed; list.replaceChildren(box);
+      }
+      columns.hidden = paging.hidden = true; table.hidden = false; return;
+    }
     const all = chosen(), from = Number(query.get('offset') || 0), shown = all.slice(from, from + PROJECT_PAGE), owners = new Map();
     for (const row of all) owners.set(String(row.owner_id), (owners.get(String(row.owner_id)) || 0) + 1);
     const grouped = owners.size > 1 && !query.has('sort'), options = { manyAccounts: new Set(rows().map(row => row.account_id)).size > 1, grouped }, lines = shown.map(row => rowNode(row, options));
@@ -503,7 +531,7 @@ async function renderProjects() {
   }
   function emptyState(total) {
     if (total) { const box = consoleState(t('projects.empty_page'), ''); box.append(Object.assign(element('a', t('work.first_page'), 'button-link btn-secondary'), { href: href() })); return [box]; }
-    if (filtered()) { const box = consoleState(t('projects.empty_filtered'), ''); box.append(button(t('work.clear_filters'), clear, 'btn-secondary')); return [box]; }
+    if (filtered() && !unknown()) { const box = consoleState(t('projects.empty_filtered'), ''); box.append(button(t('work.clear_filters'), clear, 'btn-secondary')); return [box]; }
     if (hidden()) return [consoleState(t('projects.empty_hidden'), t('projects.empty_hidden_text'))];
     if (everyone) return [consoleState(t('projects.empty_installed'), t('projects.empty_installed_text'))];
     if (view.unread != null) return [consoleState(t('projects.failed'), t('projects.unread_text', { error: view.unread, retry: t('verification.repositories_retry') }), { tone: 'error' })];
@@ -538,12 +566,13 @@ async function renderProjects() {
       if (answer.syncs) view.syncs = answer.syncs;
       if (identity) { view.pendingError = identity.failed || null; view.pending = identity.github_connection?.pending_repositories || []; }
       // A list that reads again lifts a stop or a delay of the counts.
-      if (!which) Object.assign(view.activity, { delay: 0, nextAt: 0, stopped: false, failed: '' });
+      if (!which) {
+        Object.assign(view.activity, { delay: 0, nextAt: 0, stopped: false, failed: '' });
+        if (everyone) void followUp();
+        if (!view.waiting || Date.now() - view.waitingAt > PROJECT_POLL_MS) void readProjectWaiting(view);
+        if (!view.health || Date.now() - view.healthAt > PROJECT_HEALTH_MS) void readProjectHealth(view);
+      }
       draw();
-      if (which) return;
-      if (everyone) void followUp();
-      if (!view.waiting || Date.now() - view.waitingAt > PROJECT_POLL_MS) void readProjectWaiting(view);
-      if (!view.health || Date.now() - view.healthAt > PROJECT_HEALTH_MS) void readProjectHealth(view);
     } catch (err) { if (alive() && read === reads) { failed = readErrorText(err); draw(); } }
   }
   // Readings of the permissions and of the check configuration are kept for a while. What is too old is asked for once per
