@@ -5,7 +5,7 @@ import { consoleNavigate, selectLocale } from '../helpers/console-navigation.mjs
 import { rmSync } from 'node:fs';
 
 import { seed } from '../../fixtures/store.mjs';
-const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['management','管理助手'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
+const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['management','管理助手'],['board-editor','公开看板'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
 async function login(page,h,user,password,hash='#/projects') {
   await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#rows .row')).toHaveCount(1);
 }
@@ -17,7 +17,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await login(page,h,role==='super'?'administrator':'navigation-member',role==='super'?password:memberPassword);
     // #1369, #408: both roles see the same three top-level entries; the pinned 全局设置 below is the only difference.
     const all=[['workbench','工作台'],['projects','项目'],['management','助手']];
-    const project=[work[0],['ai/decisions','待我决定'],['ai/running','正在处理'],['ai/history','历史记录'],['ai/roles','角色池'],work[2],work[3],work[4],['costs','用量与成本'],['basic','项目设置']];
+    const project=[work[0],['ai/decisions','待我决定'],['ai/running','正在处理'],['ai/history','历史记录'],['ai/roles','角色池'],work[2],work[3],work[4],work[5],['costs','用量与成本'],['basic','项目设置']];
     for(const scope of ['all','101']) {
       if(scope==='101'){await switchConsoleProject(page,'101');await expect(page.locator('.workspace-overview')).toBeVisible();}
       const entries=scope==='all'?all:project;
@@ -81,20 +81,33 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.locator('#tabs').getByRole('link',{name:'项目总览',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
     for(const width of [1440,390]) {
       await page.setViewportSize({width,height:width===1440?1000:844});
-      for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['activity','运行状态']]) {
+      for(const [key,caption] of [['board-editor','公开看板'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']]) {
         if(width>=768 && key==='activity') {
           await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();
           await page.locator('#project-page a[href="#/projects/101/activity"]').first().click();
         } else if(width>=768)await page.locator('#tabs').getByRole('link',{name:caption,exact:true}).click();
         else await page.getByLabel('当前页面',{exact:true}).selectOption('#/projects/101/'+key);
-        await expect(page.locator('#project-page .project-head h1')).toHaveText(caption);
-        await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
+        if(key==='board-editor') {
+          await expect(page.getByTestId('board-editor-page')).toBeVisible();
+          await expect(page.getByTestId('board-editor-board-status')).toBeVisible();
+          await expect(page.getByTestId('board-editor-settings-link')).toHaveAttribute('href','#/projects/101/integrations?tab=board');
+          if(width>=768) {
+            await expect(page.locator('#tabs [aria-current=page]')).toHaveText('公开看板');
+            await expect(page.locator('#tabs [data-console-nav="board-editor"] svg.console-icon-board')).toBeVisible();
+          } else {
+            await expect(page.getByLabel('当前页面',{exact:true})).toHaveValue('#/projects/101/board-editor');
+          }
+          expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+        } else {
+          await expect(page.locator('#project-page .project-head h1')).toHaveText(caption);
+          await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
+        }
       }
     }
     await page.setViewportSize({width:1440,height:1000});
     await selectLocale(page, 'English');
     await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI team');
-    await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Releases','Project knowledge','Usage & costs','Project settings','Feishu conversations']);
+    await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Public board','Releases','Project knowledge','Usage & costs','Project settings','Feishu conversations']);
     await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','Personal settings','System settings']);
     await selectLocale(page, '中文');
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');

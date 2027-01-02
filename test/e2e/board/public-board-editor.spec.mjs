@@ -185,11 +185,14 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await expect(reportEntryCard.getByTestId('project-board-open-management-editor')).toBeVisible();
     await expect(page.getByTestId('board-report-save-period')).toHaveCount(0);
 
-    // Open visual board editor from project board settings CTA.
+    // Open visual board editor from project board settings CTA and verify sidebar "公开看板" entry stays highlighted.
     const openEditorBtn = page.getByTestId('project-board-open-editor');
     await expect(openEditorBtn).toBeVisible({ timeout: 15000 });
     await openEditorBtn.click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor$/);
+    await expect(page.locator('#console-sidebar [data-console-nav="board-editor"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('#console-sidebar [data-console-nav="board-editor"]')).toHaveText('公开看板');
+    await expect(page.getByTestId('board-editor-settings-link')).toHaveAttribute('href', '#/projects/101/integrations?tab=board');
 
     // 1. Empty project shows live-board horizontal tab bar (built-in tabs + "+ 新建标签") above zero-fake-data empty state.
     const tabBar = page.getByTestId('board-editor-tab-bar');
@@ -213,6 +216,7 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     // Instant tab switch to built-in Management tab -> full-width direct in-place canvas editor (no right sidebar form!).
     await page.getByTestId('board-tab-builtin-management').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=management/, { timeout: 15000 });
+    await expect(page.locator('#console-sidebar [data-console-nav="board-editor"]')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByTestId('board-editor-report-panel')).toHaveCount(0);
     await expect(page.getByTestId('board-editor-split')).toHaveClass(/is-mgmt-canvas/);
     await expect(previewFrame.getByTestId('mgmt-inline-editor-canvas')).toBeVisible({ timeout: 15000 });
@@ -467,12 +471,14 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     const liveManifest = await liveManifestRes.json();
     expect(liveManifest.extensions.find(e => e.slug === 'custom-overview')?.title).toBe('核心交付看板');
 
-    // 5. Return to Project Settings -> Public Board -> Custom Static Tabs and open directly via「可视化编辑」button!
-    await page.goto(`${f.h.admin}/#/projects/101/integrations?tab=board`);
+    // 5. Return via toolbar「看板设置」shortcut to Project Settings -> Public Board -> Custom Static Tabs and open directly via「可视化编辑」button!
+    await page.getByTestId('board-editor-settings-link').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/integrations\?tab=board$/, { timeout: 15000 });
     const rowVisualBtn = page.getByTestId('board-ext-visual-edit-custom-overview');
     await expect(rowVisualBtn).toBeVisible({ timeout: 15000 });
     await rowVisualBtn.click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
+    await expect(page.locator('#console-sidebar [data-console-nav="board-editor"]')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByTestId('board-tab-custom-overview')).toHaveAttribute('aria-selected', 'true', { timeout: 15000 });
 
     // 6. Degraded opaque-origin sandbox fallback when independent board origin is removed.
@@ -776,7 +782,11 @@ await writeFile(join(out, 'index.html'), html, 'utf8');
     await page.getByLabel('用户名', { exact: true }).fill('board-viewer');
     await page.getByLabel('密码', { exact: true }).fill(viewerPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.evaluate(() => { location.hash = '#/projects/101/board-editor?tab=metrics'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+    await expect(page.locator('#console-sidebar [data-console-nav="board-editor"]')).toBeVisible({ timeout: 15000 });
+    await page.locator('#console-sidebar [data-console-nav="board-editor"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor/, { timeout: 15000 });
+    await expect(page.locator('#console-sidebar [data-console-nav="board-editor"]')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByTestId('board-editor-readonly-banner')).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('board-tab-builtin-overview')).toBeVisible();
     await expect(page.getByTestId('board-tab-metrics')).toBeVisible();

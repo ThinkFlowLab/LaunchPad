@@ -42,6 +42,8 @@ test('#737 标题随路由更新：列表、控制台页、全局设置、项目
     await expect(page).toHaveTitle('fixture/project-101 · 项目总览' + zh);
     await page.evaluate(() => { location.hash = '#/projects/101/activity'; });
     await expect(page).toHaveTitle('fixture/project-101 · 运行状态' + zh);
+    await page.evaluate(() => { location.hash = '#/projects/101/board-editor'; });
+    await expect(page).toHaveTitle('fixture/project-101 · 公开看板' + zh);
     // The retired directory address is replaced by the overview, including its browser title.
     await page.evaluate(() => { location.hash = '#/projects/101/menu'; });
     await expect(page).toHaveTitle('fixture/project-101 · 项目总览' + zh);

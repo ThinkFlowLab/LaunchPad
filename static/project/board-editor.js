@@ -1920,16 +1920,17 @@ function boardEditorSection() {
     bar.setAttribute('aria-label', isMgmt ? '项目管理直接编辑工具栏' : '公开看板编辑器工具栏');
     bar.dataset.testid = 'board-editor-toolbar';
 
-    const srHeading = element('h1', '公开看板编辑器', 'board-editor-sr-only');
+    const srHeading = element('h1', '公开看板', 'board-editor-sr-only');
     bar.append(srHeading);
 
     // Dedicated slim single toolbar when editing `#management` directly on full-width canvas
     if (isMgmt) {
       const left = element('div', '', 'board-editor-toolbar-group');
-      const back = element('a', '← 设置', 'button-link quiet');
+      const back = element('a', '看板设置', 'button-link quiet');
       back.href = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
-      back.title = `${repoFullName} · 返回公开看板设置`;
-      back.setAttribute('aria-label', '返回看板设置');
+      back.title = `${repoFullName} · 打开公开看板设置（公开开关、阈值、OIDC 与脚本管理）`;
+      back.setAttribute('aria-label', '看板设置');
+      back.dataset.testid = 'board-editor-settings-link';
       left.append(back);
 
       const periods = Array.isArray(state.mgmt.bundle?.periods) ? state.mgmt.bundle.periods : [];
@@ -2197,12 +2198,13 @@ function boardEditorSection() {
       return;
     }
 
-    // Left: back link + active tab status badge + read-only indicator
+    // Left: board settings shortcut + active tab/board status badge + read-only indicator
     const left = element('div', '', 'board-editor-toolbar-group');
-    const back = element('a', '← 设置', 'button-link quiet');
+    const back = element('a', '看板设置', 'button-link quiet');
     back.href = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
-    back.title = `${repoFullName} · 返回公开看板设置`;
-    back.setAttribute('aria-label', '返回看板设置');
+    back.title = `${repoFullName} · 打开公开看板设置（公开开关、阈值、OIDC 与脚本管理）`;
+    back.setAttribute('aria-label', '看板设置');
+    back.dataset.testid = 'board-editor-settings-link';
     left.append(back);
 
     if (ext) {
@@ -2216,6 +2218,22 @@ function boardEditorSection() {
       const statusPill = element('span', `内置 · ${builtinMeta.label}`, 'board-editor-pill is-info');
       statusPill.dataset.testid = 'board-editor-status-pill';
       statusPill.title = '托管公开看板原生内置页签（与线上完全一致，只读预览；自定义标签页可在下方标签栏新增与编辑）';
+      left.append(statusPill);
+    } else {
+      const boardStatusText = !hasOrigin
+        ? '待配看板域名'
+        : !boardEnabled
+          ? '公开看板未开启'
+          : state.data.board?.has_builtin_snapshot
+            ? '内置看板已就绪'
+            : '等待首次采集';
+      const boardStatusCls = !hasOrigin || !boardEnabled
+        ? 'is-warn'
+        : state.data.board?.has_builtin_snapshot
+          ? 'is-good'
+          : 'is-info';
+      const statusPill = element('span', boardStatusText, `board-editor-pill ${boardStatusCls}`);
+      statusPill.dataset.testid = 'board-editor-status-pill';
       left.append(statusPill);
     }
 
@@ -2350,6 +2368,11 @@ function boardEditorSection() {
         openLive.dataset.testid = 'board-editor-open-public';
         right.append(openLive);
       }
+    } else if (boardEnabled && state.data.board?.url) {
+      const openLive = link(state.data.board.url, '公开页 ↗', 'button-link quiet');
+      openLive.title = '在新标签页打开托管公开看板';
+      openLive.dataset.testid = 'board-editor-open-public';
+      right.append(openLive);
     }
 
     bar.append(left, center, right);
@@ -2556,20 +2579,82 @@ function boardEditorSection() {
       const emptyWrap = element('div', '', 'board-editor-empty-wrap');
       const emptyCard = element('section', '', 'card board-editor-empty');
       emptyCard.dataset.testid = 'board-editor-empty-state';
+      const hasBuiltinSnapshot = Boolean(state.data.board?.has_builtin_snapshot);
+      const settingsHref = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
+
+      if (!hasOrigin || !boardEnabled || !hasBuiltinSnapshot) {
+        const banner = element('div', '', `board-editor-status-banner ${!hasOrigin || !boardEnabled ? 'is-warn' : 'is-info'}`);
+        banner.dataset.testid = 'board-editor-board-status';
+        const copy = element('div', '', 'board-editor-status-banner-copy');
+        const bannerActs = element('div', '', 'actions');
+        if (!hasOrigin) {
+          copy.append(
+            element('strong', '尚未配置公开看板独立域名'),
+            element('p', typeof isSuperAdminUser === 'function' && isSuperAdminUser()
+              ? '需先在「系统设置 → 公网接入」配置独立公开看板域名，再于「看板设置」开启本项目公开看板。当前仍可在下方创建并试跑自定义静态标签页草稿。'
+              : '需先由超级管理员配置独立公开看板域名后才能开启公开看板与对外发布。当前仍可在下方创建并试跑自定义静态标签页草稿。'),
+          );
+          if (typeof isSuperAdminUser === 'function' && isSuperAdminUser()) {
+            const originLink = element('a', '配置看板域名 →', 'button-link btn-primary');
+            originLink.href = '#/settings/access';
+            originLink.dataset.testid = 'board-editor-empty-origin-link';
+            bannerActs.append(originLink);
+          }
+          const cfgLink = element('a', '前往看板设置', 'button-link btn-secondary');
+          cfgLink.href = settingsHref;
+          cfgLink.dataset.testid = 'board-editor-empty-settings-link';
+          bannerActs.append(cfgLink);
+        } else if (!boardEnabled) {
+          copy.append(
+            element('strong', '本项目公开看板尚未开启'),
+            element('p', canConfigure
+              ? '开启后将自动采集内置 5 页签（总览 / 项目管理 / Issue / PR / CI）并支持在此预览与直接编辑项目管理汇报；开启前仍可在下方创建并试跑自定义静态标签页草稿。'
+              : '请联系项目管理员在「看板设置」开启本项目公开看板；开启后即可在此预览线上看板与项目管理汇报。'),
+          );
+          const cfgLink = element('a', canConfigure ? '前往看板设置开启 →' : '查看看板设置 →', 'button-link btn-primary');
+          cfgLink.href = settingsHref;
+          cfgLink.dataset.testid = 'board-editor-empty-settings-link';
+          bannerActs.append(cfgLink);
+        } else {
+          copy.append(
+            element('strong', '公开看板已开启，正在等待首次快照采集'),
+            element('p', '采集完成后即可点击上方「总览 / 项目管理 / Issue / PR / CI」直接预览真实线上看板或原位编辑项目管理汇报。'),
+          );
+          if (canConfigure) {
+            const collectBtn = button(state.runningCollect ? '采集中…' : '立即触发快照采集', () => { void runBuiltinCollect(); }, 'btn-primary');
+            collectBtn.disabled = state.runningCollect;
+            collectBtn.dataset.testid = 'board-editor-empty-collect';
+            bannerActs.append(collectBtn);
+          }
+          const cfgLink = element('a', '看板设置', 'button-link btn-secondary');
+          cfgLink.href = settingsHref;
+          cfgLink.dataset.testid = 'board-editor-empty-settings-link';
+          bannerActs.append(cfgLink);
+        }
+        banner.append(copy, bannerActs);
+        emptyCard.append(banner);
+      }
+
       emptyCard.append(
         element('h2', '当前项目尚未创建自定义静态标签页'),
-        note('上方标签栏已列出本项目线上的原生内置页签（总览 / 项目管理 / Issue / PR / CI）：可直接点击任意内置页签实时预览线上真实看板，或点「+ 新建标签」/ 下方模板一键创建新的自定义静态标签页（零假数据）。'),
+        note(hasBuiltinSnapshot
+          ? '上方标签栏已列出本项目线上的原生内置页签（总览 / 项目管理 / Issue / PR / CI）：可直接点击任意内置页签实时预览线上真实看板，或点「+ 新建标签」/ 下方模板一键创建新的自定义静态标签页（零假数据）。'
+          : '开启公开看板并完成首次采集后，可直接在上方标签栏预览内置 5 页签并原位编辑「项目管理」汇报；现在也可以点「+ 新建标签」或从下方模板创建并试跑自定义静态标签页草稿（零假数据）。'),
       );
       const quickActs = element('div', '', 'actions');
-      const previewBuiltinBtn = button('预览内置「总览」页', () => { void selectBuiltinTab('overview'); }, 'btn-secondary');
-      previewBuiltinBtn.dataset.testid = 'board-editor-empty-preview-builtin';
-      quickActs.append(previewBuiltinBtn);
+      if (hasBuiltinSnapshot) {
+        const previewBuiltinBtn = button('预览内置「总览」页', () => { void selectBuiltinTab('overview'); }, 'btn-secondary');
+        previewBuiltinBtn.dataset.testid = 'board-editor-empty-preview-builtin';
+        const mgmtBtn = button(canConfigure ? '编辑「项目管理」汇报' : '预览「项目管理」汇报', () => { void selectBuiltinTab('management'); }, 'btn-secondary');
+        mgmtBtn.dataset.testid = 'board-editor-empty-open-management';
+        quickActs.append(previewBuiltinBtn, mgmtBtn);
+      }
       if (boardEnabled && state.data.board?.url) {
         const liveLink = link(state.data.board.url, '打开托管公开看板（内置 5 页签）↗', 'button-link quiet');
         liveLink.dataset.testid = 'board-editor-empty-open-builtin';
         quickActs.append(liveLink);
       }
-      emptyCard.append(quickActs);
+      if (quickActs.childElementCount) emptyCard.append(quickActs);
 
       if (canConfigure) {
         emptyCard.append(
@@ -2618,19 +2703,34 @@ function boardEditorSection() {
 
       if (builtinMeta) {
         const isNotCollected = code === 'board_builtin_not_collected';
-        const title = isNotCollected ? `内置「${builtinMeta.label}」页签尚无已采集快照` : '无法加载内置页签预览';
+        const title = isNotCollected
+          ? (!hasOrigin
+            ? '尚未配置公开看板独立域名'
+            : !boardEnabled
+              ? '本项目公开看板尚未开启'
+              : `内置「${builtinMeta.label}」页签尚无已采集快照`)
+          : '无法加载内置页签预览';
         const desc = isNotCollected
-          ? '请先在「看板设置」开启本项目公开看板并执行一次快照采集；采集完成后即可在此直接预览「总览 / 项目管理 / Issue / PR / CI」真实页面。'
+          ? (!hasOrigin
+            ? '需先由超级管理员在「系统设置 → 公网接入」配置公开看板独立域名，并在「看板设置」开启本项目公开看板后，才可采集并预览内置页签。'
+            : !boardEnabled
+              ? '请先在「看板设置」开启本项目公开看板；开启并完成采集后即可在此预览「总览 / 项目管理 / Issue / PR / CI」真实页面与直接编辑项目管理汇报。'
+              : '公开看板已开启，但尚未完成快照采集；可立即触发一次快照采集，完成后即可预览内置页签。')
           : boardEditorErrorText(state.previewError);
         box.append(consoleState(title, desc, { tone: isNotCollected ? 'neutral' : 'error' }));
         const actRow = element('div', '', 'actions');
         if (canConfigure && boardEnabled && hasOrigin) {
           actRow.append(button(state.runningCollect ? '采集中…' : '立即触发快照采集', () => { void runBuiltinCollect(); }, 'btn-primary'));
-        } else {
-          const cfgLink = element('a', '前往公开看板设置 →', 'button-link btn-secondary');
-          cfgLink.href = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
-          actRow.append(cfgLink);
         }
+        if (!hasOrigin && typeof isSuperAdminUser === 'function' && isSuperAdminUser()) {
+          const originLink = element('a', '配置看板域名 →', 'button-link btn-primary');
+          originLink.href = '#/settings/access';
+          actRow.append(originLink);
+        }
+        const cfgLink = element('a', canConfigure && !boardEnabled && hasOrigin ? '前往看板设置开启 →' : '前往公开看板设置 →', `button-link ${canConfigure && !boardEnabled && hasOrigin ? 'btn-primary' : 'btn-secondary'}`);
+        cfgLink.href = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
+        cfgLink.dataset.testid = 'board-editor-placeholder-settings';
+        actRow.append(cfgLink);
         box.append(actRow);
         viewportContentSlotEl.append(box);
         return;

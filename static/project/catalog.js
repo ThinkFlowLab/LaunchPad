@@ -20,7 +20,7 @@ const projectSections = [
   ['members', '成员与权限'],
   ['integrations', '接入与对外'],
   ['approval-policy', '审批策略'],
-  ['board-editor', '公开看板编辑器'],
+  ['board-editor', '公开看板'],
 ];
 // Eight role-uniform project settings categories organized purely by business domain (role configuration is entered from AI 团队 → 角色池).
 const projectSettingsSections = [
@@ -47,8 +47,8 @@ function projectAiCaption(item) {
 // The phone picker retains the existing work destinations. Desktop groups AI views in the sidebar.
 function projectWorkSections() {
   return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['management', t('nav.management')],
-    ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')], ['activity', t('nav.project_activity')],
-    ['costs', t('nav.costs')]];
+    ['board-editor', t('nav.public_board')], ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')],
+    ['activity', t('nav.project_activity')], ['costs', t('nav.costs')]];
 }
 function projectNavigationGroups() {
   const work = projectWorkSections();

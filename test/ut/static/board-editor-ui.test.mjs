@@ -134,4 +134,11 @@ test('unified board editor route parsing, query tab, unified diff DOM renderer, 
   assert.match(page.run(`boardEditorRolloverTrimNotice(['weekly_plan_notes'], { detailed: true })`), /精简部分携带正文以保留完整承诺/);
   assert.match(page.run(`boardEditorRolloverTrimNotice(['weekly_plan_notes'])`), /精简部分携带正文，原文保留在来源归档中/);
   assert.match(page.run(`boardEditorRolloverTrimNotice(['weekly_plan_notes', 'carried_tasks'])`), /省略延续的遗留\/质量任务/);
+
+  // Sidebar & mobile nav entry for public board: i18n labels and dedicated board icon mapping.
+  assert.equal(page.run(`i18nMessages['zh-CN']['nav.public_board']`), '公开看板');
+  assert.equal(page.run(`i18nMessages.en['nav.public_board']`), 'Public board');
+  page.run(readFileSync(resolve('static/shell.js'), 'utf8').replace(/\ninitConsoleShell\(\);?\s*$/, '\n'));
+  assert.equal(page.run(`consoleIconName('#/projects/101/board-editor')`), 'board');
+  assert.equal(page.run(`consoleIconName('#/projects/101/board-editor?tab=management')`), 'board');
 });
