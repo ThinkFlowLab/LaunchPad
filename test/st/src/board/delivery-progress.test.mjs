@@ -272,8 +272,8 @@ test('POST /api/repositories/:id/required-checks/sync handles 403, missing prote
   const mqCfgSave = await admin('/api/repositories/101/merge-queue/config', 'PUT', {
     base_branch: 'main',
     enabled: false,
-    validation_mode: 'pr_checks_reverify',
     merge_method: 'squash',
+    build_concurrency: 5,
     timeout_minutes: 45,
   });
   assert.equal(mqCfgSave.status, 200);

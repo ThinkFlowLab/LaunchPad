@@ -28,7 +28,7 @@ export const preparePersonalPrMergeTool = {
     description:
       'Verify a pull request\'s live head_sha and the requesting user\'s personal GitHub merge permission/delegation, ' +
       'then send an interactive Feishu Card 2.0 confirmation card so the maintainer can click Confirm to merge or enqueue ' +
-      'the PR (supporting both GitHub native Merge Queue and LaunchPad platform serial merge queue) ' +
+      'the PR (supporting both GitHub native Merge Queue and LaunchPad platform merge queue) ' +
       'using their own personal GitHub token and GitHub native permissions (independent of the project Bot capability_ceiling). ' +
       'Never merges or enqueues silently without human click confirmation. Set shared_card=true only on scheduled group/DM digest cards ' +
       'where any authorized maintainer clicking will be checked against their own personal identity and permissions.',
@@ -203,7 +203,7 @@ export function buildPersonalMergeConfirmationCard(input: {
   const label = `${input.repositoryFullName}#${input.prNumber}`;
   const isPlatformQueue = Boolean(input.platformQueue);
   const effectiveMethodText = isPlatformQueue
-    ? `加入 LaunchPad 平台合并队列（串行门禁通过后自动 ${input.platformQueue!.mergeMethod} 合入）`
+    ? `加入 LaunchPad 平台合并队列（门禁验证通过后按序自动 ${input.platformQueue!.mergeMethod} 合入）`
     : methodLabel(input.mergeMethod);
   const lines = [
     `**PR**：[${label} · ${input.prTitle}](${input.prUrl})`,

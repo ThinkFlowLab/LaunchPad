@@ -4,7 +4,6 @@ import type { GitHub } from '../github/client.js';
 import { githubMaintainer } from '../github/merge-policy.js';
 import {
   type MergeQueueMethod,
-  type MergeQueueValidationMode,
   type RequiredCheckRow,
   PLATFORM_QUEUE_BRANCH_PREFIX,
 } from './types.js';
@@ -28,52 +27,6 @@ export interface RequiredChecksEvaluation {
 }
 
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
-const HEX_TOKEN_RE = /(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])/gi;
-const ACTIONS_RUN_URL_RE = /\/actions\/runs\/(\d+)(?:\/|$|\?)/i;
-
-/**
- * Whether a Commit Status carries the expected target base commit SHA (7–40 hex prefix) in its
- * `description` or `target_url`, proving the status was produced against that exact base commit.
- */
-export function statusContainsBaseSha(
-  status: { description?: unknown; target_url?: unknown },
-  expectedBaseSha: string,
-): boolean {
-  const base = expectedBaseSha.trim().toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(base)) return false;
-  for (const field of [status.description, status.target_url]) {
-    if (typeof field !== 'string' || !field) continue;
-    const matches = field.match(HEX_TOKEN_RE);
-    if (!matches) continue;
-    for (const token of matches) {
-      if (base.startsWith(token.toLowerCase())) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Extracts a GitHub Actions workflow run ID from a Commit Status `target_url`.
- * When `repoFullName` is provided, requires the URL path to reference that exact repository so a URL
- * pointing at another repository's Actions run cannot satisfy provenance.
- */
-export function extractActionsRunId(targetUrl: unknown, repoFullName?: string | null): number | null {
-  if (typeof targetUrl !== 'string' || !/^https?:\/\//i.test(targetUrl)) return null;
-  let pathname: string;
-  try {
-    pathname = new URL(targetUrl).pathname;
-  } catch {
-    return null;
-  }
-  if (repoFullName) {
-    const expectedPrefix = `/${repoFullName.trim().toLowerCase()}/actions/runs/`;
-    if (!pathname.toLowerCase().includes(expectedPrefix)) return null;
-  }
-  const m = ACTIONS_RUN_URL_RE.exec(pathname);
-  if (!m) return null;
-  const id = Number(m[1]);
-  return Number.isSafeInteger(id) && id >= 1 ? id : null;
-}
 
 const EVAL_STATE_RANK: Record<CheckEvaluationItem['state'], number> = {
   failed: 0,
@@ -86,67 +39,10 @@ function evaluateSingleCommitStatus(
   key: string,
   displayName: string,
   st: any,
-  opts: {
-    minUpdatedAtMs: number | null;
-    expectedBaseSha: string | null;
-    verifiedActionRunIds?: ReadonlySet<number>;
-    repoFullName?: string | null;
-  },
 ): CheckEvaluationItem {
   const updatedIso = typeof st.updated_at === 'string' ? st.updated_at : typeof st.created_at === 'string' ? st.created_at : null;
-  const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
   const stateRaw = String(st.state || 'pending').toLowerCase();
   const detailsUrl = typeof st.target_url === 'string' && /^https?:\/\//i.test(st.target_url) ? st.target_url : null;
-  const hasBaseToken = Boolean(opts.expectedBaseSha && statusContainsBaseSha(st, opts.expectedBaseSha));
-  const linkedRunId = opts.expectedBaseSha ? extractActionsRunId(st.target_url, opts.repoFullName) : null;
-  const linkedRunVerified = linkedRunId !== null && Boolean(opts.verifiedActionRunIds?.has(linkedRunId));
-  // GitHub Commit Status timestamps are truncated to whole seconds. When provenance already proves the status
-  // belongs to `expectedBaseSha` (base SHA token or verified base-bound Actions run), compare against the
-  // dispatch timestamp floored to whole seconds so a genuine same-second status is never falsely rejected.
-  const statusMinMs = opts.minUpdatedAtMs === null
-    ? null
-    : (opts.expectedBaseSha && (hasBaseToken || linkedRunVerified))
-      ? Math.floor(opts.minUpdatedAtMs / 1000) * 1000
-      : opts.minUpdatedAtMs;
-  if (statusMinMs !== null && (!Number.isFinite(updatedMs) || updatedMs < statusMinMs)) {
-    return {
-      check_key: key,
-      display_name: displayName,
-      state: 'pending',
-      raw_status: 'stale',
-      raw_conclusion: stateRaw,
-      details_url: detailsUrl,
-      updated_at: updatedIso,
-    };
-  }
-  if (opts.minUpdatedAtMs !== null && opts.expectedBaseSha) {
-    // If the status explicitly links to an Actions run that failed freshness/base verification, ignore it as stale
-    // (even if it posted success or failure after our dispatch, because it ran on an older base).
-    if (!hasBaseToken && linkedRunId !== null && !linkedRunVerified) {
-      return {
-        check_key: key,
-        display_name: displayName,
-        state: 'pending',
-        raw_status: 'stale',
-        raw_conclusion: stateRaw,
-        details_url: detailsUrl,
-        updated_at: updatedIso,
-      };
-    }
-    // A passing status without base-SHA binding or a verified Actions run link cannot be attributed to the
-    // dispatched base and MUST fail closed instead of merging on a potentially stale run.
-    if (stateRaw === 'success' && !hasBaseToken && !linkedRunVerified) {
-      return {
-        check_key: key,
-        display_name: displayName,
-        state: 'pending',
-        raw_status: 'unverified_origin',
-        raw_conclusion: stateRaw,
-        details_url: detailsUrl,
-        updated_at: updatedIso,
-      };
-    }
-  }
   const state: CheckEvaluationItem['state'] = stateRaw === 'success'
     ? 'passed'
     : stateRaw === 'pending'
@@ -167,38 +63,18 @@ function evaluateSingleCheckRun(
   key: string,
   displayName: string,
   run: any,
-  minUpdatedAtMs: number | null,
 ): CheckEvaluationItem {
   const statusRaw = String(run.status || 'in_progress').toLowerCase();
   const conclusionRaw = run.conclusion == null ? null : String(run.conclusion).toLowerCase();
   const startedIso = typeof run.started_at === 'string' ? run.started_at : null;
-  const startedMs = startedIso ? Date.parse(startedIso) : NaN;
   const updatedIso = typeof run.completed_at === 'string'
     ? run.completed_at
     : startedIso;
-  const updatedMs = updatedIso ? Date.parse(updatedIso) : NaN;
   const detailsUrl = typeof run.html_url === 'string' && /^https?:\/\//i.test(run.html_url)
     ? run.html_url
     : typeof run.details_url === 'string' && /^https?:\/\//i.test(run.details_url)
       ? run.details_url
       : null;
-  // When minUpdatedAtMs is enforced (Mode B after base advance / reverify dispatch), a Check Run must have
-  // STARTED at or after minUpdatedAtMs — otherwise a run that started on the old base and finished after
-  // dispatch would falsely pass as fresh re-verification.
-  const runFresh = minUpdatedAtMs === null
-    ? true
-    : Number.isFinite(startedMs) && startedMs >= minUpdatedAtMs && Number.isFinite(updatedMs) && updatedMs >= minUpdatedAtMs;
-  if (!runFresh) {
-    return {
-      check_key: key,
-      display_name: displayName,
-      state: 'pending',
-      raw_status: 'stale',
-      raw_conclusion: conclusionRaw,
-      details_url: detailsUrl,
-      updated_at: updatedIso,
-    };
-  }
   let state: CheckEvaluationItem['state'];
   if (statusRaw !== 'completed') {
     state = 'pending';
@@ -228,31 +104,12 @@ function evaluateSingleCheckRun(
  *   `pending` until it appears or the queue timeout removes the PR).
  * - Unprefixed GitHub contexts match either a Commit Status (`context`) or a Check Run (`name`); when both exist on
  *   the same commit, the stricter outcome wins (`failed` > `pending` > `missing` > `passed`).
- * - When `minUpdatedAtMs` is provided (mode B after base branch advance / reverify dispatch):
- *   - Check Runs must have BOTH `started_at >= minUpdatedAtMs` and `completed_at >= minUpdatedAtMs`.
- *   - Commit Statuses must have `updated_at >= minUpdatedAtMs` AND, when `expectedBaseSha` is set, provable
- *     provenance for the dispatched base (either carrying `expectedBaseSha` in `description`/`target_url` or linking
- *     `target_url` to a verified GitHub Actions run in `verifiedActionRunIds`). Statuses lacking provenance fail
- *     closed (`pending` / `unverified_origin`) so an older base's run finishing after dispatch can never pass.
  */
 export function evaluateRequiredChecks(
   requiredChecks: readonly Pick<RequiredCheckRow, 'check_key' | 'display_name'>[],
   checkRuns: readonly any[],
   commitStatuses: readonly any[],
-  options: {
-    minUpdatedAtMs?: number | null;
-    expectedBaseSha?: string | null;
-    verifiedActionRunIds?: ReadonlySet<number>;
-    repoFullName?: string | null;
-  } = {},
 ): RequiredChecksEvaluation {
-  const minUpdatedAtMs = typeof options.minUpdatedAtMs === 'number' && Number.isFinite(options.minUpdatedAtMs)
-    ? options.minUpdatedAtMs
-    : null;
-  const expectedBaseSha = typeof options.expectedBaseSha === 'string' && /^[0-9a-f]{40}$/i.test(options.expectedBaseSha.trim())
-    ? options.expectedBaseSha.trim().toLowerCase()
-    : null;
-
   // Pick the newest check run per exact name (and lowercased fallback for unprefixed GitHub contexts).
   const latestRunByName = new Map<string, any>();
   const latestRunByNameLower = new Map<string, any>();
@@ -292,13 +149,6 @@ export function evaluateRequiredChecks(
     }
   }
 
-  const statusOpts = {
-    minUpdatedAtMs,
-    expectedBaseSha,
-    verifiedActionRunIds: options.verifiedActionRunIds,
-    repoFullName: options.repoFullName,
-  };
-
   const missingItem = (checkKey: string, displayName: string, rawStatus: string | null = null): CheckEvaluationItem => ({
     check_key: checkKey,
     display_name: displayName,
@@ -324,7 +174,7 @@ export function evaluateRequiredChecks(
         continue;
       }
       const st = latestStatusByContext.get(ctxName);
-      items.push(st ? evaluateSingleCommitStatus(rawKey, displayName, st, statusOpts) : missingItem(rawKey, displayName));
+      items.push(st ? evaluateSingleCommitStatus(rawKey, displayName, st) : missingItem(rawKey, displayName));
     } else if (rawKey.startsWith('check:')) {
       const runName = rawKey.slice('check:'.length).trim();
       if (!runName) {
@@ -332,7 +182,7 @@ export function evaluateRequiredChecks(
         continue;
       }
       const run = latestRunByName.get(runName);
-      items.push(run ? evaluateSingleCheckRun(rawKey, displayName, run, minUpdatedAtMs) : missingItem(rawKey, displayName));
+      items.push(run ? evaluateSingleCheckRun(rawKey, displayName, run) : missingItem(rawKey, displayName));
     } else {
       // Unprefixed GitHub context (from ruleset / classic branch protection sync or bare manual entry):
       // match Commit Status or Check Run; when both exist on the commit, the stricter outcome wins.
@@ -341,12 +191,12 @@ export function evaluateRequiredChecks(
       if (!st && !run) {
         items.push(missingItem(rawKey, displayName));
       } else if (st && !run) {
-        items.push(evaluateSingleCommitStatus(rawKey, displayName, st, statusOpts));
+        items.push(evaluateSingleCommitStatus(rawKey, displayName, st));
       } else if (!st && run) {
-        items.push(evaluateSingleCheckRun(rawKey, displayName, run, minUpdatedAtMs));
+        items.push(evaluateSingleCheckRun(rawKey, displayName, run));
       } else {
-        const stEval = evaluateSingleCommitStatus(rawKey, displayName, st, statusOpts);
-        const runEval = evaluateSingleCheckRun(rawKey, displayName, run, minUpdatedAtMs);
+        const stEval = evaluateSingleCommitStatus(rawKey, displayName, st);
+        const runEval = evaluateSingleCheckRun(rawKey, displayName, run);
         items.push(EVAL_STATE_RANK[runEval.state] < EVAL_STATE_RANK[stEval.state] ? runEval : stEval);
       }
     }
@@ -480,24 +330,6 @@ export function workflowTriggersLaunchpadQueue(yamlContent: string, baseBranch: 
   return classifyWorkflowLaunchpadQueueTrigger(yamlContent, baseBranch) !== 'none';
 }
 
-export function workflowHasWorkflowDispatch(yamlContent: string): boolean {
-  let doc: unknown;
-  try {
-    doc = YAML.parse(yamlContent);
-  } catch {
-    return false;
-  }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
-  const record = doc as Record<string, unknown>;
-  const onNode = record.on ?? record.true;
-  if (typeof onNode === 'string') return onNode.trim() === 'workflow_dispatch';
-  if (Array.isArray(onNode)) return onNode.some(item => typeof item === 'string' && item.trim() === 'workflow_dispatch');
-  if (onNode && typeof onNode === 'object') {
-    return Object.prototype.hasOwnProperty.call(onNode, 'workflow_dispatch');
-  }
-  return false;
-}
-
 export interface RepositoryMergeCapabilities {
   allow_merge_commit: boolean;
   allow_squash_merge: boolean;
@@ -588,21 +420,16 @@ export type EnablementValidationResult =
 
 /**
  * Strong pre-enablement check enforced whenever an administrator enables the LaunchPad platform merge queue:
- * 1. At least one required check (`status:*` or `check:*`) must be configured.
+ * 1. At least one required check (`status:*`, `check:*`, or unprefixed GitHub context) must be configured.
  * 2. The chosen `merge_method` must be allowed by GitHub repository settings (`allow_*_merge`).
- * 3. In `temp_branch` mode, at least one workflow under `.github/workflows/` on `baseBranch` must trigger on
- *    `push` to `launchpad-queue/**`.
- * 4. In `pr_checks_reverify` mode, if `reverifyWorkflow` is specified, verify that workflow file exists on `baseBranch`
- *    and supports `workflow_dispatch` (when specified as a filename).
+ * 3. At least one workflow under `.github/workflows/` on `baseBranch` must trigger on `push` to `launchpad-queue/**`.
  */
 export async function validateMergeQueueEnablement(
   github: Pick<GitHub, 'request' | 'path' | 'defaultBranch'>,
   params: {
     baseBranch: string;
-    validationMode: MergeQueueValidationMode;
     mergeMethod: MergeQueueMethod;
     requiredChecks: readonly { check_key: string; display_name: string }[];
-    reverifyWorkflow?: string | null;
   },
 ): Promise<EnablementValidationResult> {
   if (!params.requiredChecks.length) {
@@ -634,63 +461,23 @@ export async function validateMergeQueueEnablement(
     };
   }
 
-  const matchingWorkflows: string[] = [];
-  let explicitWorkflows: string[] = [];
-  let unrestrictedPushWorkflows: string[] = [];
-  if (params.validationMode === 'temp_branch') {
-    let scan: QueueWorkflowScanResult;
-    try {
-      scan = await scanLaunchpadQueueWorkflows(github, params.baseBranch);
-    } catch {
-      return {
-        ok: false,
-        code: 'workflows_unreadable',
-        detail: `无法读取目标分支 ${params.baseBranch} 的 .github/workflows/ 目录，无法确认是否包含 launchpad-queue/** 触发配置。`,
-      };
-    }
-    explicitWorkflows = scan.explicitWorkflows;
-    unrestrictedPushWorkflows = scan.unrestrictedPushWorkflows;
-    matchingWorkflows.push(...scan.matchingWorkflows);
-    if (!matchingWorkflows.length) {
-      return {
-        ok: false,
-        code: 'temp_branch_workflow_trigger_missing',
-        detail: `目标分支 ${params.baseBranch} 的 .github/workflows/ 中未检测到监听 launchpad-queue/** 的 push 工作流。请在工作流添加 on.push.branches: ['launchpad-queue/**']，或改用「PR 门禁复验模式」。`,
-      };
-    }
-  } else if (params.reverifyWorkflow && /\.(?:ya?ml)$/i.test(params.reverifyWorkflow)) {
-    const cleanName = params.reverifyWorkflow.replace(/^\.github\/workflows\//, '');
-    const wfPath = `.github/workflows/${cleanName}`;
-    try {
-      const contentRes = await github.request(
-        'GET',
-        github.path(`/contents/${wfPath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(params.baseBranch)}`),
-        undefined,
-        true,
-      );
-      if (!contentRes || typeof contentRes.content !== 'string') {
-        return {
-          ok: false,
-          code: 'reverify_workflow_not_found',
-          detail: `目标分支 ${params.baseBranch} 上找不到复验工作流 ${wfPath}。`,
-        };
-      }
-      const decoded = Buffer.from(contentRes.content, 'base64').toString('utf8');
-      if (!workflowHasWorkflowDispatch(decoded)) {
-        return {
-          ok: false,
-          code: 'reverify_workflow_missing_dispatch',
-          detail: `复验工作流 ${wfPath} 未声明 workflow_dispatch 触发器，主干前进后将无法自动触发复验。`,
-        };
-      }
-      matchingWorkflows.push(cleanName);
-    } catch {
-      return {
-        ok: false,
-        code: 'reverify_workflow_unreadable',
-        detail: `无法读取复验工作流 ${wfPath}，请确认文件名及权限。`,
-      };
-    }
+  let scan: QueueWorkflowScanResult;
+  try {
+    scan = await scanLaunchpadQueueWorkflows(github, params.baseBranch);
+  } catch {
+    return {
+      ok: false,
+      code: 'workflows_unreadable',
+      detail: `无法读取目标分支 ${params.baseBranch} 的 .github/workflows/ 目录，无法确认是否包含 launchpad-queue/** 触发配置。`,
+    };
+  }
+  const { explicitWorkflows, unrestrictedPushWorkflows, matchingWorkflows } = scan;
+  if (!matchingWorkflows.length) {
+    return {
+      ok: false,
+      code: 'temp_branch_workflow_trigger_missing',
+      detail: `目标分支 ${params.baseBranch} 的 .github/workflows/ 中未检测到监听 launchpad-queue/** 的 push 工作流。请在门禁工作流添加 on.push.branches: ['launchpad-queue/**'] 后再启用。`,
+    };
   }
 
   return { ok: true, capabilities, matchingWorkflows, explicitWorkflows, unrestrictedPushWorkflows };

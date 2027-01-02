@@ -17,11 +17,10 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
           repository_id: REPO,
           base_branch: 'main',
           enabled: true,
-          validation_mode: 'pr_checks_reverify',
+          validation_mode: 'temp_branch',
           merge_method: 'squash',
+          build_concurrency: 5,
           timeout_minutes: 60,
-          reverify_workflow: 'pr-operations.yml',
-          reverify_workflow_inputs: { pr_number: '{{pr_number}}' },
           paused: true,
           paused_reason: '合入后树哈希不一致：已自动暂停队列。',
         },
@@ -33,7 +32,7 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
         active_entries: [
           {
             id: 'e1', pr_number: 88, pr_title: 'Fork fix', pr_url: 'https://github.invalid/acme/r/pull/88',
-            is_fork: true, locked_head_sha: 'a'.repeat(40), validation_mode: 'pr_checks_reverify',
+            is_fork: true, locked_head_sha: 'a'.repeat(40), validation_mode: 'temp_branch',
             merge_method: 'squash', state: 'queued', enqueued_source: 'github_write',
           },
         ],
@@ -63,7 +62,6 @@ test('merge-queue UI formats domain error codes in clear Simplified Chinese and 
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_unknown' })"), /安全策略拒绝/);
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_entry_merging' })"), /正在执行合入/);
   assert.match(page.run("mqErrorMessage({ code: 'merge_queue_entry_in_flight' })"), /仅支持调整等待中/);
-  assert.match(page.run("mqErrorMessage({ code: 'unverified_status_origin' })"), /Commit Status/);
   assert.equal(page.run("mqEntrySourceLabel({ enqueued_source: 'github_write', merge_request_ref: 'github_comment:42' })"), 'GitHub 评论入队');
   assert.equal(page.run("mqEntrySourceLabel({ enqueued_source: 'github_write', merge_request_ref: 'bot_repair_reenqueue:e1' })"), 'Bot 修复重入队');
   assert.equal(page.run("mqEntrySourceLabel({ enqueued_source: 'approval_gate' })"), '审批策略自动入队');
@@ -111,11 +109,10 @@ test('saving projectRequiredChecksCard and then saving projectMergeQueueCard in 
     repository_id: REPO,
     base_branch: 'main',
     enabled: false,
-    validation_mode: 'pr_checks_reverify',
+    validation_mode: 'temp_branch',
     merge_method: 'squash',
+    build_concurrency: 5,
     timeout_minutes: 60,
-    reverify_workflow: '',
-    reverify_workflow_inputs: {},
     paused: false,
     paused_reason: null,
   };
@@ -222,8 +219,11 @@ test('saving projectRequiredChecksCard and then saving projectMergeQueueCard in 
     ['unit'],
   );
 
-  // User starts editing timeout in the queue card (unsaved draft = 45), then adds `check:security` in the required-checks card and saves.
+  // User starts editing build_concurrency (8) and timeout (45) in the queue card, then adds `check:security` in the required-checks card and saves.
   page.run(`
+    const cConc = mqCard.querySelector('[data-testid=mq-build-concurrency]');
+    cConc.value = '8';
+    for (const fn of cConc.listeners.input || []) fn({ target: cConc });
     const tInput = mqCard.querySelector('[data-testid=mq-timeout-minutes]');
     tInput.value = '45';
     for (const fn of tInput.listeners.input || []) fn({ target: tInput });
@@ -234,24 +234,23 @@ test('saving projectRequiredChecksCard and then saving projectMergeQueueCard in 
   `);
   await new Promise(resolve => setTimeout(resolve, 15));
 
-  // Queue card immediately mirrors BOTH `unit` and `check:security`, and preserves the unsaved timeout draft (45).
+  // Queue card immediately mirrors BOTH `unit` and `check:security`, and preserves the unsaved concurrency/timeout drafts.
   assert.deepEqual(
     page.run("mqCard.querySelectorAll('[data-testid=mq-selected-checks] li').map(li => li.dataset.checkKey)"),
     ['unit', 'check:security'],
   );
+  assert.equal(page.run("mqCard.querySelector('[data-testid=mq-build-concurrency]').value"), '8');
   assert.equal(page.run("mqCard.querySelector('[data-testid=mq-timeout-minutes]').value"), '45');
 
-  // Now submit the queue card form (saving only the timeout change) -> MUST NOT send `required_checks` or remove `check:security`!
+  // Now submit the queue card form (saving concurrency + timeout) -> MUST NOT send `required_checks` or remove `check:security`!
   page.run(`
     const form = mqCard.querySelector('[data-testid=mq-config-form]');
     form.elements = {
       base_branch: mqCard.querySelector('[data-testid=mq-base-branch-input]'),
       mq_enabled: mqCard.querySelector('[data-testid=mq-enabled-checkbox]'),
-      validation_mode: { value: 'pr_checks_reverify' },
       merge_method: mqCard.querySelector('[data-testid=mq-merge-method]'),
+      build_concurrency: mqCard.querySelector('[data-testid=mq-build-concurrency]'),
       timeout_minutes: mqCard.querySelector('[data-testid=mq-timeout-minutes]'),
-      reverify_workflow: mqCard.querySelector('[data-testid=mq-reverify-workflow]'),
-      reverify_pr_input_key: mqCard.querySelector('[data-testid=mq-reverify-input-key]'),
     };
     for (const fn of form.listeners.submit || []) fn({ preventDefault() {} });
   `);
@@ -260,6 +259,7 @@ test('saving projectRequiredChecksCard and then saving projectMergeQueueCard in 
   const mqPut = requests.find(r => r.method === 'PUT' && r.path.endsWith('/merge-queue/config'));
   assert.ok(mqPut, 'merge-queue config PUT issued');
   assert.equal(Object.prototype.hasOwnProperty.call(mqPut.body, 'required_checks'), false, 'queue card must never send required_checks');
+  assert.equal(mqPut.body.build_concurrency, 8);
   assert.equal(mqPut.body.timeout_minutes, 45);
   assert.deepEqual(
     page.run("mqCard.querySelectorAll('[data-testid=mq-selected-checks] li').map(li => li.dataset.checkKey)"),
@@ -290,9 +290,8 @@ test('merge-queue UI renders pause button, queued-only reorder buttons, and disa
           enabled: true,
           validation_mode: 'temp_branch',
           merge_method: 'squash',
+          build_concurrency: 5,
           timeout_minutes: 60,
-          reverify_workflow: null,
-          reverify_workflow_inputs: {},
           paused: false,
           paused_reason: null,
         },
@@ -302,7 +301,13 @@ test('merge-queue UI renders pause button, queued-only reorder buttons, and disa
           {
             id: 'e-merge', pr_number: 90, pr_title: 'Merging head', pr_url: 'https://github.invalid/acme/r/pull/90',
             is_fork: false, locked_head_sha: 'a'.repeat(40), validation_mode: 'temp_branch',
-            merge_method: 'squash', state: 'merging', enqueued_source: 'github_write', merge_request_ref: 'github_comment:7',
+            merge_method: 'squash', state: 'merging', checks_passed: true, enqueued_source: 'github_write', merge_request_ref: 'github_comment:7',
+          },
+          {
+            id: 'e-spec', pr_number: 905, pr_title: 'Speculative green child', pr_url: 'https://github.invalid/acme/r/pull/905',
+            is_fork: false, locked_head_sha: 'd'.repeat(40), validation_mode: 'temp_branch',
+            merge_method: 'squash', state: 'verifying', checks_passed: true, speculative_parent_entry_id: 'e-merge',
+            enqueued_source: 'api',
           },
           {
             id: 'e-q1', pr_number: 91, pr_title: 'First queued', pr_url: 'https://github.invalid/acme/r/pull/91',
@@ -339,6 +344,9 @@ test('merge-queue UI renders pause button, queued-only reorder buttons, and disa
   await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-pause-btn]')"), true, 'editable user sees pause button when enabled and active');
+  assert.match(page.run("mqCard.querySelector('.mq-header-title .status').textContent"), /已启用 · 并发 5/);
+  assert.match(page.run("mqCard.querySelector('[data-testid=mq-entry-905] .mq-entry-side .status').textContent"), /检查已通过 · 待合入/);
+  assert.match(page.run("mqCard.querySelectorAll('[data-testid=mq-entry-905] .mq-entry-meta span').map(el => el.textContent).join(' ')"), /并行叠加验证/);
   assert.equal(page.run("!!mqCard.querySelector('[data-testid=mq-reorder-top-90]')"), false, 'in-flight merging head must not show reorder buttons');
   assert.equal(page.run("mqCard.querySelector('[data-testid=mq-remove-90]').disabled"), true, 'merging head remove button must be disabled');
   assert.equal(page.run("mqCard.querySelector('[data-testid=mq-reorder-top-91]').disabled"), true, 'first queued entry cannot move up/top');
