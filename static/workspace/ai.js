@@ -197,7 +197,7 @@ function aiRunningPage(data, params, start, reload, expanded) {
       bot.append(aiAvatar(row.active_role || row.queued_role || row.last_role, role),
         aiCaption(role, !row.active_role_name && !row.queued_role_name ? '上次执行' : ''));
     } else bot.append(element('span', '未记录', 'muted'));
-    const status = row.started_at ? aiStatus('执行中', 'info') : row.queued_at ? aiStatus('排队中', 'warning') : aiStatus('已阻塞', 'danger');
+    const status = row.started_at ? aiStatus('执行中', 'info') : row.queued_at ? aiStatus('排队中', 'warning') : aiResult(row.status);
     const since = row.started_at || row.queued_at || row.waiting_since;
     const elapsed = element('time', formatElapsedText(since) || '刚刚', 'muted');
     elapsed.title = timestamp(since);
@@ -209,7 +209,7 @@ function aiRunningPage(data, params, start, reload, expanded) {
     const steps = row.steps || [];
     const index = steps.findIndex(step => step.state === 'active');
     const next = index >= 0 ? steps.slice(index + 1).find(step => step.state === 'pending') : null;
-    const hint = row.error_cause?.action || consoleAttention[row.status]?.[1] || states[row.status]?.[0];
+    const hint = taskStopText(row) || row.error_cause?.action || consoleAttention[row.status]?.[1] || states[row.status]?.[0];
     const summary = index >= 0 ? aiCaption('第 ' + (index + 1) + ' 步，共 ' + steps.length + ' 步 · ' + steps[index].label,
       next ? '下一步 · ' + next.label : '') : aiCaption(hint || detail, '');
     extra.append(element('span', row.started_at ? '执行进度' : row.queued_at ? '队列位置' : '处理建议', 'muted'),

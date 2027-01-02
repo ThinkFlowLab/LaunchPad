@@ -2,7 +2,7 @@ import { codeActions } from './failure-actions.js';
 
 // Every task stop belongs to one cause, so a reader can tell a passing outage from a setting someone has to change
 // and from a defect in the bot itself. The fault detail says what happened; the cause says whose move it is.
-export type FailureCause = 'external'|'github_access'|'github_rejected'|'model'|'environment'|'repository'|'task_changed'|'publication'|'role_configuration'|'bot';
+export type FailureCause = 'external'|'github_access'|'github_rejected'|'model'|'environment'|'repository'|'task_changed'|'person'|'publication'|'role_configuration'|'bot';
 
 const causes: Record<FailureCause,{label:string,codes:string[]}> = {
   external: { label:'外部服务或网络波动', codes:['github_unavailable','github_response_unknown','github_rate_limited','branch_ownership_unverifiable','model_unavailable','release_actions_incomplete','github_log_download_failed','github_artifact_download_failed',
@@ -51,6 +51,8 @@ const causes: Record<FailureCause,{label:string,codes:string[]}> = {
     'work_disabled','workflow_disabled','workflow_not_found','task_software_disabled',
     // A work type removed from the bot (gate onboarding, #931) or retired single-agent work type: unfinished tasks end at upgrade.
     'work_removed','legacy_work_retired',
+    // The project was removed while its tasks were unfinished.
+    'repository_deleted',
     // Retired #49 S4 plan-first codes (shipped in v0.5.3): keep non-bot classification for historical rows.
     'plan_first_required','plan_first_confirmation','plan_first_timeout','plan_first_cancelled',
     // #850: the project's capability ceiling is below what the step needs, or was lowered while the task waited or ran.
@@ -69,6 +71,8 @@ const causes: Record<FailureCause,{label:string,codes:string[]}> = {
     'preempted_by_priority','task_children_pending','event_subscription_pending','manager_execution_stopped',
     // #735: the install named a CLI version (or Node runtime) an active run is still executing; it waits for that run.
     'agent_tool_version_in_use'] },
+  // Someone paused or cancelled the task on purpose: nothing failed, and only a person continues it.
+  person: { label:'人工操作', codes:['user_pause','user_cancel'] },
   // The project's RoleDefinitionV2 configuration: a pinned reference became unusable, or an authority was withdrawn.
   role_configuration: { label:'角色配置', codes:['stage_budget_exhausted','stage_policy_changed','stage_retry_exhausted','stage_plan_stale','role_configuration_changed','unknown_role','role_disabled','unknown_role_harness','agent_backend_unavailable','harness_version_unavailable','harness_role_unsupported',
     'task_pull_request_forbidden','delivery_not_granted','task_external_write_forbidden','role_model_not_available','role_model_profile_changed','role_submission_forbidden','skill_unavailable','skill_bundle_unavailable','role_authority_revoked','harness_version_mismatch',
@@ -138,6 +142,8 @@ export function isAttemptFailure(code: string|null|undefined, state: string) {
 }
 const ended = new Set(['cancelled','superseded']);
 const retry = '改好后点「重试」。';
+// What the person did says more than the cause's name.
+const codeLabels: Record<string,string> = { user_pause:'人工暂停', user_cancel:'人工取消' };
 const causeActions: Record<FailureCause,(state:string)=>string> = {
   external: state => automatic.has(state) ? '不是配置问题，bot 会自动重试，一般无需处理。'
     : '已自动重试 5 次仍失败。先看 GitHub 状态页、模型服务和网络是否正常；都正常而同一个请求反复返回 502/504 时，多半是请求太大或太慢（GitHub 处理单个请求超过 10 秒会中止），请把任务链接反馈给 bot 维护者。恢复后点「重试」。',
@@ -148,6 +154,7 @@ const causeActions: Record<FailureCause,(state:string)=>string> = {
     : '请在项目页检查虚拟电脑后点「重试」。',
   repository: () => '按说明修改仓库内容或 bot 规则后点「重试」。',
   task_changed: () => '按说明处理后点「重试」。',
+  person: () => '需要继续时点「重试」。',
   role_configuration: state => '说明里写明了出错的角色配置字段。到项目「角色」页按字段修正并保存（需带当前 revision），'+(automatic.has(state)?'修复后任务会自动继续；不会换用其他模型、技能或执行后端。':retry),
   publication: () => 'GitHub 没有确认这次写入，bot 也没在 GitHub 上找到它。点「重试」会先再查一次，确实没有才重新发送，不会重复发布。',
   bot: () => '这是 bot 内部校验失败或运行异常，与外部服务和权限无关。可以先点「重试」；反复出现请把任务链接和上面的说明反馈给 bot 维护者。',
@@ -177,5 +184,5 @@ export function explainFailure(code: string|null|undefined, state = 'failed', de
     action: `已保留原始错误码「${code}」；请按任务说明检查所属环境、权限或外部服务，条件恢复后任务会自动继续。`,
   };
   const action = codeActions[code] || (ended.has(state) ? '任务已结束，无需处理。' : causeActions[cause](state));
-  return { cause, label: causes[cause].label, action, automatic: automatic.has(state) || state === 'waiting_permission' && resumedWaits.has(code), attempt_retry };
+  return { cause, label: codeLabels[code] || causes[cause].label, action, automatic: automatic.has(state) || state === 'waiting_permission' && resumedWaits.has(code), attempt_retry };
 }

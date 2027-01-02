@@ -9,6 +9,8 @@ import {Redactor,networkReason} from '../../../../dist/agent/common.js';
 import {automaticState,classifiedCodes,explainFailure,failureCause} from '../../../../dist/agent/failures.js';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 import {loadConsole} from '../../../fixtures/console-page.mjs';
+import ts from 'typescript';
+import {eachCall,sourceFile,stringValues} from '../../../fixtures/source-tree.mjs';
 
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
@@ -29,6 +31,45 @@ test('every stop code in the source has an explicit cause, and only engine-polle
   const polled=/status IN \(([^)]*)\) AND next_run_at<=/.exec(readFileSync('src/agent/engine.ts','utf8'))[1].match(/'([a-z_]+)'/g).map(s=>s.slice(1,-1)).filter(s=>s!=='queued');
   for(const state of ['retry_wait','waiting_configuration','waiting_environment','waiting_permission','waiting_publication','waiting_pr_head','needs_replan','failed'])
     assert.equal(explainFailure('github_unavailable',state).automatic,polled.includes(state),state);
+});
+
+// Task commands store a stop code without raising an error, so the scan above cannot see theirs.
+test('every stop code a task write stores has an explicit cause',()=>{
+  // Values an expression takes from a call or a table elsewhere.
+  const known={
+    'src/review/repo.ts errorCode':['bot_pr_closed','object_closed_or_draft'],
+    'src/tasks/obsolete.ts code':['obsolete_superseded','obsolete_closed','obsolete_expired'],
+  };
+  const codes=new Map(),unlisted=[],used=new Set();
+  eachCall((call,name,source)=>{
+    if(name!=='updateTask'&&name!=='updateTasks')return;
+    for(const fields of call.arguments.filter(ts.isObjectLiteralExpression))for(const field of fields.properties){
+      if(field.name?.getText(source)!=='error_code'||!field.initializer)continue;
+      const {values,unknown}=stringValues(field.initializer);
+      // A passing verdict clears the code instead.
+      for(const value of values)if(!value.startsWith('acceptance_pass'))codes.set(value,sourceFile(source));
+      for(const text of unknown){
+        // Clears a code or keeps the one already there.
+        if(text.startsWith('expr(')){assert.match(text,/THEN NULL ELSE error_code END/);continue;}
+        const key=`${sourceFile(source)} ${text}`;
+        if(!known[key]){unlisted.push(key);continue;}
+        used.add(key);for(const value of known[key])codes.set(value,key);
+      }
+    }
+  });
+  assert.deepEqual(unlisted,[],'list the codes these expressions can store');
+  assert.deepEqual(Object.keys(known).filter(key=>!used.has(key)),[],'no longer in the source');
+  for(const code of ['user_pause','user_cancel','manager_pause','preempted_by_priority'])assert.ok(codes.has(code),code);
+  assert.deepEqual([...codes].filter(([code])=>!classifiedCodes.has(code)),[]);
+});
+
+test('a pause or cancellation by a person is not a fault, and a paused task never retries by itself',()=>{
+  const pause=explainFailure('user_pause','paused'),cancel=explainFailure('user_cancel','cancelled');
+  assert.deepEqual([pause.cause,pause.label,pause.automatic,pause.attempt_retry],['person','人工暂停',false,false]);
+  assert.deepEqual([cancel.cause,cancel.label,cancel.automatic],['person','人工取消',false]);
+  for(const {action} of [pause,cancel])assert.doesNotMatch(action,/维护者|内部校验|运行异常/);
+  assert.equal(automaticState('user_pause','paused'),'paused');
+  assert.equal(automaticState('user_pause','failed'),'failed');
 });
 
 test('causes separate outages, GitHub settings, GitHub refusals, the model, the computer and the bot itself',()=>{

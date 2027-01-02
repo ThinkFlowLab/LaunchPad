@@ -3,6 +3,7 @@ import type { PrMergeQueueStateRow } from './merge-queue-state.js';
 import type { DeliveryDeclaration } from '../review/delivery-state.js';
 import type { Json } from '../core/security.js';
 import { isBotUser } from '../pr-metrics/definitions.js';
+import { failureCause } from '../agent/failures.js';
 
 /**
  * Single authoritative backend state derivation for the unified delivery mainline
@@ -243,6 +244,8 @@ const BLOCKED_TASK_STATUSES = new Set([
   'failed', 'paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission',
   'waiting_publication', 'needs_replan', 'needs_help',
 ]);
+/** Someone paused or cancelled this task: it waits for a decision, and nothing about it is broken. */
+const stoppedByPerson = (task: Json | null): boolean => !!task?.error_code && failureCause(String(task.error_code), String(task.status)) === 'person';
 const DONE_TASK_STATUSES = new Set(['succeeded', 'completed', 'pr_opened', 'reviewed']);
 const AUTO_STOP_ERROR_CODES = new Set([
   'object_closed_or_draft', 'obsolete_closed', 'obsolete_superseded', 'obsolete_expired',
@@ -881,7 +884,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
   } else if (devActive) {
     prStage = { key: 'pr', title: 'PR', state: 'active', label: '跟进修改中', detail: pr.reason ? clip(pr.reason, 160) : null, stale: false, updated_at: dev?.updated_at || pr.last_activity || null };
   } else if (devBlocked) {
-    prStage = { key: 'pr', title: 'PR', state: 'blocked', label: '跟进修改受阻', detail: pr.reason ? clip(pr.reason, 160) : null, stale: false, updated_at: dev?.updated_at || pr.last_activity || null };
+    prStage = { key: 'pr', title: 'PR', ...(stoppedByPerson(dev) ? { state: 'waiting', label: '跟进修改已暂停' } : { state: 'blocked', label: '跟进修改受阻' }), detail: pr.reason ? clip(pr.reason, 160) : null, stale: false, updated_at: dev?.updated_at || pr.last_activity || null };
   } else if (hasConflict) {
     prStage = { key: 'pr', title: 'PR', state: 'blocked', label: '存在合并冲突', detail: '当前分支与目标分支冲突', stale: false, updated_at: pr.last_activity || null };
   } else if (isDraft) {
@@ -941,13 +944,14 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
       : { label: '查看主线', href: detailUrl, kind: 'console' };
   } else if (devBlocked || revBlocked) {
     bucket = 'needs_human';
-    nowText = devBlocked ? '跟进修改任务受阻' : 'PR 检视任务受阻';
-    blockedOn = pr.reason ? clip(pr.reason, 160) : nowText;
+    const paused = stoppedByPerson(devBlocked ? dev : rev), work = devBlocked ? '跟进修改任务' : 'PR 检视任务';
+    nowText = paused ? `${work}已由人工暂停` : `${work}受阻`;
+    blockedOn = paused ? null : pr.reason ? clip(pr.reason, 160) : nowText;
     waitingActor = 'human';
-    waitingLabel = '等你处理任务故障';
+    waitingLabel = paused ? '等你决定是否继续' : '等你处理任务故障';
     waitingSince = (devBlocked ? dev?.updated_at : rev?.updated_at) || pr.last_activity || null;
     primaryAction = activeTaskId
-      ? { label: '打开受阻任务', href: `#/tasks/${activeTaskId}`, kind: 'task' }
+      ? { label: paused ? '打开已暂停的任务' : '打开受阻任务', href: `#/tasks/${activeTaskId}`, kind: 'task' }
       : { label: '查看主线', href: detailUrl, kind: 'console' };
   } else if (removedOrPausedQueue) {
     bucket = 'needs_human';
@@ -1286,7 +1290,7 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
           updated_at: dev?.updated_at || issue.last_activity || null,
         };
       } else if (devBlocked) {
-        prStage = { key: 'pr', title: 'PR', state: 'blocked', label: '下一阶段开发受阻', detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
+        prStage = { key: 'pr', title: 'PR', ...(stoppedByPerson(dev) ? { state: 'waiting', label: '下一阶段开发已暂停' } : { state: 'blocked', label: '下一阶段开发受阻' }), detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
       } else {
         prStage = { key: 'pr', title: 'PR', state: 'waiting', label: '待开下一阶段 PR', detail: `已合入 ${mergedPrs.length} 个阶段 PR，仍有剩余项待续接`, stale: false, updated_at: mergedPrs[0]!.merged_at || issue.last_activity || null };
       }
@@ -1357,7 +1361,7 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     if (devActive) {
       prStage = { key: 'pr', title: 'PR', state: 'active', label: '开发中', detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
     } else if (devBlocked || legacyStatus === 'blocked') {
-      prStage = { key: 'pr', title: 'PR', state: 'blocked', label: '开发受阻', detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
+      prStage = { key: 'pr', title: 'PR', ...(stoppedByPerson(dev) ? { state: 'waiting', label: '开发已暂停' } : { state: 'blocked', label: '开发受阻' }), detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
     } else if (isReadyForDev) {
       prStage = { key: 'pr', title: 'PR', state: 'waiting', label: '待启动开发', detail: issue.next_step ? clip(issue.next_step, 160) : null, stale: false, updated_at: null };
     } else if (skippedAll) {
@@ -1472,14 +1476,15 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     primaryAction = issueUrl ? { label: '去 GitHub 回复', href: issueUrl, kind: 'github' } : { label: '查看主线', href: detailUrl, kind: 'console' };
   } else if (devBlocked || revBlocked || legacyStatus === 'blocked') {
     bucket = 'needs_human';
-    nowText = '开发或评估受阻';
-    blockedOn = issue.reason ? clip(issue.reason, 160) : '任务受阻，请查看原因';
+    const paused = stoppedByPerson(devBlocked ? dev : revBlocked ? rev : null);
+    nowText = paused ? `${devBlocked ? '开发' : '评估'}已由人工暂停` : '开发或评估受阻';
+    blockedOn = paused ? null : issue.reason ? clip(issue.reason, 160) : '任务受阻，请查看原因';
     waitingActor = 'human';
-    waitingLabel = '等你处理阻塞';
+    waitingLabel = paused ? '等你决定是否继续' : '等你处理阻塞';
     waitingSince = dev?.updated_at || rev?.updated_at || issue.last_activity || null;
     const taskId = dev?.task_id || rev?.task_id;
     primaryAction = taskId
-      ? { label: '打开受阻任务', href: `#/tasks/${taskId}`, kind: 'task' }
+      ? { label: paused ? '打开已暂停的任务' : '打开受阻任务', href: `#/tasks/${taskId}`, kind: 'task' }
       : { label: '查看主线', href: detailUrl, kind: 'console' };
   } else if (isReadyForDev) {
     if (legacyStatus === 'pending') {

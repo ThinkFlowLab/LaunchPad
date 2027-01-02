@@ -20,6 +20,7 @@ import { clipDecisionText, synthesizeHumanDecision, type HumanDecisionCard } fro
 import { getRepositoryDeliveryGuardrails } from '../pr-metrics/snapshot.js';
 import { boardStatus } from '../public-board/state.js';
 import { oldRows } from '../tasks/repo/shape.js';
+import { attachTaskStops } from '../tasks/stops.js';
 
 const QUEUED_WAITING = ['queued', 'retry_wait', 'waiting_coordination', 'waiting_event', 'waiting_pr_head'] as const;
 const WORK_BLOCKED = ['paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication'] as const;
@@ -1572,6 +1573,7 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       nowMs: Date.now(),
     };
     const raw = await queryRepoWorkbench(store, input);
+    await attachTaskStops(store, user, raw.blockers as Record<string, any>[]);
     const result = finalizeRepoWorkbench(raw);
     if (!group) {
       const board = await boardStatus(store, repoId);
@@ -1604,7 +1606,9 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       includeStartRequests: user.role === 'super_admin' && !user.context?.tenant_id,
       writableRepoIds,
     };
-    return await queryGlobalWorkbench(store, input);
+    const result = await queryGlobalWorkbench(store, input);
+    await attachTaskStops(store, user, result.blockers as Record<string, any>[]);
+    return result;
   }
 
   return undefined;

@@ -225,9 +225,10 @@ export class TaskCommands {
           await records.history(task.id,'configuration_adopted',{previous_revision:previous,revision:previous+1,actor:user.id,previous_run:(await sql`SELECT id FROM task_runs WHERE task_id=${task.id} ORDER BY seq DESC LIMIT 1`)[0]?.id??null});
         }else{
           // Revoke the execution claim first. A late model/tool result cannot overwrite the intervention.
+          const stopCode=action==='pause'?'user_pause':'user_cancel';
           await sql`DELETE FROM task_claims WHERE task_id=${task.id}`;
-          await updateTask(this.store,task.id,{status:action==='pause'?'paused':'cancelled',claim_token:null,error_code:'user_'+action,updated_at:new Date().toISOString()});
-          await sql`UPDATE task_runs SET status='interrupted',ended_at=now(),stop_reason=${'user_'+action} WHERE task_id=${task.id} AND status='running'`;
+          await updateTask(this.store,task.id,{status:action==='pause'?'paused':'cancelled',claim_token:null,error_code:stopCode,updated_at:new Date().toISOString()});
+          await sql`UPDATE task_runs SET status='interrupted',ended_at=now(),stop_reason=${stopCode} WHERE task_id=${task.id} AND status='running'`;
           await interruptRoleAssignments(this.store,[String(task.id)]);
         }
         await traceEvent(this.store,task.id,'intervention',{action,...input},null,'user:'+user.id);
