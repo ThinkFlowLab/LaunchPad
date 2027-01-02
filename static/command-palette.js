@@ -43,7 +43,7 @@ function buildCommandPaletteGroups(raw = {}) {
     const id = String(repo.id ?? '');
     const name = String(repo.full_name || repo.name || `项目 ${id}`);
     return commandPaletteItem('projects', {
-      id: `project:${id}`, title: name, subtitle: '项目 · 打开总览', href: `#/projects/${encodeURIComponent(id)}/overview`,
+      id: `project:${id}`, title: name, subtitle: '项目', href: `#/projects/${encodeURIComponent(id)}/tasks`,
       keywords: `${name} ${id} ${repo.account_id || ''} ${repo.owner_id || ''} 项目 project`,
     });
   });
@@ -65,13 +65,13 @@ function buildCommandPaletteGroups(raw = {}) {
   for (const item of decisions) {
     const kind = item.source_type === 'pr' ? 'PR' : item.source_type === 'issue' ? 'Issue' : '任务';
     const ref = item.object_number != null ? `${kind} #${item.object_number}` : kind;
-    const title = cardText(item.title || item.decision?.question) || item.badge_label || '待我决定';
+    const title = cardText(item.title || item.decision?.question) || item.badge_label || '等你决定';
     const href = item.url || item.decision?.source_url
       || (item.task_id ? `#/tasks/${encodeURIComponent(String(item.task_id))}` : '#/inbox');
     actionItems.push(commandPaletteItem('actions', {
       id: `decision:${item.id || item.task_id || ref}`,
       title,
-      subtitle: `待我决定 · ${item.full_name || item.repository_id || ''} · ${ref}`.replace(/ ·\s*· /g, ' · '),
+      subtitle: `等你决定 · ${item.full_name || item.repository_id || ''} · ${ref}`.replace(/ ·\s*· /g, ' · '),
       href,
       keywords: `${title} ${ref} ${item.full_name || ''} ${item.decision?.question || ''} 待决定 待处理 decision`,
     }));
@@ -79,7 +79,7 @@ function buildCommandPaletteGroups(raw = {}) {
   for (const pr of humanReviews) {
     const ref = `PR #${pr.number}`;
     const title = cardText(pr.title) || `Pull Request #${pr.number}`;
-    const href = pr.url || (pr.repository_id ? `#/projects/${encodeURIComponent(String(pr.repository_id))}/inbox` : '#/inbox');
+    const href = pr.url || (pr.repository_id ? `#/projects/${encodeURIComponent(String(pr.repository_id))}/tasks` : '#/inbox');
     actionItems.push(commandPaletteItem('actions', {
       id: `review:${pr.repository_id || ''}:${pr.number}`,
       title: `${ref} · ${title}`,

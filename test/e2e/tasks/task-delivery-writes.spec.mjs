@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openTaskFromRow } from '../helpers/project-tasks.mjs';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
@@ -31,8 +32,8 @@ test('task details show the granted writes, their changes and each run\'s delive
     await grantTaskWrites(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id), { writes: ['pull_request'], reason: '报告发现 calc.mjs 需要改，在同一个任务里开 PR' }, 'role:manager', []);
     await traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-2', attempt: 1, tools: ['submit_report', 'push_bot_branch'] }, null, 'framework');
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h.admin + '/#/projects/101/inbox', password);
-    await page.locator(`[data-task-id="${id}"]`).getByRole('button', { name: '查看任务', exact: true }).click();
+    await login(page, h.admin + '/#/projects/101/tasks', password);
+    await openTaskFromRow(page, id);
     // The task page keeps these records in its folded archive section (#952): open it as a person would.
     await page.locator('details.task-archive-fold > summary').click();
     const card = page.locator('#task-side section').filter({ hasText: '授权写入与交付工具' });

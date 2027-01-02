@@ -162,23 +162,3 @@ test('plain-language labels stay intact while the glossary technical details blo
 
   assert.ok(!readFileSync('static/shell.css', 'utf8').includes('.technical-details'));
 });
-
-test('retired overview/delivery links with query params redirect smoothly to project overview', () => {
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workspace.js'], () => [200, {}]);
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/delivery?window=30d&metric=ci_first_pass')"))),
-    { hash: '#/projects/101/overview' },
-  );
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/delivery?window=30d&metric=unknown_metric')"))),
-    { hash: '#/projects/101/overview' },
-  );
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/ops')"))),
-    { hash: '#/projects/101/overview' },
-  );
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(page.run("parseWorkbenchRoute('delivery')"))),
-    { view: 'workbench', subview: null, group: 'all', offset: 0 },
-  );
-});

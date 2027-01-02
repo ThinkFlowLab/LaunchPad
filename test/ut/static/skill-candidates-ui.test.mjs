@@ -64,7 +64,7 @@ test('flag off: roles page keeps its baseline tabs, never asks a candidate endpo
   assert.equal(page.run('skillCandidatesUiEnabled()'), false);
   const root = await drawRoles(page);
   const testIds = root.querySelector('.project-subtabs').querySelectorAll('[data-testid]').map(node => node.getAttribute('data-testid'));
-  assert.deepEqual(testIds, ['roles-tab-team', 'roles-tab-library']);
+  assert.deepEqual(testIds, ['roles-tab-pool', 'roles-tab-team', 'roles-tab-library']);
   const flagCard = findByTestId(root, 'admin-skill-candidates-flag');
   assert.ok(flagCard, 'the toggle card stays reachable while off');
   assert.match(textOf(flagCard), /实验版 · 研发中/);

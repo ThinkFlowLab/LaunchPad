@@ -180,12 +180,12 @@ async function chooseConsoleScope(id) {
   if (id && !repositories.some(row => String(row.id) === id)) return;
   if (typeof confirmKnowledgeLeave === 'function' && !await confirmKnowledgeLeave()) return;
   const project = projectRoute();
-  const page = projectConsolePages.includes(tab) ? tab : project?.section || 'projects';
-  if (id && page === 'ai') {
-    location.hash = '#/projects/' + id + '/ai/' + (projectAiCaption(project.item) ? project.item : 'decisions');
-    return;
-  }
-  location.hash = id ? consolePageAddress(page, id) : consolePageAddress(projectConsolePages.includes(page) ? page : 'projects', null);
+  const page = tab === 'inbox' || projectConsolePages.includes(tab) ? tab : project?.section || 'projects';
+  // The same page in the other project; an Issue or PR exists in one project only, so its page leads to the list.
+  const same = page === 'delivery' ? 'tasks' : page === 'ai' ? 'ai/roles' : page;
+  // 任务 of one project and 待处理 of all projects are the same page at two scopes.
+  const wide = page === 'tasks' || page === 'inbox' ? 'inbox' : projectConsolePages.includes(page) ? page : 'projects';
+  location.hash = id ? consolePageAddress(same, id) : consolePageAddress(wide, null);
 }
 function initScopePicker() {
   const panel = document.createElement('dialog'); panel.id = 'console-scope-picker'; panel.className = 'console-scope-picker';

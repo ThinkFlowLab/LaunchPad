@@ -182,7 +182,7 @@ test.describe('type-hierarchy', () => {
       expect(await page.locator('h1:visible').count()).toBe(1);
 
       await page.goto(h.admin + '/#/costs');
-      await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
       expect(await page.locator('h1:visible').count()).toBe(1);
 
       await page.getByRole('button', { name: '退出登录' }).click();
@@ -213,7 +213,7 @@ test.describe('table-density', () => {
       await expect(page.getByRole('button', { name: '退出登录' })).toBeVisible();
 
       await page.goto(h.admin + '/#/costs');
-      await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
       await expect(page.getByRole('heading', { name: '任务统计' })).toBeVisible();
       // start() may route again after login; resolve the cells again if that redraw replaces the table.
       const summary = page.locator('.statistics-task-summary');
@@ -276,7 +276,7 @@ test.describe('table-density', () => {
       expect(mobile.display).toBe('block');
       expect(mobile.overflow).toBe(390);
       await page.goto(h.admin + '/#/costs');
-      await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     } finally { await h.stop(); }
   });
@@ -388,7 +388,7 @@ test.describe('plain-copy', () => {
 
       await page.setViewportSize({ width: 1440, height: 1100 });
       await page.goto(h.admin + '/#/costs');
-      await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
       // trigger load
       const view = page.getByRole('button', { name: '查看统计', exact: true });
       if (await view.isVisible()) await view.click();

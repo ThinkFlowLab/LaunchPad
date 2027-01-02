@@ -31,7 +31,7 @@ test('searchable scope list, long names, disabled state, keyboard and focus acro
   page.on('pageerror', error => errors.push(error.message));
   try {
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await login(page, h, password, '#/projects/101/overview');
+    await login(page, h, password, '#/projects/101/tasks');
     for (const width of [1440, 1024, 768]) {
       await page.setViewportSize({ width, height: 900 });
       await expect(trigger(page)).toHaveAttribute('title', 'alpha/a-repository-with-a-name-longer-than-forty-characters');
@@ -65,7 +65,7 @@ test('searchable scope list, long names, disabled state, keyboard and focus acro
     const active = await search.getAttribute('aria-activedescendant');
     await expect(page.locator('#' + active)).toHaveAttribute('data-project-id', '202');
     await page.keyboard.press('Enter');
-    await expect(page).toHaveURL(/#\/projects\/202\/overview$/);
+    await expect(page).toHaveURL(/#\/projects\/202\/tasks$/);
     await trigger(page).click(); await page.keyboard.press('Escape');
     await expect(trigger(page)).toBeFocused();
     await expect(trigger(page)).toHaveAttribute('aria-expanded', 'false');
@@ -106,15 +106,15 @@ test('switching scope preserves each page type and keeps global and personal set
     await expect(page).toHaveURL(h.admin + '/#/projects/303/management');
     await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES('switch-task','101','review.issue','failed','scope task','model')");
     for (const [from, expected] of [
-      ['#/projects/101/inbox', '#/projects/202/inbox'], ['#/projects/101/new-task', '#/projects/202/new-task'],
-      ['#/projects/101/overview', '#/projects/202/overview'], ['#/projects/101/roles', '#/projects/202/roles'],
+      ['#/projects/101/tasks', '#/projects/202/tasks'], ['#/projects/101/new-task', '#/projects/202/new-task'],
+      ['#/projects/101/tasks', '#/projects/202/tasks'], ['#/projects/101/roles', '#/projects/202/roles'],
       ['#/projects/101/release', '#/projects/202/release'], ['#/projects/101/knowledge', '#/projects/202/knowledge'],
-      ['#/projects/101/menu', '#/projects/202/overview'], ['#/tasks/switch-task', '#/projects/202/overview'],
-      ['#/identity', '#/projects/202/overview'], ['#/settings/users', '#/projects/202/overview'],
-      ['#/more', '#/projects/202/overview'], ['#/conversations', '#/projects/202/overview']
+      ['#/projects/101/menu', '#/projects/202/tasks'], ['#/tasks/switch-task', '#/projects/202/tasks'],
+      ['#/identity', '#/projects/202/tasks'], ['#/settings/users', '#/projects/202/tasks'],
+      ['#/more', '#/projects/202/tasks'], ['#/conversations', '#/projects/202/tasks']
     ]) {
       // The unscoped destinations inherit 101, so choosing 202 really changes scope for every row in this table.
-      await page.goto(h.admin + '/#/projects/101/overview');
+      await page.goto(h.admin + '/#/projects/101/tasks');
       await expect(trigger(page)).toHaveAttribute('data-project-id', '101');
       await page.goto(h.admin + '/' + from);
       await expect(trigger(page)).toBeVisible();
@@ -123,7 +123,7 @@ test('switching scope preserves each page type and keeps global and personal set
       await expect(page).toHaveURL(h.admin + '/' + expected);
       await expect(trigger(page)).toHaveAttribute('data-project-id', '202');
     }
-    for (const [from, expected] of [['#/projects/202/inbox', '#/inbox'], ['#/projects/202/new-task', '#/new-task'], ['#/projects/202/roles', '#/projects']]) {
+    for (const [from, expected] of [['#/projects/202/tasks', '#/inbox'], ['#/projects/202/new-task', '#/new-task'], ['#/projects/202/roles', '#/projects']]) {
       await page.goto(h.admin + '/' + from); await switchConsoleProject(page, '');
       await expect(page).toHaveURL(h.admin + '/' + expected);
       await expect(trigger(page)).toHaveAttribute('data-project-id', '');
@@ -139,7 +139,7 @@ test('recent projects survive refresh, cap at five, filter revoked grants and is
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, h, password);
     for (const id of ['101', '202', '303', '404', '505', '606', '202']) {
-      await page.goto(h.admin + `/#/projects/${id}/overview`);
+      await page.goto(h.admin + `/#/projects/${id}/tasks`);
       await expect(trigger(page)).toHaveAttribute('data-project-id', id);
     }
     await page.reload(); await trigger(page).click();
@@ -156,7 +156,7 @@ test('recent projects survive refresh, cap at five, filter revoked grants and is
     await expect(page.locator('#console-scope-footer a')).toHaveText(['管理所有项目 →']);
     await page.keyboard.press('Escape');
     for (const id of ['101', '202', '303']) {
-      await page.goto(h.admin + `/#/projects/${id}/overview`);
+      await page.goto(h.admin + `/#/projects/${id}/tasks`);
       await expect(trigger(page)).toHaveAttribute('data-project-id', id);
     }
     await admin('/api/project-admin-assignments', 'PUT', { user_id: member.value.user.id, repository_ids: ['101', '303'] });
@@ -172,7 +172,7 @@ test('mobile range bar stays visible on board, inbox and projects; drawer is sea
     await login(page, h, password);
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 844 });
-      for (const hash of ['#/projects', '#/projects/101/inbox', '#/projects/101/overview']) {
+      for (const hash of ['#/projects', '#/projects/101/tasks', '#/projects/101/tasks']) {
         await page.goto(h.admin + '/' + hash);
         await expect(page.locator('#console-mobile-project')).toBeVisible();
         await expect(page.locator('#console-mobile-nav')).toBeVisible();
@@ -189,7 +189,7 @@ test('mobile range bar stays visible on board, inbox and projects; drawer is sea
       await search.fill('beta');
       await expect(options(page)).toHaveCount(1);
       await options(page).first().click();
-      await expect(page).toHaveURL(/#\/projects\/202\/overview$/);
+      await expect(page).toHaveURL(/#\/projects\/202\/tasks$/);
       await trigger(page).click(); await page.keyboard.press('Escape'); await expect(trigger(page)).toBeFocused();
     }
   } finally { await h.stop(); }

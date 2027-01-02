@@ -131,9 +131,7 @@ test('工作区项目列表行内可停用并重新启用项目，总览与基�
     await enabled;
     await expect(state).toContainText('已启用');
     await expect(row.getByRole('button', {name: '停用', exact: true})).toBeVisible();
-    // The project overview header carries the quick 停用 action; 基本与自动化 consolidates lifecycle actions in the bottom danger card.
-    await page.goto(h.admin + '/#/projects/101/overview');
-    await expect(page.locator('.project-head .title-group').getByRole('button', {name: '停用', exact: true})).toBeVisible();
+    // Inside the project, 停用 is in the danger card of 基本与自动化; 任务 only says that a project is off.
     await page.goto(h.admin + '/#/projects/101/basic');
     await expect(page.locator('.project-danger').getByRole('button', {name: '停用项目', exact: true})).toBeVisible();
   } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
@@ -240,11 +238,11 @@ test('项目列表：组织可折叠、状态按类别成列对齐、主列表�
     await expect(row('101')).toContainText('alpha/one');
     await expect(row('101').locator('.project-cell[data-label="enabled"]')).toContainText('已启用');
 
-    // #544: the task cell stays the drill-down into the project's activity, as it was before the table.
+    // #544: the task cell stays the drill-down into the project's work, as it was before the table.
     const drill = row('101').locator('.project-cell[data-label="tasks"] .project-task-preview');
-    await expect(drill).toHaveAttribute('href', '#/projects/101/activity');
+    await expect(drill).toHaveAttribute('href', '#/projects/101/tasks');
     await drill.click();
-    await expect(page).toHaveURL(/#\/projects\/101\/activity/);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
     await page.goBack();
     await expect(row('101')).toBeVisible();
 

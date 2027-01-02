@@ -145,7 +145,7 @@ test('a failed refresh after a successful write reads as a refresh failure, not 
   assert.equal(buttonNamed(actionsOf(page), '停用').disabled, false, 'the control does not stay stuck');
 });
 
-test('the project overview badge and the basic 项目概况 row use 已停用 with a short 启用 action', () => {
+test('基本与自动化 says 已停用 in 项目概况 and keeps the 启用项目 action in the danger card', () => {
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js'], (method, path) => {
     if (method === 'GET' && path.startsWith('/api/tasks')) return [200, { summary: { active: 0 } }];
     return [200, {}];
@@ -178,12 +178,6 @@ test('the project overview badge and the basic 项目概况 row use 已停用 wi
       return el;
     };
   `);
-  const status = page.run('projectStatus()');
-  assert.equal(status[0].textContent, '已停用');
-  const headerAction = status.find(node => node.dataset?.projectLifecycle === 'activate');
-  assert.ok(headerAction, 'the overview header carries the action beside its status badge');
-  assert.equal(headerAction.textContent, '启用');
-
   const [layout] = page.run('basicSection()');
   const info = layout.querySelectorAll('.project-overview-strip')[0], facts = info.querySelectorAll('.facts');
   const statusFact = facts.find(list => list.children.some(node => node.textContent === '项目状态'));

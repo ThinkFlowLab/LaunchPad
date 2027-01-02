@@ -816,7 +816,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       if (value.id) links.append(managementReceiptLink('#/management/commands/' + value.id, '确认记录详情'), ' · ', managementReceiptLink('/api/management/commands/' + value.id, '原始确认记录（JSON）'));
       if (value.project_id) {
         if (links.childElementCount) links.append(' · ');
-        links.append(link('#/projects/' + value.project_id + '/roles', '配置'), ' · ', link('#/projects/' + value.project_id + '/activity', '任务'));
+        links.append(link('#/projects/' + value.project_id + '/roles', '配置'), ' · ', link('#/projects/' + value.project_id + '/tasks', '任务'));
       }
       if (links.childElementCount) body.append(links);
       const taskId = value.target?.task_id ?? (value.operation === 'task.create' ? value.result?.id : null);

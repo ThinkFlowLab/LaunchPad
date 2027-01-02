@@ -2860,13 +2860,13 @@ function boardEditorSection() {
     if (state.loading) {
       toolbarSlot.replaceChildren();
       toastSlot.replaceChildren();
-      bodySlot.replaceChildren(consoleState('正在打开公开看板编辑器', '正在加载项目公开看板标签页与预览状态。', { tone: 'loading' }));
+      bodySlot.replaceChildren(consoleState('正在打开公开看板', '正在加载项目公开看板标签页与预览状态。', { tone: 'loading' }));
       return;
     }
     if (state.loadError) {
       toolbarSlot.replaceChildren();
       toastSlot.replaceChildren();
-      bodySlot.replaceChildren(consoleState('无法打开公开看板编辑器', boardEditorErrorText(state.loadError), {
+      bodySlot.replaceChildren(consoleState('无法打开公开看板', boardEditorErrorText(state.loadError), {
         tone: 'error',
         retry: () => { void loadEditorState(); },
         retryLabel: '重试',

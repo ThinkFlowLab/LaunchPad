@@ -107,7 +107,7 @@ async function renderManagementReceiptPage(id) {
   back.href = consolePageAddress('management', receipt.project_id || null);
   if (receipt.project_id) {
     const roles = element('a', '项目配置'); roles.href = '#/projects/' + receipt.project_id + '/roles';
-    const activity = element('a', '任务'); activity.href = '#/projects/' + receipt.project_id + '/activity';
+    const activity = element('a', '任务'); activity.href = '#/projects/' + receipt.project_id + '/tasks';
     nav.append(roles, activity);
   }
   content.replaceChildren(...managementReceiptBody(receipt));
@@ -279,7 +279,7 @@ function managementReceiptBody(receipt) {
   if (outcome.pr_url) recordBox.append(managementReceiptLink(String(outcome.pr_url), '查看配置 PR（待合入）'));
   if (outcome.configuration_url) recordBox.append(managementReceiptLink(String(outcome.configuration_url), '查看当前配置'));
   const taskId = receipt.target?.task_id ?? (receipt.operation === 'task.create' ? outcome.id : null);
-  if (taskId) recordBox.append(managementReceiptLink('#/projects/' + receipt.project_id + '/activity', '查看任务 ' + taskId));
+  if (taskId) recordBox.append(managementReceiptLink('#/projects/' + receipt.project_id + '/tasks', '查看任务 ' + taskId));
   if (outcome.rollback) recordBox.append(element('p', '这条确认记录带有原值回滚；需要回滚时在管理助手里发起，会重新校验权限与版本。', 'muted'));
   const record = element('p', ''); record.append('确认记录 ID ' + receipt.id + ' · ', managementReceiptLink('/api/management/commands/' + receipt.id, '原始确认记录（JSON）'));
   recordBox.append(record);

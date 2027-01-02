@@ -179,8 +179,6 @@ function automationSection() {
   }
   const linksRow = element('div', '', 'actions');
   linksRow.append(
-    consoleLink(`#/projects/${project}/schedules`, '前往定时与通知', '管理项目定时任务与飞书通知订阅'),
-    consoleLink(`#/projects/${project}/activity`, '查看运行状态与最近分派', '按事件筛选分派记录或重试失败分派'),
     consoleLink(`#/projects/${project}/roles/manager`, '任务编排角色（Manager）', '配置复杂多步骤任务的团队编排角色'),
   );
   introCard.append(introRow, jumpNav, linksRow);

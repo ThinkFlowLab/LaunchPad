@@ -98,7 +98,7 @@ test('#563 辅助文字与默认芯片对比度至少 4.5:1，侧栏标签至少
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(1440);
 
     await page.goto(h.admin + '/#/costs');
-    await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible({ timeout: 10000 });
     const costs = await page.evaluate(contrastScript());
     const note = costs.mutedText;
     expect(note).toBeTruthy();
@@ -113,7 +113,7 @@ test('#563 辅助文字与默认芯片对比度至少 4.5:1，侧栏标签至少
     if (mobile.mutedText) expect(mobile.mutedText.contrast).toBeGreaterThanOrEqual(4.5);
     await page.goto(h.admin + '/');
     await page.goto(h.admin + '/#/costs');
-    await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible({ timeout: 10000 });
     // login at 390: logout first. Since #481 the phone header keeps sign-out in the account menu, and since #1369 the
     // settings entries too; they read like the rest of the menu.
     await page.getByRole('button', { name: '账号菜单' }).click();
@@ -155,7 +155,7 @@ const measure = selector => {
   return { selector, color: style.color, background: bg, fontSize: parseFloat(style.fontSize), contrast: ratio(style.color, bg) };
 };
 
-test('#885 健康状态错误态文字至少 4.5:1', async ({ page }) => {
+test('#885 项目体检读取失败的文字至少 4.5:1', async ({ page }) => {
   test.setTimeout(120000);
   const h = await harness();
   const read = selector => page.evaluate(measure, selector);
@@ -171,12 +171,12 @@ test('#885 健康状态错误态文字至少 4.5:1', async ({ page }) => {
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
 
     const fail = route => route.fulfill({ status: 500, json: { error: 'unavailable' } });
-    await page.route('**/api/environments/101', fail);
-    await page.goto(h.admin + '/#/projects/101/overview');
-    const healthNode = page.locator('.workspace-health-status.view-error');
+    await page.route('**/api/repositories/101/overview', fail);
+    await page.goto(h.admin + '/#/projects/101/health');
+    const healthNode = page.locator('.workbench-summary-section .view-error');
     await expect(healthNode).toBeVisible({ timeout: 20000 });
-    const health = await read('.workspace-health-status');
-    expect(health.contrast, `健康态 ${health.color} on ${health.background}`).toBeGreaterThanOrEqual(4.5);
-    await page.unroute('**/api/environments/101', fail);
+    const health = await read('.workbench-summary-section .view-error');
+    expect(health.contrast, `体检读取失败 ${health.color} on ${health.background}`).toBeGreaterThanOrEqual(4.5);
+    await page.unroute('**/api/repositories/101/overview', fail);
   } finally { await h.stop(); }
 });

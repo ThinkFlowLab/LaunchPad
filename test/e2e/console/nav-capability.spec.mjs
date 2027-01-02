@@ -24,7 +24,7 @@ test('the shared shell groups projects by organization and keeps the selected pr
     // A bot account with read-only role has real access gaps, and the installation snapshot the console already reads reports them.
     await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await login(page, h, password, '#/projects/101/overview');
+    await login(page, h, password, '#/projects/101/tasks');
     // The searchable list keeps the organization grouping without reading permission snapshots per option.
     await expect(page.locator('#console-scope-projects [role=group]')).toHaveCount(2);
     await expect(page.locator('#console-scope-org-0 [role=option]')).toHaveText(['project-101']);
@@ -54,7 +54,7 @@ test('the shared shell groups projects by organization and keeps the selected pr
     await switchConsoleProject(page, '102');
     await expect(page.locator('#console-project')).toContainText('project-102');
     await expect(page.locator('#console-project')).toContainText('beta');
-    await expect(page.locator('.workbench-top .workbench-tabs')).toHaveAttribute('data-project-id', '102');
+    await expect(page.locator('.work-page .project-head')).toHaveAttribute('data-project-id', '102');
     expect(await page.locator('#console-permission [data-permission]').count()).toBe(0);
     await read102;
     expect(await page.evaluate(() => window.navCapabilityTransitions.transitions)).toContain(false);
@@ -71,17 +71,17 @@ test('the shared shell groups projects by organization and keeps the selected pr
     await page.goto(h.admin + '/#/settings/github');
     const sync = page.getByRole('button', { name: '同步安装列表', exact: true });
     await expect(sync).toBeVisible(); await sync.click(); await expect(sync).toBeEnabled();
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(page.locator('#console-permission [data-permission]')).toBeVisible();
     expect(snapshotReads).toBeGreaterThanOrEqual(1);
     // A project with nothing missing keeps the scope clean of any permission badge.
-    await page.goto(h.admin + '/#/projects/102/overview');
+    await page.goto(h.admin + '/#/projects/102/tasks');
     await expect(page.locator('#console-project')).toContainText('project-102');
     await expect(page.locator('#console-permission [data-permission]')).toHaveCount(0);
     // No breakpoint gains a page-level horizontal scrollbar from the scope text and badge.
     for (const width of [390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.goto(h.admin + '/#/projects/101/overview');
+      await page.goto(h.admin + '/#/projects/101/tasks');
       await expect(page.locator('#console-permission [data-permission]')).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       if (width < 768) expect(await page.locator('#console-mobile-nav a').count()).toBe(3);
@@ -106,14 +106,14 @@ test('a background permission check reaches the scope bar without a fresh projec
       body: JSON.stringify({ repositories: [{ id: '101', full_name: 'alpha/project-101', owner_login: 'alpha', access_gaps: [] }] })
     }));
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await login(page, h, password, '#/projects/101/overview');
+    await login(page, h, password, '#/projects/101/tasks');
     const badge = page.locator('#console-permission [data-permission]');
     await expect(badge).toBeVisible();
     // Open the list so the check answers, then come back: the bar has to show what the check returned, not the row it
     // cached before that answer. A fresh project read would bring the old gap back, so no read may be needed here.
     await page.evaluate(() => { location.hash = '#/projects'; });
     await expect(page.locator('#rows .project-list-row')).toHaveCount(1);
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(page.locator('#console-project')).toContainText('project-101');
     await expect(badge).toHaveCount(0);
     expect(errors).toEqual([]);
@@ -140,14 +140,14 @@ test('a sync that answers after a project was opened still reaches the scope bar
       ? route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ repositories: [{ id: '101', full_name: 'alpha/project-101', owner_login: 'alpha', access_gaps: [] }] }) })
       : route.continue());
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await login(page, h, password, '#/projects/101/overview');
+    await login(page, h, password, '#/projects/101/tasks');
     const badge = page.locator('#console-permission [data-permission]');
     await expect(badge).toBeVisible();
     // Open the list, start the sync, and open the project again while the answer is still in flight: that read caches
     // the pre-sync row, so the answer itself has to drop it after it lands, not before it starts.
     await page.goto(h.admin + '/#/settings/github');
     await page.getByRole('button', { name: '同步安装列表', exact: true }).click();
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(badge).toBeVisible();
     await expect(badge).toHaveCount(0, { timeout: 15000 });
     expect(errors).toEqual([]);
@@ -232,7 +232,7 @@ test.describe('admin-area', () => {
 
         // Remaining management addresses still open. #/events is not a page.
         await member.goto(h.admin + '/#/costs');
-        await expect(member.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
+        await expect(member.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
         await member.goto(h.admin + '/#/events');
         const missing = member.locator('[data-page-not-found="console"]');
         await expect(missing).toBeVisible();
@@ -265,9 +265,9 @@ test.describe('primary-nav', () => {
   }
 
   // #549, #1369, #50 S2: a project administrator's navigation is a super administrator's without 全局设置. The all-projects
-  // rail carries the four top-level pages plus the pinned entries; 用量与成本 sits in the project work navigation and 存储
+  // rail carries the four top-level pages plus the pinned entries; 用量 sits in the project work navigation and 存储
   // under 个人设置.
-  test('#549 #1369 项目管理员侧栏没有更多功能，用量与成本和存储有可见入口，1440/768/390 无横向溢出', async ({ page }) => {
+  test('#549 #1369 项目管理员侧栏没有更多功能，用量和存储有可见入口，1440/768/390 无横向溢出', async ({ page }) => {
     test.setTimeout(90000);
     const h = await harness();
     try {
@@ -286,12 +286,12 @@ test.describe('primary-nav', () => {
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(1440);
 
       const sidebar = page.locator('#console-sidebar');
-      // #50 S2: 用量与成本 lives in the project work navigation; the all-projects rail carries the four top-level pages.
+      // #50 S2: 用量 lives in the project work navigation; the all-projects rail carries the four top-level pages.
       await switchConsoleProject(page, '101');
-      await sidebar.getByRole('link', { name: '用量与成本', exact: true }).click();
+      await sidebar.getByRole('link', { name: '用量', exact: true }).click();
       await expect(page).toHaveURL(/#\/projects\/101\/costs$/);
-      await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
-      await expect(sidebar.getByRole('link', { name: '用量与成本', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(page.getByRole('heading', { name: '用量', exact: true })).toBeVisible();
+      await expect(sidebar.getByRole('link', { name: '用量', exact: true })).toHaveAttribute('aria-current', 'page');
       // 个人设置 opens #/identity with the 5 pure personal entries.
       await sidebar.getByRole('link', { name: '个人设置', exact: true }).click();
       await expect(page).toHaveURL(/#\/identity$/);
@@ -349,14 +349,14 @@ test.describe('nav-shell', () => {
     const h=await harness(),errors=[];page.on('pageerror',e=>errors.push(e.message));
     try {
       const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
-      await page.goto(h.admin+'/#/projects/101/overview');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('.workspace-overview')).toBeVisible();
-      for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['ai/history','历史记录'],['overview','项目总览']]) {
+      await page.goto(h.admin+'/#/projects/101/tasks');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('.work-page')).toBeVisible();
+      for(const [key,caption] of [['release','发布'],['knowledge','知识库'],['ai/roles','AI 团队'],['automation','自动化'],['tasks','任务']]) {
         await page.locator('#tabs').getByRole('link',{name:caption,exact:true}).click();await expect(page).toHaveURL(new RegExp('#/projects/101/'+key+'$'));
         await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(caption);await expect(page.locator('#console-secondary-nav')).toBeHidden();
       }
-      await page.locator('#tabs').getByRole('link',{name:'管理助手',exact:true}).click();await expect(page.locator('#management-chat')).toBeVisible();await expect(page).toHaveURL(/#\/projects\/101\/management$/);
-      await page.reload();await expect(page.locator('#management-chat')).toBeVisible();await expect(page.locator('#tabs [aria-current=page]')).toHaveText('管理助手');
+      await page.locator('#tabs').getByRole('link',{name:'助手',exact:true}).click();await expect(page.locator('#management-chat')).toBeVisible();await expect(page).toHaveURL(/#\/projects\/101\/management$/);
+      await page.reload();await expect(page.locator('#management-chat')).toBeVisible();await expect(page.locator('#tabs [aria-current=page]')).toHaveText('助手');
       expect(errors).toEqual([]);
     }finally{await h.stop();}
   });

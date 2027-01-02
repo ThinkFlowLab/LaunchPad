@@ -1,18 +1,6 @@
 /* Repository Overview & Daily Caretaking view (#1564).
    All colors, spacing, radii, and font sizes strictly reference static/shell.css :root tokens. */
 
-.workbench-tab-score {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 22px;
-  padding: 1px var(--space-2);
-  border-radius: 999px;
-  font-size: var(--font-size-1);
-  background: var(--color-brand-weak);
-  color: var(--color-brand);
-}
-
 .workbench-summary-section {
   min-width: 0;
   display: flex;

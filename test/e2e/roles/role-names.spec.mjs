@@ -32,7 +32,7 @@ test('中文界面在总览、角色列表和表单保留名称原文，内置�
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h.admin + '/#/projects/101/ai/roles', password);
     await checkOverview(page);
-    await page.getByTestId('ai-pool-all-roles').click();
+    await page.getByTestId('roles-tab-team').click();
     await openRoleAdvanced(page);
     const table = page.getByRole('table', { name: '角色解析结果', exact: true });
     for (const name of storedNames) await expect(table.getByRole('link', { name, exact: true })).toBeVisible();
@@ -74,7 +74,7 @@ test('英文界面在总览、角色列表和表单保留相同名称，内置�
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h.admin + '/#/projects/101/ai/roles', password);
     await checkOverview(page);
-    await page.getByTestId('ai-pool-all-roles').click();
+    await page.getByTestId('roles-tab-team').click();
     await openRoleAdvanced(page);
     await expect(page.getByRole('heading', { name: 'Roles', exact: true })).toBeVisible();
     const table = page.getByRole('table', { name: 'Role list', exact: true });

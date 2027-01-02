@@ -32,10 +32,10 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    // An old workflows address redirects to the unified 自动化规则 project settings category (#421).
+    // An old workflows address redirects to 自动化 → 规则 (#421).
     await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
-    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('项目设置');
-    await expect(page.getByRole('navigation', { name: '项目设置类别' }).locator('[aria-current=page]')).toHaveText('自动化规则');
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('自动化');
+    await expect(page.locator('#project-page .project-subtabs [aria-current=page]')).toHaveText('规则');
     const prompt=page.getByLabel('兜底 AI 分派策略提示词',{exact:true});
     // A new project shows the built-in prompt verbatim. Textareas normalize line endings to LF.
     const builtIn = readFileSync(new URL('../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
@@ -45,8 +45,8 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await expect(page.getByText('工作类型：开关、写入与设置',{exact:true})).toHaveCount(0);
     const plain='按项目目标安排任务。\n\n## 普通标题 `custom.heading`\n遇到重复请求时续接。';
     await (await promptEditor(page,'兜底 AI 分派策略提示词')).fill(plain);
-    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
-    await page.getByTestId('ai-pool-all-roles').click();
+    await page.locator('#tabs').getByRole('link', { name: 'AI 团队', exact: true }).click();
+    await page.getByTestId('roles-tab-team').click();
     await goRolePage(page, { role: 'Dev' });
     await page.goto(h.admin + '/#/projects/101/automation');
     await expect(prompt).toHaveValue(plain);
@@ -62,7 +62,7 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     const events = (await admin('/api/repositories/101/manager')).value.manager.events;
     expect([events['pull_request.synchronize'], events['issue.labels']]).toEqual([false, ['needs-triage', 'docs']]);
 
-    // Recent Manager dispatch decisions moved out of settings into project 运行状态 (#/projects/101/activity, #1555).
+    // Recent Manager dispatch decisions moved out of settings into 自动化 → 运行记录 (#/projects/101/activity, #1555).
     await page.goto(h.admin + '/#/projects/101/activity');
     const decisions = page.locator('.manager-dispatch');
     await expect(decisions.locator(`[data-dispatch-event="${decided.id}"]`)).toContainText('重复的问题，已有 Issue 在处理');

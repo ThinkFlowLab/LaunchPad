@@ -35,20 +35,14 @@ test('a paused task names who paused it and when, without a fault, a code or a r
   assert.match(text(page.$('task-fault-box')), /^异常原因：/);
 });
 
-test('the work list and the inbox show the same state as the task page for a paused task', () => {
+test('the lists of work and the inbox show the same state as the task page for a paused task', () => {
   const page = loadConsoleShell();
   const task = stoppedTask('user_pause', 'paused', { by: 'self', name: null, at });
   const sentence = page.run(`taskStopText(${JSON.stringify(task)})`);
-  const data = { running: [], queued: [], blockers: [task], counts: { running: 0, queued: 0, blocked: 1 } };
-  const list = page.run(`(() => { const box = element('div'); box.append(...aiRunningPage(${JSON.stringify(data)}, new URLSearchParams(), 0, async () => {}, {})); return box; })()`);
-  const row = list.querySelector('article');
-  const status = row.querySelector('.ai-status');
-  assert.equal(status.textContent, page.run(`states.paused[0]`));
-  assert.equal(status.classList.contains('is-danger'), false);
-  assert.match(text(row), /人工暂停/);
-  assert.ok(text(row).includes(sentence));
-  for (const render of [`renderWorkbenchBlockerRow(${JSON.stringify(task)})`, `consoleTaskRow(${JSON.stringify(task)}, true)`]) {
-    const shown = text(page.run(render));
+  const item = { object_type: 'task', number: null, task, stages: [], headline: { now: '已暂停', blocked_on: null, waiting_on: { actor: 'human', label: '已暂停' } } };
+  const detail = { attention: { decisions: [], blockers: [task], can_write_tasks: true } };
+  for (const render of [`renderWorkDetail(${JSON.stringify(item)}, { detail: ${JSON.stringify(detail)} }, {})`, `[renderWorkbenchTaskRow(${JSON.stringify(task)})]`, `[renderWorkbenchBlockerRow(${JSON.stringify(task)})]`, `[consoleTaskRow(${JSON.stringify(task)}, true)]`]) {
+    const shown = page.run(render).map(text).join('');
     assert.ok(shown.includes(sentence), shown);
     assert.doesNotMatch(shown, /user_pause|维护者|已阻塞/);
   }

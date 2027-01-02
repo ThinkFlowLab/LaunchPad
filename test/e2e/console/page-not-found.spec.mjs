@@ -52,7 +52,7 @@ test('#642 未知地址与项目内未知子页显示「找不到这个页面」
         await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveCount(0);
         if (width === 390) await expect(page.locator('#console-section option:checked')).toHaveText('找不到页面');
         await expect(inner.getByRole('link', { name: '回到项目列表', exact: true })).toHaveAttribute('href', '#/projects');
-        await expect(inner.getByRole('link', { name: '回到项目总览', exact: true })).toBeVisible(); expect(await fits()).toBe(true);
+        await expect(inner.getByRole('link', { name: '回到任务', exact: true })).toBeVisible(); expect(await fits()).toBe(true);
       }
       // Legacy #/projects/101/admin now redirects cleanly to #/projects/101/basic for every role without issuing super-admin API calls.
       const adminApis = [];
@@ -70,9 +70,9 @@ test('#642 未知地址与项目内未知子页显示「找不到这个页面」
       expect(adminApis, 'project_admin opening redirected #/projects/101/admin must not issue super-admin API calls').toEqual([]);
 
       await page.goto(h.admin + '/#/projects/101/bogus');
-      await page.locator('#project-page').getByRole('link', { name: '回到项目总览', exact: true }).click();
-      await expect(page).toHaveURL(/#\/projects\/101\/overview$/); await expect(page.locator('#project-page [data-page-not-found]')).toHaveCount(0);
-      await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目总览'); await expect(page).toHaveTitle('fixture/project-101 · 项目总览 · launchpad 管理');
+      await page.locator('#project-page').getByRole('link', { name: '回到任务', exact: true }).click();
+      await expect(page).toHaveURL(/#\/projects\/101\/tasks$/); await expect(page.locator('#project-page [data-page-not-found]')).toHaveCount(0);
+      await expect(page.locator('#tabs [aria-current=page]')).toHaveText('任务'); await expect(page).toHaveTitle('fixture/project-101 · 任务 · launchpad 管理');
       // A project address with no section still opens 基本与自动化, as before.
       await page.goto(h.admin + '/#/projects/101'); await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('基本与自动化');
       // A broken project link that is not a project address at all is a top-level not-found.

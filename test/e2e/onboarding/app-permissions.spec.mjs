@@ -132,17 +132,16 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await expect(page.locator('#console-permission [data-permission]')).toHaveAttribute('title', /Pull request review comment.*Workflow run/);
     await expect(page.locator('.project-head h1')).toHaveText('基本与自动化');
     await expect(page.locator('.project-head [data-permission]')).toHaveCount(0);
-    await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    await page.goto(h.admin + '/#/projects/101/overview');
-    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
+    await page.goto(h.admin + '/#/projects/101/tasks');
+    await expect(page.getByTestId('project-tasks')).toBeVisible();
     await expect(page.locator('#console-permission [data-permission]')).toHaveText('事件未订阅');
     await expect(page.locator('.project-head [data-permission]')).toHaveCount(0);
-    await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-    await expect(page.locator('[data-workbench-view="workbench"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('.work-page .project-subtabs')).toBeVisible();
+    await expect(page.getByTestId('work-tab-mine')).toHaveAttribute('aria-current', 'page');
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

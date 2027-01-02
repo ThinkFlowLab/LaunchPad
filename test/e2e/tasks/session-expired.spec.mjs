@@ -18,7 +18,7 @@ test('登录过期后各页显示登录已过期与重新登录，只有一条�
     await expect(page.locator('#who')).toContainText('管理 1 个项目');
     await seed(f.h.store, 'DELETE FROM sessions');
     const banner = page.locator('.session-expired-banner');
-    for (const [name, hash] of [['projects', '#/projects'], ['identity', '#/identity'], ['costs', '#/costs'], ['inbox', '#/projects/101/inbox']]) {
+    for (const [name, hash] of [['projects', '#/projects'], ['identity', '#/identity'], ['costs', '#/costs'], ['inbox', '#/projects/101/tasks']]) {
       await page.evaluate(h => { location.hash = h; }, hash);
       const card = page.locator('[data-session-expired]:visible').first();
       await expect(card.getByRole('heading', { name: '登录已过期' })).toBeVisible();
@@ -43,7 +43,7 @@ test('登录过期后各页显示登录已过期与重新登录，只有一条�
     await expect(card.locator('details code')).toContainText('login_required');
     // 重新登录 goes through GitHub sign-in and comes back to the inbox, not to #/identity.
     await banner.getByRole('button', { name: '重新登录' }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
     await expect(page.locator('#who')).toContainText('管理 1 个项目');
     await expect(banner).toHaveCount(0);
     await expect(page.locator('[data-session-expired]')).toHaveCount(0);

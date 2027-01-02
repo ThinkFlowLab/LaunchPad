@@ -1,71 +1,63 @@
-// Project work pages live in the scope navigation; settings share one secondary category list.
+// A project's pages. The sidebar and the phone's page picker list the entries (projectWorkEntries); a page that is not an
+// entry of its own belongs to one (projectEntryOf), which stays highlighted while the page is open.
 // Loaded after app.js and views.js and reuses their helpers.
 const projectSections = [
-  ['overview', '项目总览'],
-  ['delivery', '交付主线'],
-  ['management', '管理助手'],
-  ['inbox', '待处理'],
-  ['ai', 'AI 团队'],
-  ['costs', '用量与成本'],
-  ['new-task', '新建任务'],
-  ['release', '发版本'],
-  ['knowledge', '项目知识'],
-  ['activity', '运行状态'],
+  ['tasks', 'nav.project_tasks'],
+  ['health', 'nav.project_health'],
+  ['delivery', 'nav.project_delivery'],
+  ['ai', 'nav.ai'],
+  ['roles', 'nav.ai'],
+  ['automation', 'nav.automation'],
+  ['schedules', 'nav.automation'],
+  ['activity', 'nav.automation'],
+  ['release', 'nav.project_release'],
+  ['knowledge', 'nav.project_knowledge'],
+  ['costs', 'nav.costs'],
+  ['management', 'nav.assistant'],
+  ['new-task', 'nav.new_task'],
   ['basic', '基本与自动化'],
-  ['automation', '自动化规则'],
-  ['roles', '角色与工作流'],
   ['model', '模型'],
   ['machine', '运行环境'],
-  ['schedules', '定时与通知'],
   ['members', '成员与权限'],
   ['integrations', '接入与对外'],
   ['approval-policy', '审批策略'],
-  ['board-editor', '公开看板'],
+  ['audit', 'nav.project_audit'],
+  ['board-editor', 'nav.public_board'],
 ];
-// Eight role-uniform project settings categories organized purely by business domain (role configuration is entered from AI 团队 → 角色池).
+// Project settings by business domain. Roles are configured in AI 团队, rules and schedules in 自动化.
 const projectSettingsSections = [
-  ['basic', '基本与自动化', '项目概况、权限上限、自动合并、分支标签与危险操作'],
-  ['automation', '自动化规则', '0 LLM 离线建议、统一确定性规则与脚本、事件来源、Actions 兜底与 AI 分派提示词'],
-  ['model', '模型', '项目默认模型、项目专属模型、共享模型与 CLI 本地配置'],
-  ['machine', '运行环境', '虚拟电脑、资源与节点、预编译构建、工具卷、环境密钥与 SSH 主机'],
-  ['schedules', '定时与通知', '项目定时任务与飞书通知订阅'],
-  ['members', '成员与权限', '项目成员授权来源与本地项目管理员分配'],
-  ['integrations', '接入与对外', 'GitHub 处理账号与公开看板'],
-  ['approval-policy', '审批策略', '审批策略变更提案、回放对比与确认应用'],
+  ['basic', '基本与自动化'],
+  ['model', '模型'],
+  ['machine', '运行环境'],
+  ['members', '成员与权限'],
+  ['integrations', '接入与对外'],
+  ['approval-policy', '审批策略'],
+  ['audit', 'nav.project_audit'],
 ];
+// The pages 自动化 is made of, as the tabs under its title.
+const projectAutomationPages = [['automation', 'nav.automation_rules'], ['schedules', 'nav.automation_schedules'], ['activity', 'nav.automation_records']];
+const projectCaption = caption => caption.startsWith('nav.') ? t(caption) : caption;
 function isSuperAdminUser() { return typeof me !== 'undefined' && me?.role === 'super_admin'; }
-function visibleProjectSettingsSections() {
-  return [...projectSettingsSections];
-}
 function isProjectSettingsSection(section) {
   return projectSettingsSections.some(([key]) => key === section);
 }
-const projectAiViews = ['decisions', 'running', 'history', 'roles'];
-function projectAiCaption(item) {
-  return projectAiViews.includes(item) ? t('nav.ai_' + item) : null;
+// The sidebar's project entries, in order; 项目设置 follows them.
+function projectWorkEntries({ canRelease = false } = {}) {
+  return [['tasks', t('nav.project_tasks')], ['ai/roles', t('nav.ai')], ['automation', t('nav.automation')],
+    ...(canRelease ? [['release', t('nav.project_release')]] : []),
+    ['knowledge', t('nav.project_knowledge')], ['board-editor', t('nav.public_board')], ['costs', t('nav.costs')]];
 }
-// The phone picker retains the existing work destinations. Desktop groups AI views in the sidebar.
-function projectWorkSections() {
-  return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['management', t('nav.management')],
-    ['board-editor', t('nav.public_board')], ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')],
-    ['activity', t('nav.project_activity')], ['costs', t('nav.costs')]];
-}
-function projectNavigationGroups() {
-  const work = projectWorkSections();
-  const inboxIndex = work.findIndex(([key]) => key === 'inbox');
-  const mobileWork = inboxIndex >= 0
-    ? [...work.slice(0, inboxIndex + 1), ['ai/roles', t('nav.ai_roles')], ...work.slice(inboxIndex + 1)]
-    : [...work, ['ai/roles', t('nav.ai_roles')]];
-  return [
-    [t('nav.project_work'), mobileWork],
-    [t('nav.project_settings_group'), projectSettingsSections],
-  ];
+function projectEntryOf(section) {
+  if (isProjectSettingsSection(section)) return 'basic';
+  if (section === 'ai' || section === 'roles') return 'ai/roles';
+  if (projectAutomationPages.some(([key]) => key === section)) return 'automation';
+  return ['health', 'delivery', 'new-task'].includes(section) ? 'tasks' : section;
 }
 function projectQueryParams(hash = location.hash) {
   const idx = String(hash || '').indexOf('?');
   return new URLSearchParams(idx >= 0 ? String(hash).slice(idx + 1) : '');
 }
-// Reusable accessible in-page tab strip for multi-tab project settings sections.
+// The in-page tab strip. An item with a `count` shows it after its name; null means it is not known yet.
 function projectSubTabs(ariaLabel, items, activeKey) {
   const nav = element('nav', '', 'project-subtabs');
   nav.setAttribute('aria-label', ariaLabel);
@@ -74,9 +66,48 @@ function projectSubTabs(ariaLabel, items, activeKey) {
     tabLink.href = item.href;
     if (item.testId) tabLink.dataset.testid = item.testId;
     if (item.key === activeKey) tabLink.setAttribute('aria-current', 'page');
+    if (item.count !== undefined) { const count = element('strong', item.count === null ? '' : String(item.count), 'project-subtab-count'); count.dataset.tabCount = item.key; tabLink.append(count); }
     nav.append(tabLink);
   }
   return nav;
+}
+// Where the pages that 任务 replaced went: 项目总览 and its tabs, the project inbox, and three of the AI 团队 views.
+// Saved links, GitHub comments and Feishu cards keep their filters. Returns the address below the project, or null.
+function projectWorkRedirect(section, item, params) {
+  const to = (path, next = {}) => {
+    const query = new URLSearchParams(Object.entries(next).filter(([name, value]) => value && value !== '0' && (value !== 'all' || name === 'days')));
+    return path + (query.size ? '?' + query : '');
+  };
+  const keep = (...names) => Object.fromEntries(names.map(name => [name, params.get(name)]));
+  const runs = (group, offset) => to('tasks/all', { each: '1', group, offset, ...keep('q', 'trigger') });
+  // The mainline tab of each old bucket, and the old filters that still exist under the same name.
+  const tabs = { needs_human: 'tasks', bot_working: 'tasks/running', waiting_ci_or_queue: 'tasks/checks', done: 'tasks/done', all: 'tasks/all' };
+  const list = (bucket, offset) => {
+    const focus = params.get('filter') || '';
+    return to(tabs[bucket], { ...keep('q', 'type', 'origin', 'sort', 'gate_failed', 'in_queue'), offset,
+      ...(params.get('only_bot') === '1' ? { origin: 'bot' } : {}),
+      high_risk: focus === 'high_risk_stale' ? '1' : params.get('high_risk'), conflicted: focus === 'conflicted' ? '1' : params.get('conflicted') });
+  };
+  if (section === 'inbox') return to('tasks', { offset: item });
+  if (section === 'delivery' && !item) return list('all');
+  if (section === 'ai') {
+    if (item === 'decisions') return to('tasks', { mine: '1' });
+    if (item === 'running') return to('tasks/running', keep('q'));
+    if (item === 'history') return to('tasks/all', { each: '1', group: 'history', ...keep('role', 'status', 'q', 'offset'), days: params.get('days') });
+    return item ? null : 'ai/roles';
+  }
+  if (section !== 'overview') return null;
+  if (['health', 'summary'].includes(item)) return 'health';
+  const [view, group = '', offset = ''] = item.split('.');
+  // 全部任务表: overview/tasks.<group>.<offset>, and the older overview/<group>.<offset>.
+  if (view === 'tasks') return runs(group, offset);
+  if (['all', 'active', 'queued', 'attention', 'completed'].includes(view)) return runs(view, group);
+  if (view === 'delivery-progress') return list(Object.hasOwn(tabs, group) ? group : 'all', offset);
+  if (view === 'objects') return list('all');
+  if (view === 'issues') return list({ needs_human: 'needs_human', needs_information: 'needs_human', human_decision_required: 'needs_human', blocked: 'needs_human', developing: 'bot_working', skipped: 'done' }[group] || 'all');
+  if (view === 'prs') return list({ ready_for_human_review: 'needs_human', needs_attention: 'needs_human', reviewed: 'needs_human', revising: 'bot_working', reviewing: 'bot_working',
+    draft: 'waiting_ci_or_queue', pending: 'waiting_ci_or_queue', merged: 'done', closed_unmerged: 'done' }[group] || 'all');
+  return ['', 'workbench', 'delivery', 'ops'].includes(view) ? 'tasks' : null;
 }
 // Backward-compatible redirects for retired / consolidated project section URLs (#1555).
 let pendingProjectFocus = null;
@@ -90,42 +121,8 @@ function normalizeProjectHash(hash = location.hash) {
   const [, id, section, item] = match;
   if (!section) return null;
   const params = new URLSearchParams(query);
-  if (section === 'delivery' && !item) {
-    return { hash: `#/projects/${id}/overview/delivery-progress` };
-  }
-  if (section === 'overview' && (item === 'delivery' || item === 'ops')) {
-    return { hash: `#/projects/${id}/overview` };
-  }
-  if (section === 'overview' && item) {
-    if (item === 'objects' || item === 'issues' || item === 'prs') {
-      const nextParams = new URLSearchParams();
-      const f = params.get('filter') || '';
-      if (f === 'high_risk_stale' || params.get('high_risk') === '1') nextParams.set('high_risk', '1');
-      if (f === 'conflicted' || params.get('conflicted') === '1') nextParams.set('conflicted', '1');
-      if (params.get('only_bot') === '1') nextParams.set('origin', 'bot');
-      return { hash: `#/projects/${id}/overview/delivery-progress${nextParams.size ? '?' + nextParams : ''}` };
-    }
-    const issueLegacy = /^issues\.(all|pr_opened|developing|needs_human|needs_information|human_decision_required|blocked|skipped|pending)(?:\.(\d+))?$/.exec(item);
-    if (issueLegacy) {
-      const bucket = ['needs_human', 'needs_information', 'human_decision_required', 'blocked'].includes(issueLegacy[1]) ? 'needs_human'
-        : issueLegacy[1] === 'developing' ? 'bot_working'
-          : issueLegacy[1] === 'skipped' ? 'done' : 'all';
-      return { hash: bucket === 'all' ? `#/projects/${id}/overview/delivery-progress` : `#/projects/${id}/overview/delivery-progress.${bucket}` };
-    }
-    const prLegacy = /^prs\.(all|ready_for_human_review|needs_attention|revising|reviewing|reviewed|draft|pending|merged|closed_unmerged)(?:\.(\d+))?$/.exec(item);
-    if (prLegacy) {
-      const bucket = ['ready_for_human_review', 'needs_attention', 'reviewed'].includes(prLegacy[1]) ? 'needs_human'
-        : ['revising', 'reviewing'].includes(prLegacy[1]) ? 'bot_working'
-          : ['draft', 'pending'].includes(prLegacy[1]) ? 'waiting_ci_or_queue'
-            : ['merged', 'closed_unmerged'].includes(prLegacy[1]) ? 'done' : 'all';
-      const nextParams = new URLSearchParams();
-      const f = params.get('filter') || '';
-      if (f === 'high_risk_stale' || params.get('high_risk') === '1') nextParams.set('high_risk', '1');
-      if (f === 'conflicted' || params.get('conflicted') === '1') nextParams.set('conflicted', '1');
-      const base = bucket === 'all' ? `#/projects/${id}/overview/delivery-progress` : `#/projects/${id}/overview/delivery-progress.${bucket}`;
-      return { hash: `${base}${nextParams.size ? '?' + nextParams : ''}` };
-    }
-  }
+  const work = projectWorkRedirect(section, item || '', params);
+  if (work) return { hash: `#/projects/${id}/${work}` };
   if (section === 'notes') return { hash: `#/projects/${id}/knowledge` + (query ? '?' + query : '') };
   if (section === 'triggers') return { hash: `#/projects/${id}/automation`, focus: 'automation-event-intake' };
   if (section === 'basic') {
@@ -163,7 +160,7 @@ function normalizeProjectHash(hash = location.hash) {
     return { hash: `#/projects/${id}/automation`, focus: 'automation-dispatch-prompt' };
   }
   if (section === 'rules') return { hash: `#/projects/${id}/roles?tab=library`, focus: 'rule-sources' };
-  if (['tasks', 'review', 'development'].includes(section)) return { hash: `#/projects/${id}/roles` };
+  if (['review', 'development'].includes(section)) return { hash: `#/projects/${id}/roles` };
   if (section === 'roles') {
     const hasDispatchQuery = ['dispatch', 'dispatch_state', 'dispatch_decision', 'dispatch_type', 'dispatch_from', 'dispatch_until'].some(k => params.has(k));
     if (hasDispatchQuery) return { hash: `#/projects/${id}/activity` + (query ? '?' + query : '') };

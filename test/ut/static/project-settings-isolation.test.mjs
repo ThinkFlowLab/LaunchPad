@@ -4,29 +4,24 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 
 const scripts = ['static/i18n.js', 'static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js'];
 
-test('project settings catalog exposes 8 role-uniform business sections including automation and moves roles entry under AI team role pool', () => {
+test('project settings expose the same pages to every administrator, with automation, releases and roles as pages of their own', () => {
   const page = loadConsole(scripts, () => [200, {}]);
-  const expectedKeys = ['basic', 'automation', 'model', 'machine', 'schedules', 'members', 'integrations', 'approval-policy'];
+  const settings = ['basic', 'model', 'machine', 'members', 'integrations', 'approval-policy', 'audit'];
 
   for (const role of ['project_admin', 'super_admin']) {
     page.run(`me = { id: 'u-${role}', role: '${role}' }`);
-    assert.deepEqual(Array.from(page.run('visibleProjectSettingsSections().map(([k]) => k)')), expectedKeys, role);
-    assert.equal(page.run("isProjectSettingsSection('admin')"), false, role);
-    assert.equal(page.run("isProjectSettingsSection('roles')"), false, role);
-    assert.equal(page.run("isProjectSettingsSection('automation')"), true, role);
+    assert.deepEqual(Array.from(page.run('projectSettingsSections.map(([k]) => k)')), settings, role);
+    for (const key of ['admin', 'roles', 'automation', 'schedules', 'release']) assert.equal(page.run(`isProjectSettingsSection('${key}')`), false, `${role} ${key}`);
     assert.equal(page.run("projectSectionCaption('admin')"), null, role);
-    assert.equal(page.run("projectSectionCaption('ai')"), 'AI 团队', role);
-    assert.equal(page.run("projectSectionCaption('roles')"), '角色与工作流', role);
-    assert.equal(page.run("projectSectionCaption('basic')"), '基本与自动化', role);
-    assert.equal(page.run("projectSectionCaption('automation')"), '自动化规则', role);
-    assert.equal(page.run("projectSectionCaption('members')"), '成员与权限', role);
-    assert.equal(page.run("projectSectionCaption('integrations')"), '接入与对外', role);
-    assert.equal(page.run("projectSectionCaption('board-editor')"), '公开看板', role);
-    assert.equal(page.run("isProjectSettingsSection('board-editor')"), false, role);
-    assert.ok(Array.from(page.run('projectWorkSections().map(([k]) => k)')).includes('board-editor'), role);
-    assert.deepEqual(Array.from(page.run('projectNavigationGroups().map(([title]) => title)')), ['项目工作', '设置'], role);
-    assert.ok(Array.from(page.run('projectNavigationGroups()[0][1].map(([k]) => k)')).includes('ai/roles'), role);
-    assert.ok(Array.from(page.run('projectNavigationGroups()[0][1].map(([k]) => k)')).includes('board-editor'), role);
+    for (const [key, caption] of Object.entries({ tasks: '任务', ai: 'AI 团队', roles: 'AI 团队', automation: '自动化', schedules: '自动化', activity: '自动化', release: '发布', knowledge: '知识库', 'board-editor': '公开看板', costs: '用量', basic: '基本与自动化', members: '成员与权限', integrations: '接入与对外' })) {
+      assert.equal(page.run(`projectSectionCaption('${key}')`), caption, `${role} ${key}`);
+    }
+    // The sidebar lists the work pages in one order; every other page highlights the entry it belongs to.
+    assert.deepEqual(Array.from(page.run('projectWorkEntries({ canRelease: true }).map(([key]) => key)')), ['tasks', 'ai/roles', 'automation', 'release', 'knowledge', 'board-editor', 'costs'], role);
+    assert.ok(!Array.from(page.run('projectWorkEntries().map(([key]) => key)')).includes('release'), 'no release entry without the right to release');
+    for (const [key, entry] of Object.entries({ health: 'tasks', delivery: 'tasks', 'new-task': 'tasks', roles: 'ai/roles', schedules: 'automation', activity: 'automation', audit: 'basic', 'board-editor': 'board-editor', knowledge: 'knowledge' })) {
+      assert.equal(page.run(`projectEntryOf('${key}')`), entry, `${role} ${key}`);
+    }
   }
 });
 
@@ -38,9 +33,6 @@ test('normalizeProjectHash redirects all retired project settings routes (includ
   };
 
   assert.deepEqual(norm('#/projects/101/notes'), { hash: '#/projects/101/knowledge' });
-  assert.deepEqual(norm('#/projects/101/overview/delivery'), { hash: '#/projects/101/overview' });
-  assert.deepEqual(norm('#/projects/101/overview/delivery?window=30d&metric=ci_first_pass'), { hash: '#/projects/101/overview' });
-  assert.deepEqual(norm('#/projects/101/overview/ops'), { hash: '#/projects/101/overview' });
   assert.deepEqual(norm('#/projects/101/triggers'), { hash: '#/projects/101/automation', focus: 'automation-event-intake' });
   assert.deepEqual(norm('#/projects/101/basic?tab=events'), { hash: '#/projects/101/automation', focus: 'automation-event-intake' });
   assert.deepEqual(norm('#/projects/101/schedules?tab=events'), { hash: '#/projects/101/automation', focus: 'automation-rules-table' });
@@ -64,7 +56,6 @@ test('normalizeProjectHash redirects all retired project settings routes (includ
   assert.deepEqual(norm('#/projects/101/rules'), { hash: '#/projects/101/roles?tab=library', focus: 'rule-sources' });
   assert.deepEqual(norm('#/projects/101/roles?tab=manager'), { hash: '#/projects/101/automation', focus: 'automation-dispatch-prompt' });
   assert.deepEqual(norm('#/projects/101/roles?view=manager'), { hash: '#/projects/101/automation', focus: 'automation-dispatch-prompt' });
-  assert.deepEqual(norm('#/projects/101/tasks'), { hash: '#/projects/101/roles' });
   assert.deepEqual(norm('#/projects/101/roles?view=skills'), { hash: '#/projects/101/roles?tab=library' });
   assert.deepEqual(norm('#/projects/101/roles?view=library'), { hash: '#/projects/101/roles?tab=library' });
   assert.deepEqual(

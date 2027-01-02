@@ -95,8 +95,8 @@ test.describe('unified-automation-rules', () => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await loginAs(page, h.admin + '/#/projects/101/automation', 'administrator', password);
       await expect(page.getByTestId('automation-rules-page')).toBeVisible();
-      await expect(page.locator('.project-head h1')).toHaveText('自动化规则');
-      await expect(page.getByRole('navigation', { name: '项目设置类别' }).locator('[aria-current=page]')).toHaveText('自动化规则');
+      await expect(page.locator('.project-head h1')).toHaveText('自动化');
+      await expect(page.getByTestId('automation-tab-automation')).toHaveAttribute('aria-current', 'page');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
 
       // 2. Verify 0 LLM Offline Rule Suggestions: double-cap disabled card + adoptable card + dismiss + discuss

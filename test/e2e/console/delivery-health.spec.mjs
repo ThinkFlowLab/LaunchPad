@@ -18,7 +18,7 @@ async function login(page, h, password, username = 'administrator', hash = '#/pr
   await expect(page.locator('#workspace')).toBeVisible();
 }
 
-test('PR delivery health metrics render across #/projects snapshot, single-project overview/prs/health, and public boards', async ({ page }) => {
+test('PR delivery health metrics render across #/projects snapshot, 任务 and 项目体检 of a project, and public boards', async ({ page }) => {
   const snapDir = mkdtempSync(join(tmpdir(), 'e2e-delivery-pb-'));
   let boards;
   const h = await harness(undefined, undefined, store => ({
@@ -106,7 +106,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
          VALUES('101',7,'Fix cold start','open',0,?,?,?,?) ON CONFLICT(repository_id,issue_number) DO UPDATE SET title=excluded.title,state=excluded.state`,
         hoursAgo(10), hoursAgo(8), hoursAgo(2), hoursAgo(1),
       );
-      // Seed board_objects for PR #42 so overview/prs displays it alongside delivery badges
+      // Seed board_objects for PR #42 so 任务 lists it with its delivery badges
       await oldSql(h.store.pg).run(
         `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
          VALUES('101','pr',42,'ci: rotate release workflow','open',0,?) ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET title=excluded.title,github_state=excluded.github_state,draft=excluded.draft,last_seen=excluded.last_seen`,
@@ -136,42 +136,38 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(page.getByTestId('cross-repo-delivery-table')).toBeVisible();
     await expect(page.getByTestId('cross-repo-delivery-table')).toContainText('fixture/project-101');
     await expect(page.getByTestId('cross-repo-delivery-table')).toContainText('越线');
-    await expect(page.locator('[data-testid="cross-repo-delivery-table"] tr[data-repository-id="101"] a')).toHaveAttribute('href', '#/projects/101/overview');
+    await expect(page.locator('[data-testid="cross-repo-delivery-table"] tr[data-repository-id="101"] a')).toHaveAttribute('href', '#/projects/101/tasks');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
-    // 2. Navigate into single-project Collaboration Workbench (#/projects/101/overview)
+    // 2. 任务 says that the default branch is broken, and links to where the failure is.
     await page.goto(`${h.admin}/#/projects/101/overview`);
-    await expect(page.locator('.workbench-tabs [data-workbench-view]')).toHaveCount(3);
-    await expect(page.locator('.workbench-tabs')).not.toContainText('交付指标');
-    await expect(page.getByTestId('workbench-delivery-guardrails')).toBeVisible();
-    await expect(page.getByTestId('wb-guard-main-ci')).toContainText('红灯');
-    await expect(page.getByTestId('wb-guard-main-ci')).toHaveAttribute('href', '#/projects/101/integrations?tab=board');
-    await expect(page.getByTestId('wb-guard-high-risk')).toContainText('1 个滞留告警');
-    await expect(page.getByTestId('wb-guard-conflicts')).toContainText('100%');
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
+    const broken = page.locator('.work-notice', { hasText: '默认分支 main 的 CI 已失败' });
+    await expect(broken.getByRole('link', { name: '查看 CI', exact: true })).toHaveAttribute('href', 'https://github.com/fixture/project-101/actions');
 
-    // 3. Click high-risk guardrail link -> jumps to unified Delivery Progress pre-filtered by high_risk=1
-    await page.getByTestId('wb-guard-high-risk').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress\?high_risk=1$/);
-    await expect(page.locator('[data-delivery-filter="high_risk"]')).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('.dm-row[data-pr-number="42"]')).toBeVisible();
-    await expect(page.locator('.dm-row[data-pr-number="42"]')).toContainText('高风险滞留');
-    await expect(page.locator('.dm-row[data-pr-number="42"]')).toContainText('有合并冲突');
+    // 3. A saved link to the high-risk PRs keeps its filter; a second one narrows the list further.
+    await page.goto(`${h.admin}/#/projects/101/overview/delivery-progress?high_risk=1`);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks\/all\?high_risk=1$/);
+    await expect(page.locator('[data-work-chip="high_risk"]')).toBeVisible();
+    const risky = page.locator('.work-row[data-object-type="pr"][data-object-number="42"]');
+    await expect(page.locator('.work-row')).toHaveCount(1);
+    await expect(risky).toContainText('高风险');
+    await page.locator('.work-filter-menu > summary').click();
+    await page.locator('[data-work-filter="conflicted"]').click();
+    await expect(page.locator('[data-work-filter="conflicted"]')).toHaveAttribute('aria-pressed', 'true');
+    await page.keyboard.press('Escape');
+    await expect(risky).toBeVisible();
 
-    // Toggle conflicted filter as well
-    await page.locator('[data-delivery-filter="conflicted"]').click();
-    await expect(page.locator('[data-delivery-filter="conflicted"]')).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('.dm-row[data-pr-number="42"]')).toBeVisible();
-
-    // 4. Project Checkup crosslink points to board settings while unpublished; retired overview/delivery redirects to overview
-    await page.locator('[data-workbench-view="health"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/health$/);
+    // 4. Project Checkup crosslink points to board settings while unpublished; retired overview/delivery leads to 任务
+    await page.goto(`${h.admin}/#/projects/101/overview/health`);
+    await expect(page).toHaveURL(/#\/projects\/101\/health$/);
     await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
     await expect(page.getByTestId('overview-delivery-board-link')).toHaveAttribute('href', '#/projects/101/integrations?tab=board');
     await expect(page.getByTestId('overview-delivery-board-link')).toContainText('配置公开看板 →');
 
     await page.goto(`${h.admin}/#/projects/101/overview/delivery?window=30d&metric=ci_first_pass`);
-    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
-    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
+    await expect(page.getByTestId('project-tasks')).toBeVisible();
     await expect(page.getByTestId('project-delivery-metrics')).toHaveCount(0);
 
     // 5. Verify Public Board single-repo & multi-repo /dashboard/ delivery health rendering
@@ -279,12 +275,12 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    // Once published, console workbench guardrail, project checkup crosslink, and cross-repo snapshot point directly to public board tabs.
+    // Once published, the CI notice, project checkup crosslink, and cross-repo snapshot point directly to public board tabs.
     const expectedBoardUrl = `${boardOrigin}/boards/fixture/project-101/`;
-    await page.getByRole('button', { name: '刷新总览', exact: true }).click();
-    await expect(page.getByTestId('wb-guard-main-ci')).toHaveAttribute('href', `${expectedBoardUrl}#ci`);
-    await expect(page.getByTestId('wb-guard-main-ci')).toHaveAttribute('target', '_blank');
-    await page.locator('[data-workbench-view="health"]').click();
+    await page.reload();
+    await expect(broken.getByRole('link', { name: '查看 CI', exact: true })).toHaveAttribute('href', `${expectedBoardUrl}#ci`);
+    await expect(broken.getByRole('link', { name: '查看 CI', exact: true })).toHaveAttribute('target', '_blank');
+    await page.goto(`${h.admin}/#/projects/101/health`);
     await expect(page.getByTestId('overview-delivery-board-link')).toHaveAttribute('href', `${expectedBoardUrl}#overview`);
     await expect(page.getByTestId('overview-delivery-board-link')).toHaveAttribute('target', '_blank');
     await expect(page.getByTestId('overview-delivery-board-link')).toContainText('打开公开看板 →');

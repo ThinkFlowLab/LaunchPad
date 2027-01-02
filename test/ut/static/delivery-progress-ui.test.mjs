@@ -150,7 +150,7 @@ function makeSampleMainline(overrides = {}) {
   };
 }
 
-test('projectRoute, normalizeProjectHash, and formatDocumentTitle support fixed mainline detail URLs and legacy bookmark redirects', () => {
+test('projectRoute and normalizeProjectHash support fixed mainline detail URLs and the required-checks focus', () => {
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workspace.js']);
   const routeIssue = JSON.parse(JSON.stringify(page.run("projectRoute('#/projects/101/delivery/issue/9124')")));
   assert.deepEqual(routeIssue, { id: '101', section: 'delivery', item: 'issue/9124' });
@@ -158,15 +158,10 @@ test('projectRoute, normalizeProjectHash, and formatDocumentTitle support fixed 
   const routePr = JSON.parse(JSON.stringify(page.run("projectRoute('#/projects/101/delivery/pr/9125')")));
   assert.deepEqual(routePr, { id: '101', section: 'delivery', item: 'pr/9125' });
 
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/delivery')"))), { hash: '#/projects/101/overview/delivery-progress' });
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/objects')"))), { hash: '#/projects/101/overview/delivery-progress' });
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/issues.needs_human')"))), { hash: '#/projects/101/overview/delivery-progress.needs_human' });
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/prs?filter=high_risk_stale')"))), { hash: '#/projects/101/overview/delivery-progress?high_risk=1' });
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/prs.merged')"))), { hash: '#/projects/101/overview/delivery-progress.done' });
   assert.deepEqual(JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/basic?focus=required-checks')"))), { hash: '#/projects/101/basic', focus: 'required-checks' });
 });
 
-test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, required vs collapsed checks, AI/Human 2-column shadow review, and merge queue card', () => {
+test('renderDeliveryChainPanel renders 5 stages, required vs collapsed checks, AI/Human 2-column shadow review, and merge queue card', () => {
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workspace.js']);
   page.run(`document.createTextNode = text => Object.assign(document.createElement('#text'), { textContent: String(text) });`);
   const item = makeSampleMainline();
@@ -183,11 +178,11 @@ test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, re
     dispatch_events_total: 0,
   };
 
-  const row = page.run(`renderDeliveryProgressRow(${JSON.stringify(item)}, { expanded: true, detail: ${JSON.stringify(detail)}, loading: false, err: null, onToggle: () => {} })`);
+  const panel = value => page.run(`renderDeliveryChainPanel(${JSON.stringify(value)}, '101')`);
+  const row = panel(detail);
   const fullText = textOf(row);
-  assert.match(fullText, /#9124/);
   assert.match(fullText, /PR #9125/);
-  assert.match(fullText, /同 PR 关联 #9126/);
+  assert.match(fullText, /同时关联 #9126/);
   assert.match(fullText, /部分交付/);
   assert.match(fullText, /Gate \/ Merge/);
   assert.match(fullText, /Status/);
@@ -222,13 +217,13 @@ test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, re
       },
     ],
   });
-  const mergedRow = page.run(`renderDeliveryProgressRow(${JSON.stringify(mergedItem)}, { expanded: true, detail: ${JSON.stringify({ ...detail, item: mergedItem })}, loading: false, err: null, onToggle: () => {} })`);
+  const mergedRow = panel({ ...detail, item: mergedItem });
   const mergedText = textOf(mergedRow);
   assert.match(mergedText, /旧提交曾移出队列/);
   assert.match(mergedText, /队列必需检查未通过/);
   assert.doesNotMatch(mergedText, /CI_FAILURE/);
 
-  // Multi-PR Issue with Bot + Human PR shows `Bot + 人类 PR`, marks governing PR, and renders per-PR 5-stage mini tracks on expand
+  // An Issue with a bot PR and a human PR names each PR's author, marks the governing one and draws a 5-stage mini track per PR.
   const multiPrItem = makeSampleMainline({
     pr_origin: 'mixed',
     governing_pr_number: 9125,
@@ -248,16 +243,14 @@ test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, re
       },
     ],
   });
-  const multiRow = page.run(`renderDeliveryProgressRow(${JSON.stringify(multiPrItem)}, { expanded: true, detail: ${JSON.stringify({ ...detail, item: multiPrItem })}, loading: false, err: null, onToggle: () => {} })`);
+  const multiRow = panel({ ...detail, item: multiPrItem });
   const multiText = textOf(multiRow);
-  assert.match(multiText, /Bot \+ 人类 PR/);
   assert.match(multiText, /人类 PR · @alice/);
   assert.match(multiText, /当前主线主导/);
   assert.equal(findAll(multiRow, n => n.dataset?.testid === 'dm-pr-mini-track').length, 2, 'multi-PR cards each display a compact 5-stage track');
-  assert.equal(findAll(multiRow, n => n.classList?.contains('dm-linked-pr-chip') && n.classList?.contains('is-governing')).length, 1, 'governing PR chip is highlighted');
 
-  // Standalone human PR shows purple PR chip, `人类 PR · @alice`, and gray `not_started` stage
-  const humanPrRow = page.run(`renderDeliveryProgressRow(${JSON.stringify(makeSampleMainline({
+  // A human PR of its own names its author and keeps the stages it has not reached gray.
+  const humanPrRow = panel({ ...detail, item: makeSampleMainline({
     object_type: 'pr',
     number: 9200,
     detail_url: '#/projects/101/delivery/pr/9200',
@@ -272,22 +265,12 @@ test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, re
       { key: 'merge', title: '合入', state: 'not_started', label: '草稿待转正', detail: null, stale: false, updated_at: null },
     ],
     pull_requests: [{ ...item.pull_requests[0], number: 9200, is_bot_pr: false, author_login: 'alice' }],
-  }))}, { expanded: false, detail: null, loading: false, err: null, onToggle: () => {} })`);
-  assert.equal(humanPrRow.dataset.prOrigin, 'human');
+  }) });
   assert.match(textOf(humanPrRow), /人类 PR · @alice/);
   assert.equal(findAll(humanPrRow, n => n.dataset?.stageState === 'not_started').length, 3);
 
   // Third-party bot PR (dependabot[bot]) renders `外部 Bot · @dependabot[bot]`, NEVER `人类 PR` and NEVER platform-bot tooltip!
-  const extBotRow = page.run(`renderDeliveryProgressRow(${JSON.stringify(makeSampleMainline({
-    object_type: 'pr',
-    number: 9201,
-    detail_url: '#/projects/101/delivery/pr/9201',
-    is_bot_pr: false,
-    is_external_bot: true,
-    pr_origin: 'bot',
-    governing_pr_number: 9201,
-    pull_requests: [{ ...item.pull_requests[0], number: 9201, is_bot_pr: false, is_external_bot: true, author_login: 'dependabot[bot]' }],
-  }))}, { expanded: true, detail: ${JSON.stringify({
+  const extBotRow = panel({
     ...detail,
     item: makeSampleMainline({
       object_type: 'pr',
@@ -299,91 +282,13 @@ test('renderDeliveryProgressRow and renderDeliveryChainPanel render 5 stages, re
       governing_pr_number: 9201,
       pull_requests: [{ ...item.pull_requests[0], number: 9201, is_bot_pr: false, is_external_bot: true, author_login: 'dependabot[bot]' }],
     }),
-  })}, loading: false, err: null, onToggle: () => {} })`);
+  });
   const extText = textOf(extBotRow);
   assert.match(extText, /外部 Bot · @dependabot\[bot\]/);
   assert.doesNotMatch(extText, /人类 PR/);
   const extBadge = findAll(extBotRow, n => n.dataset?.externalBot === '1')[0];
   assert.ok(extBadge, 'renders external bot origin badge');
   assert.doesNotMatch(extBadge.title || '', /平台 Bot/);
-});
-
-test('workspaceOverview on overview/delivery-progress collapses flow stats by default, shows required-checks hint, and paginates', async t => {
-  const seenUrls = [];
-  const sampleItem = makeSampleMainline();
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workbench.js', 'static/overview.js', 'static/workspace.js'], (_method, url) => {
-    seenUrls.push(url);
-    if (url.startsWith('/api/board/delivery-progress?')) {
-      const qs = new URLSearchParams(url.split('?')[1] || '');
-      const off = Number(qs.get('offset') || 0);
-      return [200, {
-        items: [{ ...sampleItem, number: 9124 - off }],
-        counts: {
-          all: 25, needs_human: 10, bot_working: 5, waiting_ci_or_queue: 10, done: 3,
-          high_risk_stale: 1, conflicted: 2, gate_failed: 3, in_queue: 1, only_bot: 4,
-          type_all: 25, type_issue: 18, type_pr: 7,
-          origin_all: 25, origin_bot: 4, origin_human: 11, origin_no_pr: 10,
-        },
-        total: 25,
-        has_more: off + 20 < 25,
-        limit: 20,
-        offset: off,
-        sort: 'priority',
-        required_checks_configured: false,
-        required_checks_source: 'unconfigured',
-        sampled_at: '2026-12-10T10:00:00.000Z',
-      }];
-    }
-    if (url.startsWith('/api/repositories/101/role-board')) return [200, { roles: [], project: {} }];
-    if (url.startsWith('/api/environments/101')) return [200, { environment: { state: 'ready' } }];
-    if (url.startsWith('/api/repositories/101')) return [200, { policy: { enabled: true } }];
-    return [200, {}];
-  });
-  page.run(`
-    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
-    document.createTextNode = text => Object.assign(document.createElement('#text'), { textContent: String(text) });
-    window.__pollTimers = [];
-    const __origSetTimeout = setTimeout;
-    setTimeout = (fn, ms, ...args) => { const id = __origSetTimeout(fn, ms, ...args); window.__pollTimers.push(id); return id; };
-  `);
-  t.after(() => page.run('current = null; for (const id of window.__pollTimers || []) clearTimeout(id);'));
-
-  const settle = () => new Promise(r => setTimeout(r, 25));
-  const [root] = page.run(`(() => {
-    me = { id: 'u1' };
-    current = { id: '101', section: 'overview', item: 'delivery-progress' };
-    location.hash = '#/projects/101/overview/delivery-progress';
-    return workspaceOverview();
-  })()`);
-  await settle();
-
-  const flowFold = findByTestId(root, 'objects-flow-fold');
-  assert.ok(flowFold, 'renders collapsed Issue & PR trend fold');
-  assert.equal(Boolean(flowFold.open), false, 'trend stats fold is collapsed by default');
-  assert.ok(!seenUrls.some(u => u.includes('issue-pr-flow')), 'does not fetch flow stats until expanded');
-
-  const hint = findByTestId(root, 'delivery-required-checks-hint');
-  assert.ok(hint && !hint.hidden, 'shows unconfigured required-checks hint banner');
-
-  const pageLinks = root.querySelectorAll('nav.console-inbox-paging a').map(a => ({ text: textOf(a).trim(), href: a.href }));
-  assert.deepEqual(pageLinks, [{ text: '下一页', href: '#/projects/101/overview/delivery-progress.all.20' }]);
-
-  // Verify quick-filter segmented controls (type + origin), focus pills, and sort control exist and trigger API query params
-  assert.equal(findAll(root, n => Boolean(n.dataset?.deliveryType)).length, 3);
-  assert.equal(findAll(root, n => Boolean(n.dataset?.deliveryOrigin)).length, 4);
-  assert.ok(findAll(root, n => n.dataset?.deliveryFilter === 'gate_failed')[0]);
-  assert.ok(findAll(root, n => n.dataset?.deliveryFilter === 'in_queue')[0]);
-  assert.ok(findAll(root, n => Boolean(n.dataset?.deliverySort))[0]);
-  const clearBtn = findAll(root, n => Boolean(n.dataset?.deliveryClear))[0];
-  assert.ok(clearBtn && clearBtn.hidden, 'clear button stays hidden when no secondary filter is active');
-
-  findAll(root, n => n.dataset?.deliveryOrigin === 'human')[0].click();
-  await settle();
-  assert.ok(seenUrls.some(u => u.includes('origin=human')), 'origin=human forwarded to API');
-  assert.equal(clearBtn.hidden, false, 'clear button appears once secondary filter is active');
-  clearBtn.click();
-  await settle();
-  assert.equal(clearBtn.hidden, true, 'clear button hides after resetting filters');
 });
 
 test('deliveryDetailSection skips redundant DOM replacement on unchanged 5s polls and preserves stage/checks fold state across data updates', async t => {
@@ -489,86 +394,4 @@ test('deliveryDetailSection skips redundant DOM replacement on unchanged 5s poll
   assert.match(textOf(root), /Support incremental batcher v3/);
   assert.equal(Boolean(findAll(root, n => n.dataset?.otherChecksFold === '9125')[0].open), false, 'explicitly closed default-open fold stays closed across updates');
   assert.equal(Boolean(findAll(root, n => n.dataset?.stageHistory === 'pr')[0].open), true, 'stage-history fold remains open');
-});
-
-test('workspaceOverview delivery list preserves unaffected expanded rows and inner stage-history folds across sibling toggles and updates', async t => {
-  let row1Title = 'First delivery item v1';
-  let row2Title = 'Second delivery item v1';
-  const base = makeSampleMainline();
-  const makeItems = () => [
-    { ...base, number: 9124, title: row1Title, detail_url: '#/projects/101/delivery/issue/9124', count_key: 'issue:101:9124' },
-    { ...base, number: 9125, title: row2Title, detail_url: '#/projects/101/delivery/issue/9125', count_key: 'issue:101:9125' },
-  ];
-  const makeDetail = (num, title) => ({
-    item: { ...base, number: num, title, detail_url: `#/projects/101/delivery/issue/${num}`, count_key: `issue:101:${num}` },
-    stage_history: [
-      { key: 'pr', title: 'PR 开发与修订', tasks: [{ id: `t-p-${num}`, kind: 'development.issue', role_kind: 'development', status: 'pr_opened', summary: `开发 Issue #${num}`, updated_at: '2026-12-10T08:30:00Z' }], dispatch_events: [] },
-    ],
-    tasks_total: 1,
-    dispatch_events_total: 0,
-  });
-
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workbench.js', 'static/overview.js', 'static/workspace.js'], (_method, url) => {
-    if (url.startsWith('/api/board/delivery-progress?')) {
-      return [200, {
-        items: makeItems(),
-        counts: { all: 2, needs_human: 2, bot_working: 0, waiting_ci_or_queue: 0, done: 0, high_risk_stale: 0, conflicted: 0, gate_failed: 2, in_queue: 0, only_bot: 2, type_all: 2, type_issue: 2, type_pr: 0, origin_all: 2, origin_bot: 2, origin_human: 0, origin_no_pr: 0 },
-        total: 2, has_more: false, limit: 20, offset: 0, sort: 'priority',
-        required_checks_configured: true, required_checks_source: 'manual', sampled_at: '2026-12-10T10:00:00.000Z',
-      }];
-    }
-    if (url === '/api/board/delivery-progress/101/issue/9124') return [200, makeDetail(9124, row1Title)];
-    if (url === '/api/board/delivery-progress/101/issue/9125') return [200, makeDetail(9125, row2Title)];
-    if (url.startsWith('/api/repositories/101/role-board')) return [200, { roles: [], project: {} }];
-    if (url.startsWith('/api/environments/101')) return [200, { environment: { state: 'ready' } }];
-    if (url.startsWith('/api/repositories/101')) return [200, { policy: { enabled: true } }];
-    return [200, {}];
-  });
-  page.run(`
-    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
-    document.createTextNode = text => Object.assign(document.createElement('#text'), { textContent: String(text) });
-    window.__polls = [];
-    setTimeout = (fn, ms) => (ms === 5000 ? window.__polls.push(fn) : 0);
-  `);
-  t.after(() => page.run('current = null;'));
-
-  const settle = () => new Promise(r => setTimeout(r, 25));
-  const [root] = page.run(`(() => {
-    me = { id: 'u1' };
-    current = { id: '101', section: 'overview', item: 'delivery-progress' };
-    location.hash = '#/projects/101/overview/delivery-progress';
-    return workspaceOverview();
-  })()`);
-  await settle();
-
-  // Expand Row #9124 and open its inner PR stage-history fold.
-  findAll(root, n => n.dataset?.deliveryToggle === 'issue:9124')[0].click();
-  await settle();
-  const row1Before = findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0];
-  const row1FoldBefore = findAll(row1Before, n => n.dataset?.stageHistory === 'pr')[0];
-  assert.ok(row1FoldBefore, 'renders inner stage-history fold in expanded row');
-  row1FoldBefore.open = true;
-  for (const fn of row1FoldBefore.listeners.toggle || []) fn({ type: 'toggle', target: row1FoldBefore });
-
-  // Expanding sibling Row #9125 must reuse Row #9124 DOM node intact!
-  findAll(root, n => n.dataset?.deliveryToggle === 'issue:9125')[0].click();
-  await settle();
-  assert.equal(findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0], row1Before, 'toggling sibling row keeps Row #9124 DOM node untouched');
-  assert.equal(Boolean(findAll(row1Before, n => n.dataset?.stageHistory === 'pr')[0].open), true);
-
-  // Background poll where only Row #9125 changed must STILL reuse Row #9124 DOM node untouched!
-  row2Title = 'Second delivery item v2';
-  page.run('window.__polls.shift()()');
-  await settle();
-  assert.match(textOf(root), /Second delivery item v2/);
-  assert.equal(findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0], row1Before, 'sibling update keeps Row #9124 DOM node untouched');
-  assert.equal(Boolean(findAll(row1Before, n => n.dataset?.stageHistory === 'pr')[0].open), true);
-
-  // Background poll where Row #9124 itself changed re-renders Row #9124 while preserving its open stage-history fold!
-  row1Title = 'First delivery item v2';
-  page.run('window.__polls.shift()()');
-  await settle();
-  const row1After = findAll(root, n => n.dataset?.deliveryRow === 'issue:9124')[0];
-  assert.match(textOf(row1After), /First delivery item v2/);
-  assert.equal(Boolean(findAll(row1After, n => n.dataset?.stageHistory === 'pr')[0].open), true, 'Row #9124 stage-history fold stays open after self-update');
 });

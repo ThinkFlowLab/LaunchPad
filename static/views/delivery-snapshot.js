@@ -36,7 +36,7 @@ function deliveryEntryTarget(repositoryId, boardUrl, { tab = 'overview', fallbac
   if (externalUrl) return { href: externalUrl, external: true };
   const id = encodeURIComponent(String(repositoryId ?? ''));
   return {
-    href: fallback === 'overview' ? `#/projects/${id}/overview` : `#/projects/${id}/integrations?tab=board`,
+    href: fallback === 'tasks' ? `#/projects/${id}/tasks` : `#/projects/${id}/integrations?tab=board`,
     external: false,
   };
 }
@@ -189,11 +189,11 @@ async function renderCrossRepoDeliverySnapshot(requestVersion) {
 
       // 1. Project link
       const tdRepo = document.createElement('td');
-      const repoTarget = deliveryEntryTarget(r.repository_id, r.public_board_url, { tab: 'overview', fallback: 'overview' });
+      const repoTarget = deliveryEntryTarget(r.repository_id, r.public_board_url, { tab: 'overview', fallback: 'tasks' });
       const repoLink = consoleLink(
         repoTarget.href,
         r.full_name,
-        repoTarget.external ? `打开 ${r.full_name} 公开看板` : `查看 ${r.full_name} 项目总览`,
+        repoTarget.external ? `打开 ${r.full_name} 公开看板` : `查看 ${r.full_name} 任务`,
       );
       if (repoTarget.external) {
         repoLink.target = '_blank';

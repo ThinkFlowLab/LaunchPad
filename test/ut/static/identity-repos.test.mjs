@@ -41,7 +41,7 @@ test('connected identity lists started repositories and separates pending ones',
   assert.match(next, /另有 1 个仓库已安装，等待超级管理员启动/);
   const openable = panel.querySelector('.identity-openable-repos a');
   assert.equal(openable.textContent, 'open-x-agents/Douya');
-  assert.equal(openable.href, '#/projects/101/overview');
+  assert.equal(openable.href, '#/projects/101/tasks');
   const pending = panel.querySelector('.identity-pending-repos');
   assert.equal(pending.querySelector('strong').textContent, 'ThinkFlowLab/FlyBot');
   assert.equal(pending.querySelector('.status').textContent, '启动需超级管理员同意');

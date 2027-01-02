@@ -67,12 +67,7 @@ function computeTaskReturnLabel() {
   if (proj) {
     const repo = (typeof repositories !== 'undefined' ? repositories : []).find(r => String(r.id) === String(proj.id));
     const name = repo?.full_name ? repo.full_name.split('/').pop() : `项目 ${proj.id}`;
-    const item = proj.item || '';
-    if (proj.section === 'ai') return `返回 ${name} ${projectAiCaption(item)}`;
-    const isTaskList = proj.section === 'overview' && /^(tasks|active|queued|attention|all|completed)(?:[./]|$)/.test(item);
-    const isIssues = proj.section === 'overview' && /^issues(?:[./]|$)/.test(item);
-    const isPrs = proj.section === 'overview' && /^prs(?:[./]|$)/.test(item);
-    const viewName = isTaskList ? '任务视图' : isIssues ? 'Issue 进展' : isPrs ? 'PR 进展' : proj.section === 'overview' ? '项目总览' : '项目页';
+    const viewName = proj.section === 'tasks' ? '任务' : projectSectionCaption(proj.section) || '项目页';
     return `返回 ${name} ${viewName}`;
   }
   if (typeof tab !== 'undefined') {
@@ -80,7 +75,7 @@ function computeTaskReturnLabel() {
     if (tab === 'conversations') return '返回飞书会话';
     if (tab === 'costs') return '返回用量与成本';
   }
-  return '返回项目总览';
+  return '返回任务';
 }
 
 function bindTaskDetailControls(node) {
@@ -191,7 +186,7 @@ function closeTaskDetail() {
       }
       return;
     }
-    const fallbackHash = repoId ? `#/projects/${repoId}/overview` : '#/projects';
+    const fallbackHash = repoId ? `#/projects/${repoId}/tasks` : '#/projects';
     const destHash = retOrigin && retOrigin.actor === me && retOrigin.address && !/^#\/tasks(?:\/|$)/.test(retOrigin.address)
       ? retOrigin.address
       : fallbackHash;
@@ -243,9 +238,9 @@ async function startTaskDetailSession(id, routeRequest = null) {
   $('timeline').hidden = false;
   const backLink = $('task-back-link');
   if (backLink) {
-    const label = taskReturnOrigin?.label || '返回项目总览';
+    const label = taskReturnOrigin?.label || '返回任务';
     backLink.textContent = '← ' + label;
-    backLink.href = taskReturnOrigin?.address || (currentTaskRepoId ? `#/projects/${currentTaskRepoId}/overview` : '#/projects');
+    backLink.href = taskReturnOrigin?.address || (currentTaskRepoId ? `#/projects/${currentTaskRepoId}/tasks` : '#/projects');
   }
   $('task-title').textContent = '正在加载…';
   taskPollError = '';

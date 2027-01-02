@@ -30,7 +30,7 @@ test('an address with malformed percent-encoding is unknown, except where the id
   assert.equal(page.run("safeDecode('%E0%A4%A')"), null);
 });
 
-test('the not-found state has one primary way back: the project list, or the project overview inside a project', () => {
+test('the not-found state has one primary way back: the project list, or the tasks of a project inside one', () => {
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js'], () => [200, {}]);
   const links = state => state.querySelectorAll('a').map(a => [a.textContent, a.href, /btn-primary/.test(a.className)]);
   const top = page.run('pageNotFoundState()');
@@ -39,7 +39,7 @@ test('the not-found state has one primary way back: the project list, or the pro
   assert.deepEqual(links(top), [['回到项目列表', '#/projects', true], ['查看身份与权限', '#/identity', false]]);
   const inner = page.run("pageNotFoundState('101')");
   assert.equal(inner.dataset.pageNotFound, 'project');
-  assert.deepEqual(links(inner), [['回到项目总览', '#/projects/101/overview', true], ['回到项目列表', '#/projects', false]]);
+  assert.deepEqual(links(inner), [['回到任务', '#/projects/101/tasks', true], ['回到项目列表', '#/projects', false]]);
   // #779: a title belongs to a session. Without one the sign-in screen keeps the chrome name, so a project render still
   // in flight when the reader signs out cannot rename it; the page names below are written for a signed-in reader.
   page.run("document.title = 'launchpad 管理'");

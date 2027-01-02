@@ -11,8 +11,8 @@ async function signIn(page, h, password, username = 'administrator', hash = '') 
   await expect.poll(() => page.evaluate(() => announcedPage)).not.toBeNull();
 }
 
-// #50 S2 / #408: retired #/efficiency and #/projects/:id/overview/delivery redirect smoothly to workbench / project
-// overview, the workbench card keeps public-board link for published repos without efficiency lamps, and the command
+// #50 S2 / #408: retired #/efficiency and #/projects/:id/overview/delivery redirect smoothly to workbench / 任务,
+// the workbench card keeps public-board link for published repos without efficiency lamps, and the command
 // palette opens via Ctrl+K without an efficiency group at both 1440px and 390px.
 test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向且工作台项目卡无效率灯', async ({ page }) => {
   test.setTimeout(60000);
@@ -59,11 +59,10 @@ test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向�
     await expect(card202.getByTestId('workbench-project-board-link')).toHaveCount(0);
     await page.unroute('**/api/pr-metrics/cross-repo-snapshot*');
 
-    // Retired #/projects/:id/overview/delivery (with query params) smoothly redirects to #/projects/:id/overview.
+    // Retired #/projects/:id/overview/delivery (with query params) smoothly redirects to #/projects/:id/tasks.
     await page.goto(h.admin + '/#/projects/101/overview/delivery?window=30d&metric=missing_metric');
-    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
-    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
-    await expect(page.locator('.workbench-tabs [data-workbench-view]')).toHaveCount(3);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
+    await expect(page.getByTestId('project-tasks')).toBeVisible();
     await expect(page.getByTestId('project-delivery-metrics')).toHaveCount(0);
 
     // Existing hash routes stay reachable.
@@ -72,8 +71,8 @@ test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向�
     await page.goto(h.admin + '/#/costs');
     await expect(page.locator('#cost-body').getByRole('heading', { name: '项目占比', exact: true })).toBeVisible();
     await page.goto(h.admin + '/#/projects/101/overview');
-    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
-    await expect(page.getByRole('heading', { name: 'fixture/project-101', exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
+    await expect(page.getByRole('heading', { name: '任务', level: 1, exact: true })).toBeVisible();
 
     // Command palette: Ctrl+K opens without an efficiency group, and returns focus on Escape.
     const kbd = page.locator('.console-scope-kbd');

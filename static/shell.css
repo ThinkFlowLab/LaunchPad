@@ -79,7 +79,7 @@ body.console-ready main { margin: 0 0 0 var(--console-rail); padding: var(--spac
 .console-ready .list-panel > #costs-panel { border-top: 0; }
 .console-ready #paging { padding: var(--space-3) var(--space-6); }
 .console-ready .toolbar h1 { font-size: var(--font-size-display); font-weight: 650; line-height: var(--line-height-tight); letter-spacing: -.02em; }
-.page-scope, .project-head-scope { margin: 0; font-size: var(--font-size-1); font-weight: 550; letter-spacing: .02em; color: var(--color-text-muted); }
+.page-scope { margin: 0; font-size: var(--font-size-1); font-weight: 550; letter-spacing: .02em; color: var(--color-text-muted); }
 .page-scope[hidden] { display: none; }
 /* #558: the title stacks above its count, both on the left edge. */
 .console-ready .title-group { align-items: flex-start; gap: 3px; }
@@ -187,9 +187,6 @@ header #logout .console-nav-icon { display: none; }
 .console-ready .project-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-3) var(--space-5); padding: 0 0 var(--space-4); border-bottom: 0; border-radius: 0; background: transparent; }
 .console-ready #project-page .project-content { padding: 0; gap: var(--space-5); }
 .console-ready .project-head .title-group { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; flex: 1 1 10rem; min-width: 0; }
-.console-ready .project-head.project-head-overview .title-group { flex-direction: row; flex-wrap: nowrap; align-items: center; gap: var(--space-3); }
-.console-ready .project-head.project-head-overview .title-group > h1 { flex: 0 1 auto; }
-.console-ready .project-head.project-head-overview .title-group > .status, .console-ready .project-head.project-head-overview .title-group > button { flex: none; white-space: nowrap; }
 .console-ready .project-head h1 { font-size: var(--font-size-display); font-weight: 650; line-height: var(--line-height-tight); letter-spacing: -.02em; margin: 0; }
 .console-ready .project-head .actions { flex: none; }
 .console-ready .project-head .btn-secondary { min-height: 36px; padding: 6px 12px; font-size: var(--font-size-label); white-space: nowrap; }
@@ -698,9 +695,18 @@ html { scroll-padding-top: calc(var(--console-header) + 12px); }
 .settings-readonly-banner .settings-readonly-link { margin-left: auto; font-size: var(--font-size-1); font-weight: 650; color: var(--color-brand); text-decoration: none; white-space: nowrap; }
 .settings-readonly-banner .settings-readonly-link:hover { text-decoration: underline; }
 
-#console-sidebar .ai-toggle::after { content: ''; margin-left: auto; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
-#console-sidebar .ai-toggle[aria-expanded=true]::after { transform: rotate(45deg); }
-#console-sidebar .ai-sub { margin-left: var(--space-6); padding-left: var(--space-3); border-left: 1px solid var(--color-border); }
-#console-sidebar .ai-sub .console-link { min-height: 34px; padding-block: var(--space-2); }
-#console-sidebar .ai-sub a[data-count]::after { content: attr(data-count); margin-left: auto; font-size: var(--font-size-1); padding: 1px 7px; border-radius: var(--radius-card); color: var(--color-brand); background: var(--color-brand-weak); }
-#console-sidebar .ai-sub a[aria-current][data-count]::after { background: var(--color-brand); color: var(--color-text-inverse); }
+/* The number of things that wait for the reader, at the end of 任务. Drawn, so the link's text stays its name. */
+#console-sidebar [data-count]::after { content: attr(data-count); margin-left: auto; font-size: var(--font-size-1); font-weight: 650; color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+#console-sidebar [data-count][aria-current]::after { color: var(--color-brand); }
+.console-nav-divider { width: auto; margin: var(--space-3); border: 0; border-top: 1px solid var(--color-border); }
+
+/* A panel under its button (consolePopover). */
+.console-popover { position: relative; flex: none; }
+.console-popover-toggle { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); min-height: var(--control-desktop); min-width: var(--control-desktop); padding: 0 var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); font-size: var(--font-size-label); font-weight: 600; cursor: pointer; list-style: none; }
+.console-popover-toggle::-webkit-details-marker { display: none; }
+.console-popover-toggle:hover, .console-popover[open] > .console-popover-toggle { background: var(--color-hover); }
+.console-popover-toggle:has(> svg:only-child) { padding: 0; }
+.console-popover-panel { position: absolute; z-index: 30; top: calc(100% + var(--space-2)); right: 0; min-width: 176px; padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-popover); }
+.console-menu { display: grid; margin: 0; border: 0; overflow: visible; }
+.console-menu a { padding: var(--space-3) var(--space-4); border-radius: var(--radius-control); color: var(--color-text); font-size: var(--font-size-label); text-decoration: none; white-space: nowrap; }
+.console-menu a:hover { background: var(--color-hover); }

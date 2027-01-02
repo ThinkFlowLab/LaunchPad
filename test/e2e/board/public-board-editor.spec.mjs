@@ -782,7 +782,7 @@ await writeFile(join(out, 'index.html'), html, 'utf8');
     await page.getByLabel('用户名', { exact: true }).fill('board-viewer');
     await page.getByLabel('密码', { exact: true }).fill(viewerPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(page.locator('#console-sidebar [data-console-nav="board-editor"]')).toBeVisible({ timeout: 15000 });
     await page.locator('#console-sidebar [data-console-nav="board-editor"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor/, { timeout: 15000 });

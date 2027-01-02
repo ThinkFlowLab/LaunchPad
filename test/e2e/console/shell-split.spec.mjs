@@ -84,15 +84,15 @@ test('desktop removes the top bar and places brand, scope, permission, language,
     await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h, password);
-    await page.goto(h.admin + '/#/projects/101/inbox');
-    await expect(page.locator('.console-inbox')).toBeVisible();
-    await expect(page.locator('.console-page-head .eyebrow')).toContainText('fixture / project-101');
+    await page.goto(h.admin + '/#/projects/101/tasks');
+    await expect(page.locator('.work-page')).toBeVisible();
+    await expect(page.locator('#console-project')).toContainText('project-101');
     await expect(page.locator('#console-sidebar #console-permission [data-permission]')).toBeVisible();
     await desktopFrame(page);
 
     await page.goto(h.admin + '/#/projects/101/basic');
     await expect(page.locator('#project-page > .project-head h1')).toHaveText('基本与自动化');
-    await expect(page.locator('#project-page > .project-head .project-head-scope')).toHaveText('fixture / project-101');
+    await expect(page.locator('#console-project')).toContainText('project-101');
     await expect(page.locator('#console-sidebar #console-permission [data-permission]')).toBeVisible();
     await expect(page.getByRole('navigation', { name: '项目设置类别' })).toBeVisible();
     await desktopFrame(page);
@@ -105,10 +105,10 @@ test('desktop removes the top bar and places brand, scope, permission, language,
     await page.evaluate(() => scrollTo(0, 0));
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(h.admin + '/#/projects/101/overview');
-    await expect(page.locator('.workspace-overview')).toBeVisible();
-    await expect(page.locator('#project-page > .project-head h1')).toHaveText('fixture/project-101');
-    await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
+    await page.goto(h.admin + '/#/projects/101/tasks');
+    await expect(page.locator('.work-page')).toBeVisible();
+    await expect(page.locator('.work-page > .project-head h1')).toHaveText('任务');
+    await expect(page.locator('.work-page .project-subtabs')).toBeVisible();
     await desktopFrame(page);
 
     await page.setViewportSize({ width: 1440, height: 360 });
@@ -131,9 +131,9 @@ test('mobile keeps a compact single-row sticky header and attaches permission ba
     await login(page, h, password);
     for (const width of [320, 390]) {
       await page.setViewportSize({ width, height: 700 });
-      await page.goto(h.admin + '/#/projects/101/inbox');
-      await expect(page.locator('.console-inbox')).toBeVisible();
-      await expect(page.locator('.console-page-head .eyebrow')).toContainText('fixture / project-101');
+      await page.goto(h.admin + '/#/projects/101/tasks');
+      await expect(page.locator('.work-page')).toBeVisible();
+      await expect(page.locator('#console-mobile-project')).toContainText('project-101');
       await expect(page.locator('#console-mobile-scope #console-permission [data-permission]')).toBeVisible();
       await mobileHeader(page);
 
@@ -147,10 +147,10 @@ test('mobile keeps a compact single-row sticky header and attaches permission ba
       expect((await page.locator('body > header').boundingBox()).y).toBe(0);
       await page.evaluate(() => scrollTo(0, 0));
 
-      await page.goto(h.admin + '/#/projects/101/overview');
-      await expect(page.locator('.workspace-overview')).toBeVisible();
-      await expect(page.locator('#project-page > .project-head h1')).toHaveText('fixture/project-101');
-      await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
+      await page.goto(h.admin + '/#/projects/101/tasks');
+      await expect(page.locator('.work-page')).toBeVisible();
+      await expect(page.locator('.work-page > .project-head h1')).toHaveText('任务');
+      await expect(page.locator('.work-page .project-subtabs')).toBeVisible();
       await mobileHeader(page);
       const mobileHeaderHeight = Math.round((await page.locator('body > header').boundingBox()).height);
       await expect.poll(() => page.evaluate(() => Math.round(parseFloat(getComputedStyle(document.body).getPropertyValue('--console-header'))))).toBe(mobileHeaderHeight);
@@ -173,10 +173,10 @@ test('all console route families keep clean page tops without a desktop top bar'
     const routes = [
       '#/projects', '#/board', '#/inbox', '#/costs', '#/identity', '#/design', '#/management',
       '#/settings/computers', '#/settings/models', '#/settings/organizations', '#/settings/organizations?tab=users',
-      '#/projects/101/overview', '#/projects/101/board', '#/projects/101/inbox', '#/projects/101/new-task',
-      '#/projects/101/release', '#/projects/101/knowledge', '#/projects/101/activity', '#/projects/101/costs',
+      '#/projects/101/tasks', '#/projects/101/board', '#/projects/101/tasks/all', '#/projects/101/health', '#/projects/101/ai/roles', '#/projects/101/new-task',
+      '#/projects/101/release', '#/projects/101/knowledge', '#/projects/101/automation', '#/projects/101/schedules', '#/projects/101/activity', '#/projects/101/costs',
       '#/projects/101/basic', '#/projects/101/triggers', '#/projects/101/machine', '#/projects/101/model',
-      '#/projects/101/roles', '#/projects/101/integrations', '#/projects/101/members', '#/projects/101/admin'
+      '#/projects/101/roles', '#/projects/101/integrations', '#/projects/101/members', '#/projects/101/audit', '#/projects/101/admin'
     ];
     for (const route of routes) {
       await page.goto(h.admin + '/' + route);

@@ -16,7 +16,7 @@ test('项目页完整 beta 发版：确认 SHA、Release lane、草稿编辑和�
     await page.route('**/api/repositories/*/rules', route => route.fulfill({ json: { rules: { files: [], computer: {} } } }));
     await login(page, f.h.admin, 'administrator', f.password);
     await page.goto(f.h.admin + '/#/projects/101/release');
-    await expect(page.getByRole('heading', { name: '发版本', level: 1, exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '发布', level: 1, exact: true })).toBeVisible();
     const version = page.getByLabel('版本号', { exact: true }), confirm = page.getByRole('button', { name: '确认打标签', exact: true });
     await version.fill('v01.2.3'); await page.getByRole('button', { name: '检查候选提交' }).click(); await expect(confirm).toBeDisabled();
     await version.fill('v1.2.3-beta.1'); await page.getByRole('button', { name: '检查候选提交' }).click(); await expect(confirm).toBeEnabled();
@@ -55,7 +55,7 @@ test('其他项目管理员看不到发版入口，直接请求本项目发布�
     const password = testPassword(); await f.admin('/api/users', 'POST', { username: 'other-project-admin', password, repository_ids: ['202'] });
     await login(page, f.h.admin, 'other-project-admin', password); await page.goto(f.h.admin + '/#/projects/101/release');
     await expect(page.locator('#project-page')).toContainText('403 · repository_forbidden');
-    await expect(page.locator('#project-page').getByRole('link', { name: '发版本', exact: true })).toHaveCount(0);
+    await expect(page.locator('#project-page').getByRole('link', { name: '发布', exact: true })).toHaveCount(0);
     const code = await page.evaluate(async () => (await fetch('/api/repositories/101/releases/preflight?version=v1.2.3')).status); expect(code).toBe(403);
     expect(writes(f.state)).toHaveLength(0);
   } finally { for (const close of cleanup.reverse()) await close(); }

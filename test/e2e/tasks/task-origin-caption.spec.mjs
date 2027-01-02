@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openTaskFromRow } from '../helpers/project-tasks.mjs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { boardFixtures } from '../../fixtures/board-fixtures.mjs';
 import { rmSync } from 'node:fs';
@@ -75,10 +76,10 @@ test.describe('task-development-basis', () => {
       await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,created_at,updated_at) VALUES('dev-basis','101','development.issue','paused','development.issue #5','101:development.issue:5:update:d','{}',5,?,?)", now, now);
       await recordBasis(h.store, 'dev-basis', { kind: 'maintainer_request', comment_id: '77', author: 'maria', permission: 'triage', url: 'https://github.example/fixture/project-101/issues/5#issuecomment-77', excerpt: 'Please implement the CRLF fix now; the last line of a CRLF file is lost.' });
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.goto(h.admin + '/#/projects/101/inbox');
+      await page.goto(h.admin + '/#/projects/101/tasks');
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
-      await page.locator('[data-task-id="dev-basis"]').getByRole('button', { name: '查看任务', exact: true }).click();
+      await openTaskFromRow(page, 'dev-basis');
       await page.locator('details.task-archive-fold > summary').click();
       const card = page.locator('#task-side section').filter({ hasText: '开发依据' });
       await expect(card).toBeVisible();
@@ -102,7 +103,7 @@ test.describe('task-priority', () => {
     const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
     await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('priority-ui','101','task.request','queued','检查文档与交付优先级','{}')");
     const before=copyGet(h.store, "SELECT queue_seq FROM tasks WHERE id='priority-ui'").queue_seq;
-    await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('button',{name:'退出登录',exact:true})).toBeVisible();await page.goto(h.admin+'/#/projects/101/activity');await expect(page.getByRole('heading',{name:'运行状态',level:1,exact:true})).toBeVisible();
+    await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('button',{name:'退出登录',exact:true})).toBeVisible();await page.goto(h.admin+'/#/projects/101/activity');await expect(page.getByRole('heading',{name:'自动化',level:1,exact:true})).toBeVisible();
     await page.evaluate(()=>openTask('priority-ui'));
     await expect(page).toHaveURL(/#\/tasks\/priority-ui$/);
     await page.locator('#task-archive-summary').click();
@@ -130,11 +131,11 @@ test.describe('task-source-delivery', () => {
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
     try {
-      await page.goto(h.admin + '/#/projects/101/inbox');
+      await page.goto(h.admin + '/#/projects/101/tasks');
       await page.getByLabel('用户名', { exact: true }).fill('administrator');
       await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
-      await page.locator('[data-task-id="source-task"]').getByRole('button', { name: '查看任务', exact: true }).click();
+      await openTaskFromRow(page, 'source-task');
       await expect(page).toHaveURL(/#\/tasks\/source-task$/);
       const extBar = page.locator('#task-external-bar');
       const source = extBar.locator('[data-source-delivery]');
@@ -153,7 +154,7 @@ test.describe('task-source-delivery', () => {
       // #936: if `#detail` is open when route changes, it closes instead of lingering over the next page.
       await source.getByRole('button', { name: '查看投递', exact: true }).click();
       await expect(detail).toBeVisible();
-      await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+      await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
       await expect(detail).toBeHidden();
       await page.goBack();
       await expect(page.locator('#task-view')).toBeVisible();

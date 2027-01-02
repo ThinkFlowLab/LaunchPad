@@ -244,7 +244,7 @@ async function renderSchedules(panel, project) {
   // #1027: the one kind of project plan is the project scheduled task (manager.check). Its results stay in the project; a
   // scheduled summary in Feishu is a timer on that chat, run by the chat's own assistant.
   const editable = item => item.state !== 'deleted' && item.spec.workflow === 'manager.check';
-  const nav = element('nav', '', 'project-subtabs schedule-tabs');
+  const nav = element('nav', '', 'dm-segment-group schedule-tabs');
   nav.setAttribute('aria-label', '定时与通知分类');
   const slots = new Map();
   const ctx = { project, read, command, busy, invalidate: revoked, active: live };
@@ -284,7 +284,7 @@ async function renderSchedules(panel, project) {
   const start = input('有效期开始', new Date().toISOString(), 'text'), end = input('有效期结束（可留空）', '', 'text');
   const checkMode = segments('执行模式', 'schedule_mode', [['default', '常规项目定时任务'], ['overview_caretaking', '仓库概览与日常看护评估']]);
   const checkModeField = checkMode;
-  const caretakingHint = note('只读评估仓库健康度和目标进展，可在项目总览查看快照。不会改代码或自动发 Issue。');
+  const caretakingHint = note('只读评估仓库健康度和目标进展，可在项目体检查看结果。不会改代码或自动发 Issue。');
   checkModeField.append(caretakingHint);
   const instruction=document.createElement('textarea');instruction.rows=3;instruction.setAttribute('aria-label','要做什么');instruction.dataset.scheduleField='要做什么';
   instruction.placeholder='例如：检查 Nightly 的结果，指标变差就分析原因并提 Issue。';
@@ -546,7 +546,7 @@ async function renderSchedules(panel, project) {
       renderDeliveryWeeklyReport(host, ctx);
     }],
   ]) {
-    const control = button(label, () => activate(key), 'quiet project-subtab');
+    const control = button(label, () => activate(key), 'quiet dm-segment-btn');
     const pane = key === 'plans' ? plansPane : element('div', '', 'schedule-pane');
     nav.append(control);
     panel.append(pane);

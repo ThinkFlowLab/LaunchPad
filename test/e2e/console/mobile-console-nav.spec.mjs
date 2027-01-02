@@ -117,7 +117,7 @@ test('助手的作用域与会话在底栏入口处保留，不因页面切换�
     const listed = (await (await page.request.get(f.h.admin + '/api/management/conversations')).json()).conversations;
     expect(listed.find(item => item.id === id)?.scope).toBe('project:101');
     await page.locator('#console-mobile-nav a[data-page="projects"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
     await expect(page.locator('.management-window')).toBeHidden();
     await assistant.click();
     await expect(scope).toHaveAttribute('data-scope', 'project:101'); await expect(current).toHaveAttribute('data-conversation-id', id);
@@ -166,7 +166,7 @@ test('#1369 手机底栏与账号菜单两种角色结构一致（含系统设�
     expect(member.status).toBe(201);
     const seen = {};
     for (const [username, secret] of [['administrator', password], ['mobile-member', 'pw-mobile-member-1']]) {
-      await login(page, h, secret, '#/projects/101/overview', username);
+      await login(page, h, secret, '#/projects/101/tasks', username);
       await expect(page.locator('#console-project')).toHaveAttribute('data-project-id', '101');
       await expect(destinations(page).last()).toHaveAttribute('href', '#/management');
       const bar = await destinations(page).evaluateAll(links => links.map(link => [link.dataset.page, link.innerText.trim(), link.getAttribute('href')]));
@@ -176,7 +176,7 @@ test('#1369 手机底栏与账号菜单两种角色结构一致（含系统设�
       await page.locator('#console-account-menu').getByRole('button', { name: '退出登录', exact: true }).click();
       await expect(page.getByLabel('用户名', { exact: true })).toBeVisible();
     }
-    expect(seen.administrator.bar).toEqual([['workbench', '工作台', '#/workbench'], ['projects', '项目', '#/projects/101/overview'],
+    expect(seen.administrator.bar).toEqual([['workbench', '工作台', '#/workbench'], ['projects', '项目', '#/projects/101/tasks'],
       ['assistant', '助手', '#/management']]);
     expect(seen['mobile-member'].bar).toEqual(seen.administrator.bar);
     expect(seen.administrator.menu).toEqual(['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
@@ -188,16 +188,16 @@ test('移动「当前页面」选择器保留分组，深链仍然打开对应�
   const { h, password } = await fixture();
   try {
     await page.setViewportSize({ width: 390, height: 844 });
-    await login(page, h, password, '#/projects/101/overview');
+    await login(page, h, password, '#/projects/101/tasks');
     await expect(page.locator('#project-page')).toBeVisible();
     const labels = await page.locator('#console-section optgroup').evaluateAll(groups => groups.map(group => group.label));
     expect(labels).toEqual(['项目工作', '设置']);
     // Every option keeps its address, so a deep link opens the page it names.
     const options = await page.locator('#console-section option').evaluateAll(rows => rows.map(row => [row.textContent.trim(), row.value]));
-    expect(options).toContainEqual(['项目总览', '#/projects/101/overview']);
+    expect(options).toContainEqual(['任务', '#/projects/101/tasks']);
     // Project work and settings come from the same scope navigation source.
-    expect(options[0]).toEqual(['项目总览', '#/projects/101/overview']);
-    await expect(page.locator('#console-section')).toHaveValue('#/projects/101/overview');
+    expect(options[0]).toEqual(['任务', '#/projects/101/tasks']);
+    await expect(page.locator('#console-section')).toHaveValue('#/projects/101/tasks');
     expect(options.map(([, href]) => href)).toEqual(expect.arrayContaining(['#/projects/101/ai/roles', '#/projects/101/board-editor', '#/projects/101/machine', '#/projects/101/model', '#/projects/101/members']));
     await page.locator('#console-section').selectOption('#/projects/101/board-editor');
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor$/);
@@ -207,9 +207,9 @@ test('移动「当前页面」选择器保留分组，深链仍然打开对应�
     await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
     await expect(page.getByLabel('基准分支', { exact: true })).toBeEnabled();
     await expect(page.locator('#console-section')).toHaveValue('#/projects/101/basic');
-    await page.locator('#console-section').selectOption('#/projects/101/overview');
-    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
-    await expect(page.locator('.workspace-overview')).toBeVisible();
+    await page.locator('#console-section').selectOption('#/projects/101/tasks');
+    await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
+    await expect(page.locator('.work-page')).toBeVisible();
     await expect(page.locator('#console-section optgroup')).toHaveCount(2);
     // The picker opens settings while the desktop category row is hidden on a phone.
     await expect(page.locator('#console-secondary-nav')).toBeHidden();

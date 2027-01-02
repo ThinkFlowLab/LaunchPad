@@ -3,8 +3,8 @@ function renderTaskHeader(task, detail = null) {
   const backLink = $('task-back-link');
   if (backLink && !taskReturnOrigin) {
     const repoLabel = task.full_name ? task.full_name.split('/').pop() : (task.repository_id ? `项目 ${task.repository_id}` : '工作区');
-    backLink.textContent = `← 返回 ${repoLabel} 项目总览`;
-    backLink.href = task.repository_id ? `#/projects/${task.repository_id}/overview` : '#/projects';
+    backLink.textContent = `← 返回 ${repoLabel} 任务`;
+    backLink.href = task.repository_id ? `#/projects/${task.repository_id}/tasks` : '#/projects';
   }
 
   const realSummary = task.summary && task.summary !== task.id ? String(task.summary) : '';
@@ -33,7 +33,7 @@ function renderTaskHeader(task, detail = null) {
   }
   if (task.repository_id) {
     const repoLink = element('a', task.full_name || '仓库 ' + task.repository_id, 'muted task-repo-link');
-    repoLink.href = `#/projects/${task.repository_id}/overview`;
+    repoLink.href = `#/projects/${task.repository_id}/tasks`;
     badges.append(repoLink);
   }
 

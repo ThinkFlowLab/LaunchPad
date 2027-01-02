@@ -1,9 +1,74 @@
+// 运行记录: what the bot did and why it skipped something, which events were dispatched, and every single execution.
 function activitySection() {
-  const box = element('div', '', 'status-grid');
-  box.id = 'activity-status';
-  box.append(...activityCards());
   const rsi = typeof rsiConsoleHistoryCard === 'function' ? [rsiConsoleHistoryCard(current.id, { hideWhenForbidden: true })] : [];
-  return [box, ...(typeof dispatchCard === 'function' ? [dispatchCard()] : []), runsCard(), ...rsi, auditSection()];
+  return [recentActivityCard(), dispatchCard(), runsCard(), ...rsi];
+}
+const WORKBENCH_ACTIVITY_CATEGORIES = [
+  ['all', '全部'],
+  ['pr', '交付 PR'],
+  ['review', '发表检视'],
+  ['fix', '修复与跟进'],
+  ['human', '请求人工'],
+  ['skipped', '跳过与忽略'],
+];
+
+const WORKBENCH_ACTIVITY_META = {
+  pr: ['交付 PR', 'success'],
+  review: ['发表检视', 'info'],
+  fix: ['修复与跟进', 'info'],
+  human: ['请求人工', 'warning'],
+  skipped: ['已跳过', ''],
+  report: ['任务交付', ''],
+};
+
+const ACTIVITY_PAGE = 20;
+function recentActivityCard() {
+  const section = card('最近动态'), id = current.id, body = element('div', ''), filters = element('div', '', 'wb-activity-filters');
+  section.id = 'project-recent-activity';
+  section.append(body);
+  filters.setAttribute('role', 'group'); filters.setAttribute('aria-label', '按类别筛选最近动态');
+  let filter = 'all', offset = 0, request = 0;
+  const chips = WORKBENCH_ACTIVITY_CATEGORIES.map(([key, caption]) => {
+    const chip = button(caption, () => { if (filter === key) return; filter = key; offset = 0; void load(); }, 'quiet workbench-filter-pill');
+    chip.dataset.activityFilter = key; return chip;
+  });
+  filters.append(...chips);
+  const load = async () => {
+    const token = ++request, live = () => token === request && current?.id === id && section.isConnected;
+    for (const chip of chips) chip.setAttribute('aria-pressed', String(chip.dataset.activityFilter === filter));
+    if (!body.childElementCount) body.append(filters, note('正在读取最近动态'));
+    try {
+      const params = new URLSearchParams({ work: 'activity', activity_filter: filter, activity_limit: String(ACTIVITY_PAGE), activity_offset: String(offset) });
+      const activity = await api(`/api/repositories/${encodeURIComponent(id)}/workbench?${params}`);
+      if (!live()) return;
+      for (const [index, [key, caption]] of WORKBENCH_ACTIVITY_CATEGORIES.entries()) chips[index].textContent = `${caption} ${activity.counts?.[key] ?? 0}`;
+      const list = element('div', '', 'wb-activity-list'), pager = element('div', '', 'actions');
+      list.append(...activity.items.map(activityRow));
+      if (offset) pager.append(button('上一页', () => { offset = Math.max(0, offset - ACTIVITY_PAGE); void load(); }, 'btn-secondary'));
+      if (activity.has_more) pager.append(button('下一页', () => { offset += ACTIVITY_PAGE; void load(); }, 'btn-secondary'));
+      body.replaceChildren(filters, activity.items.length ? list : note('近 7 天没有这类动态。'), ...(pager.childElementCount ? [pager] : []));
+    } catch (err) {
+      if (live()) body.replaceChildren(filters, consoleState('最近动态读取失败', readErrorText(err), { tone: 'error', retry: load }));
+    }
+  };
+  void load();
+  return section;
+}
+function activityRow(item) {
+  const row = element('article', '', 'wb-activity-row'), body = element('div', '', 'wb-activity-body'), actions = element('div', '', 'wb-activity-actions');
+  row.dataset.activityItem = item.id; row.dataset.activityCategory = item.category;
+  const waited = waitedFor(item.occurred_at), time = element('span', waited ? `${waited}前` : timestamp(item.occurred_at) || '—', 'wb-activity-time');
+  time.title = timestamp(item.occurred_at) || '';
+  body.append(element('p', cardText(item.headline), 'wb-activity-headline'));
+  const detail = [cardText(item.detail), item.duration_ms != null ? `耗时 ${formatDurationMs(item.duration_ms)}` : ''].filter(Boolean).join(' · ');
+  if (detail) body.append(element('p', detail, 'wb-activity-detail'));
+  // The number opens the thing in the console when it has a page there, otherwise on GitHub.
+  const number = item.pr_number || item.object_number, name = `${item.pr_number || item.object_type === 'pr' ? 'PR' : 'Issue'} #${number}`, url = item.pr_url || item.object_url;
+  if (number && item.detail_url) actions.append(Object.assign(element('a', name, 'issue-pr-link'), { href: item.detail_url }));
+  else if (number && url) actions.append(link(url, name, 'issue-pr-link'));
+  if (item.task_id) { const open = button('查看任务', () => openTask(item.task_id).catch(error), 'btn-text linkish'); open.dataset.attentionTask = item.task_id; actions.append(open); }
+  row.append(time, badge(...(WORKBENCH_ACTIVITY_META[item.category] || ['动态', ''])), body, actions);
+  return row;
 }
 // #357: the audit table is the platform's own record of who did what, when, to which object. It has no outcome column, so
 // the card states that boundary once instead of implying a result, and a row links out only where the row itself proves the
@@ -106,28 +171,6 @@ function auditSection() {
   void load();
   return section;
 }
-function activityCards() {
-  const environment = current.environment; if (!environment) return [note('暂时读不到运行状态。')];
-  const { running_tasks: running = [], queued_tasks: queued = [], task_concurrency: limit, tasks } = environment, work = card(`正在执行 ${running.length}／${limit ?? 1}`);
-  const list = element('ul', '', 'history');
-  for (const task of running) { const row = element('li', ''); row.append(button(projectTaskLabel(task), () => openTask(task.id), 'quiet linkish'), state(task.status)); list.append(row); }
-  work.append(running.length ? list : note('暂无正在执行的任务。'), note(`这台虚拟电脑最多同时执行 ${limit ?? 1} 个任务，其余任务排队。`));
-  const queue = card(`排队任务 ${queued.length}`), queueList = element('ul', '', 'history');
-  for (const task of queued) {
-    const row = element('li', ''); row.append(button(projectTaskLabel(task), () => openTask(task.id), 'quiet linkish'), state(task.status));
-    row.append(element('span', `入队 ${timestamp(task.created_at)}`, 'muted wide-cell')); queueList.append(row);
-  }
-  queue.append(queued.length ? queueList : note('暂无排队任务。'));
-  const recent = card('最近任务'), taskList = element('ul', '', 'history');
-  recent.classList.add('activity-history');
-  for (const task of tasks) {
-    const row = element('li', ''); row.append(button(projectTaskLabel(task), () => openTask(task.id), 'quiet linkish'), state(task.status));
-    row.append(element('span', `${task.generation ? 'g' + task.generation + ' · ' : ''}${timestamp(task.updated_at)}`, 'muted wide-cell'),taskMetricsLine(task)); taskList.append(row);
-  }
-  recent.append(tasks.length ? taskList : note('还没有任务。'));
-  return [work, queue, recent];
-}
-
 // #75: the run records card. A run is one execution — one role on one harness for one attempt — and it ending says
 // nothing about the task being done, so every row links to the task it belongs to and says what the run itself was.
 // The card reads its own page (the status grid above refreshes on a timer; this card loads once per visit, like the

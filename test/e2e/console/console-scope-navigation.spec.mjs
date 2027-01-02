@@ -5,7 +5,6 @@ import { consoleNavigate, selectLocale } from '../helpers/console-navigation.mjs
 import { rmSync } from 'node:fs';
 
 import { seed } from '../../fixtures/store.mjs';
-const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['management','管理助手'],['board-editor','公开看板'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
 async function login(page,h,user,password,hash='#/projects') {
   await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#rows .row')).toHaveCount(1);
 }
@@ -17,20 +16,20 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await login(page,h,role==='super'?'administrator':'navigation-member',role==='super'?password:memberPassword);
     // #1369, #408: both roles see the same three top-level entries; the pinned 全局设置 below is the only difference.
     const all=[['workbench','工作台'],['projects','项目'],['management','助手']];
-    const project=[work[0],['ai/decisions','待我决定'],['ai/running','正在处理'],['ai/history','历史记录'],['ai/roles','角色池'],work[2],work[3],work[4],work[5],['costs','用量与成本'],['basic','项目设置']];
+    const work=[['tasks','任务'],['ai/roles','AI 团队'],['automation','自动化'],['release','发布'],['knowledge','知识库'],['board-editor','公开看板'],['costs','用量']];
+    const project=[...work,['basic','项目设置'],['management','助手']];
     for(const scope of ['all','101']) {
-      if(scope==='101'){await switchConsoleProject(page,'101');await expect(page.locator('.workspace-overview')).toBeVisible();}
+      if(scope==='101'){await switchConsoleProject(page,'101');await expect(page.locator('.work-page')).toBeVisible();}
       const entries=scope==='all'?all:project;
       for(const width of [1440,1024,768]) {
         await page.setViewportSize({width,height:1000});
         await expect(page.locator('.console-primary-nav a')).toHaveText([...entries.map(([,name])=>name),'飞书会话']);
-        if(scope==='101') await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI 团队');
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual([...entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key),'#/conversations']);
         // High-frequency shortcut Agent API 与 Skill stays permanently pinned above 个人设置 and 系统设置 in every scope.
         await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
         await expect(page.locator('#console-sidebar [data-console-nav=agent-tokens]')).toHaveCount(1);
         await expect(page.locator('#console-sidebar [data-console-nav=preferences]')).toHaveCount(1);
-        await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'项目总览');
+        await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'任务');
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
       }
       for(const width of [390,320]) {
@@ -44,20 +43,18 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         if(scope==='101') {
           await page.goto(h.admin+'/#/projects/101/costs');
           await hit(picker);await expect(picker).toHaveValue('#/projects/101/costs');
-          await expect(picker.locator('optgroup[label="项目工作"] option')).toHaveText([work[0][1], work[1][1], '角色池', ...work.slice(2).map(([,name])=>name), '用量与成本']);
-          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['基本与自动化','自动化规则','模型','运行环境','定时与通知','成员与权限','接入与对外','审批策略']);
+          await expect(picker.locator('optgroup[label="项目工作"] option')).toHaveText([...work.map(([,name])=>name),'助手']);
+          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['基本与自动化','模型','运行环境','成员与权限','接入与对外','审批策略','操作记录']);
           await expect(picker.locator('optgroup[label="超管管控"]')).toHaveCount(0);
           await picker.selectOption('#/projects/101/basic');await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
-          await hit(picker);await picker.selectOption('#/projects/101/inbox');await expect(page.locator('.console-inbox')).toBeVisible();
-          await hit(picker);await expect(picker).toHaveValue('#/projects/101/inbox');
+          await hit(picker);await picker.selectOption('#/projects/101/tasks');await expect(page.locator('.work-page')).toBeVisible();
+          await hit(picker);await expect(picker).toHaveValue('#/projects/101/tasks');
         }else await expect(picker).toBeHidden();
-        await bar.getByRole('link',{name:'项目',exact:true}).click();await expect(page).toHaveURL(scope==='all'?/#\/projects$/:/#\/projects\/101\/overview$/);await expect(scope==='all'?page.locator('#rows .row'):page.locator('.workspace-overview')).toBeVisible();
+        await bar.getByRole('link',{name:'项目',exact:true}).click();await expect(page).toHaveURL(scope==='all'?/#\/projects$/:/#\/projects\/101\/tasks$/);await expect(scope==='all'?page.locator('#rows .row'):page.locator('.work-page')).toBeVisible();
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
       }
     }
-    await page.setViewportSize({width:1440,height:1000});await page.locator('#tabs').getByRole('link',{name:'待我决定',exact:true}).click();
-    await page.getByRole('link',{name:'项目全部待办',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);await expect(page.locator('.console-inbox')).toBeVisible();
-    await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
+    await page.setViewportSize({width:1440,height:1000});await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
     await page.locator('#console-secondary-nav').getByRole('link',{name:'模型',exact:true}).click();await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目设置');
     await page.setViewportSize({width:1440,height:600});const primary=page.locator('.console-primary-nav'),pinned=page.locator('.console-settings-nav'),pinnedAgent=pinned.getByRole('link',{name:'Agent API 与 Skill',exact:true}),pinnedPrefs=pinned.getByRole('link',{name:'个人设置',exact:true});
     expect(await primary.evaluate(n=>n.scrollHeight>n.clientHeight)).toBe(true);
@@ -78,14 +75,11 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
     await page.setViewportSize({width:1440,height:600});
     if(role==='super') {await pinnedPrefs.click();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(pinnedPrefs).toHaveAttribute('aria-current','page');await expect(pinnedAgent).not.toHaveAttribute('aria-current','page');await expect(page.locator('.console-primary-nav a')).toHaveText([...project.map(([,name])=>name),'飞书会话']);}
-    await page.locator('#tabs').getByRole('link',{name:'项目总览',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
+    await page.locator('#tabs').getByRole('link',{name:'任务',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
     for(const width of [1440,390]) {
       await page.setViewportSize({width,height:width===1440?1000:844});
-      for(const [key,caption] of [['board-editor','公开看板'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']]) {
-        if(width>=768 && key==='activity') {
-          await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();
-          await page.locator('#project-page a[href="#/projects/101/activity"]').first().click();
-        } else if(width>=768)await page.locator('#tabs').getByRole('link',{name:caption,exact:true}).click();
+      for(const [key,caption] of [['release','发布'],['knowledge','知识库'],['board-editor','公开看板'],['automation','自动化']]) {
+        if(width>=768)await page.locator('#tabs').getByRole('link',{name:caption,exact:true}).click();
         else await page.getByLabel('当前页面',{exact:true}).selectOption('#/projects/101/'+key);
         if(key==='board-editor') {
           await expect(page.getByTestId('board-editor-page')).toBeVisible();
@@ -106,11 +100,10 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     }
     await page.setViewportSize({width:1440,height:1000});
     await selectLocale(page, 'English');
-    await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI team');
-    await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Public board','Releases','Project knowledge','Usage & costs','Project settings','Feishu conversations']);
+    await expect(page.locator('.console-primary-nav a')).toHaveText(['Tasks','AI team','Automation','Releases','Knowledge','Public board','Usage','Project settings','Assistant','Feishu conversations']);
     await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','Personal settings','System settings']);
     await selectLocale(page, '中文');
-    await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
+    await expect(page.locator('.console-primary-nav a').first()).toHaveText('任务');
     await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
     expect(errors).toEqual([]);
   }finally{await h.stop();}
@@ -118,8 +111,8 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
 
 test('retired menu replaces its history entry and task detail resolves project links without an active item',async({page})=>{
  const h=await harness();try{const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');await login(page,h,'administrator',password);
- await page.evaluate(()=>{location.hash='#/projects/101/menu';});await expect(page).toHaveURL(/#\/projects\/101\/overview$/);await expect(page.locator('.workspace-overview')).toBeVisible();await expect(page.getByText('项目入口',{exact:false})).toHaveCount(0);await page.goBack();await expect(page).toHaveURL(/#\/projects$/);
- await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)','nav-task','101','review.issue','queued','Navigation detail');await page.goto(h.admin+'/#/tasks/nav-task');await expect(page.locator('#task-title')).toHaveText('Navigation detail');await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');await expect(page.locator('#tabs [aria-current=page]')).toHaveCount(0);
+ await page.evaluate(()=>{location.hash='#/projects/101/menu';});await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);await expect(page.locator('.work-page')).toBeVisible();await expect(page.getByText('项目入口',{exact:false})).toHaveCount(0);await page.goBack();await expect(page).toHaveURL(/#\/projects$/);
+ await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)','nav-task','101','review.issue','queued','Navigation detail');await page.goto(h.admin+'/#/tasks/nav-task');await expect(page.locator('#task-title')).toHaveText('Navigation detail');await expect(page.locator('.console-primary-nav a').first()).toHaveText('任务');await expect(page.locator('#tabs [aria-current=page]')).toHaveCount(0);
  }finally{await h.stop();}
 });
 

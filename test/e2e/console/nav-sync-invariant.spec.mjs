@@ -25,18 +25,18 @@ test('a background snapshot answer reaches the project header, not only the shar
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ repositories: [{ id: '101', full_name: 'alpha/project-101', owner_login: 'alpha', access_gaps: [], installed: false }] }) });
     });
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await login(page, h, password, '#/projects/101/overview');
+    await login(page, h, password, '#/projects/101/tasks');
     const barBadge = page.locator('#console-permission [data-permission]'), duplicateBadge = page.locator('#project-page [data-permission]');
     await expect(barBadge).toBeVisible(); await expect(duplicateBadge).toHaveCount(0);
     // Open the list so the check starts, then open the project again while the answer is still in flight: its own read
     // draws the gap once, and the check that lands afterwards removes that same scope marker.
     await page.evaluate(() => { location.hash = '#/projects'; });
     await expect(page.locator('#rows .project-list-row')).toHaveCount(1);
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(duplicateBadge).toHaveCount(0);
     await expect(barBadge).toHaveCount(0, { timeout: 15000 });
     await expect(duplicateBadge).toHaveCount(0, { timeout: 15000 });
-    await expect(page.locator('#project-page .project-head')).toContainText('已移出安装');
+    await expect(page.locator('#project-page .work-notices')).toContainText('GitHub App 已移出这个仓库');
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });
@@ -55,7 +55,7 @@ test('a sync started inside the onboarding wizard makes the project bar read the
     // The wizard's own sync re-reads the installation scope; the answer is not needed here, only the cache it invalidates.
     await page.route('**/api/installations/sync', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ results: [], repositories: [] }) }));
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await login(page, h, password, '#/projects/101/overview');
+    await login(page, h, password, '#/projects/101/tasks');
     const barBadge = page.locator('#console-permission [data-permission]');
     await expect(barBadge).toBeVisible();
     expect(reads).toBe(1);
@@ -64,7 +64,7 @@ test('a sync started inside the onboarding wizard makes the project bar read the
     const sync = page.getByRole('button', { name: '同步已安装仓库' });
     await sync.click();
     await expect(sync).toBeEnabled();
-    await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/tasks'; });
     await expect(barBadge).toBeVisible();
     // Without the invalidation the bar answers from the row cached before the sync and never reads again.
     await expect.poll(() => reads, { timeout: 15000 }).toBeGreaterThanOrEqual(2);

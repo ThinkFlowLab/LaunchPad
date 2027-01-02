@@ -42,18 +42,19 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       }
     }
     await page.setViewportSize({width:1440,height:1000});await page.goto(h.admin+'/#/projects/101/roles');
-    for(const name of ['项目总览','管理助手','待我决定','用量与成本','Agent API 与 Skill','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
+    for(const name of ['任务','AI 团队','自动化','知识库','用量','助手','Agent API 与 Skill','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
-    // Role configuration belongs to AI 团队 → 角色池 rather than 项目设置类别.
-    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    // Role configuration belongs to AI 团队 rather than 项目设置类别.
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('AI 团队');
     await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
-    await expect(page.getByTestId('roles-back-to-pool')).toHaveAttribute('href', '#/projects/101/ai/roles');
+    await expect(page.getByTestId('roles-tab-pool')).toHaveAttribute('href', '#/projects/101/ai/roles');
+    await expect(page.getByTestId('roles-tab-team')).toHaveAttribute('aria-current', 'page');
     await page.locator('#console-sidebar').getByRole('link', { name: '项目设置', exact: true }).click();
     // Settings categories stay separate from the scope work navigation.
     const projectNav = page.getByRole('navigation', { name: '项目设置类别' });
     await expect(projectNav.locator('[aria-current=page]')).toHaveText('基本与自动化');
     await expect(projectNav.getByRole('link',{name:'角色与工作流',exact:true})).toHaveCount(0);
-    await expect(projectNav.getByRole('link',{name:'项目知识',exact:true})).toHaveCount(0);
+    await expect(projectNav.getByRole('link',{name:'知识库',exact:true})).toHaveCount(0);
     await projectNav.getByRole('link',{name:'模型',exact:true}).click();
     await expect(page).toHaveURL(/#\/projects\/101\/model$/);await page.reload();
     await expect(projectNav.locator('[aria-current=page]')).toHaveText('模型');
@@ -62,7 +63,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await expect(page).toHaveURL(/#\/projects\/101\/knowledge$/);
     // #1369: the 当前页面 picker carries every page of the project, and the account menu both settings entries.
     const picker=page.getByLabel('当前页面',{exact:true});
-    for(const key of ['release','activity','costs','basic','members']) await expect(picker.locator(`option[value="#/projects/101/${key}"]`)).toHaveCount(1);
+    for(const key of ['release','automation','costs','basic','members','audit']) await expect(picker.locator(`option[value="#/projects/101/${key}"]`)).toHaveCount(1);
     await page.locator('#console-account').click();
     await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['个人画像','Agent API 与 Skill','个人设置','系统设置', '飞书会话']);
     await page.locator('#console-account-menu').getByRole('link',{name:'系统设置',exact:true}).click();
@@ -124,7 +125,7 @@ test('attention uses real tasks, does not count queued work, and handles failure
     const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
     for(const [id,status,text]of [['blocked','waiting_configuration','补齐模型配置'],['queued','queued','自动排队任务']])
       await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES(?,?,?,?,?,?)',id,'101','review.issue',status,text,'model');
-    await page.setViewportSize({width:390,height:844});await login(page,h,password,'administrator','#/projects/101/inbox');
+    await page.setViewportSize({width:390,height:844});await login(page,h,password,'administrator','#/inbox');
     await expect(page.locator('.console-attention-row')).toHaveCount(1);await expect(page.locator('.console-attention-row')).toContainText('补齐模型配置');
     await page.getByRole('button',{name:'查看任务',exact:true}).click();await expect(page.locator('#task-view')).toBeVisible();
     await page.keyboard.press('Escape');await expect(page.locator('#task-view')).not.toBeVisible();
@@ -167,7 +168,7 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await page.setViewportSize({width:390,height:844});
     await expect(page.locator('#console-scope-projects [data-project-id="202"]')).toHaveCount(0);
     await page.goto(h.admin+'/#/settings/users');await expect(page.getByTestId('settings-forbidden')).toBeVisible();
-    await page.goto(h.admin+'/#/projects/202/inbox');await expect(page.locator('.console-state')).toContainText('403');
+    await page.goto(h.admin+'/#/projects/202/tasks');await expect(page.locator('.console-state')).toContainText('403');
     let release;const gate=new Promise(resolve=>{release=resolve;});
     await page.route('**/api/workbench*',async route=>{await gate;await route.continue();});
     await page.goto(h.admin+'/#/inbox');await expect(page.getByRole('heading',{name:'正在读取待处理事项'})).toBeVisible();

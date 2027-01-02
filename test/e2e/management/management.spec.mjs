@@ -108,7 +108,7 @@ test('the management page keeps drafts and a running conversation across console
     const message = page.getByLabel('管理消息', { exact: true }); await message.fill('任务为什么没有继续？');
     await consoleNavigate(page, '身份与权限');
     await expect(page).toHaveURL(/#\/identity$/); await expect(chat).toBeHidden(); await expect(message).toHaveValue('任务为什么没有继续？');
-    await consoleNavigate(page, '管理助手'); await expect(message).toHaveValue('任务为什么没有继续？');
+    await consoleNavigate(page, '助手'); await expect(message).toHaveValue('任务为什么没有继续？');
     f.modelState.gate = new Promise(resolve => { release = resolve; });
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
@@ -163,7 +163,7 @@ test('project chat links select the project, and a delayed old read cannot repla
     await switchConsoleProject(page, '101'); await expect(message).toHaveValue('101 的草稿'); await expect(feed).toContainText('environment_not_ready');
     await page.evaluate(() => { location.hash = '#/projects/101/roles'; });
     await expect(page).toHaveURL(/#\/projects\/101\/roles$/); await expect(page.getByRole('region', { name: '管理助手', exact: true })).toBeHidden();
-    await page.locator('#tabs').getByRole('link',{name:'管理助手',exact:true}).click();
+    await page.locator('#tabs').getByRole('link',{name:'助手',exact:true}).click();
     await expect(page).toHaveURL(/#\/projects\/101\/management$/); await expect(scope).toHaveAttribute('data-scope', 'project:101'); await expect(message).toHaveValue('101 的草稿');
     await switchConsoleProject(page, '102'); await expect(message).toHaveValue('102 的草稿');
     await switchConsoleProject(page, '101'); await expect(message).toHaveValue('101 的草稿');
@@ -268,13 +268,13 @@ test('management uses one shell header and a persistent conversation sidebar on 
     for (const name of ['快捷操作', '全屏显示管理助手', '切换为悬浮窗口', '收起管理助手']) await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0);
     for (const text of ['查看任务进展', '分析阻塞原因', '了解项目配置', '从了解情况，到推进下一步']) await expect(page.getByText(text, { exact: true })).toHaveCount(0);
     await expect(page.locator('#management-launcher')).toHaveCount(0); await expect(page.locator('.management-window-head')).toHaveCount(0);
-    await expect(page.locator('body > header')).toBeHidden(); await expect(page.locator('#tabs [aria-current=page]')).toHaveText('管理助手');
+    await expect(page.locator('body > header')).toBeHidden(); await expect(page.locator('#tabs [aria-current=page]')).toHaveText('助手');
     const pageBox = await chat.boundingBox();
     const rail = await page.locator('#console-sidebar').boundingBox(), sidebar = await page.locator('.management-sidebar').boundingBox();
     expect(pageBox.x).toBe(rail.x + rail.width); expect(pageBox.width).toBe(1440 - rail.width); expect(pageBox.y).toBe(0); expect(pageBox.y + pageBox.height).toBe(1000);
     expect(sidebar.x).toBe(pageBox.x); expect(sidebar.width).toBeGreaterThan(200); expect(sidebar.x + sidebar.width).toBeLessThan((await message.boundingBox()).x);
     await consoleNavigate(page, '身份与权限'); await expect(chat).toBeHidden();
-    await consoleNavigate(page, '管理助手'); await expect(message).toHaveValue('保留这条尚未发送的草稿');
+    await consoleNavigate(page, '助手'); await expect(message).toHaveValue('保留这条尚未发送的草稿');
     await page.reload(); await expect(page).toHaveURL(/#\/projects\/101\/management$/);
     await expect(chat).toHaveAttribute('role', 'region'); await expect(feed).toContainText('任务正在等待项目电脑');
     await expect(page.locator('.management-scope-name')).toHaveAttribute('data-scope', 'project:101');

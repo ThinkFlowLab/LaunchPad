@@ -119,8 +119,6 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .release-panel>label,.release-panel>details,.release-record>label,.release-record>details{margin-top:10px}.release-history{display:grid;gap:12px;margin-top:10px}.release-panel .release-jobs{display:grid;gap:8px;margin-top:10px}.release-job{padding:8px 10px;border:1px solid var(--color-border);border-radius:var(--radius-2)}.release-job p{margin:0 0 4px}.release-panel summary{cursor:pointer;color:var(--color-brand);font-size:var(--font-size-label)}.release-record textarea{font:var(--font-size-label)/1.5 ui-monospace,monospace;min-height:240px}.release-record .actions a{font-size:var(--font-size-label)}.release-panel>.view-error:empty{display:none}.release-panel .release-check-failed{color:var(--color-danger);font-weight:600}
 .form-actions{justify-content:flex-start}.view-success{margin:0;color:var(--color-success)}.flash{padding:8px 12px;border-radius:var(--radius-2);background:var(--color-success-bg)}.view-progress{margin:0;color:var(--color-info)}.view-success:empty,.view-progress:empty{display:none}
 .status-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-6);align-items:stretch}.status-grid>.side-card{min-width:0;height:100%;display:flex;flex-direction:column}
-#activity-status{grid-template-columns:repeat(2,minmax(0,1fr))}
-#activity-status .activity-history{grid-column:1/-1}
 .choices{display:flex;flex-direction:column;gap:6px}.choice{flex-direction:row;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--color-border);border-radius:var(--radius-3);font-size:var(--font-size-label);color:var(--color-text);flex-wrap:wrap}
 .choice input{width:auto}.choice:has(input:checked){border-color:var(--color-brand);background:var(--color-brand-weak)}
 .task-toolbar{margin:12px 0}
@@ -264,7 +262,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 @media(max-width:760px){
   .project-body{grid-template-columns:minmax(0,1fr);min-height:0}
   .project-nav{flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid #e3eaf0;padding:8px}.project-nav a{white-space:nowrap;padding:6px 10px}
-  .project-content{padding:12px}.status-grid,#activity-status{grid-template-columns:minmax(0,1fr)}
+  .project-content{padding:12px}.status-grid{grid-template-columns:minmax(0,1fr)}
   .project-head .title-group{flex-basis:100%;flex-direction:row;align-items:center}.project-head h1{font-size:var(--font-size-3);flex-basis:100%}
 }
 
@@ -603,7 +601,6 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
   .project-table[aria-label="工作类型"] tr{padding:8px 0;border-bottom:1px solid #d7e3e8}.project-table[aria-label="工作类型"] td{border:0;padding:4px 0}
   .project-table[aria-label="工作类型"] td:not(:first-child)::before{content:attr(data-label);display:block;font-size:var(--font-size-1);color:var(--color-text-muted);margin-bottom:2px}}
 
-
 /* Role navigation stays readable beside wide editable tables and on narrow screens. */
 .role-nav { display:flex; flex-wrap:wrap; gap:.4rem; margin-bottom:1rem; }
 .role-nav a { padding:.5rem .8rem; border:1px solid var(--border, #d8dee9); border-radius:6px; text-decoration:none; }
@@ -641,7 +638,6 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 /* Dependency preview is derived from the shared draft; cards keep the same editable policy fields at every width. */
 .stage-graph-layout{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(180px,1fr);gap:16px;overflow-x:auto;max-width:100%;list-style:none;margin:12px 0;padding:0}.stage-graph-level{min-width:0}.stage-graph-level h4{margin:0 0 8px}.stage-graph-nodes{display:grid;gap:10px;list-style:none;margin:0;padding:0}.stage-graph-node{min-width:0;margin:0;padding:12px;overflow-wrap:anywhere}.stage-graph-node button{white-space:normal;overflow-wrap:anywhere;width:100%;text-align:left}.stage-graph-node p{margin:6px 0 0}.stage-policy-page{display:grid;gap:16px;min-width:0}.stage-policy-page .side-card{min-width:0}.stage-policy-cards{display:grid;gap:16px;margin:12px 0;padding-left:24px}.stage-policy-cards>li{min-width:0}.stage-policy-cards .role-stage{margin:0}.stage-policy-error:empty{display:none}.role-stage:focus{outline:2px solid currentColor;outline-offset:3px}.stage-policy-issues{padding-left:24px;overflow-wrap:anywhere}
 @media(max-width:767px){.stage-graph-layout{grid-auto-flow:row;grid-auto-columns:auto;grid-template-columns:minmax(0,1fr);overflow:visible}.stage-policy-cards{padding-left:20px}.stage-policy-page .role-stage{padding:10px}}
-
 
 .role-save { position:sticky; bottom:0; padding:.8rem 0; background:var(--surface, white); }
 
@@ -1580,6 +1576,9 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .project-subtab{display:inline-flex;align-items:center;min-height:36px;padding:6px 12px 9px;margin-bottom:-1px;border-bottom:2px solid transparent;border-radius:var(--radius-2) var(--radius-2) 0 0;font-size:var(--font-size-label);font-weight:600;color:var(--color-text-muted);text-decoration:none;white-space:nowrap}
 .project-subtab:hover{background:var(--color-hover);color:var(--color-text)}
 .project-subtab[aria-current="page"]{background:transparent;color:var(--color-brand);border-bottom-color:var(--color-brand)}
+.project-content>.project-subtabs{margin-bottom:0}
+.project-subtab-count{margin-left:6px;font-size:var(--font-size-1);font-weight:650;color:var(--color-text-muted);font-variant-numeric:tabular-nums}
+.project-subtab[aria-current="page"] .project-subtab-count{color:inherit}
 .project-settings-layout>.project-overview-strip,.project-settings-layout>.project-permissions-card,.project-settings-layout>.project-branch-labels-card,.project-settings-layout>.project-events-host,.project-settings-layout>.project-danger{grid-column:1/-1;min-width:0}
 .project-events-host>.side-card{margin:0}
 .members-layout.members-layout-single{grid-template-columns:minmax(0,1fr)}

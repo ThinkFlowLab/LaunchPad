@@ -42,7 +42,7 @@ const mount = (respond) => {
   const page = loadConsole(scripts, respond);
   // The fake document has no isConnected of its own; the console fixture's convention (see management-history-
   // pagination) is to force it on mounted roots — a real page guarantees exactly that by appending the panel.
-  const parts = page.run(`current = ${JSON.stringify(project)}; const parts = activitySection(); document.body.append(...parts);
+  const parts = page.run(`var dispatchCard = () => element('section', ''); current = ${JSON.stringify(project)}; const parts = activitySection(); document.body.append(...parts);
     for (const part of parts) Object.assign(part, { isConnected: true }); parts`);
   return { page, parts };
 };

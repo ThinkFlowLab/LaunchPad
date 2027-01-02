@@ -85,7 +85,7 @@ test('a delayed settings receipt cannot replace the next project or its unsaved 
     await consoleSave(page).click();
     await page.evaluate(() => { location.hash = '#/projects/201/basic'; });
     await expect(page.locator('#project-page .project-head h1')).toHaveText('基本与自动化');
-    await expect(page.locator('#project-page .project-head .project-head-scope')).toHaveText('other / project-201');
+    await expect(page.locator('#console-project')).toContainText('project-201');
     await expect(page.getByLabel('基准分支', { exact: true })).toHaveValue(otherBranch);
     await page.getByLabel('基准分支', { exact: true }).fill('new-project-draft');
     release(); await page.unrouteAll({ behavior: 'wait' });
@@ -138,7 +138,7 @@ test('member read failures replace previous grants, and a project administrator 
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), member = await context.newPage();
     try {
       await login(member, f, '/#/projects/101/members', 'project-member', password);
-      await expect(member.locator('.project-nav a')).toHaveCount(8);
+      await expect(member.locator('.project-nav a')).toHaveCount(7);
       await expect(member.locator('.project-nav a[href="#/projects/101/roles"]')).toHaveCount(0);
       await expect(member.locator('.project-nav a[href="#/projects/101/members"]')).toHaveCount(1);
       await expect(member.locator('.project-nav a[href="#/projects/101/admin"]')).toHaveCount(0);
@@ -264,7 +264,7 @@ test.describe('project-danger-tasks', () => {
       const impact = page.locator('[data-project-danger-tasks]');
       await expect(impact).toBeVisible();
       await expect(impact).toContainText('当前 2 项任务在推进中');
-      await expect(page.locator('.project-danger a[href="#/projects/101/overview/active"]')).toHaveText(/查看推进中的任务/);
+      await expect(page.locator('.project-danger a[href="#/projects/101/tasks/running"]')).toHaveText(/查看推进中的任务/);
 
       // A count that cannot be read is not zero: the line says so and offers the existing refresh.
       await page.route('**/api/tasks?**', route => route.fulfill({ status: 503, json: { error: 'tasks_unavailable' } }));
@@ -305,13 +305,13 @@ test.describe('eval-task-bank-ui', () => {
       await expect(flagCard).toContainText('实验性 · 未正式发布');
       await expect(flagCard).toContainText('已关闭（默认关闭）');
       // No eval tab in the roles sub-navigation, and no eval bank content anywhere.
-      const tabs = page.getByRole('navigation', { name: '角色与工作流页签' });
-      await expect(tabs.getByRole('link')).toHaveText(['团队角色', '技能']);
+      const tabs = page.getByRole('navigation', { name: 'AI 团队' });
+      await expect(tabs.getByRole('link')).toHaveText(['角色池', '角色配置', '技能']);
       await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
       // A stale ?tab=eval address (or legacy admin?tab=eval) falls back safely instead of rendering eval content.
       await page.goto(f.h.admin + '/#/projects/101/admin?tab=eval');
       await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=eval$/);
-      await expect(tabs.locator('[aria-current=page]')).toHaveText('团队角色');
+      await expect(tabs.locator('[aria-current=page]')).toHaveText('角色配置');
       await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
       // Red line: with the flag off the console never asks the eval API at all.
       expect(evalPaths).toEqual([]);
@@ -454,10 +454,10 @@ test.describe('eval-task-bank-ui', () => {
 });
 
 test.describe('flatten-settings-nav', () => {
-  const projectSettings = [['基本与自动化','basic'],['自动化规则','automation'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与权限','members'],['接入与对外','integrations'],['审批策略','approval-policy']];
+  const projectSettings = [['基本与自动化','basic'],['模型','model'],['运行环境','machine'],['成员与权限','members'],['接入与对外','integrations'],['审批策略','approval-policy'],['操作记录','audit']];
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
 
-  test('project settings expose 8 role-uniform business categories and share the phone picker', async ({ page, browser }) => {
+  test('project settings expose 7 role-uniform business categories and share the phone picker', async ({ page, browser }) => {
     test.setTimeout(120000);
     const h = await harness(undefined, manager, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors=[];
     page.on('pageerror', e=>errors.push(e.message));
@@ -490,7 +490,7 @@ test.describe('flatten-settings-nav', () => {
           expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
         }
       }
-      await page.reload(); await expect(categories.locator('[aria-current=page]')).toHaveText('审批策略');
+      await page.reload(); await expect(categories.locator('[aria-current=page]')).toHaveText('操作记录');
 
       // Non-super-admin project_admin sees the exact same 6 business categories, and legacy #/projects/101/admin redirects to basic.
       const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } }), member = await ctx.newPage();

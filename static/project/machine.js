@@ -1251,7 +1251,7 @@ function machineStatus() {
   environmentButtons(env, environment.running_tasks?.length > 0, reloadProject, error).forEach((control,index)=>{control.id='computer-action-'+index;if(!available)control.disabled=true;lifecycle.append(control);}); machine.append(lifecycle);
   const work=card('运行与排队记录'), count=value=>Array.isArray(value)?value.length:'未知';
   work.append(facts([['运行任务记录',count(environment.running_tasks)],['排队任务记录',count(environment.queued_tasks)]]),
-    consoleLink(`#/projects/${current.id}/activity`,'查看运行与排队任务','与本页使用同一项目电脑记录'),note('任务记录与电脑连接分别读取；配置页的项目任务并发与角色容量是不同限制。'));
+    consoleLink(`#/projects/${current.id}/tasks/running`,'查看运行与排队任务','与本页使用同一项目电脑记录'),note('任务记录与电脑连接分别读取；配置页的项目任务并发与角色容量是不同限制。'));
   return [machine, usageCard(), work];
 }
 let usage = null;
@@ -1320,27 +1320,24 @@ function preparationCard(pc, known = true, canConfigure = false) {
 let projectStatusRead = 0;
 async function refreshProjectStatus(token) {
   clearTimeout(projectTimer);
-  if (token !== renderToken || !['machine', 'activity'].includes(current?.section)) return;
-  if (current.section === 'machine' && ['secrets', 'ssh'].includes(projectQueryParams().get('tab') || '')) return;
-  const target=current,id=target.id,section=target.section,tab=projectQueryParams().get('tab')||'',read=++projectStatusRead;
+  if (token !== renderToken || current?.section !== 'machine') return;
+  if (['secrets', 'ssh'].includes(projectQueryParams().get('tab') || '')) return;
+  const target=current,id=target.id,tab=projectQueryParams().get('tab')||'',read=++projectStatusRead;
   const settled=promise=>promise.then(value=>({value}),error=>({error}));
   const [environment, stats] = await Promise.all([settled(api('/api/environments/' + id)),
-    section === 'machine' ? settled(api(`/api/environments/${id}/stats`).then(r => r.stats)) : {value:null}]);
+    settled(api(`/api/environments/${id}/stats`).then(r => r.stats))]);
   const currentTab = projectQueryParams().get('tab') || '';
-  if (token !== renderToken || read!==projectStatusRead || current!==target || current.section!==section || (section === 'machine' && currentTab !== tab)) return;
+  if (token !== renderToken || read!==projectStatusRead || current!==target || current.section!=='machine' || currentTab !== tab) return;
   // These manager answers describe the computer/service, not the signed-in actor's project access.
   const managerStatsError=stats.error&&['project_not_registered','unauthorized','resource_ownership_mismatch'].includes(stats.error.code);
   const errors=[environment.error,managerStatsError?null:stats.error],revoked=errors.find(err=>err&&[401,403].includes(err.status))||(target.environment&&errors.find(err=>err?.status===404));
-  if(revoked){target.environment=null;usage=null;$(target.globalSettings ? 'settings-panel' : 'project-page').replaceChildren(consoleState('项目电脑暂不可访问','原记录和配置已清除。'+revoked.message,{tone:'error',retry:()=>target.globalSettings?route():renderProject({id,section})}));return;}
+  if(revoked){target.environment=null;usage=null;$(target.globalSettings ? 'settings-panel' : 'project-page').replaceChildren(consoleState('项目电脑暂不可访问','原记录和配置已清除。'+revoked.message,{tone:'error',retry:()=>target.globalSettings?route():renderProject({id,section:'machine'})}));return;}
   if (environment.value) target.environment = environment.value;
   target.environmentReadError=environment.error?.message||'';
   $(target.globalSettings ? 'settings-panel' : 'project-page').querySelectorAll('[data-project-environment-state]').forEach(node=>node.replaceWith(projectEnvironmentState()));
-  if (section === 'machine') {
-    usage = { id, stats:stats.error?(usage?.id===id?usage.stats:null):stats.value, error:stats.error?.message||'' };
-    const status = $('machine-status');if(status){const focused=status.contains(document.activeElement)?document.activeElement.id:null;keepOpen(status, () => status.replaceChildren(...machineStatus()));if(focused)document.getElementById(focused)?.focus({preventScroll:true});}
-    const buildStatus = $('machine-build-status');if(buildStatus){const focused=buildStatus.contains(document.activeElement)?document.activeElement.id:null;keepOpen(buildStatus, () => buildStatus.replaceChildren(...machineBuildStatus()));if(focused)document.getElementById(focused)?.focus({preventScroll:true});}
-  }
-  else { const box = $('activity-status'); if (box) keepOpen(box, () => box.replaceChildren(...activityCards())); }
+  usage = { id, stats:stats.error?(usage?.id===id?usage.stats:null):stats.value, error:stats.error?.message||'' };
+  const status = $('machine-status');if(status){const focused=status.contains(document.activeElement)?document.activeElement.id:null;keepOpen(status, () => status.replaceChildren(...machineStatus()));if(focused)document.getElementById(focused)?.focus({preventScroll:true});}
+  const buildStatus = $('machine-build-status');if(buildStatus){const focused=buildStatus.contains(document.activeElement)?document.activeElement.id:null;keepOpen(buildStatus, () => buildStatus.replaceChildren(...machineBuildStatus()));if(focused)document.getElementById(focused)?.focus({preventScroll:true});}
   const activeBuild = ['queued', 'building', 'cancelling'].includes(target.environment?.environment?.computer?.build?.state);
   projectTimer = setTimeout(() => refreshProjectStatus(token), activeBuild ? 2500 : 5000);
 }
