@@ -21,8 +21,12 @@ test('project settings catalog exposes 8 role-uniform business sections includin
     assert.equal(page.run("projectSectionCaption('automation')"), '自动化规则', role);
     assert.equal(page.run("projectSectionCaption('members')"), '成员与权限', role);
     assert.equal(page.run("projectSectionCaption('integrations')"), '接入与对外', role);
+    assert.equal(page.run("projectSectionCaption('board-editor')"), '公开看板', role);
+    assert.equal(page.run("isProjectSettingsSection('board-editor')"), false, role);
+    assert.ok(Array.from(page.run('projectWorkSections().map(([k]) => k)')).includes('board-editor'), role);
     assert.deepEqual(Array.from(page.run('projectNavigationGroups().map(([title]) => title)')), ['项目工作', '设置'], role);
     assert.ok(Array.from(page.run('projectNavigationGroups()[0][1].map(([k]) => k)')).includes('ai/roles'), role);
+    assert.ok(Array.from(page.run('projectNavigationGroups()[0][1].map(([k]) => k)')).includes('board-editor'), role);
   }
 });
 

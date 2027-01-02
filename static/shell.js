@@ -897,7 +897,7 @@ consoleIcon.shapes = {
 function consoleIconName(href) {
   const path = String(href || '').replace(/^#/, '');
   if (/^\/projects\/[^/]+\/overview/.test(path) || path === '/projects') return 'home';
-  if (/\/board(?:\/|$)/.test(path)) return 'board';
+  if (/\/board(?:-editor)?(?:\/|\?|$)/.test(path)) return 'board';
   if (/\/new-task(?:\/|$)/.test(path)) return 'plus';
   if (/\/inbox(?:\/|$)/.test(path)) return 'inbox';
   if (/\/management(\/|$)/.test(path) || path === '/management') return 'chat';
