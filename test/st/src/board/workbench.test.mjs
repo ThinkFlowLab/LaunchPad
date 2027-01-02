@@ -289,51 +289,6 @@ test('GET /api/repositories/:id/workbench aggregates all 4 collaboration section
   assert.equal((await admin('/api/repositories/999/workbench')).status, 404);
 });
 
-test('GET /api/workbench aggregates across authorized projects, filters by repository_id, and enforces RBAC revocation', async t => {
-  const { h, admin } = await fixture(t);
-  const store = h.store;
-  const now = new Date().toISOString();
-
-  await seedObj(store, '101', 'issue', 1, 'Repo 101 decision', { lastSeen: now });
-  await seed(store,
-    `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,result,object_number,created_at,updated_at)
-     VALUES('t-101-dec','101','review.issue','succeeded','P1','检视 #1',?,1,?,?)`,
-    JSON.stringify({ conclusion: 'needs_information', human_action: '补充复现日志' }), now, now,
-  );
-  await seed(store,
-    `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,error_code,created_at,updated_at)
-     VALUES('t-202-blk','202','review.issue','failed','P0','Repo 202 失败','model_unavailable',?,?)`,
-    now, now,
-  );
-
-  // Super admin sees both repos
-  const all = await admin('/api/workbench');
-  assert.equal(all.status, 200);
-  assert.equal(all.value.counts.decisions, 1);
-  assert.equal(all.value.counts.blockers, 1);
-  assert.equal(all.value.repositories.length, 2);
-
-  // Filtered to repo 101
-  const only101 = await admin('/api/workbench?repository_id=101');
-  assert.equal(only101.status, 200);
-  assert.equal(only101.value.counts.decisions, 1);
-  assert.equal(only101.value.counts.blockers, 0);
-
-  // Member scoped to 101 sees only 101 and gets 403 for 202 and after revocation
-  const password = testPassword();
-  const user = (await admin('/api/users', 'POST', { username: 'wb-member', password, repository_ids: ['101'] })).value.user;
-  const member = h.client();
-  await member('/api/auth/login', 'POST', { username: 'wb-member', password });
-  const mAll = await member('/api/workbench');
-  assert.equal(mAll.status, 200);
-  assert.equal(mAll.value.counts.decisions, 1);
-  assert.equal(mAll.value.counts.blockers, 0);
-  assert.equal((await member('/api/workbench?repository_id=202')).status, 403);
-
-  await admin('/api/project-admin-assignments', 'PUT', { user_id: user.id, repository_ids: [] });
-  assert.equal((await member('/api/workbench?repository_id=101')).status, 403);
-});
-
 test('POST /api/tasks/:id/respond-decision records human decision, re-queues needs_help/needs_replan, and rejects invalid/unauthorized requests', async t => {
   const { h, admin } = await fixture(t);
   const store = h.store;
@@ -501,12 +456,7 @@ test('workbench decision scan does not silently truncate past 200 waiting decisi
   assert.equal(repoWb.value.counts.decisions, 205);
   assert.equal(repoWb.value.decisions.length, 205);
   assert.ok(repoWb.value.decisions.some(d => d.task_id === 't-dec-205'));
-
-  const globalWb = await admin('/api/workbench');
-  assert.equal(globalWb.status, 200);
-  assert.equal(globalWb.value.counts.decisions, 205);
-  assert.equal(globalWb.value.decisions.length, 205);
-  assert.ok(globalWb.value.decisions.some(d => d.task_id === 't-dec-205'));
+  assert.equal((await admin('/api/board/attention')).value.decide, 205);
 });
 
 test('role-board?recent=1 builtin skill fallback resolves numeric latest_version instead of NaN/null', async t => {

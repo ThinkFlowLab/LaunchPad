@@ -84,7 +84,7 @@ test('the shared shell groups projects by organization and keeps the selected pr
       await page.goto(h.admin + '/#/projects/101/tasks');
       await expect(page.locator('#console-permission [data-permission]')).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      if (width < 768) expect(await page.locator('#console-mobile-nav a').count()).toBe(3);
+      if (width < 768) expect(await page.locator('#console-mobile-nav a').count()).toBe(4);
     }
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
@@ -197,7 +197,7 @@ test.describe('admin-area', () => {
       // On the phone the account menu carries Agent API 与 Skill, 个人设置, and 系统设置.
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto(h.admin + '/#/projects');
-      await clickAccountMenuEntry(page, '系统设置', ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
+      await clickAccountMenuEntry(page, '系统设置', ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '用量', '飞书会话']);
       await expect(page).toHaveURL(/#\/settings\/access$/);
       const picker = page.getByLabel('当前页面', { exact: true });
       await expect(picker).toBeVisible();
@@ -227,7 +227,7 @@ test.describe('admin-area', () => {
 
         await member.setViewportSize({ width: 390, height: 844 });
         await member.goto(h.admin + '/#/projects');
-        await openAccountMenu(member, ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
+        await openAccountMenu(member, ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '用量', '飞书会话']);
         await expect(member.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
 
         // Remaining management addresses still open. #/events is not a page.
@@ -280,13 +280,13 @@ test.describe('primary-nav', () => {
 
       await page.setViewportSize({ width: 1440, height: 900 });
       await login(page, h, 'nav-member', password);
-      expect(await visiblePrimaryCaptions(page)).toEqual(['工作台', '项目', '助手', '飞书会话', 'Agent API 与 Skill', '个人设置', '系统设置']);
+      expect(await visiblePrimaryCaptions(page)).toEqual(['待处理', '项目', '任务', '用量', '助手', '飞书会话', 'Agent API 与 Skill', '个人设置', '系统设置']);
       for (const name of ['更多功能', '存储', '全局设置']) await expect(page.locator('#console-sidebar').getByRole('link', { name, exact: true })).toHaveCount(0);
       await expect(page.locator('#console-sidebar').getByRole('button', { name: '仓库事件', exact: true })).toHaveCount(0);
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(1440);
 
       const sidebar = page.locator('#console-sidebar');
-      // #50 S2: 用量 lives in the project work navigation; the all-projects rail carries the four top-level pages.
+      // 用量 is an entry of a project and of all projects.
       await switchConsoleProject(page, '101');
       await sidebar.getByRole('link', { name: '用量', exact: true }).click();
       await expect(page).toHaveURL(/#\/projects\/101\/costs$/);
@@ -313,27 +313,27 @@ test.describe('primary-nav', () => {
       await switchConsoleProject(page, '');
       await page.setViewportSize({ width: 768, height: 900 });
       await expect(page.locator('#console-sidebar')).toBeVisible();
-      expect(await visiblePrimaryCaptions(page)).toEqual(['工作台', '项目', '助手', '飞书会话', 'Agent API 与 Skill', '个人设置', '系统设置']);
+      expect(await visiblePrimaryCaptions(page)).toEqual(['待处理', '项目', '任务', '用量', '助手', '飞书会话', 'Agent API 与 Skill', '个人设置', '系统设置']);
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(768);
 
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto(h.admin + '/#/projects');
       await expect(page.locator('#console-sidebar')).toBeHidden();
       await expect(page.locator('#console-mobile-nav')).toBeVisible();
-      await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手']);
+      await expect(page.locator('#console-mobile-nav a')).toHaveText(['待处理', '项目', '任务', '助手']);
       const boxes = await page.locator('#console-mobile-nav a').evaluateAll(nodes =>
         nodes.map(n => ({ width: n.getBoundingClientRect().width, height: n.getBoundingClientRect().height })));
       expect(boxes.every(b => b.width >= 44 && b.height >= 44)).toBe(true);
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
-      await page.locator('#console-mobile-nav').getByRole('link', { name: '工作台', exact: true }).click();
-      await expect(page.getByTestId('workbench-home')).toBeVisible();
+      await page.locator('#console-mobile-nav').getByRole('link', { name: '待处理', exact: true }).click();
+      await expect(page.getByTestId('inbox')).toBeVisible();
       // The phone reaches 个人设置 and 系统设置 from the account menu, and 监控与存储 from 系统设置's page picker.
       await page.locator('#console-account').click();
       await page.locator('#console-account-menu').getByRole('link', { name: '个人设置', exact: true }).click();
       await expect(page).toHaveURL(/#\/identity$/);
       const picker = page.getByLabel('当前页面', { exact: true });
       await expect(picker.locator('option')).toHaveText(personal);
-      await clickAccountMenuEntry(page, '系统设置', ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
+      await clickAccountMenuEntry(page, '系统设置', ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '用量', '飞书会话']);
       await expect(page).toHaveURL(/#\/settings\/feishu$/);
       await expect(picker.locator('option[value="#/settings/storage"]')).toHaveText('监控与存储');
       await picker.selectOption('#/settings/storage');

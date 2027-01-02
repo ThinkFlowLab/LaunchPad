@@ -134,8 +134,9 @@ for (const width of [1440, 390]) test(`在 ${width} 宽度下通过管理助手�
     await adminPage.getByLabel('用户名', { exact: true }).fill('administrator');
     await adminPage.getByLabel('密码', { exact: true }).fill(f.password);
     await adminPage.getByRole('button', { name: '登录', exact: true }).click();
-    const requestCard = adminPage.getByTestId('start-requests').locator('.start-request');
-    await expect(requestCard).toContainText('fixture/project-103');
+    const requestCard = adminPage.getByTestId('inbox-detail').locator('.start-request'), requestRow = adminPage.locator('.inbox-row').filter({ hasText: 'fixture/project-103' });
+    await expect(requestRow).toContainText('等你同意启动'); await requestRow.click();
+    await expect(adminPage.getByTestId('inbox-detail').getByRole('heading', { level: 2 })).toHaveText('fixture/project-103');
     await expect(requestCard).toContainText('可开 PR');
     await expect(requestCard).toContainText('@administrator 于');
     await requestCard.locator('.start-request-profile summary').click();
@@ -144,7 +145,7 @@ for (const width of [1440, 390]) test(`在 ${width} 宽度下通过管理助手�
     await expect(requestCard.getByRole('group', { name: '权限上限', exact: true }).getByLabel('可开 PR', { exact: true })).toBeChecked();
     await shot(adminPage, '05-inbox-request');
     await requestCard.getByRole('button', { name: '确认同意并启动' }).click();
-    await expect(adminPage.getByTestId('start-requests')).toHaveCount(0);
+    await expect(requestRow).toHaveCount(0);
     await adminContext.close();
 
     // Turn 3: apply policy + labels and create the CI workflow PR development task directly without a confirmation card.

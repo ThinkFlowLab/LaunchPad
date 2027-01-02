@@ -4,7 +4,8 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 
 // 任务: the one list of a project's work, and the addresses of the pages it replaced.
 // shell.js draws the whole chrome when it loads; the page needs only its icons and its sidebar number.
-const shell = `var consoleIcon = name => Object.assign(element('svg', ''), { icon: name }), syncWorkCount = (id, total) => { window.sidebarCount = [id, total]; };`;
+const shell = `var consoleIcon = name => Object.assign(element('svg', ''), { icon: name }), syncWorkCount = (id, total) => { window.sidebarCount = [id, total]; },
+  pageHead = title => { const head = element('div', '', 'project-head'); head.append(element('h1', title)); return head; }, replaceConsoleAddress = hash => { location.hash = hash; };`;
 const scripts = ['static/app.js', 'static/views.js', 'static/project.js', 'static/workbench.js', 'static/overview.js', 'static/workspace.js'];
 const textOf = node => [node.textContent, ...(node.children || []).map(textOf)].join(' ').replace(/\s+/g, ' ').trim();
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -36,16 +37,15 @@ async function open(t, hash, { respond = () => null, project = {} } = {}) {
   page.run(`
     Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } });
     document.createTextNode = text => Object.assign(document.createElement('#text'), { textContent: String(text) });
-    history.replaceState = (_state, _title, next) => { location.hash = next; };
     var CSS = { escape: value => value }, getSelection = () => '';
     ${shell}
     window.polls = []; setTimeout = (fn, ms) => ms === 5000 ? window.polls.push(fn) : 0;
   `);
   t.after(() => page.run('current = null'));
   const settle = () => new Promise(resolve => setTimeout(resolve, 25));
-  const item = /\/tasks(?:\/(\w+))?/.exec(hash)[1] || null;
-  const [root] = page.run(`me = { id: 'u1', role: 'super_admin' }; location.hash = ${JSON.stringify(hash)};
-    current = Object.assign({ id: '101', section: 'tasks', item: ${JSON.stringify(item)}, repository: { id: '101', full_name: 'acme/app' }, policy: { enabled: true }, canWriteTasks: true, canConfigure: true }, ${JSON.stringify(project)});
+  const everywhere = hash.startsWith('#/tasks'), item = /\/tasks(?:\/(\w+))?/.exec(hash)[1] || null;
+  const [root] = page.run(`me = { id: 'u1', role: 'super_admin' }; tab = 'tasks'; location.hash = ${JSON.stringify(hash)};
+    current = ${everywhere} ? null : Object.assign({ id: '101', section: 'tasks', item: ${JSON.stringify(item)}, repository: { id: '101', full_name: 'acme/app' }, policy: { enabled: true }, canWriteTasks: true, canConfigure: true }, ${JSON.stringify(project)});
     workSection()`);
   await settle();
   return { page, root, urls, settle, poll: async () => { page.run('window.polls.shift()()'); await settle(); }, lists: () => urls.filter(url => url.startsWith('/api/board/delivery-progress?')).map(url => new URLSearchParams(url.split('?')[1])) };
@@ -88,6 +88,12 @@ test('a row names the thing, where it stands, who owns it and how long it has wa
 
   // Without a title the number stands in for it, once.
   assert.equal(textOf(row(work({ title: null, object_type: 'pr', number: 9, count_key: 'pr:101:9' })).querySelector('.work-thing')), 'PR #9');
+
+  // A request to start a repository has nothing to unfold: the row leads to the request in 待处理.
+  const asked = row(work({ object_type: 'request', number: null, title: null, full_name: 'acme/new', stages: [], owner: null, count_key: 'request:r-1', detail_url: '#/inbox?item=request%3Ar-1' }));
+  assert.deepEqual([asked.querySelectorAll('button').length, asked.querySelector('.work-title').textContent], [0, 'acme/new']);
+  page.run("location.hash = '#/tasks?tab=all'; globalThis.getSelection = () => '';"); asked.querySelector('.work-row-main').click();
+  assert.equal(page.run('location.hash'), '#/inbox?item=request%3Ar-1');
 
   // A task of its own has no stages: one bar, its short id and its priority.
   const single = work({ object_type: 'task', number: null, title: '项目模型配置缺失', attention: 'stopped', stages: [], owner: null, count_key: 'task:t-1', detail_url: '#/tasks/t-1',
@@ -171,4 +177,21 @@ test('the page says what stops the project only when it does, and points to wher
   // Required checks matter on the tab of things that wait for them.
   const checks = await open(t, '#/projects/101/tasks/checks', { respond: url => url.startsWith('/api/board/delivery-progress?') ? [200, { items: [], totals, counts, total: 0, required_checks_configured: false }] : null });
   assert.equal(checks.root.querySelector('.work-notice').querySelector('a').href, '#/projects/101/basic?focus=required-checks');
+});
+
+test('for all projects the page lists what nobody has to handle, and its tabs are parameters of the address', async t => {
+  const { root, page, lists, urls, settle } = await open(t, '#/tasks?tab=checks&type=pr');
+  // What waits for a person is 待处理; no number of a project's own tab is repeated here.
+  assert.deepEqual(plain(root.querySelectorAll('.project-subtab').map(link => link.href)), ['#/tasks?type=pr', '#/tasks?tab=checks&type=pr', '#/tasks?tab=done&type=pr', '#/tasks?tab=all&type=pr']);
+  assert.deepEqual([lists()[0].get('bucket'), lists()[0].get('repository_id'), lists()[0].get('object_type')], ['waiting_ci_or_queue', null, 'pr']);
+  assert.deepEqual(plain(page.run('window.sidebarCount')), ['', 25], 'the sidebar number of all projects follows the same read');
+  assert.ok(!urls.some(url => url.endsWith('/workbench/status')), 'nothing of one project is read');
+  // A row names its repository.
+  const ref = root.querySelector('.work-ref'); assert.deepEqual([ref.textContent, ref.title], ['app #24', 'acme/app']);
+  root.querySelector('[data-work-chip=type]').click(); await settle();
+  assert.equal(page.run('location.hash'), '#/tasks?tab=checks');
+
+  // The first tab is what runs; the address of a task is never taken for a tab.
+  assert.equal((await open(t, '#/tasks')).lists()[0].get('bucket'), 'bot_working');
+  assert.equal(page.run("addressTab('#/tasks')"), 'tasks'); assert.equal(page.run("addressTab('#/tasks/abc')"), 'task');
 });

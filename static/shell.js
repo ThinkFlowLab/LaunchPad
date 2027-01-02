@@ -1,7 +1,6 @@
 // Shared navigation wraps the existing console; business pages keep their routes and renderers.
 const consoleMedia = matchMedia('(max-width:767px)');
 let consoleOwner = null, consoleRouteKey = null, accountMenuRoute = '';
-let consoleInboxProjectFilter = '', consoleInboxRepos = [], consoleInboxCount = 0;
 const consolePositions = new Map();
 const CONSOLE_DISPATCH_BACKLOG_POLL_MS = 60_000;
 let consoleDispatchBacklog = null, consoleDispatchBacklogOwner = null;
@@ -152,35 +151,36 @@ function syncDispatchBacklogWatch(signedIn) {
   }
 }
 
-function syncConsoleInboxBadge(total) {
-  consoleInboxCount = Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : 0;
-  const mobileLink = $('console-mobile-nav')?.querySelector('a[data-page="workbench"]');
-  if (mobileLink) {
-    if (consoleInboxCount > 0) mobileLink.dataset.unread = '1';
-    else delete mobileLink.dataset.unread;
-  }
-}
-// The number beside 任务: how many things in the project wait for a person. The 任务 page passes the number its list came
-// with, so both always agree; elsewhere it is read from the same source, at most every 15 seconds.
-let workCountRead = null;
+// How many things wait for a person: beside 任务 in a project, beside 待处理 for all projects, and a dot on 待处理 in the
+// phone bar. 任务 and 待处理 pass the number their list came with, so both always agree; elsewhere it is read from the same
+// source, at most every 15 seconds.
+const workCounts = new Map();
+/** What is known for the signed-in account; nobody is signed in yet while the console starts. */
+const knownWorkCount = id => { const known = workCounts.get(id); return me && known?.owner === me ? known : null; };
+/** `id` is a project, or '' for all of them. */
 function syncWorkCount(id, total = null) {
-  const nav = document.querySelector('.console-primary-nav');
-  if (!nav || !me || consoleScope() !== id) return;
-  const paint = count => {
-    const link = nav.querySelector('[data-console-nav="tasks"]');
-    if (!link) return;
-    if (count) { link.dataset.count = String(count); link.setAttribute('aria-label', t('nav.project_tasks_count', { count })); }
-    else { delete link.dataset.count; link.removeAttribute('aria-label'); }
-  };
-  const fresh = workCountRead?.id === id && workCountRead.owner === me && Date.now() - workCountRead.time < 15_000;
-  if (total === null && fresh) { paint(workCountRead.total); return; }
-  const read = workCountRead = { id, owner: me, time: Date.now(), total: total ?? (workCountRead?.id === id ? workCountRead.total : 0) };
-  paint(read.total);
+  if (!me) return;
+  const known = knownWorkCount(id);
+  if (total === null && known && Date.now() - known.time < 15_000) { paintWorkCount(); return; }
+  const read = { owner: me, time: Date.now(), total: total ?? known?.total ?? 0 };
+  workCounts.set(id, read); paintWorkCount();
   if (total !== null) return;
-  api('/api/board/attention?repository_id=' + encodeURIComponent(id)).then(data => {
-    if (workCountRead !== read || read.owner !== me || consoleScope() !== id) return;
-    read.total = data.total; paint(data.total);
+  api('/api/board/attention' + (id ? '?repository_id=' + encodeURIComponent(id) : '')).then(data => {
+    if (workCounts.get(id) !== read || read.owner !== me) return;
+    read.total = data.total; paintWorkCount();
   }).catch(() => {});
+}
+function paintWorkCount() {
+  const scope = consoleScope() || '', count = id => knownWorkCount(id)?.total || 0;
+  const entry = document.querySelector(`.console-primary-nav [data-console-nav="${scope ? 'tasks' : 'inbox'}"]`), bar = $('console-mobile-nav')?.querySelector('a[data-page="inbox"]');
+  if (entry) {
+    if (count(scope)) { entry.dataset.count = String(count(scope)); entry.setAttribute('aria-label', t(scope ? 'nav.project_tasks_count' : 'nav.inbox_count', { count: count(scope) })); }
+    else { delete entry.dataset.count; entry.removeAttribute('aria-label'); }
+  }
+  if (bar) {
+    if (count('')) bar.dataset.unread = '1'; else delete bar.dataset.unread;
+    bar.setAttribute('aria-label', count('') ? t('nav.inbox_count', { count: count('') }) : t('nav.inbox'));
+  }
 }
 
 const consoleGaps = new Map();
@@ -219,32 +219,29 @@ const consoleAttention = {
   needs_help: ['需要帮助', 'Manager 已明确请求外部帮助；查看所需操作与恢复条件。'],
   needs_replan: ['需要重新规划', '查看验收缺口和已有产物，再决定下一步。']
 };
-function consoleInboxRoute() {
-  return /^#\/inbox(?:\/(all|[1-9]\d*))?(?:\/(\d+))?$/.exec(location.hash);
-}
+// A task opened from 待处理 can send the reader to a settings page; that page links back to where they were.
 let consoleInboxReturn = null;
-function captureConsoleInbox(taskId) {
-  return consoleInboxRoute() ? { address: location.hash, actor: me, taskId, y: scrollY } : null;
-}
 function rememberInboxReturn(origin, repositoryId) {
-  consoleInboxReturn = origin && origin.actor === me ? { ...origin, repositoryId } : null;
+  consoleInboxReturn = origin?.actor === me && inboxPage(origin.address) ? { ...origin, repositoryId } : null;
 }
 function inboxReturnLink(repositoryId) {
   const origin = consoleInboxReturn;
   if (!origin || origin.actor !== me || String(origin.repositoryId) !== String(repositoryId)) return null;
-  return consoleLink(origin.address, '返回待处理列表', '重新读取原来的项目范围和分页；配置保存不代表任务已恢复。');
+  const back = consoleLink(origin.address, t('inbox.back'));
+  // Back to the button that opened the task, as closing the task would.
+  back.addEventListener('click', () => { pendingTaskReturn = { address: origin.address, actor: me, taskId: origin.taskId, y: origin.y }; });
+  return back;
 }
-async function refreshInboxAfterTask(origin) {
-  const live = () => me === origin.actor && tab === 'inbox' && location.hash === origin.address && !taskView.open;
-  if (!live()) return;
-  const request = ++renderVersion;
-  await renderConsoleInbox(request);
-  if (!live() || request !== renderVersion) return;
-  restoreInboxPosition(origin);
+/** The head of a page that belongs to no project, like projectHeader() in one. */
+function pageHead(title) {
+  const head = element('div', '', 'project-head'), group = element('div', '', 'title-group');
+  group.append(element('h1', title)); head.append(group); return head;
 }
-function restoreInboxPosition(origin) {
-  const target = document.querySelector(`[data-attention-task="${CSS.escape(origin.taskId)}"]`) || $('console-page').querySelector('.console-inbox-filters button');
-  scrollTo(0, origin.y); target?.focus({ preventScroll: true });
+/** Another address for the page that is open: a filter, or what was chosen in a list. Nothing is drawn again. */
+function replaceConsoleAddress(hash) {
+  const same = consoleRouteKey === location.hash;
+  history.replaceState(history.state, '', hash);
+  if (same) consoleRouteKey = location.hash;
 }
 // Same wording as the task detail (static/views.js): the list must not invent a second name for a level.
 const consolePriority = { P0: '紧急止损', P1: '核心阻塞', P2: '正常开发', P3: '非核心完善' };
@@ -259,21 +256,6 @@ function waitedFor(iso) {
   if (hours < 24) return restMinutes ? `${hours} 小时 ${restMinutes} 分钟` : `${hours} 小时`;
   const days = Math.floor(hours / 24), restHours = hours % 24;
   return restHours ? `${days} 天 ${restHours} 小时` : `${days} 天`;
-}
-function consoleTaskRow(row, attention = false, { headingTag = 'h2' } = {}) {
-  const item = element('article', '', 'console-attention-row'), text = element('div');
-  const guidance = attention && consoleAttention[row.status], priority = row.priority || 'P2', stopText = taskStopText(row);
-  const level = consolePriority[priority] ? `${priority} ${consolePriority[priority]}` : priority;
-  // A waiting item says which level it is: P0 and P2 look alike otherwise, and the list is sorted by age, not urgency.
-  text.append(element('p', `${row.full_name || row.repository_id} · ${guidance?.[0] || projectTaskLabel(row)}${guidance ? ' · ' + level : ''}`, 'eyebrow'), element(headingTag, humanTaskTitle(row)));
-  if (guidance) text.append(element('p', stopText || row.error_cause?.action || guidance[1]));
-  if (row.origin) text.append(element('p', taskOriginCaption(row.origin), 'muted'));
-  if (row.error_code && !stopText) text.append(element('p', row.error_code, 'muted'));
-  const waited = guidance ? waitedFor(row.updated_at) : null;
-  text.append(waited ? element('p', `已等待 ${waited}，最近状态变更于 ${timestamp(row.updated_at) || '未知时间'}`, 'muted')
-    : element('p', `更新于 ${timestamp(row.updated_at) || '未知时间'}`, 'muted'));
-  const open = button('查看任务', () => openTask(row.id).catch(error)); open.dataset.attentionTask = row.id;
-  item.dataset.taskId = row.id; item.append(text, state(row.status), open); return item;
 }
 // #699: one plain sentence for where the work came from and who took it. The stored kinds (event / operator / role) and
 // role ids are not words a reader knows; role names come from the task's project, and the conversation id
@@ -297,13 +279,13 @@ function syncConsoleNavigation(repo) {
   const isAgentTokensPage = !project && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash);
   const active = tab === 'task' ? null : project ? projectEntryOf(project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
-  // A project's own pages first; the assistant and the Feishu conversations, which are not part of it, follow a divider.
+  // The pages of the project, or of all projects, first; the assistant and the Feishu conversations follow a divider.
   // #56: conversations have no project dimension, so their address stays the platform one inside a project too.
   const canRelease = current?.id === id && current.canRelease;
   const rows = [
     ...(id ? [...projectWorkEntries({ canRelease }), ['basic', t('nav.project_settings')]].map(([key, caption]) => ({ key, caption, href: `#/projects/${id}/${key}` }))
-      : [['workbench', t('nav.workbench')], ['projects', t('nav.projects')]].map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, null) }))),
-    { key: 'management', caption: t('nav.assistant'), href: consolePageAddress('management', id), divider: !!id },
+      : [['inbox', t('nav.inbox')], ['projects', t('nav.projects')], ['tasks', t('nav.project_tasks')], ['costs', t('nav.costs')]].map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, null) }))),
+    { key: 'management', caption: t('nav.assistant'), href: consolePageAddress('management', id), divider: true },
     { key: 'conversations', caption: t('nav.conversations'), href: '#/conversations' }];
   const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
   const settingsHref = typeof defaultSettingsAddress === 'function' ? defaultSettingsAddress() : '#/settings/access';
@@ -331,8 +313,9 @@ function syncConsoleNavigation(repo) {
     }
   };
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
-  if (id && !consoleMedia.matches && current?.id === id && current.repository && !current.unavailable) syncWorkCount(id);
-  syncConsoleInboxBadge(consoleInboxCount);
+  // The phone bar counts all projects everywhere; the sidebar what it is about. 待处理 and 任务 bring the number themselves.
+  const scope = consoleMedia.matches ? '' : id || '';
+  if (!scope ? tab !== 'inbox' : current?.id === id && current.repository && !current.unavailable) syncWorkCount(scope); else paintWorkCount();
 }
 function syncConsoleHeaderHeight() {
   const header = document.querySelector('body > header');
@@ -411,7 +394,7 @@ function syncConsoleShell() {
     if (typeof resetScheduleViews === 'function') resetScheduleViews();
     if (typeof resetPersonalApps === 'function') resetPersonalApps();
     consoleOwner = me?.id || null; consolePositions.clear(); consoleRouteKey = null;
-    consoleInboxProjectFilter = ''; consoleInboxRepos = []; syncConsoleInboxBadge(0);
+    workCounts.clear(); paintWorkCount();
     stopDispatchBacklogWatch();
     syncConsoleScope();
     closeScopePicker(false);
@@ -534,13 +517,13 @@ function syncConsoleShell() {
 }
 // #481: 助手 is the assistant itself: while the chat is open the bar reports it as the current destination instead of
 // naming a page underneath it. A page the bar does not carry (settings, a task) marks no destination (#1369).
-const consoleMobilePages = ['workbench', 'projects', 'assistant'];
+const consoleMobilePages = ['inbox', 'projects', 'tasks', 'assistant'];
 function syncConsoleMobileCurrent() {
   const chat = typeof managementChatState === 'function' ? managementChatState() : null;
-  const chosen = chat?.open ? 'assistant' : tab === 'management' ? 'assistant' : tab === 'inbox' ? '' : consoleMobilePages.includes(tab) ? tab : '';
+  const chosen = chat?.open || tab === 'management' ? 'assistant' : projectRoute()?.section === 'tasks' ? 'tasks' : consoleMobilePages.includes(tab) ? tab : '';
   for (const a of $('console-mobile-nav').querySelectorAll('a')) {
-    if (a.dataset.page === 'assistant') a.href = '#/management';
-    else if (consoleMobilePages.includes(a.dataset.page)) a.href = consolePageAddress(a.dataset.page);
+    // 任务 are those of the project the reader is in; the other entries are about all projects, as their names say.
+    if (a.dataset.page === 'tasks') a.href = consolePageAddress('tasks');
     if (a.dataset.page === chosen) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
 }
@@ -646,154 +629,13 @@ function updateConsoleAssistant() {
   link.classList.toggle('console-nav-busy', running);
   syncConsoleMobileCurrent();
 }
-async function renderConsoleInbox(request) {
-  const page = $('console-page'), match = consoleInboxRoute(), id = match?.[1] === 'all' ? '' : match?.[1] || '', offset = Number(match?.[2] || 0);
-  const effectiveRepoId = id || consoleInboxProjectFilter || '';
-  const scopedRepo = id ? repositories.find(r => String(r.id) === String(id)) : null;
-  const head = element('div', '', 'console-page-head console-page-head-split'), title = element('div', '', 'console-page-head-copy');
-  const eyebrow = element('p', '需要关注', 'eyebrow');
-  if (scopedRepo) eyebrow.prepend(`${scopeOrganization(scopedRepo)} / ${scopeRepository(scopedRepo)} · `);
-  else eyebrow.hidden = true;
-  title.append(
-    eyebrow,
-    element('h1', '待处理'),
-    element('p', '聚合需要你拍板决定、检视合入 PR 与处理的系统异常；自动排队和正常执行不计入。具体操作以当前权限和任务确认记录为准。', 'muted'),
-  );
-  const filters = element('div', '', 'console-inbox-filters');
-  let projectSelect = null;
-  const populateProjectSelect = list => {
-    if (!projectSelect) return;
-    const prev = consoleInboxProjectFilter || '';
-    projectSelect.replaceChildren(new Option('全部项目', ''));
-    const seen = new Set();
-    for (const r of list || []) {
-      const rid = String(r.id);
-      if (seen.has(rid)) continue;
-      seen.add(rid);
-      const label = r.total != null ? `${r.full_name || rid} (${r.total})` : (r.full_name || rid);
-      projectSelect.append(new Option(label, rid, false, rid === prev));
-    }
-    if (prev && !seen.has(prev)) {
-      const fallback = repositories.find(r => String(r.id) === prev);
-      projectSelect.append(new Option(fallback?.full_name || prev, prev, false, true));
-    }
-    projectSelect.value = prev;
-    projectSelect.hidden = projectSelect.options.length <= 1;
-  };
-  if (!id) {
-    projectSelect = document.createElement('select');
-    projectSelect.className = 'wb-inbox-project-select';
-    projectSelect.setAttribute('aria-label', '按项目筛选待处理');
-    projectSelect.dataset.testid = 'inbox-project-filter';
-    populateProjectSelect(consoleInboxRepos.length ? consoleInboxRepos : repositories);
-    projectSelect.addEventListener('change', () => {
-      consoleInboxProjectFilter = projectSelect.value;
-      if (offset > 0) location.hash = '#/inbox';
-      else void renderConsoleInbox(++renderVersion);
-    });
-    filters.append(projectSelect);
-  }
-  filters.append(button('刷新待处理', () => renderConsoleInbox(++renderVersion), 'btn-secondary'));
-  head.append(title, filters); page.replaceChildren(head);
-  // #934: start requests (#933) wait for a super administrator before any task exists, so they head the inbox.
-  if (!effectiveRepoId && me.role === 'super_admin' && typeof renderStartRequests === 'function') {
-    const requests = element('div', '', 'console-start-requests'); page.append(requests);
-    void renderStartRequests(requests, () => request === renderVersion && tab === 'inbox' && requests.isConnected);
-  }
-  const body = element('div', '', 'console-inbox'); body.setAttribute('aria-busy', 'true');
-  body.append(consoleState('正在读取待处理事项', '按当前授权范围读取待决策、待检视 PR 与异常任务。', { tone: 'loading' })); page.append(body);
-  try {
-    const params = new URLSearchParams({ limit: '50', offset: String(offset) });
-    if (effectiveRepoId) params.set('repository_id', effectiveRepoId);
-    const result = await api('/api/workbench?' + params);
-    if (request !== renderVersion || tab !== 'inbox' || !body.isConnected) return;
-    if (!id) {
-      if (!effectiveRepoId && Array.isArray(result.repositories)) {
-        consoleInboxRepos = result.repositories;
-        populateProjectSelect(consoleInboxRepos);
-        syncConsoleInboxBadge(result.counts?.total ?? 0);
-      } else if (projectSelect && !consoleInboxRepos.length && Array.isArray(result.repositories)) {
-        populateProjectSelect(result.repositories);
-      }
-    }
-    const decisions = offset === 0 && Array.isArray(result.decisions) ? result.decisions : [];
-    const humanReviews = offset === 0 && Array.isArray(result.human_reviews) ? result.human_reviews : [];
-    const blockers = Array.isArray(result.blockers) ? result.blockers : [];
-    body.replaceChildren();
-    if (!decisions.length && !humanReviews.length && !blockers.length) {
-      body.append(consoleState('当前范围没有待处理任务', '这表示未发现待拍板、待检视 PR 或等待/失败事项，不代表服务、CI 或其他任务已经全部成功。'));
-      const next = element('div', '', 'console-inbox-next');
-      next.append(
-        consoleLink(effectiveRepoId ? `#/projects/${effectiveRepoId}/tasks` : '#/projects', effectiveRepoId ? '查看项目任务' : '查看项目列表'),
-        consoleLink(consolePageAddress('new-task', effectiveRepoId || null), '新建任务'),
-      );
-      body.append(next);
-    } else {
-      if (decisions.length && typeof renderWorkbenchDecisionCard === 'function') {
-        const sec = element('section', '', 'wb-inbox-group');
-        sec.dataset.testid = 'inbox-group-decisions';
-        const gHead = element('div', '', 'wb-inbox-group-head');
-        gHead.append(element('h2', '待我决定', 'wb-section-title'), element('span', String(decisions.length), 'wb-section-count is-warning'));
-        const list = element('div', '', 'wb-card-list');
-        for (const item of decisions) {
-          list.append(renderWorkbenchDecisionCard(item, {
-            showProject: !effectiveRepoId,
-            canWriteTasks: item.can_write_tasks !== false,
-            onResponded: () => renderConsoleInbox(++renderVersion),
-            headingTag: 'h3',
-          }));
-        }
-        sec.append(gHead, list);
-        body.append(sec);
-      }
-      if (humanReviews.length && typeof renderWorkbenchReviewCard === 'function') {
-        const sec = element('section', '', 'wb-inbox-group');
-        sec.dataset.testid = 'inbox-group-reviews';
-        const gHead = element('div', '', 'wb-inbox-group-head');
-        gHead.append(element('h2', '待我检视 PR', 'wb-section-title'), element('span', String(humanReviews.length), 'wb-section-count is-info'));
-        const list = element('div', '', 'wb-card-list');
-        for (const pr of humanReviews) {
-          list.append(renderWorkbenchReviewCard(pr, { showProject: !effectiveRepoId, headingTag: 'h3' }));
-        }
-        sec.append(gHead, list);
-        body.append(sec);
-      }
-      if (blockers.length) {
-        const sec = element('section', '', 'wb-inbox-group');
-        sec.dataset.testid = 'inbox-group-blockers';
-        const gHead = element('div', '', 'wb-inbox-group-head');
-        gHead.append(element('h2', '系统与异常', 'wb-section-title'), element('span', String(result.blockers_total ?? blockers.length), 'wb-section-count is-danger'));
-        sec.append(gHead, element('p', `本页 ${blockers.length} 项 · 按最近状态变更时间从早到晚排列`, 'muted'));
-        for (const row of blockers) {
-          sec.append(consoleTaskRow(row, true, { headingTag: 'h3' }));
-        }
-        body.append(sec);
-      }
-    }
-    const paging = element('nav', '', 'console-inbox-paging'); paging.setAttribute('aria-label', '待处理分页');
-    const href = next => id ? consolePageAddress('inbox', id) + '/' + next : '#/inbox/all/' + next;
-    // The explicit "all" segment preserves an unscoped page when navigating pagination links.
-    if (offset) paging.append(consoleLink(href(Math.max(0, offset - 50)), '上一页'));
-    if (result.blockers_has_more) paging.append(consoleLink(href(offset + 50), '下一页'));
-    body.append(paging);
-  } catch (err) {
-    if (request !== renderVersion || !body.isConnected) return;
-    body.replaceChildren(consoleState('待处理事项未能读取', readErrorText(err) + '。尚不能判断是否有待处理任务。', { tone: 'error', retry: () => renderConsoleInbox(++renderVersion) }));
-  } finally { body.removeAttribute('aria-busy'); }
-}
 async function renderConsolePage(request) {
   if (tab === 'not-found') renderNotFoundPage();
   else if (tab === 'task') await renderTaskRoute(request);
   else if (tab === 'new-task') await renderNewTask(request);
   else if (tab === 'conversations') await renderChannelConsole(request);
-  else if (tab === 'workbench') await renderConsoleWorkbench(request);
-  else {
-    await renderConsoleInbox(request);
-    const origin = consoleInboxReturn;
-    if (request === renderVersion && tab === 'inbox' && origin?.actor === me && origin.address === location.hash) {
-      consoleInboxReturn = null; restoreInboxPosition(origin);
-    }
-  }
+  else if (tab === 'tasks') $('console-page').replaceChildren(...workSection(null));
+  else await renderInbox();
 }
 // Keep only position/focus metadata in memory: never persist field values, passwords or credentials.
 function rememberConsolePosition() {
@@ -973,7 +815,7 @@ function initConsoleShell() {
   // Settings live in the account menu below, and a project's other pages in the page picker.
   const mobile = element('nav', '', 'console-mobile-nav'); mobile.id = 'console-mobile-nav'; mobile.hidden = true; mobile.setAttribute('aria-label', t('nav.mobile')); mobile.setAttribute('data-i18n', 'nav.mobile'); mobile.setAttribute('data-i18n-attr', 'aria-label');
   for (const [key, href, captionKey, iconName] of [
-    ['workbench', '#/workbench', 'nav.workbench', 'home'], ['projects', '#/projects', 'nav.projects', 'folder'],
+    ['inbox', '#/inbox', 'nav.inbox', 'inbox'], ['projects', '#/projects', 'nav.projects', 'folder'], ['tasks', '#/tasks', 'nav.project_tasks', 'tasks'],
     ['assistant', '#/management', 'nav.assistant', 'chat']]) {
     const caption = t(captionKey);
     const a = consoleLink(href, caption);
@@ -1011,8 +853,8 @@ function initConsoleShell() {
   accountLogin.id = 'console-account-login'; accountRole.id = 'console-account-role';
   const accountProjectRole = element('div', '', 'console-account-project-role');
   accountProjectRole.id = 'console-account-project-role'; accountProjectRole.hidden = true;
-  // Mobile account menu carries Agent API, Personal Settings, System Settings (shown whenever accessible) and the Feishu
-  // conversations page, which the phone bar does not carry.
+  // Mobile account menu carries Agent API, Personal Settings, System Settings (shown whenever accessible) and the two pages
+  // of the sidebar which the phone bar does not carry: the use of all projects and the Feishu conversations.
   const accountLink = (href, key) => {
     const link = consoleLink(href, t(key)), label = link.querySelector('span'); if (label) label.setAttribute('data-i18n', key);
     return link;
@@ -1020,9 +862,9 @@ function initConsoleShell() {
   const accountProfile = accountLink('#/identity/profile', 'nav.profile');
   const accountAgent = accountLink('#/identity/agent-tokens', 'nav.agent_tokens');
   const accountPrefs = accountLink('#/identity', 'nav.preferences'), accountSettings = accountLink('#/settings/access', 'nav.settings');
-  const accountConversations = accountLink('#/conversations', 'nav.conversations');
+  const accountConversations = accountLink('#/conversations', 'nav.conversations'), accountCosts = accountLink('#/costs', 'nav.costs');
   accountSettings.id = 'console-account-settings'; accountSettings.hidden = true;
-  accountMenu.append(accountLogin, accountRole, accountProjectRole, accountProfile, accountAgent, accountPrefs, accountSettings, accountConversations, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
+  accountMenu.append(accountLogin, accountRole, accountProjectRole, accountProfile, accountAgent, accountPrefs, accountSettings, accountCosts, accountConversations, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
   const rolePopover = element('div', '', 'console-role-popover');
   rolePopover.id = 'console-role-popover';
   rolePopover.dataset.testid = 'console-role-popover';

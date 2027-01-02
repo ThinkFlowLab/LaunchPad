@@ -11,7 +11,7 @@ function consoleAddressScope(hash = location.hash) {
   const task = taskRoute(hash);
   if (task) return consoleTaskScope?.owner === me?.id && consoleTaskScope.task === task.id ? consoleTaskScope.project : undefined;
   if (/^#\/management\//.test(hash)) return undefined;
-  if (/^#\/(projects|workbench|board|reviews|developments|inbox|costs|management|new-task)(?:\/|$)/.test(hash)) return null;
+  if (/^#\/(projects|board|reviews|developments|inbox|tasks|costs|management|new-task)(?:[/?]|$)/.test(hash)) return null;
   return undefined;
 }
 function retainedConsoleScope() {
@@ -36,13 +36,12 @@ function syncConsoleScope() {
   try { localStorage.setItem(consoleLastScopeKey(), consoleRetainedScope || 'all'); } catch { /* Navigation works with storage disabled. */ }
 }
 function restoreConsoleStart() {
-  // #1369, #50 S1, #408: a bare address, #/, retired #/more or retired #/efficiency opens the daily workbench home.
+  // A bare address, #/ and the pages 待处理 replaced open it.
   // Existing hash routes keep their own addresses; a deep link to a project or scoped page still resolves its own project scope.
-  if (location.hash && location.hash !== '#/' && !retiredMoreAddress.test(location.hash) && !retiredEfficiencyAddress.test(location.hash)) return;
-  history.replaceState(null, '', '#/workbench');
+  if (location.hash && location.hash !== '#/' && !retiredHomeAddress.test(location.hash)) return;
+  history.replaceState(null, '', '#/inbox');
 }
 function consolePageAddress(page, id = consoleScope()) {
-  if (page === 'workbench') return '#/workbench';
   // A project has no list of projects and no inbox of its own: what waits there is the first tab of 任务.
   if (id) return `#/projects/${id}/${['projects', 'inbox'].includes(page) ? 'tasks' : page}`;
   return '#/' + page;

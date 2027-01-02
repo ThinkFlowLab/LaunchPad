@@ -6,7 +6,7 @@ import { runEventTasks, releaseGitHub, observationAgent } from '../../fixtures/e
 
 async function login(page, address, username, password) {
   await page.goto(address); await page.getByLabel('用户名', { exact: true }).fill(username); await page.getByLabel('密码', { exact: true }).fill(password);
-  await page.getByRole('button', { name: '登录', exact: true }).click(); await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '登录', exact: true }).click(); await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
 }
 test('项目页完整 beta 发版：确认 SHA、Release lane、草稿编辑和人工正式发布', async ({ page }) => {
   const cleanup = [], f = await releaseFixture({ after: fn => cleanup.push(fn) }), errors = [];

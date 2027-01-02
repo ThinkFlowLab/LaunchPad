@@ -180,10 +180,12 @@ async function chooseConsoleScope(id) {
   if (id && !repositories.some(row => String(row.id) === id)) return;
   if (typeof confirmKnowledgeLeave === 'function' && !await confirmKnowledgeLeave()) return;
   const project = projectRoute();
-  const page = tab === 'inbox' || projectConsolePages.includes(tab) ? tab : project?.section || 'projects';
+  const page = ['inbox', 'tasks'].includes(tab) || projectConsolePages.includes(tab) ? tab : project?.section || 'projects';
   // The same page in the other project; an Issue or PR exists in one project only, so its page leads to the list.
   const same = page === 'delivery' ? 'tasks' : page === 'ai' ? 'ai/roles' : page;
-  // 任务 of one project and 待处理 of all projects are the same page at two scopes.
+  // The first tab of 任务 in a project is 待处理 of all projects; the other tabs are those of 任务 at both scopes.
+  const tasksTab = page !== 'tasks' ? '' : project ? project.item || '' : projectQueryParams().get('tab') || 'running';
+  if (tasksTab) { location.hash = workAddress(id || '', tasksTab); return; }
   const wide = page === 'tasks' || page === 'inbox' ? 'inbox' : projectConsolePages.includes(page) ? page : 'projects';
   location.hash = id ? consolePageAddress(same, id) : consolePageAddress(wide, null);
 }

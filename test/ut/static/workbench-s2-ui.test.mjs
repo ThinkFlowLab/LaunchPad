@@ -20,13 +20,13 @@ const byTestId = (root, id) => {
 };
 
 test('command palette groups follow the fixed order, cap each group at 5 and total at 20, and only search provided permission-scoped data', () => {
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/command-palette.js'], () => [200, {}]);
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workspace.js', 'static/command-palette.js'], () => [200, {}]);
   const res = JSON.parse(JSON.stringify(page.run(`(() => {
     const repositories = Array.from({ length: 7 }, (_, i) => ({ id: String(100 + i), full_name: 'acme/repo-' + i }));
     const tasks = Array.from({ length: 6 }, (_, i) => ({ id: 'task-' + i, kind: 'development.issue', status: 'implementing', object_number: 10 + i, summary: '进行中任务 ' + i, repository_id: '100', full_name: 'acme/repo-0' }));
-    const decisions = Array.from({ length: 3 }, (_, i) => ({ id: 'dec-' + i, task_id: 'task-dec-' + i, source_type: 'issue', object_number: 20 + i, title: '待决定 ' + i, repository_id: '100', full_name: 'acme/repo-0' }));
-    const humanReviews = Array.from({ length: 3 }, (_, i) => ({ repository_id: '100', full_name: 'acme/repo-0', number: 30 + i, title: '待检视 ' + i, is_bot_pr: i % 2 === 0 }));
-    const groups = buildCommandPaletteGroups({ repositories, tasks, decisions, humanReviews });
+    const waiting = Array.from({ length: 7 }, (_, i) => ({ count_key: 'issue:100:' + (20 + i), object_type: 'issue', number: 20 + i, title: '等我的事 ' + i, repository_id: '100', full_name: 'acme/repo-0',
+      pull_requests: [{ number: 40 + i, title: '改动' }], headline: { waiting_on: { label: '等你决定' } } }));
+    const groups = buildCommandPaletteGroups({ repositories, tasks, waiting });
     const ordered = filterCommandPaletteGroups(groups, '');
     const search = filterCommandPaletteGroups(groups, 'repo-3');
     const unknown = filterCommandPaletteGroups(groups, 'no-such-result-xyz');
@@ -36,6 +36,7 @@ test('command palette groups follow the fixed order, cap each group at 5 and tot
       total: ordered.reduce((n, g) => n + g.items.length, 0),
       search: search.map(g => [g.key, g.items.map(i => i.title)]),
       unknown,
+      byPull: filterCommandPaletteGroups(groups, '#43').flatMap(g => g.items.map(i => [g.key, i.title, i.subtitle, i.href])),
     };
   })()`)));
   assert.deepEqual(res.order, ['commands', 'projects', 'tasks', 'actions']);
@@ -44,6 +45,8 @@ test('command palette groups follow the fixed order, cap each group at 5 and tot
   assert.deepEqual(res.search[0][0], 'projects');
   assert.ok(res.search.some(([, titles]) => titles.some(title => title.includes('repo-3'))));
   assert.deepEqual(res.unknown, []);
+  // A PR is found under the thing it belongs to, and the hit opens 待处理 with that thing chosen.
+  assert.deepEqual(res.byPull, [['actions', '等我的事 3', '等你决定 · repo-0 #23', '#/inbox?item=issue%3A100%3A23']]);
 });
 
 test('plain-language labels stay intact while the glossary technical details block is removed from settings and receipt pages', async () => {

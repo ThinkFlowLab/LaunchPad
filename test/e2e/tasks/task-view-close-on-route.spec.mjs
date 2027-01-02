@@ -42,8 +42,8 @@ test('changing the address closes the task detail at 390 and at desktop width', 
       await expect(page.locator('#console-page')).toBeVisible();
       await expect(taskView(page)).toBeHidden();
       // Usable, not merely visible: the list that arrived still opens a task of its own.
-      await expect(page.getByRole('button', { name: '查看任务', exact: true })).toBeVisible();
-      await page.locator('[data-task-id="route-task"]').getByRole('button', { name: '查看任务', exact: true }).click();
+      await page.locator('.inbox-row').click();
+      await page.getByTestId('inbox-detail').getByRole('button', { name: '查看任务', exact: true }).click();
       await expect(taskView(page)).toBeVisible();
       await page.getByRole('button', { name: '关闭', exact: true }).first().click();
       await expect(taskView(page)).toBeHidden();

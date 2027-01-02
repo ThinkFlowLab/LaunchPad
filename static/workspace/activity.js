@@ -122,7 +122,7 @@ function renderRoleQueuedChip(item, idx) {
   return chip;
 }
 
-function renderWorkbenchTaskRow(row) {
+function renderWorkbenchTaskRow(row, { project = false } = {}) {
   const item = element('article', '', 'workbench-task-row');
   item.dataset.taskId = row.id;
 
@@ -135,6 +135,7 @@ function renderWorkbenchTaskRow(row) {
   const metaLine = element('div', '', 'task-row-sub');
   const prio = row.priority || 'P2';
   metaLine.append(badge(prio, prio === 'P0' ? 'danger' : prio === 'P1' ? 'warning' : ''));
+  if (project && row.full_name) { const name = element('span', row.full_name.split('/').pop(), 'task-assoc-tag'); name.title = row.full_name; metaLine.append(name); }
 
   const ext = row.external || {};
   const isPr = typeof isPrTask === 'function' ? isPrTask(row) : String(row.kind || '').endsWith('.pr');

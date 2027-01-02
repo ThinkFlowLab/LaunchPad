@@ -14,7 +14,7 @@ async function signIn(page, h, password, username = 'administrator', hash = '') 
 // #50 S2 / #408: retired #/efficiency and #/projects/:id/overview/delivery redirect smoothly to workbench / 任务,
 // the workbench card keeps public-board link for published repos without efficiency lamps, and the command
 // palette opens via Ctrl+K without an efficiency group at both 1440px and 390px.
-test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向且工作台项目卡无效率灯', async ({ page }) => {
+test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向', async ({ page }) => {
   test.setTimeout(60000);
   const h = await harness();
   const errors = [];
@@ -25,40 +25,14 @@ test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向�
     await repository(admin, acc.id, '202');
     await page.setViewportSize({ width: 1440, height: 1000 });
     await signIn(page, h, password);
-    await expect(page).toHaveURL(/#\/workbench$/);
+    await expect(page).toHaveURL(/#\/inbox$/);
 
     // Desktop sidebar no longer carries 效率.
     await expect(page.locator('.console-primary-nav').getByRole('link', { name: '效率', exact: true })).toHaveCount(0);
 
-    // Workbench project cards show public-board links only for published repos and render no efficiency lamps.
-    await page.route('**/api/pr-metrics/cross-repo-snapshot*', route => route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        window: '7d',
-        totals: { repositories: 2, breached: 0, attention: 0, healthy: 2, merged_7d: 6, high_risk_stale_total: 0 },
-        repositories: [
-          { repository_id: '101', full_name: 'fixture/project-101', health_status: 'healthy', breaches: [], attention_count: 0, merged_7d: 4, reverts_7d_count: 0, high_risk_stale_count: 0, conflicted_count: 0, open_non_draft_count: 1, main_ci_status: 'healthy', main_ci_red_hours: 0, public_board_url: 'https://boards.example.test/boards/fixture/project-101/' },
-          { repository_id: '202', full_name: 'fixture/project-202', health_status: 'healthy', breaches: [], attention_count: 0, merged_7d: 2, reverts_7d_count: 0, high_risk_stale_count: 0, conflicted_count: 0, open_non_draft_count: 0, main_ci_status: 'healthy', main_ci_red_hours: 0, public_board_url: null },
-        ],
-      }),
-    }));
     await page.goto(h.admin + '/#/efficiency?window=30d');
-    await expect(page).toHaveURL(/#\/workbench$/);
-    await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
-    const projects = page.getByTestId('workbench-home-projects');
-    const card101 = projects.locator('.wb-home-project[data-project-id="101"]');
-    const card202 = projects.locator('.wb-home-project[data-project-id="202"]');
-    await expect(card101).toBeVisible();
-    await expect(card202).toBeVisible();
-    await expect(projects.locator('.eff-lamp')).toHaveCount(0);
-    await expect(projects.getByTestId('workbench-headline')).toHaveCount(0);
-    const boardLink101 = card101.getByTestId('workbench-project-board-link');
-    await expect(boardLink101).toHaveAttribute('href', 'https://boards.example.test/boards/fixture/project-101/#overview');
-    await expect(boardLink101).toHaveAttribute('target', '_blank');
-    await expect(card202.getByTestId('workbench-project-board-link')).toHaveCount(0);
-    await page.unroute('**/api/pr-metrics/cross-repo-snapshot*');
-
+    await expect(page).toHaveURL(/#\/inbox$/);
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     // Retired #/projects/:id/overview/delivery (with query params) smoothly redirects to #/projects/:id/tasks.
     await page.goto(h.admin + '/#/projects/101/overview/delivery?window=30d&metric=missing_metric');
     await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
@@ -67,7 +41,7 @@ test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向�
 
     // Existing hash routes stay reachable.
     await page.goto(h.admin + '/#/inbox');
-    await expect(page.locator('.console-inbox')).toBeVisible();
+    await expect(page.getByTestId('inbox')).toBeVisible();
     await page.goto(h.admin + '/#/costs');
     await expect(page.locator('#cost-body').getByRole('heading', { name: '项目占比', exact: true })).toBeVisible();
     await page.goto(h.admin + '/#/projects/101/overview');
@@ -97,13 +71,13 @@ test('#50 S2 快捷命令面板可用、旧效率与交付路由平滑重定向�
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/#\/management$/);
 
-    // 390px: retired #/efficiency redirects to workbench and the palette fits without horizontal overflow.
+    // 390px: retired #/efficiency redirects to 待处理 and the palette fits without horizontal overflow.
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/efficiency');
-    await expect(page).toHaveURL(/#\/workbench$/);
-    await expect(page.getByTestId('workbench-home')).toBeVisible();
+    await expect(page).toHaveURL(/#\/inbox$/);
+    await expect(page.getByTestId('inbox')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-    await expect(page.locator('#console-mobile-nav').getByRole('link', { name: '工作台', exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('#console-mobile-nav').getByRole('link', { name: '待处理', exact: true })).toHaveAttribute('aria-current', 'page');
     await page.keyboard.press('Control+k');
     await expect(page.locator('#command-palette')).toBeVisible();
     await expect(page.locator('.command-palette-option').first()).toBeVisible();

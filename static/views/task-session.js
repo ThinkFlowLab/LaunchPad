@@ -1,4 +1,4 @@
-let openTaskId = null, taskTimer = null, taskRetryDelay = 0, renderedLogs = new Set(), liveCommand = null, snapshotProgress = null, taskLogState = null, taskReadVersion = 0, taskInboxOrigin = null, taskPollError = '';
+let openTaskId = null, taskTimer = null, taskRetryDelay = 0, renderedLogs = new Set(), liveCommand = null, snapshotProgress = null, taskLogState = null, taskReadVersion = 0, taskPollError = '';
 let taskReturnOrigin = null, pendingTaskReturn = null, currentTaskRepoId = null, taskFoldState = null;
 
 function hasPendingTaskReturn() {
@@ -21,9 +21,9 @@ function tryRestoreTaskReturn({ settle = false } = {}) {
   let trigger = null;
   if (ret.taskId && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
     const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(ret.taskId) : ret.taskId;
-    for (const candidate of document.querySelectorAll(`[data-attention-task="${escaped}"], [data-task-id="${escaped}"] a, [data-task-id="${escaped}"] button`)) {
-      if (!candidate.closest?.('[hidden]')) { trigger = candidate; break; }
-    }
+    // The button that opens this task comes before any other link of its row, such as the one to a setting.
+    const shown = selector => [...document.querySelectorAll(selector)].find(candidate => !candidate.closest?.('[hidden]'));
+    trigger = shown(`[data-attention-task="${escaped}"]`) || shown(`[data-task-id="${escaped}"] a, [data-task-id="${escaped}"] button`) || null;
   }
   if (trigger) {
     pendingTaskReturn = null;
@@ -71,7 +71,7 @@ function computeTaskReturnLabel() {
     return `返回 ${name} ${viewName}`;
   }
   if (typeof tab !== 'undefined') {
-    if (tab === 'inbox') return '返回待处理列表';
+    if (tab === 'inbox') return '返回待处理';
     if (tab === 'conversations') return '返回飞书会话';
     if (tab === 'costs') return '返回用量与成本';
   }
@@ -171,23 +171,12 @@ function closeTaskPicker() {
 function closeTaskDetail() {
   const closingTaskId = openTaskId;
   const repoId = currentTaskRepoId;
-  const inboxOrigin = taskInboxOrigin; taskInboxOrigin = null;
   const retOrigin = taskReturnOrigin; taskReturnOrigin = null;
   leaveTaskDetailPage();
 
   if (typeof me !== 'undefined' && me && typeof route === 'function') {
-    if (inboxOrigin && inboxOrigin.actor === me) {
-      if (typeof rememberInboxReturn === 'function') rememberInboxReturn(inboxOrigin, inboxOrigin.repositoryId || repoId || '');
-      if (typeof consoleInboxReturn !== 'undefined') consoleInboxReturn = inboxOrigin;
-      if (location.hash === inboxOrigin.address) {
-        if (typeof refreshInboxAfterTask === 'function') void refreshInboxAfterTask(inboxOrigin);
-      } else {
-        void navigateTaskAddress(inboxOrigin.address).catch(error);
-      }
-      return;
-    }
     const fallbackHash = repoId ? `#/projects/${repoId}/tasks` : '#/projects';
-    const destHash = retOrigin && retOrigin.actor === me && retOrigin.address && !/^#\/tasks(?:\/|$)/.test(retOrigin.address)
+    const destHash = retOrigin && retOrigin.actor === me && retOrigin.address && !taskRoute(retOrigin.address)
       ? retOrigin.address
       : fallbackHash;
     pendingTaskReturn = retOrigin && retOrigin.actor === me ? {
@@ -264,9 +253,8 @@ async function renderTaskRoute(request) {
 async function openTask(id) {
   if (typeof confirmKnowledgeLeave === 'function' && !await confirmKnowledgeLeave()) return;
   closeTaskPicker();
-  if (typeof me !== 'undefined' && me && !/^#\/tasks(?:\/|$)/.test(location.hash || '')) {
+  if (typeof me !== 'undefined' && me && !taskRoute(location.hash)) {
     const openDeliveryId = $('detail')?.open ? ($('detail').dataset?.recordId || null) : null;
-    taskInboxOrigin = typeof captureConsoleInbox === 'function' ? captureConsoleInbox(id) : null;
     taskReturnOrigin = {
       address: location.hash || '#/projects',
       label: computeTaskReturnLabel(),

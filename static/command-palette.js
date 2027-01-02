@@ -1,11 +1,11 @@
 // #50 S2: global Cmd/Ctrl+K command palette. It reuses the permission-scoped reads the console already calls
-// (`/api/repositories`, `/api/tasks?group=active`, `/api/workbench`), so unauthorized projects/tasks/PRs never enter
+// (`/api/repositories`, `/api/tasks?group=active`, the list of 待处理), so unauthorized projects/tasks/PRs never enter
 // the result set. No new search index, endpoint, migration or model call is added in this slice.
 const COMMAND_PALETTE_GROUP_ORDER = [
   ['commands', '命令'],
   ['projects', '项目'],
   ['tasks', '进行中任务'],
-  ['actions', '需我处理的 PR/Issue'],
+  ['actions', '待处理'],
 ];
 const COMMAND_PALETTE_GROUP_LIMIT = 5;
 const COMMAND_PALETTE_TOTAL_LIMIT = 20;
@@ -25,8 +25,7 @@ function commandPaletteItem(group, item) {
 function buildCommandPaletteGroups(raw = {}) {
   const repositories = Array.isArray(raw.repositories) ? raw.repositories : [];
   const tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
-  const decisions = Array.isArray(raw.decisions) ? raw.decisions : [];
-  const humanReviews = Array.isArray(raw.humanReviews) ? raw.humanReviews : [];
+  const waiting = Array.isArray(raw.waiting) ? raw.waiting : [];
 
   const commands = [
     commandPaletteItem('commands', {
@@ -61,33 +60,16 @@ function buildCommandPaletteGroups(raw = {}) {
     });
   });
 
-  const actionItems = [];
-  for (const item of decisions) {
-    const kind = item.source_type === 'pr' ? 'PR' : item.source_type === 'issue' ? 'Issue' : '任务';
-    const ref = item.object_number != null ? `${kind} #${item.object_number}` : kind;
-    const title = cardText(item.title || item.decision?.question) || item.badge_label || '等你决定';
-    const href = item.url || item.decision?.source_url
-      || (item.task_id ? `#/tasks/${encodeURIComponent(String(item.task_id))}` : '#/inbox');
-    actionItems.push(commandPaletteItem('actions', {
-      id: `decision:${item.id || item.task_id || ref}`,
-      title,
-      subtitle: `等你决定 · ${item.full_name || item.repository_id || ''} · ${ref}`.replace(/ ·\s*· /g, ' · '),
-      href,
-      keywords: `${title} ${ref} ${item.full_name || ''} ${item.decision?.question || ''} 待决定 待处理 decision`,
-    }));
-  }
-  for (const pr of humanReviews) {
-    const ref = `PR #${pr.number}`;
-    const title = cardText(pr.title) || `Pull Request #${pr.number}`;
-    const href = pr.url || (pr.repository_id ? `#/projects/${encodeURIComponent(String(pr.repository_id))}/tasks` : '#/inbox');
-    actionItems.push(commandPaletteItem('actions', {
-      id: `review:${pr.repository_id || ''}:${pr.number}`,
-      title: `${ref} · ${title}`,
-      subtitle: `待我检视 · ${pr.full_name || pr.repository_id || ''} · ${pr.is_bot_pr ? 'Bot PR' : '人类 PR'}`,
-      href,
-      keywords: `${ref} ${title} ${pr.full_name || ''} ${pr.is_bot_pr ? 'bot' : 'human'} 待检视 待处理 review`,
-    }));
-  }
+  // A hit opens 待处理 with that thing chosen.
+  const actionItems = waiting.map(item => {
+    const title = workTitle(item), ref = workProjectRef(item), label = workText(item.headline.waiting_on.label);
+    return commandPaletteItem('actions', {
+      id: `waiting:${item.count_key}`, title,
+      subtitle: [label, item.object_type === 'request' ? '' : ref].filter(Boolean).join(' · '),
+      href: '#/inbox?item=' + encodeURIComponent(item.count_key),
+      keywords: `${title} ${ref} ${item.full_name} ${item.object_type} ${item.pull_requests.map(pr => `#${pr.number} ${pr.title || ''}`).join(' ')} 待处理 待决定 待检视 decision review`,
+    });
+  });
 
   return new Map([
     ['commands', commands],
@@ -134,7 +116,7 @@ function initCommandPalette() {
   input.id = 'command-palette-input';
   input.type = 'search';
   input.className = 'command-palette-input';
-  input.placeholder = '搜索命令、项目、进行中任务或待处理 PR/Issue…';
+  input.placeholder = '搜索命令、项目、进行中任务或待处理事项…';
   input.setAttribute('role', 'combobox');
   input.setAttribute('aria-expanded', 'true');
   input.setAttribute('aria-controls', 'command-palette-results');
@@ -251,16 +233,15 @@ function initCommandPalette() {
     state.error = false;
     renderResults();
     try {
-      const [repos, tasks, workbench] = await Promise.all([
+      const [repos, tasks, work] = await Promise.all([
         api('/api/repositories').catch(() => ({ repositories: [] })),
         api('/api/tasks?group=active&limit=50&summary=1').catch(() => ({ tasks: [] })),
-        api('/api/workbench?section=all&limit=50&offset=0').catch(() => ({ decisions: [], human_reviews: [] })),
+        api('/api/board/delivery-progress?bucket=needs_human&limit=50').catch(() => ({ items: [] })),
       ]);
       state.raw = {
         repositories: Array.isArray(repos?.repositories) ? repos.repositories : [],
         tasks: Array.isArray(tasks?.tasks) ? tasks.tasks : [],
-        decisions: Array.isArray(workbench?.decisions) ? workbench.decisions : [],
-        humanReviews: Array.isArray(workbench?.human_reviews) ? workbench.human_reviews : [],
+        waiting: Array.isArray(work?.items) ? work.items : [],
       };
       state.fetchedAt = Date.now();
     } catch {

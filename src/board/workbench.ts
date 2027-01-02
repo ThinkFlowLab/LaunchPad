@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Store, Row } from '../storage/database.js';
 import { oldSql } from '../db/old-sql.js';
 import { activeStatusList as ACTIVE_STATUSES } from '../app/project-activity.js';
-import { type Actor, repository, scope } from '../app/auth.js';
+import { type Actor, repository } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure, failureCause } from '../agent/failures.js';
@@ -37,7 +37,6 @@ const DONE_TASK_SQL = "('succeeded','completed','pr_opened')";
 const NON_TERMINAL_PREDICATE = "status NOT IN ('succeeded','completed','pr_opened','cancelled')";
 
 const ACTIVITY_FILTERS = new Set(['all', 'pr', 'review', 'fix', 'human', 'skipped']);
-const GLOBAL_SECTIONS = new Set(['all', 'decisions', 'human_reviews', 'blockers']);
 const PRIORITY_ORDER: Record<string, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
 const HARNESS_LABELS: Record<string, string> = {
   pi: 'Pi',
@@ -1142,17 +1141,6 @@ export interface RepoWorkbenchStatusQuery {
   repoId: string;
 }
 
-export interface GlobalWorkbenchQuery {
-  accessSql: string;
-  accessArgs: (string | number)[];
-  repoId: string | null;
-  section: string;
-  limit: number;
-  offset: number;
-  includeStartRequests: boolean;
-  writableRepoIds: string[] | null; // null => super_admin (all writable)
-}
-
 /** A read-only PostgreSQL snapshot for `GET /api/repositories/:id/workbench`. */
 export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery): Promise<Json> {
   return store.pg.transaction(async () => {
@@ -1381,90 +1369,6 @@ export async function queryRepoWorkbenchStatus(store: Store, input: RepoWorkbenc
   }, { isolation: 'repeatable read', readOnly: true });
 }
 
-/** A read-only PostgreSQL snapshot for global `GET /api/workbench`. */
-export async function queryGlobalWorkbench(store: Store, input: GlobalWorkbenchQuery): Promise<Json> {
-  return store.pg.transaction(async () => {
-    const writableSet = input.writableRepoIds ? new Set(input.writableRepoIds) : null;
-    const { decisions, botPrReviews, humanPrReviews } = await collectDecisionsAndReviews(
-      store,
-      input.accessSql,
-      input.accessArgs,
-      input.repoId,
-    );
-    const decoratedDecisions: Json[] = decisions.map((d): Json => ({
-      ...d,
-      can_write_tasks: writableSet === null || writableSet.has(String(d.repository_id)),
-    }));
-    const humanReviews = [...botPrReviews, ...humanPrReviews];
-
-    const blockerWhere = input.repoId
-      ? 't.repository_id=?'
-      : input.accessSql.replace(/\bo\.repository_id\b/g, 't.repository_id');
-    const blockerArgs = input.repoId ? [input.repoId] : [...input.accessArgs];
-    const blockersData = await queryBlockers(store, blockerWhere, blockerArgs, input.limit, input.offset);
-
-    // Aggregate per-repository counts for the project filter bar on global #/inbox.
-    const repoMap = new Map<string, { id: string; full_name: string; decisions: number; human_reviews: number; blockers: number; total: number }>();
-    const touchRepo = (id: string, fullName: string) => {
-      let entry = repoMap.get(id);
-      if (!entry) {
-        entry = { id, full_name: fullName || id, decisions: 0, human_reviews: 0, blockers: 0, total: 0 };
-        repoMap.set(id, entry);
-      }
-      return entry;
-    };
-    for (const d of decoratedDecisions) {
-      const r = touchRepo(String(d.repository_id), String(d.full_name));
-      r.decisions++;
-      r.total++;
-    }
-    for (const pr of humanReviews) {
-      const r = touchRepo(String(pr.repository_id), String(pr.full_name));
-      r.human_reviews++;
-      r.total++;
-    }
-    const blockerCountsByRepo = await oldSql(store.pg).all(
-      `SELECT t.repository_id, r.full_name, count(*) AS n
-       FROM tasks t
-       JOIN repositories r ON r.id=t.repository_id
-       WHERE ${blockerWhere} AND t.${NON_TERMINAL_PREDICATE} AND t.status IN ${BLOCKER_TASK_SQL}
-       GROUP BY t.repository_id, r.full_name`,
-      ...blockerArgs,
-    );
-    for (const row of blockerCountsByRepo) {
-      const r = touchRepo(String(row.repository_id), String(row.full_name));
-      const n = Number(row.n ?? 0);
-      r.blockers += n;
-      r.total += n;
-    }
-
-    const startRequests = input.includeStartRequests && !input.repoId
-      ? Number((await oldSql(store.pg).get("SELECT count(*) AS n FROM onboarding_requests WHERE state='pending'"))?.n ?? 0)
-      : 0;
-
-    const repositories = [...repoMap.values()].sort((a, b) => b.total - a.total || a.full_name.localeCompare(b.full_name));
-
-    return {
-      counts: {
-        total: decoratedDecisions.length + humanReviews.length + blockersData.total + startRequests,
-        decisions: decoratedDecisions.length,
-        human_reviews: humanReviews.length,
-        blockers: blockersData.total,
-        start_requests: startRequests,
-      },
-      repositories,
-      decisions: input.section === 'all' || input.section === 'decisions' ? decoratedDecisions : [],
-      human_reviews: input.section === 'all' || input.section === 'human_reviews' ? humanReviews : [],
-      blockers: input.section === 'all' || input.section === 'blockers' ? blockersData.items : [],
-      blockers_total: blockersData.total,
-      blockers_has_more: blockersData.has_more,
-      limit: input.limit,
-      offset: input.offset,
-      sampled_at: new Date().toISOString(),
-    };
-  }, { isolation: 'repeatable read', readOnly: true });
-}
-
 function finalizeRepoWorkbench(raw: any): Json {
   const sigParts: string[] = Array.isArray(raw.status_sig_parts) ? [...raw.status_sig_parts] : [];
   const running = (Array.isArray(raw.running) ? raw.running : []).map((item: any) => {
@@ -1566,35 +1470,6 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       const board = await boardStatus(store, repoId);
       result.public_board_url = board.state === 'published' && board.url ? board.url : null;
     }
-    return result;
-  }
-
-  if (path === '/api/workbench') {
-    const repoId = url.searchParams.get('repository_id')?.trim() || null;
-    if (repoId) repository(store, user, repoId);
-    const section = url.searchParams.get('section')?.trim() || 'all';
-    if (!GLOBAL_SECTIONS.has(section)) fail(400, 'invalid_workbench_section');
-    const limit = Number(url.searchParams.get('limit') || 50);
-    const offset = Number(url.searchParams.get('offset') || 0);
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) {
-      fail(400, 'invalid_pagination');
-    }
-    const access = scope(user, 'o.repository_id');
-    const writableRepoIds = user.role === 'super_admin' && !user.context?.tenant_id
-      ? null
-      : (user.repositories ?? []).filter(id => canWriteTasksFor(user, id));
-    const input: GlobalWorkbenchQuery = {
-      accessSql: access.sql,
-      accessArgs: access.args,
-      repoId,
-      section,
-      limit,
-      offset,
-      includeStartRequests: user.role === 'super_admin' && !user.context?.tenant_id,
-      writableRepoIds,
-    };
-    const result = await queryGlobalWorkbench(store, input);
-    await attachTaskStops(store, user, result.blockers as Record<string, any>[]);
     return result;
   }
 

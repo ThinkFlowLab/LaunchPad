@@ -38,7 +38,7 @@ test('revoking a retained project clears neutral navigation and memory while its
   await admin('/api/project-admin-assignments','PUT',{user_id:member.id,repository_ids:['202']});await page.reload();await expect(page.locator('[data-project-unavailable=forbidden]')).toBeVisible();await expect(page).toHaveURL(/#\/projects\/101\/tasks$/);
   await page.goto(h.admin+'/#/identity');await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','');
   await expect(page.locator('#tabs').getByRole('link',{name:'项目',exact:true})).toHaveAttribute('href','#/projects');
-  expect(await page.evaluate(id=>localStorage.getItem('console-last-scope:'+id),member.id)).toBe('all');await page.goto(h.admin+'/#/inbox');await expect(page.locator('.console-inbox')).toBeVisible();await expect(page).toHaveURL(/#\/inbox$/);
+  expect(await page.evaluate(id=>localStorage.getItem('console-last-scope:'+id),member.id)).toBe('all');await page.goto(h.admin+'/#/inbox');await expect(page.getByTestId('inbox')).toBeVisible();await expect(page).toHaveURL(/#\/inbox$/);
  }finally{await h.stop();}
 });
 
@@ -72,14 +72,14 @@ test('an authorized project outside the first management directory page opens by
  }finally{await h.stop();}
 });
 
-for(const member of [false,true]) test(`neutral-page refresh keeps the stored scope while root login opens the workbench (${member?'project admin':'super admin'})`,async({page})=>{
+for(const member of [false,true]) test(`neutral-page refresh keeps the stored scope while root login opens 待处理 (${member?'project admin':'super admin'})`,async({page})=>{
  const {h,admin,password}=await fixture();const user=member?'memory-member':'administrator',secret=member?testPassword():password;
  try{
   if(member)await admin('/api/users','POST',{username:user,password:secret,repository_ids:['101']});
   await login(page,h,secret,'#/projects/101/tasks',user);await expect(page.locator('.work-page')).toBeVisible();await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');
   const key=await page.evaluate(()=> 'console-last-scope:'+me.id);expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe('101');
   await page.goto(h.admin+'/#/identity');await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await page.reload();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe('101');
-  await page.locator('#logout').click();await expect(page.locator('#access')).toBeVisible();await login(page,h,secret,'',user);await expect(page).toHaveURL(/#\/workbench$/);await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','');expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe('all');
+  await page.locator('#logout').click();await expect(page.locator('#access')).toBeVisible();await login(page,h,secret,'',user);await expect(page).toHaveURL(/#\/inbox$/);await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','');expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe('all');
  }finally{await h.stop();}
 });
 
@@ -120,8 +120,8 @@ test.describe('control-plane', () => {
       await expect(page.getByRole('heading', { name: '登录', exact: true })).toBeVisible();
       await page.getByLabel('用户名', { exact: true }).fill('project-admin'); await page.getByLabel('密码', { exact: true }).fill(memberPassword);
       await page.getByRole('button', { name: '登录', exact: true }).click();
-      // The default home is the global workbench; projects stay reachable from the nav.
-      await expect(page).toHaveURL(/#\/workbench$/);
+      // The default home is 待处理; projects stay reachable from the nav.
+      await expect(page).toHaveURL(/#\/inbox$/);
       await page.getByRole('link', { name: '项目', exact: true }).click();
       await expect(page).toHaveURL(/#\/projects$/);
       // Each project row opens its settings page through the "设置" action.
