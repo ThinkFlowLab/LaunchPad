@@ -384,7 +384,8 @@ export async function reviewLearningsApi(store: Store, user: Actor, method: stri
     const now = new Date().toISOString();
     let summary = String(row.summary ?? ''), scopes = scopeList(row.scope_paths);
     let positive = String(row.positive_example ?? ''), negative = String(row.negative_example ?? '');
-    let status = String(row.status ?? 'pending'), auditAction = 'review_learning.edited';
+    let status = String(row.status ?? 'pending');
+    let auditAction: 'review_learning.edited' | 'review_learning.confirmed' | 'review_learning.disabled' = 'review_learning.edited';
     if (action === 'edit') {
       if (input.summary !== undefined) summary = cleanText(input.summary);
       if (input.positive_example !== undefined) positive = cleanText(input.positive_example);
@@ -414,6 +415,6 @@ export async function reviewLearningsApi(store: Store, user: Actor, method: stri
   });
   if (!result) return fail(404, 'review_learning_not_found');
   const updated = result.updated as any;
-  store.audit(user.id, result.auditAction as string, id, repo);
+  store.audit(user.id, result.auditAction, id, repo);
   return { learning: rowView(updated) };
 }

@@ -1150,7 +1150,7 @@ export class ActionsScheduleGuard {
       decision: GuardCancelDecision,
       detail: string,
       runAInfo?: { id?: number | null; status?: string | null; conclusion?: string | null },
-      audit?: { action: string; resource: string },
+      audit?: { action: 'actions_schedule_guard.late_preserved' | 'actions_schedule_guard.late_cancelled'; resource: string },
     ) => this.store.pg.transaction(async () => {
       const recorded = await this.db.run(
         `UPDATE actions_schedule_guard_cancels

@@ -940,7 +940,7 @@ export class SshAccess {
     // Only an error, a timeout, early abort or a revoked grant cuts the connection; a normal end runs each direction to EOF.
     const tunnel: ActiveTunnel = { targetId: id, close: () => { if (closed) return; end(); socket.destroy(); } };
     // Before the 101 switch the caller still reads an HTTP answer: end with it instead of cutting the connection.
-    const fail = (status: number, error: string, action?: string) => {
+    const fail = (status: number, error: string, action?: 'tunnel.denied' | 'tunnel.failed') => {
       if (closed) return;
       end();
       if (action) this.audit(grant, action, id);

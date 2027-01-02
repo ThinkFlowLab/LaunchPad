@@ -367,7 +367,7 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   for (const value of base.values) redactor.add(value);
   const entry = writeRoute(method, path), marker = digest(context.scope + '\n' + key).slice(0, 24);
   const request = { scope: context.scope, key, repository: String(repository.id), actor: JSON.stringify(context.actor), method, path, marker, digest: '' };
-  const audit = (state: string, status: number | null, url: string | null) => store.audit(auditActor(context.actor), 'github.write.' + state,
+  const audit = (state: 'sent' | 'refused' | 'failed' | 'unknown', status: number | null, url: string | null) => store.audit(auditActor(context.actor), 'github.write.' + state,
     `${method} ${path}${status ? ' ' + status : ''}${url ? ' ' + url : ''}`, String(repository.id));
   const refuse = async (error: string, detail?: string, extra: Record<string, unknown> = {}) => {
     await recordWrite(store, request, 'refused', error);

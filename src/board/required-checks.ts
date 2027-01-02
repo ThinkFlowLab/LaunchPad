@@ -578,7 +578,7 @@ export async function requiredChecksApi(
       }
     }
     await saveManualRequiredChecks(store, repoId, baseBranch, checks, user.username);
-    store.audit(user.username, 'required_checks.updated', `${baseBranch}:${checks.length}`, repoId);
+    store.audit(user.id, 'required_checks.updated', `${baseBranch}:${checks.length}`, repoId);
     return buildRequiredChecksPayload(store, user, repoId, baseBranch);
   }
 
@@ -593,7 +593,7 @@ export async function requiredChecksApi(
       ? normalizeBranchName((body as any).base_branch, defaultBranch)
       : defaultBranch;
     const syncResult = await syncFromGitHub(store, repoId, baseBranch, user.username, githubUrl);
-    store.audit(user.username, 'required_checks.synced', `${baseBranch}:${syncResult.source}:${syncResult.count}`, repoId);
+    store.audit(user.id, 'required_checks.synced', `${baseBranch}:${syncResult.source}:${syncResult.count}`, repoId);
     const payload = await buildRequiredChecksPayload(store, user, repoId, baseBranch);
     return { ...payload, sync: syncResult };
   }

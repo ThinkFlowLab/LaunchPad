@@ -40,6 +40,7 @@
 - **严格 CSP 下的安全 Markdown 与 Mermaid 渲染**：
   - 管理助手回复、项目知识 `.md`、提示词阅读视图与角色意见箱正文共用 Marked + DOMPurify 安全渲染路径（仅保留文档标签，移除脚本、内联事件、外链图片与危险协议链接；意见箱 `renderFeedbackMarkdown()` 额外将 `h1`–`h3` 降级为 `h4` 以保持详情页标题层级）。
   - Mermaid 图表采用固定版本 `@mermaid-js/tiny`（`securityLevel: 'strict'`，禁止 `foreignObject` 与 `%%{init}%%` 覆写），渲染出的 SVG 再经 DOMPurify 清洗全部 `<style>`、`href` 与可导航链接，样式全部走 `static/diagrams.css` 令牌，严格遵守控制台无内联样式/脚本的 CSP。
+  - 操作记录读取 `GET /api/audit`：平台例行的后台动作由服务端排除（`src/app/audit-routine.ts`），否则会占满最近 100 条、把更早的人工操作挤出去；`routine=1` 返回全部。动作名在 `static/project/audit-names.js`，`test/ut/static/audit-names.test.mjs` 扫描 `src/` 中每一处审计写入，新动作没有名称即失败。
 
 ## 2. 管理 API 通用契约（`src/server.ts`、`src/app/`）
 

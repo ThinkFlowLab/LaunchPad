@@ -260,7 +260,7 @@ S4 把回放运行、配对对比、晋升门禁与回滚收敛到既有评测�
 ### 控制台与活动页
 
 - `static/project/eval-admin.js` 在 `eval.task_bank_ui` 开启后渲染 `admin-eval-subtabs`：顺序为题库、回放运行（仅 `isSuperAdminUser() && me.eval_pr_replay === true`）、配对对比、晋升门禁、回滚；默认仍渲染原题集与题目管理。`static/project/rsi-console.js`（经 `static/project.js` 清单加载）实现四个子页签：回放运行复用 `/api/eval/replay-*` 并对报告只展示任务/切分/类型/状态/裁决/分数/错误；配对对比复用技能候选配对接口并只展示每任务两臂状态与分数；晋升门禁调用只读 `promotion-gate` 预览并复用晋升/拒绝接口；回滚页签提供项目 opt-in 开关、已晋升候选选择、确认对话框（目标技能、`from→to` 指针、关联评测/决策、必填理由 ≤ 200 字符）与历史/审计卡片。全部渲染使用 `element()`/`textContent`，无 `innerHTML` 或内联事件。
-- `static/project/activity.js` 在项目活动页复用同一历史卡片（`rsiConsoleHistoryCard`），403 时隐藏；`auditActionNames`/`auditActionGroups` 补齐 `rsi_console.*` 与 `skill_candidate.*` 的中文标签分组。
+- `static/project/activity.js` 在项目活动页复用同一历史卡片（`rsiConsoleHistoryCard`），403 时隐藏；`static/project/audit-names.js` 的 `auditActionNames`/`auditActionGroups` 含 `rsi_console.*` 与 `skill_candidate.*` 的中文名称。
 
 ## 质量外循环与影子收紧（S2，`src/approval/tightening/`）
 
