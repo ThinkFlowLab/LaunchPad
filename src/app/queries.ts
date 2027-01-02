@@ -24,6 +24,7 @@ import { rejectedArchiveState } from './delivery-audit.js';
 import { listBrowserEvidence } from '../browser/evidence.js';
 import { attachExternalLinks, externalLinkFacts } from '../tasks/external-links.js';
 import { attachTaskStops } from '../tasks/stops.js';
+import { automaticAuditActor, routineAuditActions } from './audit-routine.js';
 import { taskRoleTrace, taskRunSteps } from '../roles/flow.js';
 import { readTaskProgress } from '../tasks/progress.js';
 import { readTaskDeliverySummary } from '../tasks/delivery-summary.js';
@@ -148,13 +149,16 @@ function parseTasksListQuery(store: Store, user: Actor, url: URL): TasksListQuer
 }
 /**
  * `GET /api/audit`: the newest 100 rows the user may see, of one repository when asked. Rows this process is still
- * writing outside a transaction are waited for, so a change the user just made is in the list.
+ * writing outside a transaction are waited for, so a change the user just made is in the list. Routine background rows are
+ * left out before the limit applies, or they would push older changes out of it; `routine=1` lists them too.
  */
-async function readAuditList(store: Store, user: Actor, repo: string | null): Promise<Json> {
+async function readAuditList(store: Store, user: Actor, repo: string | null, routine: string | null): Promise<Json> {
+  if (routine !== null && routine !== '1') fail(400, 'invalid_audit_filter');
   await store.auditWritten();
   const sql = store.pg.sql;
   const rows = await sql`SELECT id,user_id,repository_id,action,resource_id,created_at FROM audit
     WHERE ${pgScope(sql, user, 'repository_id')} ${repo ? sql`AND repository_id=${repo}` : sql``}
+      ${routine ? sql`` : sql`AND NOT (action = ANY(${[...routineAuditActions]}::text[]) AND user_id ~ ${automaticAuditActor})`}
     ORDER BY created_at DESC, seq DESC LIMIT 100`;
   return { audit: oldRows(rows) };
 }
@@ -335,7 +339,7 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
       // Why this development was allowed to start (#815); null when none was recorded.
       basis:await taskBasis(store,row.id) };
   }
-  if (path === '/api/audit') return readAuditList(store, user, repo);
+  if (path === '/api/audit') return readAuditList(store, user, repo, url.searchParams.get('routine'));
   return undefined;
 }
 

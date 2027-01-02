@@ -32,8 +32,8 @@ test('the audit card names who did what to which object, says the table records 
     await audit('a2', '101', 'management.succeeded', 'command-1', '2026-11-10T02:00:00Z');
     await audit('a3', '101', 'roles.apply', 'task-9', '2026-11-10T03:00:00Z');
     await audit('a4', '202', 'repository.enabled', '202', '2026-11-10T04:00:00Z');
-    // #698: an action the console has no name for falls back to its group, or to 其他操作, never to the raw code.
-    await audit('a7', '101', 'github.write.sent', 'pull/7', '2026-11-10T00:20:00Z');
+    // #698: an action of an older version the console has no name for falls back to its group, or to 其他操作, never to the raw code.
+    await audit('a7', '101', 'github.retired_action', 'pull/7', '2026-11-10T00:20:00Z');
     await audit('a8', '101', 'unheard.of', 'x-1', '2026-11-10T00:10:00Z');
     // A second account, so the actor column is tested against a name the reader is not: the audit row keeps the account id.
     await admin('/api/users', 'POST', { username: 'auditor', password: testPassword(), repository_ids: ['101'] });
@@ -57,7 +57,7 @@ test('the audit card names who did what to which object, says the table records 
     await expect(head(4)).toHaveText('保存项目知识文件 · 你');
     await expect(head(5)).toHaveText('GitHub · 其他操作 · 你');
     await expect(head(6)).toHaveText('其他操作 · 你');
-    for (const code of ['repository.enabled', 'roles.apply', 'management.succeeded', 'knowledge.file.saved', 'github.write.sent', 'unheard.of'])
+    for (const code of ['repository.enabled', 'roles.apply', 'management.succeeded', 'knowledge.file.saved', 'github.retired_action', 'unheard.of'])
       await expect(card.getByText(code, { exact: true }).filter({ visible: true })).toHaveCount(0);
     await expect(card.getByText('无法关联')).toHaveCount(0);
     const tech = rows.nth(0).locator('details.audit-tech');
@@ -88,6 +88,34 @@ test('the audit card names who did what to which object, says the table records 
     await card.evaluate(el => el.scrollIntoView({ block: 'start' }));
     // Read-only: the card has no control that writes.
     expect(await card.locator('form, input, select, textarea').count()).toBe(0);
+    expect(errors).toEqual([]);
+  } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+});
+
+test('the audit card names the platform as author and lists its routine checks only on request', async ({ page }) => {
+  const h = await harness(undefined, manager), errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    const { admin, password } = await setup(h), a = await account(admin);
+    await repository(admin, a.id, '101');
+    await h.store.auditWritten(); await seed(h.store, 'DELETE FROM audit');
+    const mine = copyGet(h.store, "SELECT id FROM users WHERE username='administrator'").id;
+    const audit = (id, user, action, at) => seed(h.store, 'INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', id, user, '101', action, 'x', at);
+    await audit('p1', mine, 'policy.updated', '2026-11-01T01:00:00Z');
+    await audit('s1', 'system', 'merge_queue.merged', '2026-11-01T02:00:00Z');
+    for (let i = 0; i < 100; i++) await audit('r' + i, 'system', 'review.pruning.inspected', `2026-11-02T01:${String(i % 60).padStart(2, '0')}:00Z`);
+    await login(page, h.admin, 'administrator', password);
+    const card = page.locator('#project-audit'), heads = card.locator('.audit-row-head');
+    // The person's change stays readable behind a hundred newer patrol rows.
+    await expect(heads).toHaveText(['平台合并队列完成合入 · 系统', '修改项目设置 · 你']);
+    const routine = card.getByRole('button', { name: '显示例行后台动作', exact: true });
+    await expect(routine).toHaveAttribute('aria-pressed', 'false');
+    await routine.click();
+    await expect(routine).toHaveAttribute('aria-pressed', 'true');
+    await expect(heads.first()).toHaveText('巡检检视意见质量 · 系统');
+    await expect(card).toContainText('已显示 20 / 100 条');
+    await routine.click();
+    await expect(heads).toHaveCount(2);
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });

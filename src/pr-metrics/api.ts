@@ -300,7 +300,7 @@ export async function prMetricsApi(
     if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
     const patch = validateDeliverySettingsPatch(input);
     const updated = await updateDeliveryMetricsSettings(store, repoId, patch);
-    store.audit(user.username, 'pr_metrics.settings.updated', repoId, repoId);
+    store.audit(user.id, 'pr_metrics.settings.updated', repoId, repoId);
     return {
       ok: true,
       repository_id: repoId,
@@ -321,7 +321,7 @@ export async function prMetricsApi(
       lookbackDays: lookbackRaw,
       force: input.force !== false,
     });
-    store.audit(user.username, 'pr_metrics.backfill.queued', repoId, repoId);
+    store.audit(user.id, 'pr_metrics.backfill.queued', repoId, repoId);
     if (backfill) {
       // Trigger async low-priority pickup without blocking HTTP response
       void backfill.tick().catch(() => {});

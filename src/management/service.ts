@@ -1011,7 +1011,7 @@ export class ManagementService {
   private async executing(id:string):Promise<void>{
     await this.store.pg.sql`UPDATE management_commands SET state='executing',updated_at=now() WHERE id=${id}`;
   }
-  private async finish(id:string,state:string,result:Json,after?:string):Promise<void>{
+  private async finish(id:string,state:'succeeded'|'failed'|'unknown',result:Json,after?:string):Promise<void>{
     const row=(await this.row(id))!;
     const revision=after??await this.revisionOf(JSON.parse(String(row.target)));
     await this.store.pg.sql`UPDATE management_commands SET state=${state},result=${JSON.stringify(traceClean(result))},after_revision=${revision},updated_at=now() WHERE id=${id}`;

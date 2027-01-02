@@ -26,6 +26,7 @@
  * project/model-fields.js
  * project/members.js
  * project/integrations.js
+ * project/audit-names.js
  * project/activity.js
  * project/details.js
  * project/model-section.js
