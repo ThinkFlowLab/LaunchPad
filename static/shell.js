@@ -249,13 +249,13 @@ function waitedFor(iso) {
 }
 function consoleTaskRow(row, attention = false, { headingTag = 'h2' } = {}) {
   const item = element('article', '', 'console-attention-row'), text = element('div');
-  const guidance = attention && consoleAttention[row.status], priority = row.priority || 'P2';
+  const guidance = attention && consoleAttention[row.status], priority = row.priority || 'P2', stopText = taskStopText(row);
   const level = consolePriority[priority] ? `${priority} ${consolePriority[priority]}` : priority;
   // A waiting item says which level it is: P0 and P2 look alike otherwise, and the list is sorted by age, not urgency.
   text.append(element('p', `${row.full_name || row.repository_id} · ${guidance?.[0] || projectTaskLabel(row)}${guidance ? ' · ' + level : ''}`, 'eyebrow'), element(headingTag, row.summary || row.id));
-  if (guidance) text.append(element('p', row.error_cause?.action || guidance[1]));
+  if (guidance) text.append(element('p', stopText || row.error_cause?.action || guidance[1]));
   if (row.origin) text.append(element('p', taskOriginCaption(row.origin), 'muted'));
-  if (row.error_code) text.append(element('p', row.error_code, 'muted'));
+  if (row.error_code && !stopText) text.append(element('p', row.error_code, 'muted'));
   const waited = guidance ? waitedFor(row.updated_at) : null;
   text.append(waited ? element('p', `已等待 ${waited}，最近状态变更于 ${timestamp(row.updated_at) || '未知时间'}`, 'muted')
     : element('p', `更新于 ${timestamp(row.updated_at) || '未知时间'}`, 'muted'));

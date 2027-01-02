@@ -160,7 +160,7 @@ function renderWorkbenchTaskRow(row) {
 
   const guidance = typeof consoleAttention !== 'undefined' && consoleAttention[row.status];
   if (guidance) {
-    infoCol.append(element('p', row.error_cause?.action || guidance[1], 'muted task-row-guidance'));
+    infoCol.append(element('p', taskStopText(row) || row.error_cause?.action || guidance[1], 'muted task-row-guidance'));
   }
 
   // Col 2: Current status

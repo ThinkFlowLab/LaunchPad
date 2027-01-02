@@ -444,7 +444,7 @@ function renderWorkbenchBlockerRow(item, { showProject = false, headingTag = 'h3
   copy.append(meta);
 
   copy.append(element(headingTag, item.summary || item.task_id, 'wb-card-title'));
-  const causeText = [item.error_cause?.label, item.error_cause?.action].filter(Boolean).join('：');
+  const causeText = taskStopText(item) || [item.error_cause?.label, item.error_cause?.action].filter(Boolean).join('：');
   if (causeText) copy.append(element('p', causeText, 'wb-card-context'));
   else if (item.error_code) copy.append(element('p', `原因代码：${item.error_code}`, 'wb-card-context'));
 

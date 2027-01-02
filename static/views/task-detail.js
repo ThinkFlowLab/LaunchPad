@@ -240,7 +240,8 @@ function renderTaskSummaryBody(task, detail) {
         element('span', detailText || task.error_code || ''),
         ...(task.error_cause?.action ? [element('span', ' · 处理建议：' + task.error_cause.action, 'muted')] : []),
       );
-      faultBox.hidden = false;
+      // A pause or cancellation someone chose is no fault; the status line already says who stopped the task and when.
+      faultBox.hidden = Boolean(taskStopText(task));
     }
   }
 
@@ -463,6 +464,8 @@ function liveText(task) {
   if (task.status === 'publishing') return '正在发布到 GitHub…';
   if (ownershipErrors[task.error_code]) return ownershipErrors[task.error_code] + '；已暂停，不会推送其他作者或分支。';
   if (task.status.startsWith('waiting_') || task.status === 'retry_wait' || ['needs_replan', 'needs_help'].includes(task.status) || task.status === 'paused') {
+    const stopText = taskStopText(task);
+    if (stopText) return stopText;
     const caption = (states[task.status] || [task.status])[0], cause = task.error_cause;
     if (!cause) return `已暂停：${caption}${task.error_code ? '（' + task.error_code + '）' : ''}`;
     const count = !cause.retry_cycle && task.status === 'retry_wait' && task.error_code !== 'github_rate_limited' && task.retry_count ? `同一种失败已连续出现 ${task.retry_count} 次，满 5 次后改为每 8 小时重试。` : '';

@@ -11,6 +11,8 @@ import { historyStatuses } from './task-states.js';
 import { statusIn, taskGroups } from './project-activity.js';
 import { attachExternalLinks, externalLinkFacts, parseTaskTargetMeta } from '../tasks/external-links.js';
 import { attachTaskRoleFlows } from '../roles/flow.js';
+import { attachTaskStops } from '../tasks/stops.js';
+import type { Actor } from './auth.js';
 
 export const completedStatuses = ['succeeded', 'pr_opened', 'completed'] as const;
 export const taskListGroups: Record<string, readonly string[]> = { ...taskGroups, completed: completedStatuses, history: historyStatuses };
@@ -75,10 +77,11 @@ export async function faultDetails(store: Store, tasks: readonly Record<string, 
 
 /**
  * Completes a task list read by `readTasksList` (here or on the read pool) with what lives in PostgreSQL: the model
- * faults explained with their logs' detail and, when asked for, the external links and role flows.
+ * faults explained with their logs' detail, who paused or cancelled a task and, when asked for, the external links and role flows.
  */
-export async function completeTasksList(store: Store, list: Json, flowRequested: boolean): Promise<Json> {
+export async function completeTasksList(store: Store, viewer: Actor, list: Json, flowRequested: boolean): Promise<Json> {
   const tasks = (list.tasks ?? []) as Record<string, any>[];
+  await attachTaskStops(store, viewer, tasks);
   const details = await faultDetails(store, tasks.filter(task => task.error_code === 'model_unavailable'));
   for (const task of tasks) {
     const detail = details.get(String(task.id));

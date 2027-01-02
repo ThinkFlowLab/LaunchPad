@@ -23,6 +23,7 @@ import { explainFailure } from '../agent/failures.js';
 import { rejectedArchiveState } from './delivery-audit.js';
 import { listBrowserEvidence } from '../browser/evidence.js';
 import { attachExternalLinks, externalLinkFacts } from '../tasks/external-links.js';
+import { attachTaskStops } from '../tasks/stops.js';
 import { taskRoleTrace, taskRunSteps } from '../roles/flow.js';
 import { readTaskProgress } from '../tasks/progress.js';
 import { readTaskDeliverySummary } from '../tasks/delivery-summary.js';
@@ -193,7 +194,7 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
   }
   if (path === '/api/tasks') {
     const input = parseTasksListQuery(store, user, url);
-    return completeTasksList(store, await readTasksList(store, input), input.flowRequested);
+    return completeTasksList(store, user, await readTasksList(store, input), input.flowRequested);
   }
   // The project-level run read model (#75): `/api/runs`, `/api/runs/:id` and `/api/runs/:id/events`.
   const runs = await runsApi(store, user, url);
@@ -258,6 +259,7 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
     // carries the aggregate action, so the progress sentence keeps only the short label.
     const baseTask = {...base,origin:(await taskOriginsForDisplay(store, [row.id], true)).get(row.id) ?? null,structured:state,error_detail:row.error_detail||null,
       ...(blocked?{error_cause:{...(base.error_cause||{}),cause:blocked.cause??base.error_cause?.cause??null,label:blocked.label,action:''}}:{})};
+    await attachTaskStops(store, user, [baseTask]);
     const taskWithLinks = (await attachExternalLinks(store, [baseTask], await externalLinkFacts(store, [String(row.id)])))[0]!;
     const mainlineTargets: Array<{ type: 'issue' | 'pr'; number: number }> = [];
     const pushTarget = (type: 'issue' | 'pr', raw: unknown) => {

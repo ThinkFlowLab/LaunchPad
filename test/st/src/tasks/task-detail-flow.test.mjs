@@ -517,3 +517,39 @@ test('#1326: task.request PR APIs expose lightweight target without raw input, r
   assert.deepEqual(runningEntry.target, { type: 'pr', number: 1325, ref: sha });
   assert.deepEqual(queuedEntry.target, { type: 'pr', number: 1400 });
 });
+
+test('a paused task says who paused it and when on its page and in the lists, and names people only to platform administrators', async t => {
+  const h = await harness(t, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), { admin } = await setup(h), a = await account(admin);
+  await repository(admin, a.id, '101');
+  for (const id of ['t-hold', 't-drop', 't-old']) await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('${id}','101','development.issue','running','${id}','model','2026-11-16T08:00:00Z','2026-11-16T08:00:00Z')`);
+  // Paused before pauses were recorded on the timeline: the state is still named, without a person or a time.
+  await seed(h.store, "UPDATE tasks SET status='paused', error_code='user_pause' WHERE id='t-old'");
+  const before = Date.now();
+  assert.equal((await admin('/api/tasks/t-hold/pause', 'POST', {})).status, 201);
+  assert.equal((await admin('/api/tasks/t-drop/cancel', 'POST', {})).status, 201);
+  // A later instruction is an intervention too, and must not replace the pause.
+  assert.equal((await admin('/api/tasks/t-hold/instructions', 'POST', { instruction: 'Keep the public API.' })).status, 201);
+
+  const held = (await admin('/api/tasks/t-hold')).value.task;
+  assert.deepEqual([held.status, held.error_cause.cause, held.error_cause.label], ['paused', 'person', '人工暂停']);
+  assert.deepEqual([held.stopped.by, held.stopped.name], ['self', 'administrator']);
+  assert.ok(Date.parse(held.stopped.at) >= before - 1000 && Date.parse(held.stopped.at) <= Date.now() + 1000, held.stopped.at);
+  const dropped = (await admin('/api/tasks/t-drop')).value.task;
+  assert.deepEqual([dropped.status, dropped.error_cause.cause, dropped.stopped.by], ['cancelled', 'person', 'self']);
+  const old = (await admin('/api/tasks/t-old')).value.task;
+  assert.deepEqual([old.status, old.error_cause.label, old.stopped], ['paused', '人工暂停', undefined]);
+
+  const memberPassword = testPassword();
+  assert.equal((await admin('/api/users', 'POST', { username: 'member', password: memberPassword, role: 'project_admin', repository_ids: ['101'] })).status, 201);
+  const member = h.client();
+  assert.equal((await member('/api/auth/login', 'POST', { username: 'member', password: memberPassword })).status, 200);
+  for (const [client, by, name] of [[admin, 'self', 'administrator'], [member, 'user', null]]) {
+    const listed = (await client('/api/tasks?repository_id=101')).value.tasks.find(task => task.id === 't-hold');
+    const work = (await client('/api/repositories/101/workbench?work=blocked')).value.blockers.find(task => task.task_id === 't-hold');
+    const inbox = (await client('/api/workbench?section=blockers')).value.blockers.find(task => task.task_id === 't-hold');
+    for (const task of [(await client('/api/tasks/t-hold')).value.task, listed, work, inbox]) {
+      assert.equal(task.status, 'paused');
+      assert.deepEqual([task.stopped.by, task.stopped.name, task.stopped.at], [by, name, held.stopped.at]);
+    }
+  }
+});

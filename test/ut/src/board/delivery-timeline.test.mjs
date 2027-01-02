@@ -894,3 +894,22 @@ test('deriveIssueMainline grays out unreached stages (not_started) before PR ope
   assert.equal(depMainline.is_bot_pr, false);
   assert.equal(depMainline.is_external_bot, true);
 });
+
+test('a development or review someone paused reads as paused on the mainline; a real block still reads as blocked', () => {
+  const at = '2026-12-10T11:00:00Z', task = error_code => ({ task_id: 't-9', status: 'paused', error_code, updated_at: at });
+  const gate = classifyCommitChecks([], { base_branch: 'main', configured: false, source: 'unconfigured', items: [] });
+  const issue = tasks => deriveIssueMainline({ repositoryId: '101', fullName: 'org/repo', linkedPrs: [],
+    issueRow: { number: 9, title: 'Nine', github_state: 'open', status: 'blocked', reason: '人工暂停', last_activity: at, ...tasks } });
+  const pr = tasks => derivePrMainline({ repositoryId: '101', fullName: 'org/repo', gate, mergeQueue: null, activePolicyMode: 'none', approvalEvaluation: null,
+    humanReview: { formal_non_author_approved: false, human_approvals_count: 0, changes_requested: false, sync_known: true, updated_at: at },
+    prRow: { number: 10, title: 'Ten', github_state: 'open', draft: false, merged: false, is_bot_pr: true, head_sha: 'c'.repeat(40), status: 'blocked', reason: '人工暂停', last_activity: at, ...tasks } });
+  const shown = item => [item.stages[1].state, item.stages[1].label, item.headline.now, item.headline.blocked_on, item.headline.waiting_on.label, item.headline.primary_action.label];
+  const open = '打开已暂停的任务', wait = '等你决定是否继续';
+  assert.deepEqual(shown(issue({ development: task('user_pause') })), ['waiting', '开发已暂停', '开发已由人工暂停', null, wait, open]);
+  assert.deepEqual(shown(pr({ development: task('user_pause') })), ['waiting', '跟进修改已暂停', '跟进修改任务已由人工暂停', null, wait, open]);
+  assert.equal(issue({ review: task('user_pause') }).headline.now, '评估已由人工暂停');
+  assert.equal(pr({ review: task('user_pause') }).headline.now, 'PR 检视任务已由人工暂停');
+  for (const item of [issue({ development: task('user_pause') }), pr({ development: task('user_pause') })]) assert.equal(item.bucket, 'needs_human');
+  assert.deepEqual(shown(issue({ development: task('bot_pr_author_changed') })).slice(0, 4), ['blocked', '开发受阻', '开发或评估受阻', '人工暂停']);
+  assert.deepEqual(shown(pr({ development: task('bot_pr_author_changed') })).slice(0, 3), ['blocked', '跟进修改受阻', '跟进修改任务受阻']);
+});

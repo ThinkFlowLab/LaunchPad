@@ -98,6 +98,7 @@ const PROTECTED_CAUSES = new Set([
   'github_access',
   'github_rejected',
   'task_changed',
+  'person',
   'role_configuration',
   'publication',
 ]);

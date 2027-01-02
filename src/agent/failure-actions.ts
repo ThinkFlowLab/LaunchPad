@@ -98,6 +98,8 @@ export const codeActions: Record<string,string> = {
   github_installation_access_revoked:'GitHub App 安装已暂停、卸载、仓库被移出安装，或安装范围正在核实。安装同步确认仓库可以访问后任务自动继续，无需点「重试」；安装确实被撤销时，先在 GitHub 恢复安装或把仓库加回安装范围。',
   object_closed_or_draft:'Issue 或 PR 已关闭或转为草稿，任务已结束，无需处理。',
   bot_pr_closed:'关联的 bot PR 已关闭，残留任务已自动取消，无需处理。',
+  user_pause:'已有进度和证据都保留；需要继续时点「重试」。',
+  user_cancel:'任务已按人工要求结束，无需处理。',
   manager_cancel:'项目 Manager 已在事件分派中取消该任务（例如已有覆盖该问题的人类 PR 或不再需要继续），无需处理。',
   manager_pause:'项目 Manager 已在事件分派中暂停该任务；需要继续时可在控制台查看并点击「重试」。',
   task_claim_revoked:'任务已被取消或由其他执行接管，无需处理。',
