@@ -13,7 +13,7 @@ import { attributeCapacityWaitingRole, attributeControllerQueuedRole } from '../
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
 import { deriveIssueWithMaps, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
-import { attachMainlineToIssueRows, attachMainlineToPrRows, loadDeliveryMainlineForObject } from './delivery-progress.js';
+import { attachMainlineToIssueRows, attachMainlineToPrRows } from './delivery-progress.js';
 import type { DeliveryMainline } from './delivery-timeline.js';
 import type { GateChecksSummary } from './projection-reads.js';
 import { clipDecisionText, synthesizeHumanDecision, type HumanDecisionCard } from './decision.js';
@@ -379,17 +379,40 @@ function standaloneDecision(t: Row, disp: any, acc: any) {
   };
 }
 
+/** One thing of the work list: the Issue and PRs it joins, or a task without either and what else works on its number. */
+export type AttentionTarget = { numbers: number[] } | { taskId: string };
+function attentionTaskFilter(target: AttentionTarget): { sql: string; args: (string | number)[] } {
+  return 'taskId' in target ? { sql: '(t.id=? OR t.object_number=(SELECT s.object_number FROM tasks s WHERE s.id=? AND s.repository_id=t.repository_id))', args: [target.taskId, target.taskId] }
+    : { sql: `t.object_number IN (${target.numbers.map(() => '?').join(',')})`, args: target.numbers };
+}
+
+/** What one thing waits for: its questions, with their options, and its stopped tasks, with where to fix the cause. */
+export async function attentionDetail(store: Store, user: Actor, repoId: string, target: AttentionTarget): Promise<Json> {
+  repository(store, user, repoId);
+  const filter = attentionTaskFilter(target);
+  return store.pg.transaction(async () => {
+    const { decisions } = await collectDecisionsAndReviews(store, 'o.repository_id=?', [repoId], repoId, target);
+    const blockers = await queryBlockers(store, `t.repository_id=? AND ${filter.sql}`, [repoId, ...filter.args], 20, 0);
+    return { can_write_tasks: canWriteTasksFor(user, repoId), decisions, blockers: blockers.items } as unknown as Json;
+  }, { isolation: 'repeatable read', readOnly: true });
+}
+
 async function collectDecisionsAndReviews(
   store: Store,
   accessSql: string,
   accessArgs: (string | number)[],
   repoId: string | null,
+  only: AttentionTarget | null = null,
 ) {
   const objClauses = [accessSql, "coalesce(o.github_state,'open')<>'closed'"];
   const objArgs: (string | number)[] = [...accessArgs];
   if (repoId) {
     objClauses.push('o.repository_id=?');
     objArgs.push(repoId);
+  }
+  if (only) {
+    objClauses.push('numbers' in only ? `o.object_number IN (${only.numbers.map(() => '?').join(',')})` : 'false');
+    if ('numbers' in only) objArgs.push(...only.numbers);
   }
   const openObjects = await oldSql(store.pg).all(
     `SELECT o.repository_id, o.object_type, o.object_number, o.title, o.github_state, o.draft, o.last_seen, r.full_name
@@ -412,6 +435,11 @@ async function collectDecisionsAndReviews(
     `t.status IN ${DECISION_TASK_SQL}`,
   ];
   const taskArgs: (string | number)[] = repoId ? [repoId] : [...accessArgs];
+  if (only) {
+    const target = attentionTaskFilter(only);
+    taskClauses.push(target.sql);
+    taskArgs.push(...target.args);
+  }
   const decisionTaskRows = await oldSql(store.pg).all(
     `SELECT t.id, t.repository_id, t.kind, t.status, t.summary, t.priority, t.object_number, t.error_code, t.created_at, t.updated_at, r.full_name
      FROM tasks t
@@ -1090,52 +1118,6 @@ function workSearch(query = '') {
   };
 }
 
-// Personal decisions currently cover tasks initiated by this principal. Visibility alone
-// does not assign a decision, and an origin never grants permission to respond.
-async function projectAiSummary(store: Store, user: Actor, repoId: string, includeCards: boolean): Promise<Json> {
-  return store.pg.transaction(async () => {
-    const canWrite = canWriteTasksFor(user, repoId);
-    const counts = await workCounts(store, repoId);
-    const total = counts.running + counts.queued + counts.blocked;
-    if (!canWrite) return { personal: 0, total, decisions: [] };
-    const sql = store.pg.sql;
-    const mineFilter = sql`FROM tasks t
-      LEFT JOIN task_origins o ON o.task_id=t.id AND o.project_id=t.repository_id
-      LEFT JOIN task_authorizations a ON a.task_id=t.id AND a.project_id=t.repository_id
-      WHERE t.repository_id=${repoId} AND t.status IN ('needs_help','needs_replan')
-        AND coalesce(o.principal_id, a.principal_id)=${user.id}`;
-    if (!includeCards) {
-      const [row] = await sql`SELECT count(*)::int AS personal ${mineFilter}`;
-      return { personal: Number(row?.personal), total, decisions: [] };
-    }
-    const mine = oldRows(await sql`
-      SELECT t.id, t.repository_id, t.kind, t.status, t.summary, t.priority, t.object_number, t.created_at, t.updated_at,
-        (SELECT full_name FROM repositories WHERE id=t.repository_id) AS full_name
-      ${mineFilter} ORDER BY t.updated_at, t.id`);
-    if (!mine.length) return { personal: 0, total, decisions: [] };
-    const { dispositionByTask, acceptanceByTask, boardRefByTask } = await loadDecisionTaskEnrichment(store, mine.map(t => String(t.id)));
-    const decisions = (await Promise.all(mine.map(async t => {
-      const entry = standaloneDecision(t, dispositionByTask.get(String(t.id)), acceptanceByTask.get(String(t.id))) as Record<string, any> | null;
-      if (!entry) return null;
-      const mapped = boardRefByTask.get(String(t.id));
-      const oType: 'issue' | 'pr' | null = mapped?.object_type
-        ?? (t.object_number ? (String(t.kind || '').endsWith('.pr') ? 'pr' : 'issue') : null);
-      const oNum = mapped?.object_number ?? (t.object_number ? Number(t.object_number) : null);
-      if (oType && oNum) {
-        const ml = await loadDeliveryMainlineForObject(store, repoId, oType, oNum).catch(() => null);
-        if (ml) {
-          entry.mainline = ml;
-          entry.detail_url = ml.detail_url;
-        } else {
-          entry.detail_url = deliveryDetailUrl(repoId, oType, oNum);
-        }
-      }
-      return entry;
-    }))).filter(Boolean);
-    return { personal: decisions.length, total, decisions };
-  }, { isolation: 'repeatable read', readOnly: true });
-}
-
 async function workCounts(store: Store, id: string, filter = workSearch()) {
   const row = await oldSql(store.pg).get(`SELECT
     count(*) FILTER (WHERE status IN ${ACTIVE_SQL}) AS running,
@@ -1542,8 +1524,9 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
     const repoId = statusMatch[1]!;
     repository(store, user, repoId);
     const input: RepoWorkbenchStatusQuery = { repoId };
-    const raw = await queryRepoWorkbenchStatus(store, input);
-    return finalizeRepoStatus(raw);
+    const [raw, board] = await Promise.all([queryRepoWorkbenchStatus(store, input), boardStatus(store, repoId)]);
+    return { ...finalizeRepoStatus(raw) as Record<string, Json>, can_write_tasks: canWriteTasksFor(user, repoId),
+      public_board_url: board.state === 'published' && board.url ? board.url : null };
   }
 
   const repoMatch = /^\/api\/repositories\/([^/]+)\/workbench$/.exec(path);
@@ -1551,9 +1534,8 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
     const repoId = repoMatch[1]!;
     repository(store, user, repoId);
     const view = url.searchParams.get('work');
-    if (view === 'counts' || view === 'decisions') return projectAiSummary(store, user, repoId, view === 'decisions');
     const group = workGroups.find(g => g === view);
-    if (view !== null && !group) return fail(400, 'invalid_work_group');
+    if (view !== null && view !== 'activity' && !group) return fail(400, 'invalid_work_group');
     const offset = Number(url.searchParams.get('offset') || 0);
     if (group && (!Number.isSafeInteger(offset) || offset < 0)) return fail(400, 'invalid_pagination');
     const activityFilter = url.searchParams.get('activity_filter')?.trim() || 'all';
@@ -1562,6 +1544,10 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
     const activityOffset = Number(url.searchParams.get('activity_offset') || 0);
     if (!Number.isSafeInteger(activityLimit) || activityLimit < 1 || activityLimit > 50 || !Number.isSafeInteger(activityOffset) || activityOffset < 0 || activityOffset > 100000) {
       fail(400, 'invalid_pagination');
+    }
+    if (view === 'activity') {
+      const [project] = oldRows(await store.pg.sql`SELECT full_name FROM repositories WHERE id=${repoId}`);
+      return buildRecentActivity(store, repoId, String(project?.full_name || ''), activityFilter, activityLimit, activityOffset, Date.now());
     }
     const input: RepoWorkbenchQuery = {
       repoId,

@@ -591,7 +591,7 @@ export class ManagementService {
         return traceClean(await taskTrace(this.store,target.task_id!,new URL('http://local'+base+'/'+section+'?after='+offset+'&limit='+limit+'&ref='+encodeURIComponent(args.source??'')),section,{actor}));
       }
       const result=(await taskQueries(this.store,this.user(actor),new URL('http://local'+base)))!;
-      return traceClean({...result,revision:await this.taskRevision(target),allowed_next_steps:await this.nextSteps(actor,target),url:'#/projects/'+target.project_id+'/activity',logs_url:base+'/logs',runs_url:base+'/runs'});
+      return traceClean({...result,revision:await this.taskRevision(target),allowed_next_steps:await this.nextSteps(actor,target),url:'#/tasks/'+target.task_id,logs_url:base+'/logs',runs_url:base+'/runs'});
     }
     if(operation==='get_usage'){
       // count and sums as numbers, as SQLite returned them.

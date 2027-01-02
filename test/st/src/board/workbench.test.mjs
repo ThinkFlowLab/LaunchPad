@@ -438,9 +438,6 @@ test('project AI views scope decisions, page work across groups and filter histo
       VALUES(?,?,'role','dev','pi',?,1,?,'succeeded','{}','{}')`, id + attempt, id, attempt, stamp);
   }
   const path = '/api/repositories/101/workbench?work=';
-  assert.equal((await admin(path + 'counts')).value.personal, 0);
-  assert.deepEqual((await member(path + 'counts')).value, { personal: 1, total: 3, decisions: [] });
-  assert.deepEqual((await member(path + 'decisions')).value.decisions.map(d => d.task_id), ['mine']);
   const page = (await member(path + 'all&offset=1')).value;
   assert.deepEqual(page.counts, { running: 1, queued: 1, blocked: 1 });
   assert.equal(page.running.length, 0);
@@ -485,19 +482,8 @@ test('project AI views scope decisions, page work across groups and filter histo
     [['ok', 'completed'], ['gone', 'superseded']]);
   assert.deepEqual(pool.roles.find(r => r.role === 'manager').recent, []);
   await admin('/api/project-admin-assignments', 'PUT', { user_id: user.id, repository_ids: [] });
-  for (const view of ['counts', 'decisions']) assert.equal((await member(path + view)).status, 403);
+  for (const view of ['all', 'activity']) assert.equal((await member(path + view)).status, 403);
   assert.equal((await member('/api/repositories/101/role-board?recent=1')).status, 403);
-
-  // The same initiator can read the project again but cannot act on their original task.
-  const grant = await admin('/api/identity/grants', 'POST', {
-    principal_id: user.id, tenant_id: 'github.com:10', project_id: '101', capabilities: ['tasks.read'],
-  });
-  assert.equal(grant.status, 201);
-  for (const view of ['counts', 'decisions']) {
-    const response = await member(path + view);
-    assert.equal(response.status, 200);
-    assert.deepEqual(response.value, { personal: 0, total: 3, decisions: [] });
-  }
 });
 
 test('workbench decision scan does not silently truncate past 200 waiting decision tasks', async t => {

@@ -373,19 +373,19 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
        VALUES('101','issue',9100,'Historical closed issue','closed',0,'2026-12-09T08:00:00Z','2026-12-09T09:00:00Z','2026-12-09T08:00:00Z','2026-12-09T09:00:00Z')`,
     );
 
-    // 1. Default list (active only): 4 rows (#9124, #9125, #9130, PR #9300); PR #9200 & #9205 folded into Issues!
+    // 1. Default list (active only): 3 rows (#9124 with #9125, #9130, PR #9300); PR #9200 & #9205 folded into Issues!
     const listRes = await admin('/api/board/delivery-progress?repository_id=101');
     assert.equal(listRes.status, 200);
     assert.equal(listRes.value.required_checks_configured, true);
-    assert.equal(listRes.value.total, 4);
+    assert.equal(listRes.value.total, 3);
     const keys = listRes.value.items.map(i => `${i.object_type}:${i.number}`);
     assert.ok(!keys.includes('pr:9200'), 'linked PR #9200 folded under owning Issues');
     assert.ok(!keys.includes('pr:9205'), 'linked bot PR #9205 folded under Issue #9130');
     assert.ok(keys.includes('issue:9124'));
-    assert.ok(keys.includes('issue:9125'));
+    assert.ok(!keys.includes('issue:9125'), 'the second Issue of a shared PR is named on the first one\'s row');
     assert.ok(keys.includes('issue:9130'));
     assert.ok(keys.includes('pr:9300'));
-    // Shared PR #9200 deduplicated across #9124 & #9125: total active rows = 4, deduplicated counts.all = 3!
+    // Shared PR #9200 counts once for #9124 & #9125, and so does its row.
     assert.equal(listRes.value.counts.all, 3);
     assert.equal(listRes.value.counts.done, 1);
 
@@ -393,6 +393,7 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
     assert.equal(item9124.bucket, 'needs_human');
     assert.equal(item9124.pull_requests.length, 1);
     assert.deepEqual(item9124.pull_requests[0].shared_with_issues, [9125]);
+    assert.deepEqual(item9124.shared_issues.map(i => [i.number, i.title]), [[9125, 'Shared feature part B']]);
     assert.equal(item9124.pull_requests[0].gate.required.failed, 1);
     assert.equal(item9124.pull_requests[0].gate.other.skipped, 1);
 
@@ -405,10 +406,12 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
     assert.equal(item9300.pull_requests[0].merge_queue.state, 'queued');
     assert.equal(item9300.stages[4].state, 'waiting');
 
-    // 2. Cross-object search: searching #9200 finds owning Issues #9124 & #9125
+    // 2. Cross-object search: #9200 and #9125 both find the row that carries them
+    const sharedSearch = await admin('/api/board/delivery-progress?repository_id=101&q=9125');
+    assert.deepEqual(sharedSearch.value.items.map(i => i.number), [9124]);
     const searchRes = await admin('/api/board/delivery-progress?repository_id=101&q=%239200');
     assert.equal(searchRes.status, 200);
-    assert.deepEqual(searchRes.value.items.map(i => i.number).sort((a, b) => a - b), [9124, 9125]);
+    assert.deepEqual(searchRes.value.items.map(i => i.number), [9124]);
 
     // 2b. Quick-filter query params: object_type, origin (bot/human/no_pr), gate_failed, in_queue, sort & validation
     const typeIssueRes = await admin('/api/board/delivery-progress?repository_id=101&object_type=issue');
@@ -428,11 +431,11 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
 
     const originBotRes = await admin('/api/board/delivery-progress?repository_id=101&origin=bot');
     assert.equal(originBotRes.status, 200);
-    assert.ok(originBotRes.value.items.length >= 2 && originBotRes.value.items.every(i => i.is_bot_pr));
+    assert.ok(originBotRes.value.items.length === 2 && originBotRes.value.items.every(i => i.is_bot_pr));
 
     const gateFailedRes = await admin('/api/board/delivery-progress?repository_id=101&gate_failed=1');
     assert.equal(gateFailedRes.status, 200);
-    assert.deepEqual(gateFailedRes.value.items.map(i => i.number).sort((a, b) => a - b), [9124, 9125]);
+    assert.deepEqual(gateFailedRes.value.items.map(i => i.number), [9124]);
 
     const inQueueRes = await admin('/api/board/delivery-progress?repository_id=101&in_queue=1');
     assert.equal(inQueueRes.status, 200);
@@ -475,10 +478,10 @@ test('delivery-progress API folds Issues with linked PRs, deduplicates shared-PR
     const p2 = await admin('/api/board/delivery-progress?repository_id=101&limit=2&offset=2');
     assert.equal(p1.value.items.length, 2);
     assert.equal(p1.value.has_more, true);
-    assert.equal(p2.value.items.length, 2);
+    assert.equal(p2.value.items.length, 1);
     assert.equal(p2.value.has_more, false);
     const combined = [...p1.value.items, ...p2.value.items].map(i => `${i.object_type}:${i.number}`);
-    assert.equal(new Set(combined).size, 4, 'pages must never overlap or drop rows');
+    assert.equal(new Set(combined).size, 3, 'pages must never overlap or drop rows');
 
     // 4. Fixed detail endpoints (both issue and newly opened bot PR without board_objects)
     const detailIssue = await admin('/api/board/delivery-progress/101/issue/9124');
