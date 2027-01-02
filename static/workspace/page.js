@@ -13,10 +13,17 @@ function workspaceOverview() {
   const size = 10;
   const deliverySize = 20;
 
+  const rawTypeParam = isDeliveryView ? (queryParams.get('type') || 'all') : 'all';
+  const rawOriginParam = isDeliveryView ? (queryParams.get('origin') || (queryParams.get('only_bot') === '1' ? 'bot' : 'all')) : 'all';
+  const rawSortParam = isDeliveryView ? (queryParams.get('sort') || 'priority') : 'priority';
   let deliverySearchQuery = isDeliveryView ? (queryParams.get('q') ?? '').trim().slice(0, 200) : '';
+  let deliveryObjectType = ['all', 'issue', 'pr'].includes(rawTypeParam) ? rawTypeParam : 'all';
+  let deliveryOrigin = ['all', 'bot', 'human', 'no_pr'].includes(rawOriginParam) ? rawOriginParam : 'all';
   let deliveryHighRisk = isDeliveryView && (queryParams.get('high_risk') === '1' || queryParams.get('filter') === 'high_risk_stale');
   let deliveryConflicted = isDeliveryView && (queryParams.get('conflicted') === '1' || queryParams.get('filter') === 'conflicted');
-  let deliveryBotOnly = isDeliveryView && queryParams.get('only_bot') === '1';
+  let deliveryGateFailed = isDeliveryView && queryParams.get('gate_failed') === '1';
+  let deliveryInQueue = isDeliveryView && queryParams.get('in_queue') === '1';
+  let deliverySort = ['priority', 'updated', 'waiting', 'number'].includes(rawSortParam) ? rawSortParam : 'priority';
   let deliveryIncludeDone = isDeliveryView && (group === 'done' || queryParams.get('include_done') === '1');
 
   const taskAddress = (key, next = 0, scheduled = scheduledOnly) => {
@@ -31,9 +38,13 @@ function workspaceOverview() {
       ? `#/projects/${id}/overview/delivery-progress`
       : `#/projects/${id}/overview/delivery-progress.${key}${next ? '.' + next : ''}`;
     const params = new URLSearchParams();
+    if (deliveryObjectType !== 'all') params.set('type', deliveryObjectType);
+    if (deliveryOrigin !== 'all') params.set('origin', deliveryOrigin);
+    if (deliveryGateFailed) params.set('gate_failed', '1');
     if (deliveryHighRisk) params.set('high_risk', '1');
     if (deliveryConflicted) params.set('conflicted', '1');
-    if (deliveryBotOnly) params.set('only_bot', '1');
+    if (deliveryInQueue) params.set('in_queue', '1');
+    if (deliverySort !== 'priority') params.set('sort', deliverySort);
     if (deliveryIncludeDone && key !== 'done') params.set('include_done', '1');
     if (deliverySearchQuery) params.set('q', deliverySearchQuery);
     return `${base}${params.size ? '?' + params : ''}`;
@@ -281,11 +292,20 @@ function workspaceOverview() {
     }
   };
 
+  const reloadDelivery = () => {
+    offset = 0;
+    syncDeliveryUrl();
+    syncClearButton();
+    delete deliveryPaging.dataset.pageKey;
+    deliverySignature = '';
+    void loadDelivery();
+  };
+
   let deliverySearchTimer = null;
-  const deliverySearchInput = element('input', '', 'workbench-task-search');
+  const deliverySearchInput = element('input', '', 'workbench-task-search dm-search-input');
   deliverySearchInput.type = 'search';
   deliverySearchInput.value = deliverySearchQuery;
-  deliverySearchInput.placeholder = '搜索 Issue / PR 编号或标题…';
+  deliverySearchInput.placeholder = '搜索 #编号、标题或 @作者…';
   deliverySearchInput.setAttribute('aria-label', '搜索交付事项');
   deliverySearchInput.addEventListener('input', () => {
     clearTimeout(deliverySearchTimer);
@@ -293,82 +313,231 @@ function workspaceOverview() {
       const nextQ = deliverySearchInput.value.trim().slice(0, 200);
       if (!alive() || nextQ === deliverySearchQuery) return;
       deliverySearchQuery = nextQ;
-      offset = 0;
-      syncDeliveryUrl();
-      delete deliveryPaging.dataset.pageKey;
-      deliverySignature = '';
-      void loadDelivery();
+      reloadDelivery();
     }, 180);
   });
 
-  const deliveryHighRiskCount = element('strong', '0');
-  const deliveryHighRiskBtn = button('', () => {
-    deliveryHighRisk = !deliveryHighRisk;
-    deliveryHighRiskBtn.setAttribute('aria-pressed', String(deliveryHighRisk));
-    offset = 0;
-    syncDeliveryUrl();
-    delete deliveryPaging.dataset.pageKey;
-    deliverySignature = '';
-    void loadDelivery();
-  }, 'quiet workbench-filter-pill');
-  deliveryHighRiskBtn.dataset.deliveryFilter = 'high_risk';
-  deliveryHighRiskBtn.dataset.prFilter = 'high_risk_stale';
-  deliveryHighRiskBtn.setAttribute('aria-pressed', String(deliveryHighRisk));
-  deliveryHighRiskBtn.append(element('span', '高风险超 24h'), deliveryHighRiskCount);
+  // Object Type segmented filter: 全部 | Issue | 独立 PR
+  const deliveryTypeGroup = element('div', '', 'dm-segment-group');
+  deliveryTypeGroup.setAttribute('role', 'group');
+  deliveryTypeGroup.setAttribute('aria-label', '按对象类型筛选');
+  const deliveryTypeButtons = new Map();
+  const deliveryTypeCounts = new Map();
+  for (const [key, label, dotClass] of [
+    ['all', '全部类型', ''],
+    ['issue', 'Issue', 'is-issue'],
+    ['pr', '独立 PR', 'is-pr'],
+  ]) {
+    const cnt = element('strong', '0');
+    const btn = button('', () => {
+      if (deliveryObjectType === key) return;
+      deliveryObjectType = key;
+      for (const [k, node] of deliveryTypeButtons) node.setAttribute('aria-pressed', String(k === deliveryObjectType));
+      reloadDelivery();
+    }, 'quiet dm-segment-btn');
+    btn.dataset.deliveryType = key;
+    btn.setAttribute('aria-pressed', String(key === deliveryObjectType));
+    if (dotClass) {
+      const dot = element('span', '', `dm-seg-dot ${dotClass}`);
+      dot.setAttribute('aria-hidden', 'true');
+      btn.append(dot);
+    }
+    btn.append(element('span', label), cnt);
+    deliveryTypeButtons.set(key, btn);
+    deliveryTypeCounts.set(key, cnt);
+    deliveryTypeGroup.append(btn);
+  }
+
+  // PR Origin segmented filter: 全部来源 | Bot PR | 人类 PR | 尚未开 PR
+  const deliveryOriginGroup = element('div', '', 'dm-segment-group');
+  deliveryOriginGroup.setAttribute('role', 'group');
+  deliveryOriginGroup.setAttribute('aria-label', '按 PR 来源筛选');
+  const deliveryOriginButtons = new Map();
+  const deliveryOriginCounts = new Map();
+  for (const [key, label, dotClass, tip] of [
+    ['all', '全部来源', '', '显示全部 Issue 与 PR（含 Bot PR、人类 PR 及未开 PR 的 Issue）'],
+    ['bot', 'Bot PR', 'is-bot', '只看 Bot 开发交付的 PR（含关联了 Bot PR 的 Issue）'],
+    ['human', '人类 PR', 'is-human', '只看人类开发者提交的 PR（含关联了人类 PR 的 Issue）'],
+    ['no_pr', '未开 PR', 'is-muted', '只看尚未关联 PR 的纯 Issue'],
+  ]) {
+    const cnt = element('strong', '0');
+    const btn = button('', () => {
+      if (deliveryOrigin === key) return;
+      deliveryOrigin = key;
+      for (const [k, node] of deliveryOriginButtons) node.setAttribute('aria-pressed', String(k === deliveryOrigin));
+      reloadDelivery();
+    }, 'quiet dm-segment-btn');
+    btn.dataset.deliveryOrigin = key;
+    btn.setAttribute('aria-pressed', String(key === deliveryOrigin));
+    btn.title = tip;
+    if (dotClass) {
+      const dot = element('span', '', `dm-seg-dot ${dotClass}`);
+      dot.setAttribute('aria-hidden', 'true');
+      btn.append(dot);
+    }
+    btn.append(element('span', label), cnt);
+    deliveryOriginButtons.set(key, btn);
+    deliveryOriginCounts.set(key, cnt);
+    deliveryOriginGroup.append(btn);
+  }
+
+  // Focus / anomaly quick-filter pills: 门禁失败 · 有冲突 · 高风险超 24h · 合并队列中
+  const deliveryGateFailedCount = element('strong', '0');
+  const deliveryGateFailedBtn = button('', () => {
+    deliveryGateFailed = !deliveryGateFailed;
+    deliveryGateFailedBtn.setAttribute('aria-pressed', String(deliveryGateFailed));
+    reloadDelivery();
+  }, 'quiet workbench-filter-pill dm-focus-pill');
+  deliveryGateFailedBtn.dataset.deliveryFilter = 'gate_failed';
+  deliveryGateFailedBtn.setAttribute('aria-pressed', String(deliveryGateFailed));
+  deliveryGateFailedBtn.append(element('span', '门禁失败'), deliveryGateFailedCount);
 
   const deliveryConflictCount = element('strong', '0');
   const deliveryConflictBtn = button('', () => {
     deliveryConflicted = !deliveryConflicted;
     deliveryConflictBtn.setAttribute('aria-pressed', String(deliveryConflicted));
-    offset = 0;
-    syncDeliveryUrl();
-    delete deliveryPaging.dataset.pageKey;
-    deliverySignature = '';
-    void loadDelivery();
-  }, 'quiet workbench-filter-pill');
+    reloadDelivery();
+  }, 'quiet workbench-filter-pill dm-focus-pill');
   deliveryConflictBtn.dataset.deliveryFilter = 'conflicted';
   deliveryConflictBtn.dataset.prFilter = 'conflicted';
   deliveryConflictBtn.setAttribute('aria-pressed', String(deliveryConflicted));
   deliveryConflictBtn.append(element('span', '有冲突'), deliveryConflictCount);
 
-  const deliveryBotLabel = element('label', '', 'workbench-issue-closed-check');
-  const deliveryBotCheck = document.createElement('input');
-  deliveryBotCheck.type = 'checkbox';
-  deliveryBotCheck.checked = deliveryBotOnly;
-  deliveryBotCheck.addEventListener('change', () => {
-    deliveryBotOnly = deliveryBotCheck.checked;
-    offset = 0;
-    syncDeliveryUrl();
-    delete deliveryPaging.dataset.pageKey;
-    deliverySignature = '';
-    void loadDelivery();
-  });
-  deliveryBotLabel.append(deliveryBotCheck, document.createTextNode('仅 Bot PR'));
+  const deliveryHighRiskCount = element('strong', '0');
+  const deliveryHighRiskBtn = button('', () => {
+    deliveryHighRisk = !deliveryHighRisk;
+    deliveryHighRiskBtn.setAttribute('aria-pressed', String(deliveryHighRisk));
+    reloadDelivery();
+  }, 'quiet workbench-filter-pill dm-focus-pill');
+  deliveryHighRiskBtn.dataset.deliveryFilter = 'high_risk';
+  deliveryHighRiskBtn.dataset.prFilter = 'high_risk_stale';
+  deliveryHighRiskBtn.setAttribute('aria-pressed', String(deliveryHighRisk));
+  deliveryHighRiskBtn.append(element('span', '高风险超 24h'), deliveryHighRiskCount);
 
-  const deliveryDoneLabel = element('label', '', 'workbench-issue-closed-check');
+  const deliveryInQueueCount = element('strong', '0');
+  const deliveryInQueueBtn = button('', () => {
+    deliveryInQueue = !deliveryInQueue;
+    deliveryInQueueBtn.setAttribute('aria-pressed', String(deliveryInQueue));
+    reloadDelivery();
+  }, 'quiet workbench-filter-pill dm-focus-pill');
+  deliveryInQueueBtn.dataset.deliveryFilter = 'in_queue';
+  deliveryInQueueBtn.setAttribute('aria-pressed', String(deliveryInQueue));
+  deliveryInQueueBtn.append(element('span', '合并队列中'), deliveryInQueueCount);
+
+  // Lightweight sort selector
+  const deliverySortWrap = element('label', '', 'dm-sort-field');
+  const deliverySortSelect = document.createElement('select');
+  deliverySortSelect.className = 'dm-sort-select';
+  deliverySortSelect.dataset.deliverySort = '1';
+  deliverySortSelect.setAttribute('aria-label', '交付列表排序方式');
+  for (const [val, label] of [
+    ['priority', '按紧急度排序'],
+    ['updated', '按最近更新'],
+    ['waiting', '按等待最久'],
+    ['number', '按编号最新'],
+  ]) {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = label;
+    if (val === deliverySort) opt.selected = true;
+    deliverySortSelect.append(opt);
+  }
+  deliverySortSelect.addEventListener('change', () => {
+    const nextSort = deliverySortSelect.value;
+    if (nextSort === deliverySort) return;
+    deliverySort = nextSort;
+    reloadDelivery();
+  });
+  deliverySortWrap.append(deliverySortSelect);
+
+  const deliveryDoneLabel = element('label', '', 'workbench-issue-closed-check dm-toggle-chip');
   const deliveryDoneCheck = document.createElement('input');
   deliveryDoneCheck.type = 'checkbox';
   deliveryDoneCheck.checked = deliveryIncludeDone;
   deliveryDoneCheck.disabled = group === 'done';
   deliveryDoneCheck.addEventListener('change', () => {
     deliveryIncludeDone = deliveryDoneCheck.checked;
-    offset = 0;
-    syncDeliveryUrl();
-    delete deliveryPaging.dataset.pageKey;
-    deliverySignature = '';
-    void loadDelivery();
+    deliveryDoneLabel.classList.toggle('is-checked', deliveryIncludeDone);
+    reloadDelivery();
   });
-  deliveryDoneLabel.append(deliveryDoneCheck, document.createTextNode('含已完成'));
+  deliveryDoneLabel.classList.toggle('is-checked', deliveryIncludeDone);
+  deliveryDoneLabel.append(deliveryDoneCheck, element('span', '含已完成'));
 
-  const deliveryControls = element('div', '', 'workbench-issue-controls dm-controls');
-  deliveryControls.append(deliverySearchInput, deliveryHighRiskBtn, deliveryConflictBtn, deliveryBotLabel, deliveryDoneLabel);
+  const deliveryClearBtn = button('清空筛选', () => {
+    deliveryObjectType = 'all';
+    deliveryOrigin = 'all';
+    deliveryGateFailed = false;
+    deliveryHighRisk = false;
+    deliveryConflicted = false;
+    deliveryInQueue = false;
+    deliverySort = 'priority';
+    deliverySearchQuery = '';
+    deliverySearchInput.value = '';
+    deliverySortSelect.value = 'priority';
+    if (group !== 'done') {
+      deliveryIncludeDone = false;
+      deliveryDoneCheck.checked = false;
+      deliveryDoneLabel.classList.remove('is-checked');
+    }
+    for (const [k, node] of deliveryTypeButtons) node.setAttribute('aria-pressed', String(k === 'all'));
+    for (const [k, node] of deliveryOriginButtons) node.setAttribute('aria-pressed', String(k === 'all'));
+    deliveryGateFailedBtn.setAttribute('aria-pressed', 'false');
+    deliveryHighRiskBtn.setAttribute('aria-pressed', 'false');
+    deliveryConflictBtn.setAttribute('aria-pressed', 'false');
+    deliveryInQueueBtn.setAttribute('aria-pressed', 'false');
+    reloadDelivery();
+  }, 'btn-text dm-clear-filters');
+  deliveryClearBtn.dataset.deliveryClear = '1';
 
-  const deliveryToolbar = element('div', '', 'workbench-task-toolbar dm-toolbar');
-  deliveryToolbar.append(deliveryPills, deliveryControls);
+  const hasSecondaryDeliveryFilters = () => Boolean(
+    deliveryObjectType !== 'all'
+    || deliveryOrigin !== 'all'
+    || deliveryGateFailed
+    || deliveryHighRisk
+    || deliveryConflicted
+    || deliveryInQueue
+    || deliverySort !== 'priority'
+    || deliverySearchQuery
+    || (deliveryIncludeDone && group !== 'done'),
+  );
+  const syncClearButton = () => { deliveryClearBtn.hidden = !hasSecondaryDeliveryFilters(); };
+  syncClearButton();
 
+  const deliveryTopRow = element('div', '', 'dm-toolbar-row dm-toolbar-primary');
+  const deliveryTopRight = element('div', '', 'dm-toolbar-right');
+  deliveryTopRight.append(deliverySortWrap, deliveryDoneLabel);
+  deliveryTopRow.append(deliveryPills, deliveryTopRight);
+
+  const deliveryFocusGroup = element('div', '', 'dm-focus-group');
+  deliveryFocusGroup.setAttribute('role', 'group');
+  deliveryFocusGroup.setAttribute('aria-label', '快捷异常与队列筛选');
+  deliveryFocusGroup.append(deliveryGateFailedBtn, deliveryConflictBtn, deliveryHighRiskBtn, deliveryInQueueBtn);
+
+  const deliveryFilterRow = element('div', '', 'dm-toolbar-row dm-toolbar-filters');
+  deliveryFilterRow.append(deliveryTypeGroup, deliveryOriginGroup, deliveryFocusGroup, deliverySearchInput, deliveryClearBtn);
+
+  const deliveryToolbar = element('div', '', 'dm-toolbar-stack');
+  deliveryToolbar.append(deliveryTopRow, deliveryFilterRow);
+
+  const deliveryStatusRow = element('div', '', 'dm-status-row');
   const deliveryStatus = note('正在读取交付进展…');
   deliveryStatus.classList.add('workspace-issue-status');
   deliveryStatus.setAttribute('role', 'status');
+
+  const deliveryLegend = element('div', '', 'dm-stage-legend');
+  deliveryLegend.setAttribute('aria-label', '阶段状态图例');
+  for (const [tone, icon, label] of [
+    ['done', '✓', '已完成'],
+    ['active', '●', '进行中'],
+    ['waiting', '◷', '待确认'],
+    ['failed', '!', '阻塞/失败'],
+    ['not_started', '○', '未进入'],
+  ]) {
+    const item = element('span', '', `dm-legend-item is-${tone}`);
+    item.append(element('span', icon, 'dm-legend-dot'), element('span', label));
+    deliveryLegend.append(item);
+  }
+  deliveryStatusRow.append(deliveryStatus, deliveryLegend);
 
   const requiredChecksHint = element('div', '', 'dm-required-hint');
   requiredChecksHint.dataset.testid = 'delivery-required-checks-hint';
@@ -388,7 +557,7 @@ function workspaceOverview() {
   const deliveryRows = element('div', '', 'dm-list-rows');
   const deliveryPaging = element('nav', '', 'console-inbox-paging');
   deliveryPaging.setAttribute('aria-label', '交付进展分页');
-  deliverySection.append(deliveryToolbar, deliveryStatus, requiredChecksHint, deliveryHead, deliveryRows, deliveryPaging, objectsFlowFold);
+  deliverySection.append(deliveryToolbar, deliveryStatusRow, requiredChecksHint, deliveryHead, deliveryRows, deliveryPaging, objectsFlowFold);
 
   // Compact Workbench Footer (quick links + honest environment status)
   const footer = element('footer', '', 'workbench-footer');
@@ -572,7 +741,7 @@ function workspaceOverview() {
   function renderDeliveryListNodes() {
     const focusedToggle = deliveryRows.contains(document.activeElement) ? document.activeElement.dataset?.deliveryToggle : null;
     if (!latestDeliveryList.length) {
-      const hasFilter = Boolean(deliverySearchQuery || deliveryHighRisk || deliveryConflicted || deliveryBotOnly || group !== 'all');
+      const hasFilter = Boolean(hasSecondaryDeliveryFilters() || group !== 'all');
       deliveryRows.replaceChildren(consoleState(
         offset ? '本页已没有交付事项' : (hasFilter ? '没有匹配筛选条件的交付事项' : '当前没有进行中的交付事项'),
         offset ? '交付状态可能已变化，可返回上一页。' : '这里只统计系统已接收事件或任务关联过的 Issue 与 PR；没有条目不代表仓库没有开放对象。',
@@ -626,22 +795,41 @@ function workspaceOverview() {
         offset: isDeliveryView ? String(offset) : '0',
       });
       if (isDeliveryView && deliveryIncludeDone) params.set('include_done', '1');
-      if (isDeliveryView && deliveryBotOnly) params.set('only_bot', '1');
+      if (isDeliveryView && deliveryObjectType !== 'all') params.set('object_type', deliveryObjectType);
+      if (isDeliveryView && deliveryOrigin !== 'all') params.set('origin', deliveryOrigin);
+      if (isDeliveryView && deliveryGateFailed) params.set('gate_failed', '1');
       if (isDeliveryView && deliveryHighRisk) params.set('high_risk', '1');
       if (isDeliveryView && deliveryConflicted) params.set('conflicted', '1');
+      if (isDeliveryView && deliveryInQueue) params.set('in_queue', '1');
+      if (isDeliveryView && deliverySort !== 'priority') params.set('sort', deliverySort);
       if (isDeliveryView && deliverySearchQuery) params.set('q', deliverySearchQuery);
 
       const data = await api('/api/board/delivery-progress?' + params);
       if (!alive() || req !== deliveryReqSeq) return;
       lastDelivery = data.sampled_at;
-      const allCount = data.counts?.all;
+      const c = data.counts || {};
+      const allCount = c.all;
       if (Number.isSafeInteger(allCount)) {
         deliveryTotalBadge.textContent = String(allCount);
         deliveryTotalBadge.hidden = false;
       }
-      for (const [key, count] of deliveryCounts) count.textContent = String(data.counts?.[key] ?? 0);
-      deliveryHighRiskCount.textContent = String(data.counts?.high_risk_stale ?? 0);
-      deliveryConflictCount.textContent = String(data.counts?.conflicted ?? 0);
+      for (const [key, count] of deliveryCounts) count.textContent = String(c[key] ?? 0);
+      const setFocusCount = (btn, countNode, n, active) => {
+        const val = Number(n ?? 0);
+        countNode.textContent = String(val);
+        btn.classList.toggle('is-zero', val === 0 && !active);
+      };
+      setFocusCount(deliveryGateFailedBtn, deliveryGateFailedCount, c.gate_failed, deliveryGateFailed);
+      setFocusCount(deliveryConflictBtn, deliveryConflictCount, c.conflicted, deliveryConflicted);
+      setFocusCount(deliveryHighRiskBtn, deliveryHighRiskCount, c.high_risk_stale, deliveryHighRisk);
+      setFocusCount(deliveryInQueueBtn, deliveryInQueueCount, c.in_queue, deliveryInQueue);
+      deliveryTypeCounts.get('all').textContent = String(c.type_all ?? c.all ?? 0);
+      deliveryTypeCounts.get('issue').textContent = String(c.type_issue ?? 0);
+      deliveryTypeCounts.get('pr').textContent = String(c.type_pr ?? 0);
+      deliveryOriginCounts.get('all').textContent = String(c.origin_all ?? c.all ?? 0);
+      deliveryOriginCounts.get('bot').textContent = String(c.origin_bot ?? c.only_bot ?? 0);
+      deliveryOriginCounts.get('human').textContent = String(c.origin_human ?? 0);
+      deliveryOriginCounts.get('no_pr').textContent = String(c.origin_no_pr ?? 0);
       if (!isDeliveryView) return;
 
       requiredChecksHint.hidden = data.required_checks_configured !== false;
@@ -675,7 +863,7 @@ function workspaceOverview() {
       }
 
       const hasNext = Boolean(data.has_more);
-      const pageKey = `delivery:${group}:${offset}:${hasNext}:${deliveryHighRisk}:${deliveryConflicted}:${deliveryBotOnly}:${deliveryIncludeDone}:${deliverySearchQuery}`;
+      const pageKey = `delivery:${group}:${offset}:${hasNext}:${deliveryObjectType}:${deliveryOrigin}:${deliveryGateFailed}:${deliveryHighRisk}:${deliveryConflicted}:${deliveryInQueue}:${deliverySort}:${deliveryIncludeDone}:${deliverySearchQuery}`;
       if (deliveryPaging.dataset.pageKey !== pageKey) {
         deliveryPaging.dataset.pageKey = pageKey;
         deliveryPaging.replaceChildren();

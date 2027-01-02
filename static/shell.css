@@ -19,6 +19,10 @@
   --color-danger-bg: #fbeaea; --color-danger-weak: #edc5c8; --color-danger-soft: #fffafa;
   --color-info: #2c5791; --color-info-bg: #e8f0fb; --color-info-border: #b9cdec;
   --color-status-neutral: #4b6172; --color-status-neutral-bg: #edf1f4;
+  --color-issue: #0f6b58; --color-issue-bg: #e6f6f2; --color-issue-border: #9cd6c8;
+  --color-pr: #6b21a8; --color-pr-bg: #f3e8ff; --color-pr-border: #d5b4fa;
+  --color-human: #334155; --color-human-bg: #f1f5f9; --color-human-border: #b8c4d4;
+  --color-stage-muted: #526277; --color-stage-muted-bg: #f4f6f9; --color-stage-muted-border: #dce3ed;
   --color-overlay: #16374470;
   --shadow-card: 0 1px 2px rgba(23, 36, 59, .05), 0 1px 3px rgba(23, 36, 59, .03);
   --shadow-card-hover: 0 3px 10px rgba(23, 36, 59, .09);

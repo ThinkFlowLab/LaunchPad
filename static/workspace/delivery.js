@@ -44,13 +44,35 @@ function renderGateCheckRow(item) {
   return row;
 }
 
-function renderDeliveryPrCard(pr, repoId) {
-  const card = element('section', '', 'dm-pr-card');
+function prChipStatusTone(pr) {
+  if (!pr) return 'waiting';
+  if (pr.merged) return 'done';
+  if (pr.github_state === 'closed') return 'skipped';
+  if (
+    pr.has_conflict
+    || pr.stages?.[2]?.state === 'failed'
+    || pr.stages?.[3]?.state === 'blocked'
+    || pr.stages?.[4]?.state === 'blocked'
+    || pr.stages?.[1]?.state === 'blocked'
+  ) return 'failed';
+  if (
+    pr.bucket === 'bot_working'
+    || pr.stages?.[1]?.state === 'active'
+    || pr.stages?.[2]?.state === 'active'
+    || pr.stages?.[3]?.state === 'active'
+    || pr.stages?.[4]?.state === 'active'
+  ) return 'active';
+  return 'waiting';
+}
+
+function renderDeliveryPrCard(pr, repoId, { showMiniTrack = false, isGoverning = false } = {}) {
+  const card = element('section', '', `dm-pr-card${isGoverning ? ' is-governing' : ''}`);
   card.dataset.deliveryPrNumber = String(pr.number);
 
   const head = element('div', '', 'dm-pr-card-head');
   const titleWrap = element('div', '', 'dm-pr-card-title');
-  const prTag = element('strong', `PR #${pr.number}`, 'issue-num-tag');
+  titleWrap.append(renderDeliveryKindChip('pr'));
+  const prTag = element('strong', `#${pr.number}`, 'issue-num-tag');
   const prTitle = element('span', pr.title || `PR #${pr.number}`, 'dm-pr-title-text');
   titleWrap.append(prTag, prTitle);
   if (pr.url) {
@@ -69,7 +91,9 @@ function renderDeliveryPrCard(pr, repoId) {
   else if (pr.github_state === 'closed') badges.append(badge('已关闭，未合入', ''));
   else if (pr.draft) badges.append(badge('草稿', ''));
   else badges.append(badge('开放中', 'info'));
-  if (pr.is_bot_pr) badges.append(badge('Bot PR', 'info'));
+  const prOriginBadge = renderDeliveryOriginBadge(pr.is_bot_pr ? 'bot' : 'human', { authorLogin: pr.author_login });
+  if (prOriginBadge) badges.append(prOriginBadge);
+  if (isGoverning) badges.append(badge('当前主线主导', 'info'));
   if (pr.linked_by === 'closing_keyword') badges.append(badge('关单关联', ''));
   else if (pr.linked_by === 'bot_source_issue') badges.append(badge('来源 Issue', 'info'));
   if (pr.workflows_touched) badges.append(badge('含 CI 改动 · 须人工合入', 'warning'));
@@ -83,6 +107,13 @@ function renderDeliveryPrCard(pr, repoId) {
   }
   head.append(badges);
   card.append(head);
+
+  if (showMiniTrack && Array.isArray(pr.stages) && pr.stages.length) {
+    const miniWrap = element('div', '', 'dm-pr-card-track');
+    miniWrap.dataset.testid = 'dm-pr-mini-track';
+    miniWrap.append(renderDeliveryStageTrack(pr.stages, { compact: true }));
+    card.append(miniWrap);
+  }
 
   const grid = element('div', '', 'dm-pr-columns');
 
@@ -279,7 +310,14 @@ function renderDeliveryChainPanel(detail, repoId) {
       prsSec.append(element('p', '暂无关联 PR。仅展示通过 GitHub closing keyword（如 Closes #123）或由 bot 为本 Issue 开出的 PR，不按分支名或标题猜测。', 'muted issue-chain-text'));
     } else {
       const prStack = element('div', '', 'dm-pr-stack');
-      for (const pr of prs) prStack.append(renderDeliveryPrCard(pr, repoId));
+      const multiPr = prs.length > 1;
+      const govNum = item.governing_pr_number ?? prs[0]?.number ?? null;
+      for (const pr of prs) {
+        prStack.append(renderDeliveryPrCard(pr, repoId, {
+          showMiniTrack: multiPr,
+          isGoverning: multiPr && pr.number === govNum,
+        }));
+      }
       prsSec.append(prStack);
     }
     panel.append(prsSec);
@@ -381,11 +419,13 @@ function renderDeliveryActionLink(action, className = 'button-link btn-secondary
 
 function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onToggle }) {
   const key = `${item.object_type}:${item.number}`;
-  const row = element('article', '', `dm-row is-bucket-${item.bucket}${expanded ? ' is-expanded' : ''}`);
+  const origin = deriveDeliveryPrOrigin(item);
+  const row = element('article', '', `dm-row is-bucket-${item.bucket} is-kind-${item.object_type}${expanded ? ' is-expanded' : ''}`);
   row.dataset.deliveryRow = key;
   row.dataset.deliveryBucket = item.bucket;
   row.dataset.objectType = item.object_type;
   row.dataset.objectNumber = String(item.number);
+  row.dataset.prOrigin = origin;
   if (item.object_type === 'pr') row.dataset.prNumber = String(item.number);
   else row.dataset.issueNumber = String(item.number);
 
@@ -395,7 +435,7 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
   const infoCol = element('div', '', 'dm-col dm-col-info');
   const titleLine = element('div', '', 'dm-title-line');
   const kindPrefix = item.object_type === 'pr' ? 'PR' : 'Issue';
-  titleLine.append(element('span', kindPrefix, `dm-kind-chip is-${item.object_type}`));
+  titleLine.append(renderDeliveryKindChip(item.object_type));
   titleLine.append(element('strong', `#${item.number}`, 'issue-num-tag'));
   const titleLink = element('a', item.title || `${kindPrefix} #${item.number}`, 'dm-title-link');
   titleLink.href = item.detail_url;
@@ -410,25 +450,46 @@ function renderDeliveryProgressRow(item, { expanded, detail, loading, err, onTog
   infoCol.append(titleLine);
 
   const chips = element('div', '', 'dm-row-chips');
-  if (item.object_type === 'issue' && Array.isArray(item.pull_requests) && item.pull_requests.length) {
-    const shownPrs = item.pull_requests.slice(0, 3);
+  const linkedPrs = Array.isArray(item.pull_requests) ? item.pull_requests : [];
+  const primaryHumanAuthor = origin === 'human'
+    ? (linkedPrs.find(p => !p.is_bot_pr && p.author_login)?.author_login || null)
+    : null;
+  const originChip = renderDeliveryOriginBadge(origin, { authorLogin: primaryHumanAuthor });
+  if (originChip) chips.append(originChip);
+
+  if (item.object_type === 'issue' && linkedPrs.length) {
+    const multiPr = linkedPrs.length > 1;
+    const govNum = item.governing_pr_number ?? linkedPrs[0]?.number ?? null;
+    const shownPrs = linkedPrs.slice(0, 3);
     for (const p of shownPrs) {
       const prLabel = p.merged ? `PR #${p.number} 已合入` : p.github_state === 'closed' ? `PR #${p.number} 已关闭` : `PR #${p.number}`;
-      const prChip = element('a', prLabel, 'issue-pr-link');
+      const isGov = multiPr && p.number === govNum;
+      const prChip = element('a', '', `issue-pr-link dm-linked-pr-chip${isGov ? ' is-governing' : ''}`);
       prChip.href = p.detail_url;
+      prChip.dataset.linkedPr = String(p.number);
+      const tone = prChipStatusTone(p);
+      const tipParts = [
+        p.is_bot_pr ? 'Bot PR' : (p.author_login ? `人类 PR (@${p.author_login})` : '人类 PR'),
+        p.headline?.now || prLabel,
+      ];
+      if (isGov) tipParts.unshift('主线主导 PR');
+      prChip.title = tipParts.join(' · ');
+      const dot = element('span', '', `dm-pr-mini-dot is-${tone}`);
+      dot.setAttribute('aria-hidden', 'true');
+      const miniOrigin = element('span', p.is_bot_pr ? 'Bot' : '人', `dm-pr-mini-origin is-${p.is_bot_pr ? 'bot' : 'human'}`);
+      prChip.append(dot, miniOrigin, element('span', prLabel));
       chips.append(prChip);
       if (Array.isArray(p.shared_with_issues) && p.shared_with_issues.length) {
         chips.append(badge(`同 PR 关联 ${p.shared_with_issues.map(n => '#' + n).join('、')}`, 'neutral'));
       }
     }
-    if (item.pull_requests.length > 3) {
-      chips.append(badge(`+${item.pull_requests.length - 3} 个 PR`, ''));
+    if (linkedPrs.length > 3) {
+      chips.append(badge(`+${linkedPrs.length - 3} 个 PR`, ''));
     }
   }
   if (item.object_type === 'issue' && item.delivery?.status === 'partial') {
     chips.append(badge(item.delivery.declared ? '部分交付' : '完整度待确认', item.delivery.declared ? 'info' : 'warning'));
   }
-  if (item.is_bot_pr) chips.append(badge('Bot PR', 'info'));
   if (item.workflows_touched) chips.append(badge('含 CI 改动', 'warning'));
   if (item.high_risk_stale) chips.append(badge('高风险滞留', 'danger'));
   else if (item.is_high_risk) chips.append(badge('高风险', 'warning'));
@@ -543,8 +604,14 @@ function deliveryDetailSection() {
       const hero = element('section', '', `dm-hero-card is-bucket-${item.bucket}`);
       const heroTitleRow = element('div', '', 'dm-hero-head');
       const heroLeft = element('div', '', 'dm-hero-title-wrap');
+      const heroOrigin = deriveDeliveryPrOrigin(item);
+      const heroAuthor = heroOrigin === 'human'
+        ? ((item.pull_requests || []).find(p => !p.is_bot_pr && p.author_login)?.author_login || null)
+        : null;
+      const heroOriginChip = renderDeliveryOriginBadge(heroOrigin, { authorLogin: heroAuthor });
       heroLeft.append(
-        element('span', objType === 'pr' ? 'PR' : 'Issue', `dm-kind-chip is-${objType}`),
+        renderDeliveryKindChip(objType),
+        ...(heroOriginChip ? [heroOriginChip] : []),
         element('h2', `#${item.number} ${item.title || ''}`.trim(), 'dm-hero-title'),
       );
       const heroActions = element('div', '', 'dm-hero-actions');

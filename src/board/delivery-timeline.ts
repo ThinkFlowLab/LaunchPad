@@ -14,8 +14,9 @@ import type { Json } from '../core/security.js';
 
 export type DeliveryBucket = 'needs_human' | 'bot_working' | 'waiting_ci_or_queue' | 'done';
 export type DeliveryStageKey = 'issue' | 'pr' | 'gate' | 'review' | 'merge';
-export type DeliveryStageState = 'done' | 'active' | 'blocked' | 'waiting' | 'failed' | 'skipped' | 'unknown';
+export type DeliveryStageState = 'done' | 'active' | 'blocked' | 'waiting' | 'failed' | 'skipped' | 'not_started' | 'unknown';
 export type DeliveryWaitingActor = 'human' | 'bot' | 'ci' | 'github' | 'none';
+export type DeliveryPrOrigin = 'bot' | 'human' | 'mixed' | 'none';
 
 export interface DeliveryStage {
   key: DeliveryStageKey;
@@ -108,6 +109,7 @@ export interface DeliveryPrMainline {
   closed_at: string | null;
   draft: boolean;
   is_bot_pr: boolean;
+  author_login: string | null;
   linked_by: 'closing_keyword' | 'bot_source_issue' | null;
   shared_with_issues: number[];
   base_branch: string;
@@ -160,6 +162,8 @@ export interface DeliveryMainline {
     closing_keyword: boolean | null;
   } | null;
   is_bot_pr: boolean;
+  pr_origin: DeliveryPrOrigin;
+  governing_pr_number: number | null;
   is_high_risk: boolean;
   high_risk_stale: boolean;
   has_conflict: boolean;
@@ -274,7 +278,7 @@ function queueSourceLabel(source: 'github_native' | 'launchpad'): string {
   return source === 'launchpad' ? '平台合并队列' : 'GitHub 合并队列';
 }
 
-function deriveGateStage(gate: GateChecksSummary, merged: boolean, closed: boolean): DeliveryStage {
+function deriveGateStage(gate: GateChecksSummary, merged: boolean, closed: boolean, isDraft = false): DeliveryStage {
   const latestUpdate = [...gate.required.items, ...gate.other.items]
     .map(i => i.updated_at)
     .filter((v): v is string => !!v)
@@ -291,6 +295,17 @@ function deriveGateStage(gate: GateChecksSummary, merged: boolean, closed: boole
   }
   if (closed) {
     return { key: 'gate', title: '门禁', state: 'skipped', label: '已关闭', detail: null, stale: false, updated_at: latestUpdate };
+  }
+  if (isDraft && gate.all_failed === 0 && gate.all_running === 0 && gate.all_passed === 0 && gate.all_skipped === 0) {
+    return {
+      key: 'gate',
+      title: '门禁',
+      state: 'not_started',
+      label: '草稿待触发',
+      detail: '草稿 PR 尚未触发检查，推送或转为 Ready 后运行',
+      stale: false,
+      updated_at: null,
+    };
   }
 
   if (gate.configured) {
@@ -616,7 +631,7 @@ function derivePrReviewDetails(input: PrMainlineInput, merged: boolean, closed: 
       updated_at: reviewUpdated,
     };
   } else if (isDraft) {
-    stage = { key: 'review', title: '检视', state: 'waiting', label: '草稿待转正', detail: '草稿 PR 默认不自动触发检视', stale: ai.stale, updated_at: reviewUpdated };
+    stage = { key: 'review', title: '检视', state: 'not_started', label: '草稿待转正', detail: '草稿 PR 默认不自动触发检视', stale: ai.stale, updated_at: reviewUpdated };
   } else if (policyEnforced && human.state === 'waiting') {
     stage = { key: 'review', title: '检视', state: 'waiting', label: human.label, detail: human.detail, stale: ai.stale, updated_at: reviewUpdated };
   } else if (ai.state === 'done' || pr.status === 'ready_for_human_review' || pr.status === 'reviewed') {
@@ -750,12 +765,34 @@ function deriveMergeStage(
       updated_at: pr.last_activity ? String(pr.last_activity) : null,
     };
   }
-  if (gateStage.state === 'failed' || reviewStage.state === 'blocked') {
+  if (pr.draft === true) {
     return {
       key: 'merge',
       title: '合入',
-      state: 'waiting',
-      label: '等待前置卡点解除',
+      state: 'not_started',
+      label: '草稿待转正',
+      detail: staleQueueNote || '转为 Ready for review 并通过门禁检视后合入',
+      stale: false,
+      updated_at: null,
+    };
+  }
+  if (gateStage.state === 'failed' || gateStage.state === 'active' || reviewStage.state === 'blocked' || reviewStage.state === 'active') {
+    return {
+      key: 'merge',
+      title: '合入',
+      state: 'not_started',
+      label: '待前置完成',
+      detail: staleQueueNote,
+      stale: false,
+      updated_at: null,
+    };
+  }
+  if (gateStage.state === 'waiting' || reviewStage.state === 'waiting') {
+    return {
+      key: 'merge',
+      title: '合入',
+      state: 'not_started',
+      label: '待门禁检视',
       detail: staleQueueNote,
       stale: false,
       updated_at: null,
@@ -853,7 +890,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
   }
 
   // Stage 3: Gate
-  const gateStage = deriveGateStage(input.gate, merged, closed);
+  const gateStage = deriveGateStage(input.gate, merged, closed, isDraft);
 
   // Stage 4: Review (AI + Human)
   const reviewDerived = derivePrReviewDetails(input, merged, closed);
@@ -1027,6 +1064,7 @@ export function derivePrMainline(input: PrMainlineInput): DeliveryPrMainline {
     closed_at: pr.closed_at ? String(pr.closed_at) : null,
     draft: isDraft,
     is_bot_pr: isBotPr,
+    author_login: typeof pr.author_login === 'string' && pr.author_login.trim() ? pr.author_login.trim() : null,
     linked_by: input.linkedBy ?? null,
     shared_with_issues: input.sharedWithIssues ?? [],
     base_branch: input.baseBranch || input.gate.base_branch || 'main',
@@ -1224,52 +1262,62 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
 
   if (governingPr) {
     const govPrStage = governingPr.stages[1]!;
-    if (devActive && openPrs.length === 0) {
-      prStage = { key: 'pr', title: 'PR', state: 'active', label: '正在开发下一阶段 PR', detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
-    } else if (linkedPrs.length > 1) {
-      const countsText = [
-        openPrs.length ? `${openPrs.length} 个进行中` : '',
-        mergedPrs.length ? `${mergedPrs.length} 个已合入` : '',
-      ].filter(Boolean).join(' · ');
-      prStage = {
-        ...govPrStage,
-        label: openPrs.length ? `PR #${governingPr.number}（共 ${linkedPrs.length} 个 PR）` : `已合入 ${mergedPrs.length}/${linkedPrs.length} 个 PR`,
-        detail: [countsText, govPrStage.detail].filter(Boolean).join(' · ') || null,
-      };
-    } else {
-      prStage = { ...govPrStage };
-    }
-    gateStage = { ...governingPr.stages[2]! };
-    reviewStage = { ...governingPr.stages[3]! };
-    mergeStage = { ...governingPr.stages[4]! };
-    if ((isPartialDelivery || devActive) && !issueClosed && openPrs.length === 0 && mergedPrs.length > 0) {
-      // Partial PR already merged, but Issue still has remaining acceptance items or active continuation development!
+    const inPartialGap = !issueClosed && openPrs.length === 0 && mergedPrs.length > 0 && (devActive || isPartialDelivery);
+    if (inPartialGap) {
+      if (devActive) {
+        prStage = { key: 'pr', title: 'PR', state: 'active', label: '正在开发下一阶段 PR', detail: issue.reason ? clip(issue.reason, 160) : `已合入 ${mergedPrs.length} 个阶段 PR，继续开发中`, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
+      } else if (devBlocked) {
+        prStage = { key: 'pr', title: 'PR', state: 'blocked', label: '下一阶段开发受阻', detail: issue.reason ? clip(issue.reason, 160) : null, stale: false, updated_at: dev?.updated_at || issue.last_activity || null };
+      } else {
+        prStage = { key: 'pr', title: 'PR', state: 'waiting', label: '待开下一阶段 PR', detail: `已合入 ${mergedPrs.length} 个阶段 PR，仍有剩余项待续接`, stale: false, updated_at: mergedPrs[0]!.merged_at || issue.last_activity || null };
+      }
+      const prevPrNote = `上一阶段 PR #${mergedPrs[0]!.number} 已合入，新一阶段 PR 尚未开出`;
+      gateStage = { key: 'gate', title: '门禁', state: 'not_started', label: '待新 PR 触发', detail: prevPrNote, stale: false, updated_at: null };
+      reviewStage = { key: 'review', title: '检视', state: 'not_started', label: '待新 PR 触发', detail: prevPrNote, stale: false, updated_at: null };
       mergeStage = {
         key: 'merge',
         title: '合入',
         state: 'waiting',
-        label: '部分 PR 已合入（待收口）',
+        label: '部分 PR 已合入',
         detail: rawDelivery?.remaining_items?.length
-          ? `剩余 ${rawDelivery.remaining_items.length} 项：${clip(rawDelivery.remaining_items.join('；'), 120)}`
+          ? `待收口 · 剩余 ${rawDelivery.remaining_items.length} 项：${clip(rawDelivery.remaining_items.join('；'), 120)}`
           : '仍需继续开发收口 PR 以关闭本 Issue',
         stale: false,
         updated_at: governingPr.merged_at || issue.last_activity || null,
       };
-    } else if (missingClosingKeyword && !issueClosed && openPrs.length === 0 && mergedPrs.length > 0) {
-      mergeStage = {
-        key: 'merge',
-        title: '合入',
-        state: 'blocked',
-        label: 'PR 已合入 · Issue 未关',
-        detail: `PR #${mergedPrs[0]!.number} 已合入但正文缺少 Closes #${num}，Issue 仍开放`,
-        stale: false,
-        updated_at: mergedPrs[0]!.merged_at || issue.last_activity || null,
-      };
-    } else if (missingClosingKeyword && !governingPr.merged && governingPr.github_state === 'open') {
-      mergeStage = {
-        ...mergeStage,
-        detail: [mergeStage.detail, `PR #${governingPr.number} 正文缺少 Closes #${num}`].filter(Boolean).join(' · '),
-      };
+    } else {
+      if (linkedPrs.length > 1) {
+        const countsText = [
+          openPrs.length ? `${openPrs.length} 个进行中` : '',
+          mergedPrs.length ? `${mergedPrs.length} 个已合入` : '',
+        ].filter(Boolean).join(' · ');
+        prStage = {
+          ...govPrStage,
+          label: openPrs.length ? `PR #${governingPr.number}（共 ${linkedPrs.length} 个 PR）` : `已合入 ${mergedPrs.length}/${linkedPrs.length} 个 PR`,
+          detail: [countsText, govPrStage.detail].filter(Boolean).join(' · ') || null,
+        };
+      } else {
+        prStage = { ...govPrStage };
+      }
+      gateStage = { ...governingPr.stages[2]! };
+      reviewStage = { ...governingPr.stages[3]! };
+      mergeStage = { ...governingPr.stages[4]! };
+      if (missingClosingKeyword && !issueClosed && openPrs.length === 0 && mergedPrs.length > 0) {
+        mergeStage = {
+          key: 'merge',
+          title: '合入',
+          state: 'blocked',
+          label: 'PR 已合入 · Issue 未关',
+          detail: `PR #${mergedPrs[0]!.number} 已合入但正文缺少 Closes #${num}，Issue 仍开放`,
+          stale: false,
+          updated_at: mergedPrs[0]!.merged_at || issue.last_activity || null,
+        };
+      } else if (missingClosingKeyword && !governingPr.merged && governingPr.github_state === 'open') {
+        mergeStage = {
+          ...mergeStage,
+          detail: [mergeStage.detail, `PR #${governingPr.number} 正文缺少 Closes #${num}`].filter(Boolean).join(' · '),
+        };
+      }
     }
   } else {
     const skippedAll = issueClosed || isGenuineSkipped;
@@ -1282,12 +1330,12 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     } else if (skippedAll) {
       prStage = { key: 'pr', title: 'PR', state: 'skipped', label: issueClosed ? '已关闭' : '无需开发', detail: null, stale: false, updated_at: null };
     } else {
-      prStage = { key: 'pr', title: 'PR', state: 'waiting', label: '尚未开 PR', detail: null, stale: false, updated_at: null };
+      prStage = { key: 'pr', title: 'PR', state: 'not_started', label: '尚未开 PR', detail: '等待评估确认或进入开发后再开 PR', stale: false, updated_at: null };
     }
-    const restState: DeliveryStageState = skippedAll ? 'skipped' : 'waiting';
-    gateStage = { key: 'gate', title: '门禁', state: restState, label: skippedAll ? '—' : '待开 PR 后运行', detail: null, stale: false, updated_at: null };
-    reviewStage = { key: 'review', title: '检视', state: restState, label: skippedAll ? '—' : '待开 PR 后检视', detail: null, stale: false, updated_at: null };
-    mergeStage = { key: 'merge', title: '合入', state: issueClosed ? 'done' : restState, label: issueClosed ? '已关闭' : skippedAll ? '无需合入' : '待合入', detail: null, stale: false, updated_at: null };
+    const restState: DeliveryStageState = skippedAll ? 'skipped' : 'not_started';
+    gateStage = { key: 'gate', title: '门禁', state: restState, label: skippedAll ? '—' : '待开 PR', detail: skippedAll ? null : 'Issue 尚未关联 PR，开出 PR 后运行门禁检查', stale: false, updated_at: null };
+    reviewStage = { key: 'review', title: '检视', state: restState, label: skippedAll ? '—' : '待开 PR', detail: skippedAll ? null : 'Issue 尚未关联 PR，开出 PR 后进行检视与人工批准', stale: false, updated_at: null };
+    mergeStage = { key: 'merge', title: '合入', state: issueClosed ? 'done' : restState, label: issueClosed ? '已关闭' : skippedAll ? '无需合入' : '待开 PR', detail: skippedAll ? null : '待开出 PR 并完成门禁与检视后合入', stale: false, updated_at: null };
   }
 
   const stages: DeliveryStage[] = [issueStage, prStage, gateStage, reviewStage, mergeStage];
@@ -1450,6 +1498,10 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
     ...linkedPrs.map(p => p.last_activity),
   ].filter((v): v is string => typeof v === 'string' && !!v).sort().at(-1) || String(issue.last_activity || '');
 
+  const hasBotPr = linkedPrs.some(p => p.is_bot_pr);
+  const hasHumanPr = linkedPrs.some(p => !p.is_bot_pr);
+  const prOrigin: DeliveryPrOrigin = !linkedPrs.length ? 'none' : (hasBotPr && hasHumanPr) ? 'mixed' : hasBotPr ? 'bot' : 'human';
+
   return {
     object_type: 'issue',
     repository_id: repoId,
@@ -1484,7 +1536,9 @@ export function deriveIssueMainline(input: IssueMainlineInput): DeliveryMainline
           closing_keyword: closingKeyword,
         }
       : null,
-    is_bot_pr: linkedPrs.some(p => p.is_bot_pr),
+    is_bot_pr: hasBotPr,
+    pr_origin: prOrigin,
+    governing_pr_number: governingPr?.number ?? null,
     is_high_risk: linkedPrs.some(p => p.is_high_risk),
     high_risk_stale: linkedPrs.some(p => p.high_risk_stale),
     has_conflict: linkedPrs.some(p => p.has_conflict),
@@ -1521,6 +1575,8 @@ export function standalonePrAsMainline(
     linked_issues: linkedIssues,
     delivery: null,
     is_bot_pr: pr.is_bot_pr,
+    pr_origin: pr.is_bot_pr ? 'bot' : 'human',
+    governing_pr_number: pr.number,
     is_high_risk: pr.is_high_risk,
     high_risk_stale: pr.high_risk_stale,
     has_conflict: pr.has_conflict,

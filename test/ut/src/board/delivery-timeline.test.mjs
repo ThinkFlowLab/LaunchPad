@@ -673,3 +673,145 @@ test('classifyTaskDeliveryStage & groupHistoryByStage partition all task shapes 
   assert.deepEqual(byKey.review.dispatch_events.map(e => e.id), ['e4']);
   assert.deepEqual(byKey.merge.dispatch_events.map(e => e.id), ['e5']);
 });
+
+test('deriveIssueMainline grays out unreached stages (not_started) before PR opens, fixes multi-PR partial gap stale green, and reports mixed Bot+Human PR origin', () => {
+  const passGate = classifyCommitChecks([makeRawCheck('check:unit', 'unit', 'completed', 'success')], {
+    base_branch: 'main',
+    configured: true,
+    source: 'github_ruleset',
+    items: [{ repository_id: '101', base_branch: 'main', check_key: 'unit', display_name: 'unit', source: 'github_ruleset', updated_by: 'sync', updated_at: '2026-12-10T08:00:00Z' }],
+  });
+
+  // 1. Open Issue without any PR yet (needs_information): PR / Gate / Review / Merge are ALL `not_started` (gray, not yellow waiting!).
+  const pureIssue = deriveIssueMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    issueRow: {
+      number: 700,
+      title: 'Need clarification before opening PR',
+      url: 'https://github.com/org/repo/issues/700',
+      github_state: 'open',
+      status: 'needs_information',
+      reason: 'Missing reproduction steps',
+      last_activity: '2026-12-10T09:00:00Z',
+    },
+    linkedPrs: [],
+  });
+  assert.equal(pureIssue.pr_origin, 'none');
+  assert.equal(pureIssue.governing_pr_number, null);
+  assert.equal(pureIssue.stages[0].state, 'blocked');
+  assert.equal(pureIssue.stages[1].state, 'not_started');
+  assert.equal(pureIssue.stages[2].state, 'not_started');
+  assert.equal(pureIssue.stages[3].state, 'not_started');
+  assert.equal(pureIssue.stages[4].state, 'not_started');
+
+  // 2. Partial delivery gap: Step 1 PR #701 merged, Step 2 actively developing (no open PR yet) ->
+  //    Gate & Review MUST be `not_started` (`待新 PR 触发`), NEVER stale green from merged PR #701!
+  const mergedStep1 = derivePrMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    prRow: {
+      number: 701,
+      title: 'feat: step 1',
+      url: 'https://github.com/org/repo/pull/701',
+      github_state: 'closed',
+      draft: false,
+      merged: true,
+      merged_at: '2026-12-10T09:00:00Z',
+      is_bot_pr: true,
+      author_login: 'launchpad-bot',
+      head_sha: 'a'.repeat(40),
+      status: 'merged',
+      last_activity: '2026-12-10T09:00:00Z',
+    },
+    gate: passGate,
+    mergeQueue: null,
+    activePolicyMode: 'none',
+    approvalEvaluation: null,
+    humanReview: { formal_non_author_approved: true, human_approvals_count: 1, changes_requested: false, sync_known: true, updated_at: '2026-12-10T08:55:00Z' },
+    linkedBy: 'bot_source_issue',
+  });
+  const partialGap = deriveIssueMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    issueRow: {
+      number: 702,
+      title: 'Two-step feature',
+      url: 'https://github.com/org/repo/issues/702',
+      github_state: 'open',
+      status: 'developing',
+      development: { task_id: 't-step2', status: 'implementing', updated_at: '2026-12-10T10:00:00Z' },
+      last_activity: '2026-12-10T10:00:00Z',
+    },
+    linkedPrs: [mergedStep1],
+    deliveryDeclaration: { status: 'partial', declared: true, remaining_items: ['Implement step 2'], blocked_by: [] },
+    closingKeywordOk: false,
+  });
+  assert.equal(partialGap.bucket, 'bot_working');
+  assert.equal(partialGap.stages[1].state, 'active');
+  assert.equal(partialGap.stages[2].state, 'not_started', 'Gate must not inherit stale green from merged step-1 PR');
+  assert.equal(partialGap.stages[3].state, 'not_started', 'Review must not inherit stale green from merged step-1 PR');
+  assert.equal(partialGap.stages[4].state, 'waiting');
+  assert.match(partialGap.stages[4].label, /部分 PR 已合入/);
+
+  // 3. Multi-PR mixed origin (Bot PR + Human PR linked to same Issue) -> pr_origin === 'mixed' + governing_pr_number set
+  const failGate = classifyCommitChecks([makeRawCheck('check:unit', 'unit', 'completed', 'failure')], {
+    base_branch: 'main',
+    configured: true,
+    source: 'github_ruleset',
+    items: [{ repository_id: '101', base_branch: 'main', check_key: 'unit', display_name: 'unit', source: 'github_ruleset', updated_by: 'sync', updated_at: '2026-12-10T08:00:00Z' }],
+  });
+  const humanOpenPr = derivePrMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    prRow: {
+      number: 705,
+      title: 'fix: follow-up from maintainer',
+      url: 'https://github.com/org/repo/pull/705',
+      github_state: 'open',
+      draft: false,
+      merged: false,
+      is_bot_pr: false,
+      author_login: 'alice',
+      head_sha: 'b'.repeat(40),
+      status: 'reviewed',
+      last_activity: '2026-12-10T11:00:00Z',
+    },
+    gate: failGate,
+    mergeQueue: null,
+    activePolicyMode: 'none',
+    approvalEvaluation: null,
+    humanReview: { formal_non_author_approved: false, human_approvals_count: 0, changes_requested: false, sync_known: true, updated_at: '2026-12-10T10:50:00Z' },
+    linkedBy: 'closing_keyword',
+  });
+  assert.equal(humanOpenPr.author_login, 'alice');
+  // Failed gate -> Merge stage is `not_started` (gray) instead of redundant yellow waiting!
+  assert.equal(humanOpenPr.stages[2].state, 'failed');
+  assert.equal(humanOpenPr.stages[4].state, 'not_started');
+
+  const mixedIssue = deriveIssueMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    issueRow: { number: 706, title: 'Mixed Bot + Human delivery', url: 'https://github.com/org/repo/issues/706', github_state: 'open', status: 'pr_opened', last_activity: '2026-12-10T11:00:00Z' },
+    linkedPrs: [humanOpenPr, mergedStep1],
+  });
+  assert.equal(mixedIssue.pr_origin, 'mixed');
+  assert.equal(mixedIssue.governing_pr_number, 705);
+  assert.equal(mixedIssue.is_bot_pr, true);
+
+  // 4. Draft PR with zero checks yet -> Gate, Review, Merge are all `not_started`
+  const emptyGate = classifyCommitChecks([], { base_branch: 'main', configured: false, source: 'unconfigured', items: [] });
+  const draftPr = derivePrMainline({
+    repositoryId: '101',
+    fullName: 'org/repo',
+    prRow: { number: 708, title: 'WIP draft', url: 'https://github.com/org/repo/pull/708', github_state: 'open', draft: true, merged: false, is_bot_pr: false, author_login: 'bob', status: 'draft', last_activity: '2026-12-10T10:00:00Z' },
+    gate: emptyGate,
+    mergeQueue: null,
+    activePolicyMode: 'none',
+    approvalEvaluation: null,
+    humanReview: { formal_non_author_approved: false, human_approvals_count: 0, changes_requested: false, sync_known: false, updated_at: null },
+  });
+  assert.equal(draftPr.stages[2].state, 'not_started');
+  assert.equal(draftPr.stages[3].state, 'not_started');
+  assert.equal(draftPr.stages[4].state, 'not_started');
+});

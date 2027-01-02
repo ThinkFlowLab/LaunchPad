@@ -9,6 +9,7 @@ const DELIVERY_STAGE_ICONS = {
   failed: '✕',
   waiting: '◷',
   skipped: '–',
+  not_started: '○',
   unknown: '?',
 };
 
@@ -19,8 +20,65 @@ const DELIVERY_STAGE_STATE_LABELS = {
   failed: '失败',
   waiting: '等待中',
   skipped: '已跳过',
+  not_started: '未进入',
   unknown: '未知',
 };
+
+function deliveryInlineIcon(name) {
+  if (typeof consoleIcon !== 'function') return null;
+  const svg = consoleIcon(name);
+  svg.classList.add('dm-chip-icon');
+  return svg;
+}
+
+function deriveDeliveryPrOrigin(item) {
+  if (!item) return 'none';
+  if (item.pr_origin === 'bot' || item.pr_origin === 'human' || item.pr_origin === 'mixed' || item.pr_origin === 'none') {
+    return item.pr_origin;
+  }
+  if (item.object_type === 'pr') return item.is_bot_pr ? 'bot' : 'human';
+  const prs = Array.isArray(item.pull_requests) ? item.pull_requests : [];
+  if (!prs.length) return item.is_bot_pr ? 'bot' : 'none';
+  const hasBot = prs.some(p => p.is_bot_pr);
+  const hasHuman = prs.some(p => !p.is_bot_pr);
+  if (hasBot && hasHuman) return 'mixed';
+  return hasBot ? 'bot' : 'human';
+}
+
+function renderDeliveryKindChip(objectType, number = null) {
+  const isPr = objectType === 'pr';
+  const chip = element('span', '', `dm-kind-chip is-${isPr ? 'pr' : 'issue'}`);
+  chip.dataset.kindChip = isPr ? 'pr' : 'issue';
+  const icon = deliveryInlineIcon(isPr ? 'pr' : 'issue');
+  if (icon) chip.append(icon);
+  const label = isPr ? 'PR' : 'Issue';
+  chip.append(element('span', number != null ? `${label} #${number}` : label, 'dm-kind-chip-text'));
+  return chip;
+}
+
+function renderDeliveryOriginBadge(origin, { authorLogin = null, compact = false } = {}) {
+  if (!origin || origin === 'none') return null;
+  const chip = element('span', '', `dm-origin-badge is-${origin}`);
+  chip.dataset.prOrigin = origin;
+  if (origin === 'bot') {
+    const icon = deliveryInlineIcon('bot');
+    if (icon) chip.append(icon);
+    chip.append(element('span', 'Bot PR'));
+    chip.title = '由平台 Bot 自动开发交付的 PR';
+  } else if (origin === 'human') {
+    const icon = deliveryInlineIcon('user');
+    if (icon) chip.append(icon);
+    const author = typeof authorLogin === 'string' && authorLogin.trim() ? authorLogin.trim() : '';
+    chip.append(element('span', !compact && author ? `人类 PR · @${author}` : '人类 PR'));
+    chip.title = author ? `开发者 @${author} 提交的 PR` : '人类开发者提交的 PR';
+  } else if (origin === 'mixed') {
+    const icon = deliveryInlineIcon('users');
+    if (icon) chip.append(icon);
+    chip.append(element('span', 'Bot + 人类 PR'));
+    chip.title = '该 Issue 同时关联了 Bot PR 与人类 PR';
+  }
+  return chip;
+}
 
 const DELIVERY_ACTOR_META = {
   human: ['轮到你', 'warning'],
@@ -231,7 +289,7 @@ function renderDeliveryMainlineStrip(mainline, { variant = 'card', scopeNote = '
     const left = element('div', '', 'dm-inline-header-left');
     left.append(
       element('span', '所属交付主线', 'dm-inline-eyebrow'),
-      element('span', `${mainline.object_type === 'pr' ? 'PR' : 'Issue'} #${mainline.number}`, `dm-kind-chip is-${mainline.object_type}`),
+      renderDeliveryKindChip(mainline.object_type, mainline.number),
     );
     const waitingActor = headline.waiting_on?.actor || 'none';
     const [fallbackActorLabel, actorTone] = DELIVERY_ACTOR_META[waitingActor] || ['处理中', ''];

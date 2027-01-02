@@ -134,4 +134,9 @@ test('#584 neutral status badges keep AA text contrast and the info alert ring s
   assert.match(source, /\.status-info\.status-alert\{box-shadow:inset 0 0 0 1px var\(--color-info-border\)\}/);
   assert.ok(contrast(shellHex('--color-status-neutral'), shellHex('--color-status-neutral-bg')) >= 4.5, 'neutral badge text must stay at WCAG AA for 12px text');
   assert.ok(contrast(shellHex('--color-info-border'), shellHex('--color-info-bg')) >= 1.3, 'info alert ring must be distinguishable from the info badge fill');
+  // #608 delivery UX tokens: Issue (emerald), PR (purple), Human PR (slate), and muted/not_started stages all keep WCAG AA contrast.
+  assert.ok(contrast(shellHex('--color-issue'), shellHex('--color-issue-bg')) >= 4.5, 'issue chip text contrast >= 4.5:1');
+  assert.ok(contrast(shellHex('--color-pr'), shellHex('--color-pr-bg')) >= 4.5, 'pr chip text contrast >= 4.5:1');
+  assert.ok(contrast(shellHex('--color-human'), shellHex('--color-human-bg')) >= 4.5, 'human origin badge text contrast >= 4.5:1');
+  assert.ok(contrast(shellHex('--color-stage-muted'), shellHex('--color-stage-muted-bg')) >= 4.5, 'muted stage pill text contrast >= 4.5:1');
 });

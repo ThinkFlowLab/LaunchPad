@@ -243,6 +243,7 @@ test('Delivery Progress unifies Issue→PR→Gate→Review→Merge mainline, col
     await page.locator('[data-delivery-toggle="issue:101"]').click();
 
     await expect(page.locator('.dm-row[data-issue-number="103"]')).toContainText('请补充浏览器报错日志');
+    await expect(page.locator('.dm-row[data-issue-number="103"] [data-stage-state="not_started"]')).toHaveCount(4);
     await expect(page.locator('.dm-row[data-issue-number="104"]')).toContainText('决定是否保留旧长期令牌');
 
     // Fixed mainline detail page (#/projects/101/delivery/issue/109)
