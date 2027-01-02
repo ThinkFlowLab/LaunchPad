@@ -188,8 +188,8 @@ test('Delivery Progress unifies Issue→PR→Gate→Review→Merge mainline, col
 
     // Unified Delivery Progress tab active; Issue #106 (skipped), #107 (closed) and flow PRs #601/#602 are in done -> 8 active rows
     await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-delivery-bucket="all"] strong')).toHaveText('8');
-    await expect(page.locator('[data-delivery-bucket="done"] strong')).toHaveText('4');
+    await expect(page.locator('a[data-delivery-bucket="all"] strong')).toHaveText('8');
+    await expect(page.locator('a[data-delivery-bucket="done"] strong')).toHaveText('4');
     await expect(page.locator('.dm-row')).toHaveCount(8);
 
     // Issue & PR trend stats are collapsed by default; expanding loads & displays metrics
@@ -256,14 +256,14 @@ test('Delivery Progress unifies Issue→PR→Gate→Review→Merge mainline, col
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
 
     // Filter to needs_human bucket + search by linked PR number #205 + include_done
-    await page.locator('[data-delivery-bucket="needs_human"]').click();
+    await page.locator('a[data-delivery-bucket="needs_human"]').click();
     await expect(page).toHaveURL(/overview\/delivery-progress\.needs_human$/);
     await expect(page.locator('.dm-row[data-issue-number="103"]')).toBeVisible();
     await expect(page.locator('.dm-row[data-issue-number="104"]')).toBeVisible();
     await expect(page.locator('.dm-row[data-issue-number="105"]')).toBeVisible();
     await expect(page.locator('.dm-row[data-issue-number="108"]')).toBeVisible();
 
-    await page.locator('[data-delivery-bucket="all"]').click();
+    await page.locator('a[data-delivery-bucket="all"]').click();
     await expect(page.locator('.dm-row')).toHaveCount(8);
     const search = page.getByLabel('搜索交付事项');
     await search.fill('#205');

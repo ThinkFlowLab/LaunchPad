@@ -252,7 +252,7 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await page.goto(h.admin + '/#/projects/101/overview');
     await page.locator('[data-workbench-view="delivery"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
-    await expect(page.locator('[data-delivery-bucket="needs_human"] strong')).not.toHaveText('0');
+    await expect(page.locator('a[data-delivery-bucket="needs_human"] strong')).not.toHaveText('0');
     await expect(page.locator('.dm-row[data-issue-number="88"]')).toContainText('PR #301');
     await expect(page.locator('.dm-row[data-pr-number="302"]')).toContainText('待人工检视');
 

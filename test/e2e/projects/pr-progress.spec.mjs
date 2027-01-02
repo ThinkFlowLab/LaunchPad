@@ -150,7 +150,7 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await page.goto(h.admin + '/#/projects/101/overview/prs');
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
     await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-delivery-bucket="all"] strong')).toHaveText('6');
+    await expect(page.locator('a[data-delivery-bucket="all"] strong')).toHaveText('6');
     await expect(page.locator('a[data-delivery-bucket="done"] strong')).toHaveText('2');
     await expect(page.locator('.dm-row')).toHaveCount(6);
     // Bot PRs #201 & #202 fold cleanly into their source Issues (#101 & #102) on the unified mainline;
@@ -182,11 +182,11 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery-progress$/);
 
     // 4. Filter by bucket, Bot-only, search, and include_done (terminal PRs #207 & #208)
-    await page.locator('[data-delivery-bucket="needs_human"]').click();
+    await page.locator('a[data-delivery-bucket="needs_human"]').click();
     await expect(page).toHaveURL(/overview\/delivery-progress\.needs_human$/);
     await expect(page.locator('.dm-row[data-issue-number="101"]')).toBeVisible();
 
-    await page.locator('[data-delivery-bucket="all"]').click();
+    await page.locator('a[data-delivery-bucket="all"]').click();
     await expect(page.locator('.dm-row')).toHaveCount(6);
     await page.locator('[data-delivery-origin="bot"]').click();
     await expect(page.locator('.dm-row')).toHaveCount(2);
