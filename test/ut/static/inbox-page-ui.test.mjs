@@ -95,9 +95,10 @@ test('after an answer the next thing takes its place, but a refresh never change
   assert.equal(answered.option_id, 'A');
   assert.equal(inbox.chosen(), 'issue:101:2'); assert.equal(inbox.address(), '#/inbox'); assert.deepEqual(inbox.tabs(), [3, 1, 1, 1]);
 
-  // Somebody else handles the one that is open: it stays named as gone, with a way to open it.
+  // Somebody else handles the one that is open: it stays named as gone, with a way to open it. In between the end of the
+  // permission check replaced the signed-in user with a new reading of the same one, which stops no refresh.
   await inbox.press('issue:101:3'); inbox.state.items = inbox.state.items.filter(item => item.number !== 3);
-  inbox.page.run('const now = Date.now; Date.now = () => now() + 60_000; window.polls.shift()()'); await inbox.settle();
+  inbox.page.run('const now = Date.now; Date.now = () => now() + 60_000; me = { ...me }; window.polls.shift()()'); await inbox.settle();
   assert.equal(inbox.chosen(), null); assert.deepEqual(inbox.keys(), ['issue:101:2', 'issue:202:4']);
   assert.match(textOf(inbox.detail), /这件事不在列表里了/);
   assert.equal(inbox.detail.querySelector('a').href, '#/projects/101/delivery/issue/3');

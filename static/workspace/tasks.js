@@ -98,8 +98,8 @@ function workTrack(item) {
   return track;
 }
 const workRef = item => item.object_type === 'request' ? '' : item.object_type === 'task' ? shortId(item.task.id) : '#' + item.number;
-// In a list of several projects the repository name stands before the number.
-const workProjectRef = item => [item.full_name.split('/').pop(), workRef(item)].filter(Boolean).join(' ');
+// In a list of several projects the repository name stands before the number. A request is named after its repository already.
+const workProjectRef = item => item.object_type === 'request' ? '' : `${item.full_name.split('/').pop()} ${workRef(item)}`;
 // An object known only from its events has no title yet; then its number is its name.
 const workTitle = item => item.object_type === 'request' ? item.full_name : cardText(item.title) || (item.object_type === 'task' ? item.task.id : `${item.object_type === 'pr' ? 'PR' : 'Issue'} #${item.number}`);
 const workFinished = item => item.merged_at || item.closed_at || item.last_activity;
@@ -143,7 +143,8 @@ function renderWorkRow(item, { open, detail, onToggle, project = false }) {
   const thing = element('div', '', 'work-thing');
   const title = element('a', workTitle(item), 'work-title');
   title.href = item.detail_url; title.title = workTitle(item);
-  const ref = element('span', [...(project ? [workProjectRef(item)] : item.title ? [workRef(item)] : []), ...item.shared_issues.map(issue => '#' + issue.number)].join(' '), 'work-ref');
+  // The title of a request already is the name of its repository.
+  const ref = element('span', [...(leads ? [] : project ? [workProjectRef(item)] : item.title ? [workRef(item)] : []), ...item.shared_issues.map(issue => '#' + issue.number)].join(' '), 'work-ref');
   if (project) ref.title = item.full_name;
   thing.append(workIcon(item), title, ref, ...workTags(item));
 
@@ -285,7 +286,7 @@ function workSegment(label, name, choices, onPick) {
 
 /** The page for one project, or with `null` for every visible one. */
 function workSection(target = current) {
-  const id = target ? String(target.id) : '', owner = me, pages = id ? WORK_TABS : WORK_TABS.slice(1);
+  const id = target ? String(target.id) : '', owner = me.id, pages = id ? WORK_TABS : WORK_TABS.slice(1);
   const [tabKey, bucket] = id ? workRoute(target.item) : pages.find(([key]) => key === projectQueryParams().get('tab')) || pages[0], view = workView(id, tabKey);
   const query = workQuery(projectQueryParams(), tabKey), perRun = query.get('each') === '1', maxAge = id ? WORK_MAX_AGE_MS : ['done', 'all'].includes(bucket) && !perRun ? WORK_HISTORY_MAX_AGE_MS : WORK_ALL_MAX_AGE_MS;
   // Every run since the start is one project's record; the server has no such list for all of them.
@@ -293,7 +294,7 @@ function workSection(target = current) {
   let address = location.hash, list = null, listAt = 0, askedAt = 0, listRead = 0, shown = '', revision = null, status = null, pending = false;
   const root = element('section', '', 'work-page');
   root.dataset.testid = 'project-tasks';
-  const alive = () => root.isConnected && me === owner && (id ? current === target && target.section === 'tasks' : tab === 'tasks') && location.hash === address;
+  const alive = () => root.isConnected && me?.id === owner && (id ? current === target && target.section === 'tasks' : tab === 'tasks') && location.hash === address;
   const lost = err => !!id && alive() && projectAccessLost(id, err);
   // An address of this page. Every change but a page turn starts again from the first page.
   const href = (changes = {}, key = tabKey) => {

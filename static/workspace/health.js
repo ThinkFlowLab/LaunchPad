@@ -1,9 +1,9 @@
 // 项目体检: the public board, the checkup with its findings and goals, and the Issue and PR trend.
 function projectHealthSection() {
-  const id = String(current.id), owner = me, routeKey = location.hash;
+  const id = String(current.id), owner = me.id, routeKey = location.hash;
   const root = element('section', '', 'workspace-overview'), checkup = element('section', '', 'workbench-summary-section');
   checkup.dataset.testid = 'project-caretaking-overview';
-  const alive = () => root.isConnected && me === owner && current?.id === id && current.section === 'health' && location.hash === routeKey;
+  const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'health' && location.hash === routeKey;
   const revoke = err => alive() && projectAccessLost(id, err);
   let flowReqSeq = 0, flowLoadedAt = null;
 
