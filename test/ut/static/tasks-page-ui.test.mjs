@@ -119,7 +119,9 @@ test('the tab numbers, the rows and the sidebar number come from one read, and f
   assert.deepEqual([lists()[0].get('bucket'), lists()[0].get('object_type'), lists()[0].get('limit')], ['needs_human', 'pr', '20']);
   assert.deepEqual(root.querySelector('.work-paging').querySelectorAll('a').map(link => link.href), ['#/projects/101/tasks?type=pr&offset=20']);
 
-  // A filter keeps the others, starts at the first page again and can be taken off above the list.
+  // A filter keeps the others, starts at the first page again and can be taken off above the list. The page also goes on
+  // when the end of the permission check replaced the signed-in user with a new reading of the same one.
+  page.run('me = { ...me }');
   root.querySelectorAll('[data-work-filter=origin]').find(pick => pick.dataset.workValue === 'human').click(); await settle();
   assert.equal(page.run('location.hash'), '#/projects/101/tasks?type=pr&origin=human');
   assert.equal(lists().at(-1).get('origin'), 'human');

@@ -23,7 +23,7 @@ function inboxItemAddress(key) {
 function renderInboxRow(item, href) {
   const row = element('a', '', 'inbox-row'), copy = element('span', '', 'inbox-row-copy'), about = element('span', '', 'inbox-row-about');
   row.href = href; row.id = 'inbox-row:' + item.count_key; row.dataset.workKey = item.count_key; row.dataset.attention = item.attention;
-  const ref = element('span', item.object_type === 'request' ? '' : workProjectRef(item), 'work-ref'); ref.title = item.full_name;
+  const ref = element('span', workProjectRef(item), 'work-ref'); ref.title = item.full_name;
   about.append(ref, element('span', workText(item.headline.waiting_on.label), 'inbox-row-wait'), ...workTags(item));
   copy.append(element('strong', workTitle(item)), about);
   row.append(workIcon(item), copy, workTime(item));
@@ -51,12 +51,12 @@ function renderInboxHead(item) {
 }
 
 async function renderInbox() {
-  const owner = me, view = workView('inbox', ''), query = inboxQuery(), narrow = matchMedia('(max-width:1099px)'), lists = view.lists ||= new Map();
+  const owner = me.id, view = workView('inbox', ''), query = inboxQuery(), narrow = matchMedia('(max-width:1099px)'), lists = view.lists ||= new Map();
   // `chosen` stays while the list refreshes: what somebody reads never changes by itself. `place` is where it was, and
   // the next thing to show once it is dealt with.
   let address = location.hash, reads = 0, askedAt = 0, readAt = 0, chosen = query.get('item') || '', place = 0;
   const root = element('section', '', 'inbox-page'); root.dataset.testid = 'inbox';
-  const alive = () => root.isConnected && me === owner && tab === 'inbox' && location.hash === address;
+  const alive = () => root.isConnected && me?.id === owner && tab === 'inbox' && location.hash === address;
   // An address of this page. A filter starts again from the first page with nothing chosen.
   const href = (changes = {}) => {
     const next = new URLSearchParams(query); next.delete('item'); if (!('item' in changes)) next.delete('offset');

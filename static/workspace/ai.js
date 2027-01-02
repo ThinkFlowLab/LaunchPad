@@ -369,13 +369,13 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
 }
 
 function projectAiPage() {
-  const { id } = current, owner = me, token = renderToken;
+  const { id } = current, owner = me.id, token = renderToken;
   let hash = location.hash, pending = false;
   let lastBoard = null, lastBoardAt = null, lastBoardSig = '';
   const params = projectQueryParams();
   const base = '/api/repositories/' + id;
   const section = element('section', '', 'ai-page');
-  const live = () => token === renderToken && owner === me && hash === location.hash && section.isConnected;
+  const live = () => token === renderToken && me?.id === owner && hash === location.hash && section.isConnected;
   let skillLoadSeq = 0;
   const skillEditor = {
     roleId: null,
@@ -564,7 +564,7 @@ function projectAiPage() {
   };
   section.append(consoleState('正在加载', t('nav.ai_roles'), { tone: 'loading' }));
   const load = async ({ manual = false } = {}) => {
-    if (pending || token !== renderToken || owner !== me || hash !== location.hash) return;
+    if (pending || token !== renderToken || me?.id !== owner || hash !== location.hash) return;
     pending = true;
     clearTimeout(projectTimer);
     try {
