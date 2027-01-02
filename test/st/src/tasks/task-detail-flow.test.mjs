@@ -553,3 +553,23 @@ test('a paused task says who paused it and when on its page and in the lists, an
     }
   }
 });
+
+test('a paused task keeps one runtime: its page and the progress panel agree, and a later read adds nothing', async t => {
+  const h = await harness(t, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), { admin } = await setup(h), a = await account(admin);
+  await repository(admin, a.id, '101');
+  // Created long ago, 7 minutes of finished work, and a role at work for the last minute.
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-clock','101','development.issue','running','Clock','model','2026-11-16T08:00:00Z','2026-11-16T08:00:00Z')");
+  await h.store.pg.sql`UPDATE tasks SET runtime_ms=420000, active_since=${Date.now() - 60_000}, runtime_complete=true WHERE id='t-clock'`;
+  const read = async () => {
+    const [{ value: { task } }, { value: progress }] = await Promise.all([admin('/api/tasks/t-clock'), admin('/api/tasks/t-clock/progress')]);
+    return { page: task.metrics.runtime_ms, panel: progress.elapsed_ms, running: task.metrics.running };
+  };
+  const running = await read();
+  assert.ok(running.running && running.page >= 480_000 && running.page < 540_000, JSON.stringify(running));
+  assert.ok(Math.abs(running.page - running.panel) < 1000, JSON.stringify(running));
+  assert.equal((await admin('/api/tasks/t-clock/pause', 'POST', {})).status, 201);
+  const paused = await read();
+  assert.ok(!paused.running && paused.page === paused.panel && paused.page >= 480_000 && paused.page < 540_000, JSON.stringify(paused));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(await read(), paused);
+});
