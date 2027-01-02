@@ -73,7 +73,7 @@ test('GitHub entry keeps callback errors and successful login without projects l
     for(const width of [1440,390]){await page.setViewportSize({width,height:900});await bounds(page);}
     await page.getByRole('link',{name:'使用 GitHub 登录',exact:true}).click();
     await expect(page.locator('#identity-panel')).toBeVisible();await page.goto(f.h.admin+'/#/projects');
-    await expect(page.getByRole('heading',{name:'已登录，尚无可管理的项目'})).toBeVisible();await expect(page.locator('#access')).toBeHidden();
+    await expect(page.getByRole('heading',{name:'已登录，还没有你能管理的项目'})).toBeVisible();await expect(page.locator('#access')).toBeHidden();
     await page.getByRole('link',{name:'查看身份与权限',exact:true}).click();await expect(page.locator('#identity-panel')).toBeVisible();
   }finally{await f.close();}
 });

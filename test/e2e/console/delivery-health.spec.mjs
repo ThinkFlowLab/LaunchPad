@@ -9,6 +9,7 @@ import { upsertPrLifecycleMetric } from '../../../dist/pr-metrics/collector.js';
 import { recordMainBranchCiResult, recordNightlyWorkflowRun, recordReleasePublished } from '../../../dist/pr-metrics/nightly-release.js';
 import { updateDeliveryMetricsSettings } from '../../../dist/pr-metrics/storage.js';
 import { getRepositoryDeliverySnapshot, getRepositoryDeliveryTimeseries, sanitizeDeliverySnapshotForPublicBoard } from '../../../dist/pr-metrics/snapshot.js';
+import { openProjectMenu, projectRow } from '../helpers/project-list.mjs';
 
 async function login(page, h, password, username = 'administrator', hash = '#/projects') {
   await page.goto(h.admin + '/' + hash);
@@ -18,7 +19,7 @@ async function login(page, h, password, username = 'administrator', hash = '#/pr
   await expect(page.locator('#workspace')).toBeVisible();
 }
 
-test('PR delivery health metrics render across #/projects snapshot, 任务 and 项目体检 of a project, and public boards', async ({ page }) => {
+test('PR delivery health metrics render across 项目, 任务 and 项目体检 of a project, and public boards', async ({ page }) => {
   const snapDir = mkdtempSync(join(tmpdir(), 'e2e-delivery-pb-'));
   let boards;
   const h = await harness(undefined, undefined, store => ({
@@ -128,16 +129,22 @@ test('PR delivery health metrics render across #/projects snapshot, 任务 and �
       });
     });
 
-    // 1. #/projects cross-repo Delivery Health Snapshot switcher
+    // 1. 项目 says which project is over a limit, filters by it and shows its figures in place.
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h, password, 'administrator', '#/projects');
-    await expect(page.getByTestId('projects-view-switch')).toBeVisible();
-    await page.getByTestId('projects-view-switch').getByRole('button', { name: '交付健康快照' }).click();
-    await expect(page.getByTestId('cross-repo-delivery-table')).toBeVisible();
-    await expect(page.getByTestId('cross-repo-delivery-table')).toContainText('fixture/project-101');
-    await expect(page.getByTestId('cross-repo-delivery-table')).toContainText('越线');
-    await expect(page.locator('[data-testid="cross-repo-delivery-table"] tr[data-repository-id="101"] a')).toHaveAttribute('href', '#/projects/101/tasks');
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    const listed = projectRow(page, '101'), healthLink = listed.locator('[data-column="health"] a');
+    await expect(healthLink).toHaveText(/^越线 \d+ 项$/); await expect(healthLink).toHaveAttribute('href', '#/projects/101/health');
+    await expect(listed.locator('[data-column="branch"] a')).toHaveText(/^失败 /); await expect(listed.locator('[data-column="branch"] a')).toHaveAttribute('href', 'https://github.com/fixture/project-101/actions');
+    await page.locator('.project-summary').getByRole('button', { name: /^越线 \d+$/ }).click();
+    await expect(page).toHaveURL(/#\/projects\?health=breached$/); await expect(projectRow(page, '102')).toHaveCount(0);
+    await listed.getByRole('button', { name: '展开 fixture/project-101 的各项数字' }).click();
+    const figure = name => listed.locator(`[data-figure="${name}"]`);
+    await expect(figure('branch')).toHaveClass(/is-bad/); await expect(figure('conflicts')).toContainText('1 / 1');
+    const month = page.waitForResponse(response => response.url().includes('/api/repositories/101/pr-metrics/overview?window=30d'));
+    await listed.getByRole('button', { name: '近 30 天', exact: true }).click(); expect((await month).status()).toBe(200);
+    await expect(listed.getByRole('button', { name: '近 30 天', exact: true })).toHaveAttribute('aria-pressed', 'true'); await expect(figure('merged')).not.toContainText('…');
+    for (const [width, height] of [[1440, 900], [390, 844]]) { await page.setViewportSize({ width, height }); expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true); }
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     // 2. 任务 says that the default branch is broken, and links to where the failure is.
     await page.goto(`${h.admin}/#/projects/101/overview`);
@@ -275,7 +282,7 @@ test('PR delivery health metrics render across #/projects snapshot, 任务 and �
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    // Once published, the CI notice, project checkup crosslink, and cross-repo snapshot point directly to public board tabs.
+    // Once published, the CI notice, the project checkup crosslink and the list of projects point directly to the public board.
     const expectedBoardUrl = `${boardOrigin}/boards/fixture/project-101/`;
     await page.reload();
     await expect(broken.getByRole('link', { name: '查看 CI', exact: true })).toHaveAttribute('href', `${expectedBoardUrl}#ci`);
@@ -285,9 +292,9 @@ test('PR delivery health metrics render across #/projects snapshot, 任务 and �
     await expect(page.getByTestId('overview-delivery-board-link')).toHaveAttribute('target', '_blank');
     await expect(page.getByTestId('overview-delivery-board-link')).toContainText('打开公开看板 →');
     await page.goto(`${h.admin}/#/projects`);
-    await page.getByTestId('projects-view-switch').getByRole('button', { name: '交付健康快照' }).click();
-    await expect(page.locator('[data-testid="cross-repo-delivery-table"] tr[data-repository-id="101"] a')).toHaveAttribute('href', `${expectedBoardUrl}#overview`);
-    await expect(page.locator('[data-testid="cross-repo-delivery-table"] tr[data-repository-id="101"] a')).toHaveAttribute('target', '_blank');
+    await expect(listed.locator('[data-column="branch"] a')).toHaveAttribute('href', `${expectedBoardUrl}#ci`);
+    await expect(listed.locator('[data-column="branch"] a')).toHaveAttribute('target', '_blank');
+    await expect((await openProjectMenu(page, '101')).getByRole('link', { name: '打开公开看板' })).toHaveAttribute('href', expectedBoardUrl);
 
     await page.goto(`${boardOrigin}/boards/fixture/project-101/#overview`);
     await expect(page.locator('#tabs a')).toHaveText(['总览', '项目管理', 'Issue', 'PR', 'CI']);

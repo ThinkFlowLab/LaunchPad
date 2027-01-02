@@ -116,8 +116,8 @@ test('#562 390 / 768 / 1440 核心页不横向溢出，主操作不被浮钮或�
 
     await page.goto(h.admin + '/#/projects');
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '设置' }).first()).toBeVisible();
-    const projects = await metrics(page, '设置');
+    await expect(page.locator('.project-list-row .project-title').first()).toBeVisible();
+    const projects = await metrics(page, 'project-101');
     expect(projects.overflow).toBe(390);
     expect(projects.fabHitsTarget).toBe(false);
     expect(projects.fabHitsNav).toBe(false);

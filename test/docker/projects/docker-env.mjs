@@ -219,13 +219,13 @@ try {
   try {
     const page=await browser.newPage({viewport:{width:1365,height:900},locale:'zh-CN'}); const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.goto(base+'/#/projects'); await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();
-    await page.getByRole('heading',{name:'项目',exact:true}).waitFor();await page.locator('#rows .row').nth(1).waitFor();
-    assert.equal(await page.locator('#rows .row').count(),2);await page.screenshot({path:'.tmp/project-env/admin-desktop.png',fullPage:true});
+    await page.getByRole('heading',{name:'项目',exact:true}).waitFor();await page.locator('.project-list-row').nth(1).waitFor();
+    assert.equal(await page.locator('.project-list-row').count(),2);await page.screenshot({path:'.tmp/project-env/admin-desktop.png',fullPage:true});
     await page.getByRole('button',{name:'退出登录',exact:true}).click();await page.getByLabel('用户名',{exact:true}).fill('member');await page.getByLabel('密码',{exact:true}).fill(memberPassword);await page.getByRole('button',{name:'登录',exact:true}).click();
-    await page.getByRole('heading',{name:'项目',exact:true}).waitFor();await page.locator('#rows .row').first().waitFor();assert.equal(await page.locator('#rows .row').count(),1);
-    assert.ok((await page.locator('#rows').innerText()).includes('project-101'));assert.ok(!(await page.locator('#rows').innerText()).includes('project-202'));
+    await page.getByRole('heading',{name:'项目',exact:true}).waitFor();await page.locator('.project-list-row').first().waitFor();assert.equal(await page.locator('.project-list-row').count(),1);
+    assert.ok((await page.locator('.projects-page').innerText()).includes('project-101'));assert.ok(!(await page.locator('.projects-page').innerText()).includes('project-202'));
     // Settings opens 基本与自动化; its category nav lists the 6 role-uniform project settings pages, so 运行环境 is one click away.
-    await page.locator('#rows .row').first().getByRole('button',{name:'设置',exact:true}).click();
+    await page.locator('.project-list-row .project-menu summary').first().click();await page.getByRole('link',{name:'项目设置',exact:true}).click();
     const categories=page.getByRole('navigation',{name:'项目设置类别'});await categories.waitFor();
     assert.deepEqual((await categories.getByRole('link').allInnerTexts()).map(text=>text.trim()),['基本与自动化','模型','运行环境','定时与通知','成员与权限','接入与对外']);
     await categories.getByRole('link',{name:'运行环境',exact:true}).click();

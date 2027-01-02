@@ -22,7 +22,7 @@ test('#553 项目列表空状态与读取失败可区分，失败可重试，144
 
     const empty = page.locator('[data-testid=console-state-empty]');
     await expect(empty.getByRole('heading', { name: '还没有仓库', exact: true })).toBeVisible();
-    await expect(empty).toContainText('不是读取失败');
+    await expect(empty).toContainText('列表读取成功');
     await expect(empty).toHaveAttribute('role', 'status');
     await expect(page.locator('[data-testid=console-state-error]')).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(1440);
@@ -38,7 +38,7 @@ test('#553 项目列表空状态与读取失败可区分，失败可重试，144
     }));
     await page.getByRole('button', { name: '刷新', exact: true }).click();
     const failed = page.locator('[data-testid=console-state-error]');
-    await expect(failed.getByRole('heading', { name: '项目列表未能读取', exact: true })).toBeVisible();
+    await expect(failed.getByRole('heading', { name: '项目列表读取失败', exact: true })).toBeVisible();
     await expect(failed).toContainText('这不是空列表');
     await expect(failed).toHaveAttribute('role', 'alert');
     await expect(page.locator('[data-testid=console-state-empty]')).toHaveCount(0);
@@ -107,10 +107,9 @@ test('#553 统计页读取失败显示错误状态而不是红条，可重试', 
   } finally { await h.stop(); }
 });
 
-// #876: the identity branch of render() cleared #rows' aria-busy without asking whether its own request was still the
-// newest. Leaving the identity page while its read is still out therefore ended the loading state of the list the reader
-// had just opened: a screen reader was told that page had loaded before its data arrived.
-test('#876 身份页读取未返回时切到项目列表，旧请求不会提前清掉新列表的 aria-busy', async ({ page }) => {
+// #876: the read of the identity page used to end the loading state of the list the reader had just opened: a screen
+// reader was told that page had loaded before its data arrived.
+test('#876 身份页读取未返回时切到项目列表，旧请求不会提前结束新列表的读取状态', async ({ page }) => {
   test.setTimeout(60000);
   const h = await harness();
   let releaseIdentity = () => {}, releaseProjects = () => {};
@@ -128,16 +127,15 @@ test('#876 身份页读取未返回时切到项目列表，旧请求不会提前
     await page.route('**/api/identity', async route => { await identityHeld; await route.continue(); });
     await page.goto(h.admin + '/#/identity');
     await expect(page.locator('#identity-panel')).toContainText('正在读取身份与权限');
-    const rows = page.locator('#rows');
-    await expect(rows).toHaveAttribute('aria-busy', 'true');
+    const loading = page.locator('.project-rows [data-testid=console-state-loading]');
     await page.route('**/api/installations*', async route => { await projectsHeld; await route.continue(); });
     await consoleNavigate(page, '项目');
     await expect(page).toHaveURL(/#\/projects$/);
-    await expect(rows).toHaveAttribute('aria-busy', 'true');
+    await expect(loading).toHaveAttribute('aria-busy', 'true');
     // The identity read, which nobody is waiting for any more, answers now: the list has not loaded, and must keep saying so.
     const identityAnswered = page.waitForResponse(response => new URL(response.url()).pathname === '/api/identity');
     releaseIdentity(); await identityAnswered; await nextFrames(page, 2);
-    await expect(rows).toHaveAttribute('aria-busy', 'true');
+    await expect(loading).toHaveAttribute('aria-busy', 'true');
     // The state the guard keeps, at each width: the list says it is loading while its own read is out.
     for (const width of [1440, 768, 390]) {
       await page.setViewportSize({ width, height: 900 });
@@ -146,7 +144,7 @@ test('#876 身份页读取未返回时切到项目列表，旧请求不会提前
     await page.setViewportSize({ width: 1440, height: 1000 });
     // The list's own read answers: now, and only now, the loading state ends.
     releaseProjects();
-    await expect(rows).not.toHaveAttribute('aria-busy', 'true');
+    await expect(loading).toHaveCount(0);
     await expect(page.locator('[data-testid=console-state-empty]').getByRole('heading', { name: '还没有仓库', exact: true })).toBeVisible();
   } finally { releaseIdentity(); releaseProjects(); await h.stop(); }
 });
@@ -264,7 +262,7 @@ test.describe('console-reload-failure', () => {
       await expect(page.locator('#tabs')).toBeVisible();
       await expect(page).toHaveURL(/#\/inbox$/);
       await page.goto(h.admin + '/#/projects');
-      await expect(page.locator('#rows')).toContainText('fixture/project-101');
+      await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
       expect(errors).toEqual([]);
     } finally { await h.stop(); }
   });

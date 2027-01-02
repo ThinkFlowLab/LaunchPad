@@ -6,23 +6,6 @@ const text=node=>[node.textContent,...node.children.flatMap(text)].join(' ');
 const click=node=>node.listeners.click[0]({currentTarget:node});
 const task={id:'task',repository_id:'101',kind:'review.issue',object_number:1,status:'waiting_pr_head',phase:'publish',attempt:1};
 
-test('review and development lists share retry states and keep a failed retry visible across refreshes',async()=>{
-  for(const tab of ['reviews','developments']){
-    let reject=true;
-    const page=loadConsole(['static/app.js','static/views.js','static/metrics.js'],(method,path)=>method==='POST'?[reject?409:200,reject?{error:'task_already_running'}:{ok:true}]:[200,{tasks:[task]}]);
-    page.run(`me={id:'admin',role:'project_admin'};tab='${tab}';projectRoute=()=>null;`);
-    await page.run('render()');let retry=page.$('rows').querySelectorAll('button').find(node=>node.textContent==='重试');assert.ok(retry,'waiting_pr_head offers retry');
-    await click(retry);const expected='这个任务已经在执行或排队，不用再次重试。';assert.ok(text(page.$('message')).includes(expected));
-    await page.run('render()');assert.ok(text(page.$('message')).includes(expected),'five-second render keeps error');
-    page.run("error(new Error('refresh failed'))");assert.ok(text(page.$('message')).includes(expected),'refresh errors do not replace the retry explanation');
-    await click(page.$('message').querySelector('button'));assert.equal(page.$('message').childElementCount,0);
-    retry=page.$('rows').querySelectorAll('button').find(node=>node.textContent==='重试');await click(retry);reject=false;
-    await click(retry);assert.equal(page.$('message').childElementCount,0,'successful retry clears error');
-    reject=true;await click(page.$('rows').querySelectorAll('button').find(node=>node.textContent==='重试'));
-    page.run("$('list-panel').className='list-panel';tab=tab==='reviews'?'developments':'reviews';");await page.run('route()');assert.equal(page.$('message').childElementCount,0,'page switch clears error');
-  }
-});
-
 test('task dialog explains retry conflicts and keeps the error after the immediate and later refresh',async()=>{
   for(const [code,message]of [['task_already_running','这个任务已经在执行或排队，不用再次重试。'],['task_not_retryable','这个任务已经结束，不能重试。']]){
     let reject=true;

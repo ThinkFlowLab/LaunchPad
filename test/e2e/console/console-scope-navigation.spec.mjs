@@ -6,7 +6,7 @@ import { rmSync } from 'node:fs';
 
 import { seed } from '../../fixtures/store.mjs';
 async function login(page,h,user,password,hash='#/projects') {
-  await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#rows .row')).toHaveCount(1);
+  await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('.project-list-row')).toHaveCount(1);
 }
 async function hit(locator) {await expect(locator).toBeInViewport({ratio:1});expect(await locator.evaluate(n=>{const r=n.getBoundingClientRect();return r.height>=44&&r.width>=44&&n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})).toBe(true);}
 for(const role of ['super','member']) test(`${role}: sidebar, phone destinations and settings follow the address scope`,async({page})=>{
@@ -51,7 +51,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
           await hit(picker);await expect(picker).toHaveValue('#/projects/101/tasks');
         }else await expect(picker).toBeHidden();
         await bar.getByRole('link',{name:'任务',exact:true}).click();await expect(page).toHaveURL(scope==='all'?/#\/tasks$/:/#\/projects\/101\/tasks$/);await expect(page.locator('.work-page')).toBeVisible();
-        if(scope==='all'){await bar.getByRole('link',{name:'项目',exact:true}).click();await expect(page).toHaveURL(/#\/projects$/);await expect(page.locator('#rows .row')).toBeVisible();}
+        if(scope==='all'){await bar.getByRole('link',{name:'项目',exact:true}).click();await expect(page).toHaveURL(/#\/projects$/);await expect(page.locator('.project-list-row')).toBeVisible();}
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
       }
     }
@@ -189,7 +189,7 @@ test.describe('console-addresses', () => {
         await expect.poll(cards).toEqual(shown);
       }
       // Controls of the projects list stay with it.
-      await expect(page.locator('#hidden-filter-label')).toBeHidden(); await expect(page.locator('#sync')).toBeHidden();
+      await expect(page.locator('.projects-page')).toHaveCount(0);
       await page.reload(); await expect(nav.locator('[aria-current=page]')).toHaveText('组织与用户'); await expect(page.getByTestId('settings-tab-organizations-users')).toHaveAttribute('aria-current', 'page'); await expect(page.locator('#settings-panel')).toContainText('administrator');
       // The old addresses of the removed tabs & legacy settings categories redirect cleanly.
       await page.goto(h.admin + '/#/accounts'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('Test account');

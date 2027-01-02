@@ -25,7 +25,6 @@ function timestampAt(value, zone) {
   const part=type=>parts.find(item=>item.type===type)?.value||'';
   return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}:${part('second')}`;
 }
-function options(select, rows, label) { const selected = select.value; while (select.options.length > 1) select.remove(1); rows.forEach(row => select.add(new Option(label(row), row.id))); if (rows.some(row => row.id === selected)) select.value = selected; }
 function renderCurrentUser() {
   const who = $('who'), role = currentRoleText();
   if (!who || !me) return;
@@ -122,7 +121,7 @@ async function start() {
     }
     showBootFailure(err, { keepSession: true }); return;
   }
-  accounts = listedAccounts; options($('account-filter'), accounts, a => a.name);
+  accounts = listedAccounts;
   if(me.role==='super_admin'&&!accounts.length&&(!location.hash||location.hash==='#/'))history.replaceState(null,'','#/settings/onboarding/0');
   else restoreConsoleStart(listed);
   // #945: this read of the whole list is the same read the notice's button makes, so it goes through the one function that

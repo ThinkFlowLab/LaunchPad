@@ -284,6 +284,17 @@ function workSegment(label, name, choices, onPick) {
   return field;
 }
 
+/** What is filtered, above the list: one click takes a filter off again. Each entry is its name, its text and what to do. */
+function drawWorkChips(box, filters, clear) {
+  const chips = filters.map(([name, text, remove]) => {
+    const chip = button(text, remove, 'quiet work-chip');
+    chip.dataset.workChip = name; chip.setAttribute('aria-label', t('work.remove_filter', { name: text })); chip.append(element('span', '×'));
+    return chip;
+  });
+  if (chips.length > 1) chips.push(button(t('work.clear_filters'), clear, 'btn-text'));
+  box.replaceChildren(...chips); box.hidden = !chips.length;
+}
+
 /** The page for one project, or with `null` for every visible one. */
 function workSection(target = current) {
   const id = target ? String(target.id) : '', owner = me.id, pages = id ? WORK_TABS : WORK_TABS.slice(1);
@@ -369,14 +380,8 @@ function workSection(target = current) {
       const { workFilter: name, workValue: value } = pick.dataset;
       pick.setAttribute('aria-pressed', String(value === undefined ? query.has(name) : (query.get(name) || 'all') === value));
     }
-    const chips = perRun ? [] : [...Object.keys(names), ...WORK_FLAGS].filter(name => query.has(name)).map(name => {
-      const text = names[name] ? names[name][query.get(name)] : t('work.flag_' + name);
-      const chip = button(text, () => apply({ [name]: '' }), 'quiet work-chip');
-      chip.dataset.workChip = name; chip.setAttribute('aria-label', t('work.remove_filter', { name: text })); chip.append(element('span', '×'));
-      return chip;
-    });
-    if (chips.length > 1) chips.push(button(t('work.clear_filters'), clearFilters, 'btn-text'));
-    active.replaceChildren(...chips); active.hidden = !chips.length;
+    drawWorkChips(active, perRun ? [] : [...Object.keys(names), ...WORK_FLAGS].filter(name => query.has(name))
+      .map(name => [name, names[name] ? names[name][query.get(name)] : t('work.flag_' + name), () => apply({ [name]: '' })]), clearFilters);
   }
   function clearFilters() {
     searchInput.value = '';

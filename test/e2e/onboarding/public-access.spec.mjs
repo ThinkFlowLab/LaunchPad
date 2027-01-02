@@ -4,6 +4,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, testPassword, repository } from '../../fixtures/helpers.mjs';
 import { recordAccountActor } from '../../../dist/app/accounts.js';
 import { seed } from '../../fixtures/store.mjs';
+import { openProjectMenu, projectRow } from '../helpers/project-list.mjs';
 
 // 公网接入页：公网地址、它的检查结果、Tunnel 状态和 GitHub 登录配置要能同屏读完。登录配置在这里只读，
 // 编辑在「GitHub 接入 → GitHub 登录」（与向导第 3 步共用一份表单），所以这一页不新增请求，也不出现能改配置的控件。
@@ -153,10 +154,10 @@ test.describe('unstarted-project', () => {
       await page.goto(h.admin + '/#/projects');
       await page.getByLabel('用户名', {exact: true}).fill('administrator'); await page.getByLabel('密码', {exact: true}).fill(password);
       await page.getByRole('button', {name: '登录', exact: true}).click();
-      const row = id => page.locator(`#rows .row[data-key="${id}"]`);
-      await expect(row('101').getByRole('button', {name: '设置', exact: true})).toBeVisible();
-      await expect(row('501').getByRole('button', {name: '设置', exact: true})).toHaveCount(0);
-      await expect(row('501').getByRole('button', {name: '启动', exact: true})).toBeVisible();
+      const row = id => projectRow(page, id), start = id => row(id).getByRole('button', {name: `启动 fixture/unstarted-${id}`, exact: true});
+      await expect((await openProjectMenu(page, '101')).getByRole('link', {name: '项目设置', exact: true})).toHaveAttribute('href', '#/projects/101/basic');
+      await expect(start('501')).toBeVisible();
+      await expect(row('501').locator('a[href^="#/projects/"]')).toHaveCount(0);
 
       // A bookmarked or shared address of the repository explains that it is not started yet and starts it in place.
       await page.goto(h.admin + '/#/projects/501/basic');
@@ -171,11 +172,11 @@ test.describe('unstarted-project', () => {
       await expect(page).toHaveURL(/#\/projects\/501\/basic$/);
       await expect(page.locator('#console-project')).toContainText('unstarted-501');
 
-      // The top-level Projects list shows 设置 only for started repositories and 启动 for unstarted ones.
+      // Once started, the line of the repository leads to its pages; the other one still offers only its start.
       await page.goto(h.admin + '/#/projects');
-      await expect(row('501').getByRole('button', {name: '设置', exact: true})).toBeVisible();
-      await expect(row('502').getByRole('button', {name: '启动', exact: true})).toBeVisible();
-      await expect(row('502').getByRole('button', {name: '设置', exact: true})).toHaveCount(0);
+      await expect(row('501').getByRole('link', {name: 'fixture/unstarted-501', exact: true})).toHaveAttribute('href', '#/projects/501/tasks');
+      await expect(start('502')).toBeVisible(); await expect(start('501')).toHaveCount(0);
+      await expect(row('502').locator('a[href^="#/projects/"]')).toHaveCount(0);
       expect(errors).toEqual([]);
     } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
   });

@@ -1,8 +1,7 @@
-// The generic list renderer still understands task rows; their old top-level addresses now select a board category.
-const taskKinds = { reviews: 'review', developments: 'development' }, listTabs = ['projects'];
-// Console pages are drawn by static/shell.js (renderConsolePage). They are not tabs of the generic list, and no list
-// read may ever build /api/<tab> from them: #/inbox would become GET /api/inbox, an endpoint that does not exist (#365).
-const consoleTabs = ['inbox', 'tasks', 'new-task', 'conversations', 'task', 'not-found'];
+// Console pages are drawn by static/shell.js (renderConsolePage), every other page by render().
+const consoleTabs = ['projects', 'inbox', 'tasks', 'new-task', 'conversations', 'task', 'not-found'];
+/** The list of projects, with or without its filters. A project itself is #/projects/<id>/…. */
+const projectsPage = hash => /^#\/projects(?:\?|$)/.test(hash);
 // 待处理 is the first page of the console. It replaced 工作台, 更多功能 (#1369) and the global 效率 page (#408), whose saved
 // links open it, whatever was appended to them.
 const retiredHomeAddress = /^#\/(?:workbench|more|efficiency)(?:[/?].*)?$/;
@@ -48,7 +47,7 @@ function addressTab(hash) {
   if (repositoryOnboardingAddress.test(hash)) return 'management';
   const project = projectRoute(hash);
   if (project) return projectConsoleRoute(project) ? project.section : 'projects';
-  if (hash === '#/projects') return 'projects';
+  if (projectsPage(hash)) return 'projects';
   if (/^#\/(?:board|reviews|developments)(?:\/.*)?$/.test(hash.split('?')[0])) return 'projects';
   if (retiredHomeAddress.test(hash)) return 'inbox';
   if (onboardingAddress.test(hash)) return 'settings';
@@ -153,7 +152,7 @@ async function route() {
   // The sample page issues no fetch of its own - every panel is constant markup - so a client-side role check is
   // the whole gate. If it ever reads server data, it needs a server-side gate first: hiding a route is not one.
   if (next === 'design' && me.role !== 'super_admin') next = 'projects';
-  const resolved = next; if (next !== tab) offset = 0; tab = next;
+  const resolved = next; tab = next;
   const target = projectRoute(), page = $('project-page'), list = document.querySelector('.list-panel');
   // #737: the title names the page this address belongs to, before anything of it is drawn.
   applyDocumentTitle(missing, target);
@@ -164,13 +163,11 @@ async function route() {
   if (tab !== 'storage') $('storage-panel')?.replaceChildren();
   if (tab !== 'identity' && tab !== 'preferences') $('identity-panel')?.replaceChildren();
   const address=tab+':'+location.hash;if(messagePage!==address){notice('message');messagePage=address;}
-  const consolePage = consoleTabs.includes(tab);
+  const consolePage = consoleTabs.includes(tab) && (!target || projectConsoleRoute(target));
   if (!consolePage) $('console-page').replaceChildren();
   const sample = !target && tab === 'design', samplePage = $('design-page');
   page.hidden = !target; samplePage.hidden = !sample; list.hidden = !!target || tab === 'management' || consolePage || sample;
   $('console-page').hidden = !!target || !consolePage;
-  // #553: a list read that this navigation abandoned must not leave its loading state behind the hidden list.
-  if (list.hidden) $('rows').querySelector(':scope > .console-state-loading')?.remove();
   if (typeof syncConsoleShell === 'function') syncConsoleShell(target);
   const activeNavTab = ['preferences', 'identity'].includes(tab) ? 'preferences' : tab;
   document.querySelectorAll('[data-tab]').forEach(el => el.setAttribute('aria-current', (!target || projectConsoleRoute(target)) && el.dataset.tab === activeNavTab ? 'page' : 'false'));

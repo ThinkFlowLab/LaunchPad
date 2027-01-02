@@ -108,8 +108,9 @@ for(const endpoint of ['onboarding','installations'])test(`a ${endpoint} respons
   try {
     const { model } = await readyWizard(f); await localLogin(page, f, '/#/settings/onboarding/6');
     const finish = page.getByRole('button', { name: '完成向导', exact: true }); await expect(finish).toBeEnabled();
+    // Only the read of the wizard is held; the page that is opened meanwhile reads for itself.
     const gate = new Promise(resolve => { release = resolve; });
-    await page.route('**/api/'+endpoint, async route => { const response = await route.fetch(); requested = true; await gate; await route.fulfill({ response }); });
+    await page.route('**/api/'+endpoint, async route => { if (requested) return route.continue(); const response = await route.fetch(); requested = true; await gate; await route.fulfill({ response }); });
     await seed(f.h.store, 'UPDATE models SET api_key=NULL WHERE id=?', model.id); await finish.click(); await expect.poll(() => requested).toBe(true);
     await page.evaluate(() => { location.hash = '#/projects'; }); await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
     release(); await page.unrouteAll({ behavior: 'wait' });

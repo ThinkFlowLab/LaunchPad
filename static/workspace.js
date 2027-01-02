@@ -4,5 +4,6 @@
  * workspace/delivery.js
  * workspace/tasks.js
  * workspace/inbox.js
+ * workspace/projects.js
  * workspace/health.js
  */

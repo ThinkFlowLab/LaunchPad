@@ -102,7 +102,6 @@ test('#552 login and identity actions use the named button classes', () => {
   const html = read('static/index.html');
   assert.match(html, /id="access-submit"[^>]*class="btn-primary"/);
   assert.match(html, /id="refresh"[^>]*class="btn-text"/);
-  assert.match(html, /data-testid="project-filter-submit"/);
   const identity = read('static/identity.js');
   assert.match(identity, /t\('identity.bind_github'\), 'btn-secondary'/);
   assert.match(identity, /t\('identity.switch_org'\), 'btn-secondary'/);

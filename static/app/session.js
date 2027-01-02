@@ -3,9 +3,8 @@
 // deleted the account (the server session is gone already), so this is the local cleanup only — never a logout call.
 function endSession() {
   renderVersion++; me = null;
-  // #869 review: a failed background check and the time of the reading it kept are that account's; the next sign-in
-  // starts with neither, so its list cannot inherit a statement or a retry that belongs to someone else.
-  if (typeof resetProjectCheckStatus === 'function') resetProjectCheckStatus();
+  // What the project list read, and the checks that failed behind it, belong to that account (#869).
+  if (typeof forgetProjectList === 'function') forgetProjectList();
   if (typeof resetAnnouncedPage === 'function') resetAnnouncedPage();
   if (typeof applyStaticTranslations === 'function') applyStaticTranslations();
   tab = 'projects';
@@ -13,5 +12,5 @@ function endSession() {
   // wizard keeps its address (onboarding.js resets it to the first step).
   if (!onboardingAddress.test(location.hash)) history.replaceState(null, '', location.pathname);
   repositories = []; accounts = [];
-  $('rows').replaceChildren(); $('detail-body').replaceChildren();
+  $('console-page').replaceChildren(); $('detail-body').replaceChildren();
 }

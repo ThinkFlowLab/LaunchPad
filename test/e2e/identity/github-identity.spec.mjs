@@ -230,9 +230,9 @@ test('已安装但未启动的仓库写明启动需超级管理员同意，项�
     await expect(pendingRow.locator('.status')).toHaveText('启动需超级管理员同意');
     await expect(page.locator('.project-pending-intro')).toHaveText('这些仓库已装好 GitHub App。点「开始接入」打开管理助手并自动填入接入提示词：助手先只读分析仓库并提出关键选项，你确认后启动（所属组织未受信任的会提交启动申请，由超级管理员同意后启动）。启动后它们出现在上面的项目列表里。');
     await expect(pendingRow.getByRole('button', { name: '去启动' })).toHaveCount(0);
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
-    await expect(page.getByRole('heading', { name: '已登录，尚无可管理的项目' })).toHaveCount(0);
-    await expect(page.locator('#count')).toContainText('0 个项目，1 个待接入');
+    await expect(pendingRow).toContainText('fixture/project-101');
+    await expect(page.getByRole('heading', { name: '已登录，还没有你能管理的项目' })).toHaveCount(0);
+    await expect(page.locator('.project-summary')).toContainText('1 个仓库未启动');
     await expect(page.locator('.project-pending-group').getByRole('link', { name: '任务', exact: true })).toHaveCount(0);
     const entry = pendingRow.getByRole('link', { name: '开始接入 fixture/project-101' });
     await expect(entry).toHaveAttribute('href', '#/management');
@@ -249,11 +249,11 @@ test('已安装但未启动的仓库写明启动需超级管理员同意，项�
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await page.getByRole('link', { name: '项目', exact: true }).click();
-    const installedRow = page.locator('#rows .row', { hasText: 'fixture/project-101' });
-    await expect(installedRow.getByRole('button', { name: '启动', exact: true })).toBeVisible();
+    const installedRow = page.locator('.project-list-row[data-repository-id="101"]');
+    await expect(installedRow.getByRole('button', { name: '启动 fixture/project-101', exact: true })).toBeVisible();
     await expect(installedRow.getByRole('link', { name: /^开始接入/ })).toHaveAttribute('href', '#/management');
     await expect(page.locator('.project-pending-group')).toHaveCount(0);
-    await installedRow.getByRole('button', { name: '启动', exact: true }).click();
+    await installedRow.getByRole('button', { name: '启动 fixture/project-101', exact: true }).click();
     await expect(page.locator('#activation-title')).toHaveText('启动 fixture/project-101');
   } finally { await f.close(); }
 });
@@ -348,7 +348,7 @@ test('会话限定在别的组织时，身份页不再说「可在项目列表�
     await seed(f.h.store, "INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:30','github.com','30','elsewhere')");
     await seed(f.h.store, "UPDATE sessions SET tenant_id='github.com:30'");
     await page.goto(f.h.admin + '/#/projects'); await page.reload();
-    await expect(page.locator('#count')).toHaveText('0 个项目');
+    await expect(page.locator('.project-summary')).toContainText('0 个项目');
     await page.goto(f.h.admin + '/#/identity');
     const status = page.locator('.identity-connection-status');
     await expect(status).toHaveText('已连接 GitHub，但当前组织下没有你能打开的项目');
@@ -375,7 +375,7 @@ test('会话限定在别的组织时，身份页不再说「可在项目列表�
     // The browser's session is the one signed in through GitHub; copies hold no insertion order.
     expect(copyAll(f.h.store, 'SELECT tenant_id FROM sessions WHERE identity_id IS NOT NULL')).toEqual([{ tenant_id: null }]);
     await page.goto(f.h.admin + '/#/projects');
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -402,8 +402,8 @@ test('待启动仓库很多时项目列表和身份页默认折叠，可按名�
       // A reload starts a fresh page: the fold remembers its state only within one page session.
       await page.goto(f.h.admin + '/#/projects'); await page.reload();
       await expect(page.getByRole('heading', { name: '待接入的仓库' })).toBeVisible();
-      await expect(page.locator('#count')).toContainText('0 个项目，15 个待接入');
-      const fold = page.locator('#rows [data-testid=pending-repo-fold]');
+      await expect(page.locator('.project-summary')).toContainText('15 个仓库未启动');
+      const fold = page.locator('.projects-page [data-testid=pending-repo-fold]');
       await expect(fold.locator('summary')).toHaveText('查看 15 个待接入仓库');
       await expect(fold.locator('.project-pending-row').first()).toBeHidden();
       await expect(page.locator('.project-pending-intro')).toHaveText('这些仓库已装好 GitHub App。点「开始接入」打开管理助手并自动填入接入提示词：助手先只读分析仓库并提出关键选项，你确认后启动（所属组织未受信任的会提交启动申请，由超级管理员同意后启动）。启动后它们出现在上面的项目列表里。');
@@ -451,8 +451,8 @@ test('待启动仓库很多时项目列表和身份页默认折叠，可按名�
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       await page.goto(f.h.admin + '/#/projects'); await page.reload();
       await expect(page.getByRole('heading', { name: '待接入的仓库' })).toBeVisible();
-      await expect(page.locator('#count')).toContainText('0 个项目，15 个待接入');
-      const fold = page.locator('#rows [data-testid=pending-repo-fold]');
+      await expect(page.locator('.project-summary')).toContainText('15 个仓库未启动');
+      const fold = page.locator('.projects-page [data-testid=pending-repo-fold]');
       await expect(fold.locator('summary')).toHaveText('查看 15 个待接入仓库');
       await expect(page.locator('.project-pending-intro')).toHaveText('这些仓库已装好 GitHub App。点「开始接入」打开管理助手并自动填入接入提示词：助手先只读分析仓库并提出关键选项，你确认后启动（所属组织未受信任的会提交启动申请，由超级管理员同意后启动）。启动后它们出现在上面的项目列表里。');
       if (width === 390) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);

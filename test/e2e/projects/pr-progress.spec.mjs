@@ -134,7 +134,7 @@ test('任务 lists PRs with their stages, filters and history across desktop & m
     // 1. All-projects shell: no "任务看板" on desktop sidebar or mobile bottom nav
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h, password, 'administrator', '#/projects');
-    await expect(page.locator('#rows')).toContainText('fixture/project-101');
+    await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
     await expect(page.locator('#tabs').getByRole('link', { name: '任务看板', exact: true })).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('#console-mobile-nav a')).toHaveText(['待处理', '项目', '任务', '助手']);

@@ -34,9 +34,9 @@ test('#642 未知地址与项目内未知子页显示「找不到这个页面」
         expect(lists, 'an unknown address issues no list read').toEqual([]); page.removeAllListeners('request');
       }
       await state.getByRole('link', { name: '回到项目列表', exact: true }).click();
-      await expect(page).toHaveURL(/#\/projects$/); await expect(page.locator('#rows')).toContainText('fixture/project-101'); await expect(page).toHaveTitle('项目 · launchpad 管理');
+      await expect(page).toHaveURL(/#\/projects$/); await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible(); await expect(page).toHaveTitle('项目 · launchpad 管理');
       // The skip link's in-page anchor is not an address and keeps the current page.
-      await page.evaluate(() => { location.hash = '#main-content'; }); await expect(page.locator('#rows')).toContainText('fixture/project-101');
+      await page.evaluate(() => { location.hash = '#main-content'; }); await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
       await expect(page.locator('[data-page-not-found]')).toHaveCount(0);
 
       // Unknown pages inside a project show the not-found state.

@@ -518,91 +518,41 @@ test('an account is removed from this system only, and only once no project uses
   assert.equal((await admin(`/api/accounts/${a.id}`, 'DELETE', { confirm: true })).status, 404);
 });
 
-test('the project list marks reduced permissions, refreshes stale ones once, and links to global project administration', async () => {
-  const gap = [{ kind: 'permission', name: 'actions', required: 'write', current: 'read', features: ['release', 'actions_dispatch'] }];
+test('the badge and the dialog of a repository say what its GitHub access lacks, and which features that stops', () => {
   const event = (name, features) => ({ kind: 'event', name, features });
-  const row = (id, extra) => ({ id, full_name: 'fixture/project-' + id, owner_id: '10', owner_login: 'fixture', installed: true, registered: true, enabled: true, review_enabled: true,
-    development_enabled: false, actions_failures_enabled: false, model_id: 'm', running_tasks: 0, queued_tasks: 0, access_gaps: [], permissions_stale: false, ...extra });
-  let listing = [row('101', { access_gaps: gap, permissions_stale: true }), row('202', { installed: false, access_gaps: null }), row('303', { access_gaps: [event('issue_comment', ['review', 'development'])] }),
-    row('404', { access_gaps: [event('workflow_run', ['actions_failures'])] })];
-  let check = () => [201, { errors: [], repositories: [row('101', { access_gaps: [...gap, { kind: 'permission', name: 'contents', required: 'write', current: null, features: ['review', 'development'] }] }),
-    row('303', { access_gaps: [...gap, event('pull_request_review', ['review', 'development'])] })] }];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path === '/api/integrations') return [200, { integrations: [{ repository_id: '101', gate_state: 'live', dashboard_state: 'none', stale: false }] }];
-    if (path === '/api/installations?offset=0&limit=51') return [200, { syncs: [], repositories: listing }];
-    if (method === 'POST' && path === '/api/installations/permissions/check') return check();
-    return [404, { error: 'not_found' }];
-  });
-  page.run("var startCalls = 0; start = async () => { startCalls++; }; var projectRoute = () => null; me = { role: 'super_admin', csrf_token: 'csrf' }; tab = 'projects';");
-  const settle = () => new Promise(r => setTimeout(r, 50)), permission = line => line.querySelector('[data-permission]');
-  const actions = line => line.querySelectorAll('button').map(b => b.textContent);
-  await page.run('render()');
-  const [first, removed, third, actionsRow] = page.$('rows').querySelectorAll('.row');
-  // #544: a grant that was never read, or whose reading is stale, says 未检查 instead of drawing an empty cell or a
-  // possibly outdated gap; the background check below replaces it with what is really missing.
-  assert.deepEqual([permission(first).textContent, permission(first).hidden, permission(first).tagName], ['未检查', false, 'SPAN']);
-  assert.ok(permission(first).classList.contains('status-info'));
-  // #544: a row whose grant was never read says 未检查 too, instead of leaving the cell blank.
-  assert.deepEqual([permission(removed).textContent, permission(removed).hidden], ['未检查', false]);
-  // A known and fresh gap is an icon button that opens the fix-it dialog; amber when it stops a feature that is on.
-  assert.deepEqual([permission(third).textContent, permission(third).hidden], ['事件未订阅', false]); assert.ok(permission(third).classList.contains('status-warning'));
-  assert.equal(permission(third).tagName, 'BUTTON'); assert.equal(permission(third).children[0].tagName, 'SVG');
-  assert.match(permission(third).title, /未订阅事件 Issue comment（影响检视、开发）/);
-  // Actions failure analysis is off here, and its missing event is still reported.
-  assert.deepEqual([permission(actionsRow).textContent, permission(actionsRow).hidden], ['事件未订阅', false]); assert.ok(permission(actionsRow).classList.contains('status-info'));
-  permission(actionsRow).listeners.click[0]();
-  const view = page.run('accessView');
+  const gaps = [{ kind: 'permission', name: 'actions', required: 'write', current: 'read', features: ['release', 'actions_dispatch'] }, event('pull_request_review', ['review', 'development'])];
+  const row = (id, access_gaps) => ({ id, full_name: 'fixture/project-' + id, owner_id: '10', owner_login: 'fixture', installed: true, registered: true, enabled: true, review_enabled: true,
+    development_enabled: false, actions_failures_enabled: false, model_id: 'm', access_gaps });
+  const page = loadConsole(['static/app.js', 'static/views.js']);
+  const badge = repository => page.run(`permissionBadge(${JSON.stringify(repository)})`), view = page.run('accessView');
+  // Amber when a gap stops a feature that is on; informational when what it stops is off.
+  const urgent = badge(row('303', gaps)), quiet = badge(row('404', [event('workflow_run', ['actions_failures'])]));
+  assert.deepEqual([urgent, quiet].map(chip => [chip.textContent, chip.tagName, chip.children[0].tagName]), [['权限不足 · 事件未订阅', 'BUTTON', 'SVG'], ['事件未订阅', 'BUTTON', 'SVG']]);
+  assert.ok(urgent.classList.contains('status-warning')); assert.ok(quiet.classList.contains('status-info'));
+  assert.match(urgent.title, /未订阅事件 Pull request review/);
+  assert.equal(badge(row('505', [])).hidden, true);
+  // Its steps name only what has to be ticked.
+  quiet.listeners.click[0]();
   assert.equal(view.open, true); assert.deepEqual(view.querySelectorAll('dt'), []);
-  const requirements = view.querySelectorAll('.github-gap-requirements > li').map(item => item.textContent);
-  assert.deepEqual(requirements, ['Subscribe to events：勾选 Workflow run']);
+  assert.deepEqual(view.querySelectorAll('.github-gap-requirements > li').map(item => item.textContent), ['Subscribe to events：勾选 Workflow run']);
   const steps = view.querySelectorAll('.github-gap-steps > li').map(item => item.querySelector('p')?.textContent || item.textContent);
   assert.equal(steps.length, 2); assert.match(steps[0], /保存后即生效，不必再接受新权限/); assert.match(steps[1], /同步安装列表/);
-  assert.ok(!steps.some(step => /Review request|Accept new permissions/.test(step)));
   assert.equal(view.querySelector('.github-gap-impact p').textContent, '默认分支和版本标签上的失败运行不会生成排查事件，且绑定 workflow_run 的看板扩展不会自动触发（涉及：Actions 失败分析（未开启））。');
   view.close();
-  assert.ok(removed.querySelectorAll('.status').some(chip => chip.textContent === '已移出安装'));
-  for (const line of [removed, first, third]) {
-    assert.ok(!actions(line).includes('删除'));
-    assert.ok(actions(line).includes('设置'));
-  }
-  await settle();
-  // One background check; the badges changed on the rows already drawn, which stayed on the list.
-  assert.deepEqual(page.requests, ['GET /api/integrations', 'GET /api/installations?offset=0&limit=51', 'POST /api/installations/permissions/check']);
-  assert.equal(page.run('startCalls'), 0); assert.equal(page.$('rows').querySelector('.row'), first);
-  assert.match(permission(first).title, /Contents 需要「Read and write」，现在「No access」（影响检视、开发）/); assert.ok(permission(first).classList.contains('status-warning'));
-  assert.deepEqual([permission(third).textContent, permission(third).hidden], ['权限不足 · 事件未订阅', false]);
-  assert.match(permission(third).title, /未订阅事件 Pull request review/);
-  // A gap the opened dialog explains per feature, naming whether each is on, off or used by hand.
-  permission(third).listeners.click[0]();
-  const impact = page.run('accessView').querySelector('.github-gap-impact p').textContent;
+  // A gap is explained per feature, naming whether each is on, off or used by hand.
+  urgent.listeners.click[0]();
+  const impact = view.querySelector('.github-gap-impact p').textContent;
   assert.ok(impact.includes('发版本（手动使用时）：打不了标签、写不了 Release、重跑不了发布运行；触发 Actions 工作流（手动使用时）：定时任务、管理助手和飞书群触发不了工作流（例如定时触发 Nightly）'));
   assert.ok(impact.includes('提交 PR 检视意见后不会触发跟进（涉及：检视（已开启）、开发（未开启））'));
-  page.run('accessView').close();
-  // The five-second task refresh reads the list again but leaves permission badges alone.
-  page.requests.length = 0; listing = listing.map(r => ({ ...r, access_gaps: [], permissions_stale: false, running_tasks: 2 })); const badge = permission(first);
-  await page.run('refreshProjectActivity()');
-  assert.deepEqual(page.requests, ['GET /api/installations?offset=0&limit=51']); assert.equal(permission(first), badge);
-  assert.match(first.querySelector('.project-task-preview').title, /正在执行 2 个任务/);
-  // Fresh grants on the next visit: no check at all.
-  page.requests.length = 0; await page.run('render()'); await settle();
-  assert.deepEqual(page.requests, ['GET /api/integrations', 'GET /api/installations?offset=0&limit=51']);
 });
 
-test('global project deletions confirm in the console dialog, which shows the check and a refusal in place instead of a browser popup', async () => {
+test('a project deletion confirms in the console dialog, which shows the check and a refusal in place instead of a browser popup', async () => {
   let answer = [409, { error: 'repository_still_accessible' }];
-  const listing = [{ id: '202', full_name: 'fixture/project-202', owner_id: '10', installed: false, registered: true, enabled: false, review_enabled: false,
-    development_enabled: false, model_id: 'm', running_tasks: 0, queued_tasks: 0, permission_missing: null, permissions_stale: false }];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path === '/api/integrations') return [200, { integrations: [] }];
-    if (path === '/api/installations?offset=0&limit=51') return [200, { syncs: [], repositories: listing }];
-    if (method === 'DELETE' && path === '/api/installations/202/removal') return answer;
-    return [404, { error: 'not_found' }];
-  });
+  const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => method === 'DELETE' && path === '/api/installations/202/removal' ? answer : [404, { error: 'not_found' }]);
   // A browser popup would fail here: the page has no confirm() or prompt().
-  page.run("var startCalls = 0; start = async () => { startCalls++; }; me = { role: 'super_admin', csrf_token: 'csrf' }; tab = 'projects';");
-  page.run(`tab = 'settings'; var actionRow = element('div', '', 'row'); actionRow.append(installedActions(${JSON.stringify(listing[0])}, () => start())); $('rows').replaceChildren(actionRow);`);
+  page.run("var startCalls = 0; me = { role: 'super_admin', csrf_token: 'csrf' };");
   const view = page.run('confirmView'), settle = () => new Promise(r => setTimeout(r, 20)), deletes = () => page.requests.filter(r => r.startsWith('DELETE')).length;
-  const remove = () => page.$('rows').querySelector('.row').querySelectorAll('button').find(b => b.textContent === '删除').listeners.click[0]();
+  const remove = () => { page.run("deleteProject({ id: '202', full_name: 'fixture/project-202', installed: false, registered: true }, () => { startCalls++; }); 0"); };
   const buttons = () => view.querySelectorAll('.confirm-actions button'), submit = () => view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
   const texts = selector => view.querySelectorAll(selector).map(node => node.textContent);
   // Cancel sends nothing.
@@ -624,35 +574,6 @@ test('global project deletions confirm in the console dialog, which shows the ch
   // Closing with Esc cancels too.
   remove(); view.close(); await settle();
   assert.equal(deletes(), 2);
-});
-
-test('global project actions remove a started project from this system, never GitHub, from the console dialog', async () => {
-  const listing = [{ id: '101', full_name: 'fixture/project-101', owner_id: '10', installed: true, registered: true, enabled: true, review_enabled: true,
-    development_enabled: false, model_id: 'm', running_tasks: 0, queued_tasks: 0, permission_missing: [], permissions_stale: false }];
-  const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path === '/api/integrations') return [200, { integrations: [] }];
-    if (path === '/api/installations?offset=0&limit=51') return [200, { syncs: [], repositories: listing }];
-    if (method === 'DELETE' && path === '/api/projects/101') return [200, { deleted: true }];
-    return [404, { error: 'not_found' }];
-  });
-  page.run("var startCalls = 0; start = async () => { startCalls++; }; var projectRoute = () => null; me = { role: 'super_admin', csrf_token: 'csrf' }; tab = 'projects';");
-  page.run(`tab = 'settings'; var actionRow = element('div', '', 'row'); actionRow.append(installedActions(${JSON.stringify(listing[0])}, () => start())); $('rows').replaceChildren(actionRow);`);
-  const view = page.run('confirmView'), settle = () => new Promise(r => setTimeout(r, 20));
-  const texts = selector => view.querySelectorAll(selector).map(node => node.textContent);
-  const remove = page.$('rows').querySelector('.row').querySelectorAll('button').find(button => button.textContent === '删除');
-  assert.ok(remove, 'a started project row offers 删除');
-  remove.listeners.click[0]();
-  assert.equal(view.open, true);
-  assert.deepEqual(texts('h2'), ['删除项目 fixture/project-101？']);
-  assert.ok(texts('p').some(line => line.includes('不会在 GitHub 上删除仓库')));
-  assert.ok(texts('p').some(line => line.includes('不会卸载 App 安装')));
-  view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
-  await settle();
-  assert.equal(view.open, false);
-  assert.ok(page.requests.includes('DELETE /api/projects/101'));
-  // The GitHub-checked installation deletion is not used for a started project.
-  assert.ok(!page.requests.some(request => request.startsWith('DELETE /api/installations/')));
-  assert.equal(page.run('startCalls'), 1);
 });
 
 test('a deletion stopped by an environment failure or by a task still working at the settle stage keeps the trajectory files, blobs and notes volume; a successful retry removes them', async t => {

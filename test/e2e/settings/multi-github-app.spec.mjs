@@ -87,9 +87,9 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await login(page, h.admin + '/#/projects', password);
 
     // 1) Multi-App start modal lets super_admin pick Backup Org App explicitly for acme/alpha on #/projects.
-    const alphaRow = page.locator('#rows .project-list-row', { hasText: 'acme/alpha' });
+    const alphaRow = page.locator('.project-list-row[data-repository-id="101"]');
     await expect(alphaRow).toBeVisible();
-    await alphaRow.getByRole('button', { name: '启动', exact: true }).click();
+    await alphaRow.getByRole('button', { name: '启动 acme/alpha', exact: true }).click();
     const activationDialog = page.locator('#activation-form');
     const accountPicker = activationDialog.locator('select[name="account_id"]');
     await expect(accountPicker).toBeVisible();

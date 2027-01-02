@@ -5,6 +5,7 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { randomBytes } from 'node:crypto';
 import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { openProjectSettings } from '../helpers/project-list.mjs';
 
 async function login(page,h,password,hash,user='administrator') {
  await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#access')).toBeHidden();
@@ -95,7 +96,7 @@ test.describe('control-plane', () => {
       await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '初始化并登录' }).click();
       await page.getByRole('link', { name: '项目', exact: true }).click();
-      await expect(page.getByRole('heading', { name: '项目' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
       // Repositories come only from installation sync; there is no manual registration form.
       await expect(page.getByRole('button', { name: '新增', exact: true })).toHaveCount(0); await expect(page.getByRole('button', { name: '手动登记仓库' })).toHaveCount(0);
       await admin('/api/auth/login', 'POST', { username: 'administrator', password });
@@ -113,8 +114,8 @@ test.describe('control-plane', () => {
       const memberPassword = testPassword();
       await admin('/api/users', 'POST', { username: 'project-admin', password: memberPassword, repository_ids: ['101'] });
       await page.getByRole('link', { name: '项目', exact: true }).click();
-      await expect(page.locator('#rows')).toContainText('fixture/project-101');
-      await expect(page.locator('#rows')).toContainText('fixture/project-202');
+      await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
+      await expect(page.locator('.project-list-row[data-repository-id="202"]')).toBeVisible();
       await page.setViewportSize({ width: 1365, height: 900 });
       await page.getByRole('button', { name: '退出登录', exact: true }).click();
       await expect(page.getByRole('heading', { name: '登录', exact: true })).toBeVisible();
@@ -124,12 +125,12 @@ test.describe('control-plane', () => {
       await expect(page).toHaveURL(/#\/inbox$/);
       await page.getByRole('link', { name: '项目', exact: true }).click();
       await expect(page).toHaveURL(/#\/projects$/);
-      // Each project row opens its settings page through the "设置" action.
-      await page.locator('#rows .row').filter({ hasText: 'fixture/project-101' }).getByRole('button', { name: '设置', exact: true }).click();
+      // The menu of a project leads to its settings.
+      await openProjectSettings(page, '101');
       await expect(page).toHaveURL(/#\/projects\/101\/basic$/); await expect(page.getByRole('link', { name: '基本与自动化', exact: true })).toBeVisible();
       await switchConsoleProject(page, '');
-      await expect(page.locator('#rows')).toContainText('fixture/project-101');
-      await expect(page.locator('#rows')).not.toContainText('fixture/project-202');
+      await expect(page.locator('.project-list-row[data-repository-id="101"]')).toBeVisible();
+      await expect(page.locator('.project-list-row[data-repository-id="202"]')).toHaveCount(0);
       await expect(page.getByRole('link', { name: '系统设置', exact: true })).toBeVisible(); await expect(page.getByRole('button', { name: '系统初始化', exact: true })).toBeHidden();
       await page.setViewportSize({ width: 390, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

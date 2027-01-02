@@ -7,6 +7,7 @@ import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
 import { choose } from '../helpers/segments.mjs';
+import { openProjectSettings } from '../helpers/project-list.mjs';
 async function createFixture() {
   const cleanup = [];
   const manager = await managerFixture({ after: action => cleanup.push(action) });
@@ -44,8 +45,7 @@ async function openModelViaNavigation(page, h, username, password) {
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await expect(page.getByText('fixture/project-101', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '设置', exact: true }).first().click();
+  await openProjectSettings(page, '101');
   const modelLink = page.getByRole('link', { name: '模型', exact: true });
   await expect(modelLink).toBeVisible();
   await modelLink.click();

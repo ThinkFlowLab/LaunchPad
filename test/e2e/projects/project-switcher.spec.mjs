@@ -363,19 +363,19 @@ test('非超管用户在项目切换器、全部项目列表、左下角浮层�
     // Bottom-left account chip displays honest cross-project summary instead of blanket 项目管理员.
     await expect(page.locator('#who .current-user-role')).toHaveText('管理 1 / 共 3 项');
 
-    // Project list shows per-project role badges, accurate manual source, and filters by role server-side.
-    await expect(page.locator('#rows .project-list-row')).toHaveCount(3);
-    await expect(page.locator('#rows .role-pill[data-role="project_admin"]')).toHaveText('项目管理员');
-    await expect(page.locator('#rows .project-list-row[data-repository-id="101"] .project-role-source')).toHaveText('管理员手动授权');
-    await expect(page.locator('#rows .role-pill[data-role="project_member"]')).toHaveText('项目成员');
-    await expect(page.locator('#rows .role-pill[data-role="project_reader"]')).toHaveText('项目读者');
-    const filtersFold = page.getByTestId('project-filters-fold');
-    await filtersFold.locator('summary').click();
-    await page.locator('#role-filter').selectOption('member');
-    await expect(page.locator('#rows .project-list-row')).toHaveCount(1);
-    await expect(page.locator('#rows .project-list-row')).toContainText('acme/member-repo');
-    await page.locator('#role-filter').selectOption('');
-    await expect(page.locator('#rows .project-list-row')).toHaveCount(3);
+    // Project list shows per-project role badges, accurate manual source, and filters by role.
+    await expect(page.locator('.project-list-row')).toHaveCount(3);
+    await expect(page.locator('.project-list-row .role-pill[data-role="project_admin"]')).toHaveText('项目管理员');
+    await expect(page.locator('.project-list-row[data-repository-id="101"] .project-about')).toContainText('管理员手动授权');
+    await expect(page.locator('.project-list-row .role-pill[data-role="project_member"]')).toHaveText('项目成员');
+    await expect(page.locator('.project-list-row .role-pill[data-role="project_reader"]')).toHaveText('项目读者');
+    await page.locator('.work-filter-menu summary').click();
+    const role = name => page.locator('.work-filter-menu').getByRole('group', { name: '我的角色' }).getByRole('button', { name, exact: true });
+    await role('我参与的（成员/受委派）').click();
+    await expect(page.locator('.project-list-row')).toHaveCount(1);
+    await expect(page.locator('.project-list-row')).toContainText('member-repo');
+    await role('全部角色').click();
+    await expect(page.locator('.project-list-row')).toHaveCount(3);
 
     // Top-left scope picker dropdown shows per-project short role pills and accessible names.
     await trigger(page).click();
